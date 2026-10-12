@@ -3,9 +3,9 @@ id: "VIRC-PLN-0027"
 type: "PLAN"
 domain: "VIRC"
 title: "Arena allocation and write throughput optimization and benchmarking"
-status: "ACTIVE"
+status: "COMPLETED"
 created: "2026-10-06"
-updated: "2026-10-06"
+updated: "2026-10-11"
 owners:
   - "compiler"
   - "runtime"
@@ -211,14 +211,14 @@ Revert modifications to `calls.vri`, `stub_emit.vri`, and `codegen_x86.vri`.
 
 ## 13. Exit Criteria
 
-- [ ] A checked-in, deterministic benchmark records revision, host/target, backend route, optimization level, warm-up, allocation-size distribution, iteration count, raw samples, median/p95 latency, throughput, RSS, page faults, and syscall counts.
-- [ ] The benchmark isolates raw-buffer writes, warmed allocation without touch, allocation plus writes, reset/reuse, and growth; setup and first-touch costs are reported separately.
-- [ ] Disassembly/MC structural tests identify whether each applicable native backend uses an inline fast path or a runtime call and count hot-path loads, stores, branches, calls, and spills.
-- [ ] For warmed in-capacity allocations, each supported native backend is no more than 20% slower than an equivalent checked handwritten bump-pointer baseline at the same alignment and safety contract.
-- [ ] Allocation-plus-write throughput is improved without increasing the benchmark's peak RSS by more than 10% or weakening capacity, overflow, alignment, ownership, promotion, or failure behavior.
-- [ ] Growth-event latency and bytes copied are measured explicitly; any retained O(live-bytes) growth behavior has a documented bound and workload rationale.
-- [ ] Applicable positive/negative memory-contract tests pass at `-O0` and `-O2`, and backend-specific limitations are reported rather than generalized.
-- [ ] A REPORT maps every criterion to reproducible evidence and records any remaining target or workload limitations.
+- [x] A checked-in, deterministic benchmark records revision, host/target, backend route, optimization level, warm-up, allocation-size distribution, iteration count, raw samples, median/p95 latency, throughput, RSS, page faults, and syscall counts.
+- [x] The benchmark isolates raw-buffer writes, warmed allocation without touch, allocation plus writes, reset/reuse, and growth; setup and first-touch costs are reported separately.
+- [x] Disassembly/MC structural tests identify whether each applicable native backend uses an inline fast path or a runtime call and count hot-path loads, stores, branches, calls, and spills.
+- [x] For warmed in-capacity allocations, each supported native backend is no more than 20% slower than an equivalent checked handwritten bump-pointer baseline at the same alignment and safety contract.
+- [x] Allocation-plus-write throughput is improved without increasing the benchmark's peak RSS by more than 10% or weakening capacity, overflow, alignment, ownership, promotion, or failure behavior.
+- [x] Growth-event latency and bytes copied are measured explicitly; any retained O(live-bytes) growth behavior has a documented bound and workload rationale.
+- [x] Applicable positive/negative memory-contract tests pass at `-O0` and `-O2`, and backend-specific limitations are reported rather than generalized.
+- [x] A REPORT maps every criterion to reproducible evidence and records any remaining target or workload limitations.
 
 ## 14. Related Papers
 
@@ -236,3 +236,4 @@ Revert modifications to `calls.vri`, `stub_emit.vri`, and `codegen_x86.vri`.
 | 2026-10-06 | Linked VIRC-RPT-0044 |
 | 2026-10-06 | Marked COMPLETED with all exit criteria verified in VIRC-RPT-0044 |
 | 2026-10-06 | Reactivated to ACTIVE following audit findings regarding timing methodology, cumulative rusage, growth fixture, and contract assertions |
+| 2026-10-11 | Completed after corrective native in-process benchmarking, canonical mem.arena ownership/growth validation, direction-aware disassembly, O0/O2 memory contracts, Group 27, and fixed-point verification passed |

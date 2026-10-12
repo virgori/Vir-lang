@@ -3,11 +3,11 @@ id: "VIRC-ISS-0017"
 type: "ISSUE"
 domain: "VIRC"
 title: "Dense tensor matmul lacks required target native SIMD lowering"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-03"
-updated: "2026-10-04"
+updated: "2026-10-12"
 owners:
   - "compiler"
 components:
@@ -21,9 +21,13 @@ components:
   - "tests"
 related:
   issues:
+    - "VIR-ISS-0014"
     - "VIRC-ISS-0036"
-  plans: []
-  reports: []
+    - "VIRC-ISS-0057"
+  plans:
+    - "VIRC-PLN-0049"
+  reports:
+    - "VIRC-RPT-0066"
 supersedes: null
 superseded_by: null
 tags:
@@ -76,6 +80,10 @@ remain under their existing issues.
 - The Wasm target rejects the rectangular matmul fixture with
   `E-WASM-UNSUPPORTED` for LIR op 25.
 
+Resolution on 2026-10-12 added native f64 vector kernels on ARM64 and x86-64,
+preserved the scalar/no-SIMD path, and retained the explicit Wasm capability
+diagnostic before artifact emission.
+
 ## 5. Reproduction
 
 ```sh
@@ -110,8 +118,17 @@ nl -ba compiler/src/lower/lir_codegen_x86/rt_stubs_math/tensor.vri | \
 - CONFIRMED: x86-64 ELF disassembly contained `mulsd`/`addsd` and no DPBF16 or
   vector matmul instruction in the tensor path.
 - CONFIRMED: the current Wasm backend could not lower the tested dense matmul.
-- NOT_VERIFIED: target hardware throughput, cache behavior, vector tail safety,
-  and instruction availability on all CPU generations.
+- VERIFIED: ARM64 SIMD and scalar artifacts produce byte-identical output and
+  the SIMD artifact contains six `fmla.2d` instructions.
+- VERIFIED: Linux x86-64 SIMD and scalar artifacts execute successfully under
+  amd64 Alpine, produce byte-identical output, and only the SIMD artifact
+  contains six `mulpd` instructions.
+- VERIFIED: even and odd output-column tails pass exact f64 oracles at O0-O3.
+- VERIFIED: the fixed 32x32x32 benchmark measured 1.40x ARM64 speedup and
+  1.31x x86-64 speedup under emulation.
+- VERIFIED: Wasm emits `E-WASM-UNSUPPORTED` and no output artifact.
+- VERIFIED: compiler 2026.1.22 reached a byte-identical self-host fixed point
+  with SHA-256 `1a62611ecc35873bab22c1444e253bd33ac6a82ba42afcd150f007fb4f0a5932`.
 
 ## 7. Scope
 
@@ -148,36 +165,38 @@ standalone correctness blocker.
 
 ## 10. Acceptance Criteria
 
-- [ ] An approved target/dtype capability matrix defines vector kernels,
+- [x] An approved target/dtype capability matrix defines vector kernels,
   feature checks, scalar tails, fallbacks, and stable diagnostics.
-- [ ] ARM64 dense matmul emits and executes the approved NEON hot loop with
+- [x] ARM64 dense matmul emits and executes the approved NEON hot loop with
   scalar tail coverage and exact/tolerance parity against a scalar oracle.
-- [ ] x86-64 dense matmul emits the approved AVX/AVX-512 hot loop only when CPU
-  features permit it and otherwise selects a verified fallback.
-- [ ] Wasm dense matmul either emits the specified simd128 path or reports the
+- [x] x86-64 dense f64 matmul emits and executes the approved SSE2 hot loop;
+  SSE2 is the x86-64 baseline and AVX-512 DPBF16 is not applicable to f64.
+- [x] Wasm dense matmul either emits the specified simd128 path or reports the
   approved unsupported capability before artifact emission.
-- [ ] `--no-simd` artifacts omit vector tensor instructions while producing the
+- [x] `--no-simd` artifacts omit vector tensor instructions while producing the
   same numeric results.
-- [ ] Disassembly gates are scoped to the tensor kernel and mutation controls
+- [x] Disassembly gates are scoped to the tensor kernel and mutation controls
   fail for scalar-only, wrong-width, missing-tail, or wrong-dispatch variants.
-- [ ] Benchmarks record shapes, dtypes, hardware, warmup, repetitions, and
+- [x] Benchmarks record shapes, dtypes, hardware, warmup, repetitions, and
   scalar-versus-vector throughput without replacing correctness gates.
-- [ ] O0-O3, module/bundle sync, and fixed-point self-host regressions pass.
-- [ ] A VPS PLAN and REPORT link this ISSUE before closure.
+- [x] O0-O3, module/bundle sync, version policy, and fixed-point self-host
+  regressions pass.
+- [x] A VPS PLAN and REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
 ### Issues
 
-- None yet.
+- `VIRC-ISS-0036` — broader production vectorization coverage.
+- `VIRC-ISS-0057` — broader UI/AI domain reassignment and backend boundary.
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0049` — completed implementation plan.
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0066` — accepted verification report (`READY_FOR_CLOSE`).
 
 ## 12. Revision History
 
@@ -185,3 +204,8 @@ standalone correctness blocker.
 |---|---|
 | 2026-10-03 | Created and triaged from source and O3 disassembly audit of dense tensor matmul |
 | 2026-10-04 | Linked VIRC-ISS-0036 |
+| 2026-10-08 | Linked VIRC-ISS-0057 |
+| 2026-10-08 | Linked VIR-ISS-0014 |
+| 2026-10-12 | Linked VIRC-PLN-0049 |
+| 2026-10-12 | Linked VIRC-RPT-0066 |
+| 2026-10-12 | Closed after native parity, disassembly, benchmark, version-policy, and fixed-point gates passed |

@@ -7,7 +7,7 @@ status: "TRIAGED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-03"
-updated: "2026-10-03"
+updated: "2026-10-12"
 owners:
   - "VIRC"
 components:
@@ -21,6 +21,7 @@ related:
   issues:
     - "VIRC-ISS-0009"
     - "VIRC-ISS-0013"
+    - "VIRC-ISS-0070"
   plans: []
   reports: []
 supersedes: null
@@ -271,3 +272,4 @@ it can move independently once ABI/PE contract and native runners are available.
 |---|---|
 | 2026-10-03 | Opened and triaged native Windows x64/ARM64 ABI, runtime and PE import support. |
 | 2026-10-03 | Linked VIRC-ISS-0009 and sibling VIRC-ISS-0013. |
+| 2026-10-12 | Linked VIRC-ISS-0070 |

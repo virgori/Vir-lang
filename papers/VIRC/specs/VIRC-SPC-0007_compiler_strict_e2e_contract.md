@@ -4,18 +4,19 @@ type: "SPEC"
 domain: "VIRC"
 title: "Compiler Strict E2E Contract"
 status: "ACTIVE"
-version: "1.0.0"
+version: "1.1.0"
 language: "en"
 spec_class: "CONTRACT"
 created: "2026-09-16"
-updated: "2026-10-02"
+updated: "2026-10-11"
 owners:
   - "VIRC"
 components: []
 aliases:
   - "docs/ai-spec/vir-lang/references/compiler-strict-e2e.md"
 related:
-  issues: []
+  issues:
+    - "VIRC-ISS-0049"
   plans: []
   reports: []
 supersedes: null
@@ -241,23 +242,26 @@ inserts a new entry.  Updating an existing key does not change `len(d)`.
 Inserting a new key increments `len(d)` by one.  Integer keys compare by
 integer value; string keys compare by string contents, not pointer identity.
 
-The current native layout is an implementation ABI:
+The canonical native dictionary layout is an open-addressing hash table ABI:
 
 ```text
-offset 0:  i64 logical length
-offset 8:  i64 capacity
-offset 16: entry 0 key (i64 word)
-offset 24: entry 0 value (i64 word)
-offset 32: entry 1 key
-offset 40: entry 1 value
-...
+Header (32 bytes):
+offset 0:  i64 count (active entries)
+offset 8:  i64 capacity (power-of-two number of slots)
+offset 16: i64 occupied (active + tombstone entries)
+offset 24: i64 buckets pointer (points to buffer of capacity * 24 bytes)
+
+Bucket slot layout (24 bytes per slot):
+offset 0:  i64 key
+offset 8:  i64 value
+offset 16: i64 state (0 = empty, 1 = occupied, 2 = tombstone)
 ```
 
 No generic array lowering may assume a dictionary payload is a contiguous
-single-word element array.  Dictionary lookup/store must address key/value
-pairs at `16 + index * 16` and must preserve values across loop blocks,
-register allocation, and spills.  Capacity exhaustion must grow the table or
-raise the documented dictionary-capacity error; it must never overwrite memory.
+single-word element array. Dictionary lookup/store/delete uses open-addressing
+probing into the bucket buffer at `buckets + slot_index * 24`. Capacity
+automatically doubles and rehashes when occupied slots reach load factor 0.75
+(`occupied * 4 >= capacity * 3`), preserving growability without arbitrary hard ceilings.
 
 ### 4.2 Required §20 tests
 
@@ -388,3 +392,4 @@ eventually exits non-zero.
 | Date | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1.0.0 | Migrated from `docs/ai-spec/vir-lang/references/compiler-strict-e2e.md` and assigned stable ID `VIRC-SPC-0007` |
+| 2026-10-11 | 1.1.0 | Harmonized §4.1 native dictionary layout to open-addressing 32-byte header + 24-byte bucket ABI per VIR-SPC-0017/0018 §20.1.5 |

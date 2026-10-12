@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-05"
-updated: "2026-10-05"
+updated: "2026-10-11"
 owners:
   - "compiler"
 components:
@@ -21,6 +21,7 @@ components:
 related:
   issues:
     - "VIRC-ISS-0038"
+    - "VIRC-ISS-0069"
   plans:
     - "VIRC-PLN-0024"
   reports:
@@ -199,3 +200,4 @@ is therefore classified S1/P1 rather than test-only debt.
 | 2026-10-05 | Linked VIRC-PLN-0024 |
 | 2026-10-05 | Linked VIRC-RPT-0041 |
 | 2026-10-05 | Closed after accepted VIRC-RPT-0041: Result/URL pass, Group 11 is 44/44, generated source is synchronized, and self-host stages are byte-identical |
+| 2026-10-11 | Linked VIRC-ISS-0069 |

@@ -3,11 +3,11 @@ id: "VIRC-ISS-0020"
 type: "ISSUE"
 domain: "VIRC"
 title: "Tensor AI conformance fixtures are stale incomplete and non reproducible"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-03"
-updated: "2026-10-03"
+updated: "2026-10-12"
 owners:
   - "compiler"
   - "tests"
@@ -21,9 +21,11 @@ components:
   - "ci"
 related:
   issues: []
-  plans: []
+  plans:
+    - "VIRC-PLN-0050"
   reports:
     - "VIRC-RPT-0001"
+    - "VIRC-RPT-0067"
 supersedes: null
 superseded_by: null
 tags:
@@ -154,23 +156,34 @@ program semantics, so it is S2/P1.
 
 ## 10. Acceptance Criteria
 
-- [ ] Every active tensor AI requirement maps to a registered row with a
+- [x] Every active tensor AI requirement maps to a registered row with a
   canonical fixture, deterministic oracle, owner, and target/optimization scope.
-- [ ] Diagnostic negatives assert stable error codes and structured fields;
+- [x] Diagnostic negatives assert stable error codes and structured fields;
   prose is asserted only where wording is itself normative.
-- [ ] Supported-type, rejected-syntax, shape, alignment, `**`, `><`, infer,
+- [x] Supported-type, rejected-syntax, shape, alignment, `**`, `><`, infer,
   train, backward, and quantize fixtures compile with canonical Vir syntax.
-- [ ] Independent Q8_0 codec, malformed-view, lifetime, scalar/SIMD/GEMV/GEMM,
+- [x] Independent Q8_0 codec, malformed-view, lifetime, scalar/SIMD/GEMV/GEMM,
   `--no-simd`, and scoped opcode gates are restored and registered.
-- [ ] AI-002 is enabled only after a public gradient observation contract is
+- [x] AI-002 is enabled only after a public gradient observation contract is
   approved; until then its blocked state names the governing issue/spec.
-- [ ] Test runners distinguish compile failure, runtime nonzero exit, stdout
+- [x] Test runners distinguish compile failure, runtime nonzero exit, stdout
   mismatch, diagnostic mismatch, and unsupported target in machine output.
-- [ ] Mutation controls demonstrate that each critical oracle fails when its
+- [x] Mutation controls demonstrate that each critical oracle fails when its
   target behavior is deliberately broken.
-- [ ] CI runs the supported target/optimization matrix and retains command,
+- [x] CI runs the supported target/optimization matrix and retains command,
   compiler revision, artifact, and result evidence referenced by REPORTs.
-- [ ] A VPS PLAN and REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and REPORT link this ISSUE before closure.
+
+## 10.1 Closure Evidence
+
+VIRC-PLN-0050 completed the self-hosted registry and runner work. AI-002 now
+executes the public `.grad` contract defined by VIR-SPC-0017/0018 v3.2.0.
+VIRC-RPT-0067 records 41 AI, 11 Q8_0, and six tensor-index rows across O0–O3,
+the 258/258 focused Group 26 result, stable machine outcome mutations, scoped
+Q8 dispatch/opcode evidence, compiler and runner hashes, and the explicit local
+x86 infrastructure skip. Accepted VIRC-RPT-0001, VIRC-RPT-0050, and
+VIRC-RPT-0066 retain Linux x86-64 O0–O3 evidence for Q8_0, autodiff, and dense
+SIMD respectively.
 
 ## 11. Related Papers
 
@@ -193,3 +206,7 @@ program semantics, so it is S2/P1.
 |---|---|
 | 2026-10-03 | Created and triaged from current manifest execution, fixture audit, and report-evidence reconciliation |
 | 2026-10-03 | Linked VIRC-RPT-0001 |
+| 2026-10-12 | Linked VIRC-PLN-0050 |
+| 2026-10-12 | Prioritized and moved to implementation under active VIRC-PLN-0050 after current contract audit |
+| 2026-10-12 | Closed after accepted VIRC-RPT-0067 recorded complete registry, mutation, machine-outcome, and O0–O3 verification evidence |
+| 2026-10-12 | Linked VIRC-RPT-0067 |

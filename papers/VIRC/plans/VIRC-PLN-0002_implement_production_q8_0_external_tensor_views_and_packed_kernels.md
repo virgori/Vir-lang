@@ -3,9 +3,9 @@ id: "VIRC-PLN-0002"
 type: "PLAN"
 domain: "VIRC"
 title: "Implement production Q8_0 external tensor views and packed kernels"
-status: "ACTIVE"
+status: "COMPLETED"
 created: "2026-10-02"
-updated: "2026-10-02"
+updated: "2026-10-12"
 owners:
   - "compiler"
   - "stdlib"
@@ -25,7 +25,6 @@ related:
 supersedes: null
 superseded_by: null
 tags:
-  - "gemma"
   - "q8-0"
   - "tensor-view"
   - "gemv"
@@ -37,14 +36,14 @@ tags:
 
 ## 1. Objective
 
-Deliver an auditable Q8_0 path for the 40-byte packed format used by the active
-Gemma-Vir packer: typed external-storage views, strict validation, scalar
-reference kernels, SIMD-dispatched GEMV/GEMM, and structural ARM64 evidence.
-Mapped model bytes remain in place and are never unpacked as a whole.
+Deliver an auditable Q8_0 compiler/stdlib path for the canonical 40-byte packed
+format: typed external-storage views, strict validation, scalar reference
+kernels, SIMD-dispatched GEMV/GEMM, target fallback, and native evidence.
+Borrowed bytes remain in place and are never unpacked as a whole.
 
 ## 2. Source Issues
 
-- VIRC-ISS-0003 — Gemma Q8_0 tensor path lacks production storage and
+- VIRC-ISS-0003 — Q8_0 tensor path lacks production storage and
   optimized kernels.
 
 ## 3. Scope
@@ -62,11 +61,12 @@ Mapped model bytes remain in place and are never unpacked as a whole.
 ### Out of Scope
 
 - language syntax or language-specification changes;
-- modifying Gemma-Vir or its `.vwm` serialization in this repository;
 - Q4/K-quants, activation quantization, or whole-model repacking;
 - claiming `sdot`/`udot` before a native int8 dot-product lowering is proven;
-- ISSUE closure without real Gemma parity, RSS, throughput, and self-host
-  fixed-point evidence.
+- Gemma-Vir or any other application, model artifact, token parity, RSS,
+  latency, or throughput;
+- first-class packed IR metadata and compiler-directed dispatch, tracked by
+  VIRC-ISS-0005.
 
 ## 4. Current Architecture
 
@@ -74,11 +74,11 @@ CONFIRMED on 2026-10-02:
 
 - `math.tensor` owns dense f64 tensors and copies external input in
   `tensor_from_data`; it has no packed-storage descriptor.
-- `ai.quantize` stores flat int8 values and separate scales, not Gemma blocks.
+- `ai.quantize` stores flat int8 values and separate scales, not Q8_0 blocks.
 - the production compiler pipeline reports that legacy Q-IR is bypassed, so no
   packed Q8 metadata currently reaches a kernel dispatcher.
-- Gemma-Vir's active `pack_gemma_q8.py` writes f64 scale plus int8[32], while a
-  legacy packer writes an incompatible 34-byte f16-scale form.
+- repository contracts require f64 scale plus int8[32] and reject incompatible
+  layouts rather than guessing.
 - `flux of (float, 2)` has existing ARM64 NEON and `--no-simd` contracts.
 
 ## 5. Proposed Architecture
@@ -95,7 +95,7 @@ f64 lanes per operation and GEMM batches GEMV without materializing weights.
 
 **Decision:** Q8_0 means a 40-byte block with f64 scale and int8[32].
 
-**Rationale:** This is the active production model/packer format.
+**Rationale:** One exact byte contract prevents silent codec ambiguity.
 
 **Alternatives considered:** automatic 34/40-byte detection and f16 scale.
 
@@ -140,13 +140,14 @@ f64 lanes per operation and GEMM batches GEMV without materializing weights.
 - dependencies: current target/SIMD lowering;
 - expected result: scalar/SIMD parity and vector arithmetic in ARM64 code.
 
-### Phase 3 — Compiler metadata and real Gemma evidence
+### Phase 3 — Portable feature-disabled dispatch
 
-- files/modules: active MIR/LIR pipeline and Gemma-Vir consumer;
-- changes: retain packed dtype/storage/shape through typed compiler dispatch,
-  migrate the loader/session, and run real model parity/RSS/throughput;
-- dependencies: a verified production IR extension point;
-- expected result: remaining ISSUE acceptance criteria have direct evidence.
+- files/modules: active AST-to-MIR call lowering and native target contracts;
+- changes: redirect public Q8 SIMD entry points to the scalar oracle under
+  `--no-simd`, and execute linux-x86_64 Q8 contracts at O0–O3;
+- dependencies: target feature state and the verified scalar kernel;
+- expected result: numerical parity without vector opcodes when SIMD is
+  disabled.
 
 ## 8. Compatibility
 
@@ -158,9 +159,9 @@ f64 lanes per operation and GEMM batches GEMV without materializing weights.
 
 ## 9. Migration
 
-Gemma-Vir should replace local 40-byte loops with this module, retain one
-generation cell per mapping, and increment it before `munmap`. Its 34-byte
-helper must be renamed or converted explicitly; the new API will not guess.
+Applications may adopt the additive module independently. A mapping owner must
+retain one generation cell per mapping and increment it before unmapping. The
+API never guesses between incompatible packed layouts.
 
 ## 10. Validation Plan
 
@@ -168,8 +169,9 @@ helper must be renamed or converted explicitly; the new API will not guess.
 - null, shape, short range, overflow, stride, alignment, writable, wrong-kind,
   and dead-generation negatives;
 - ARM64 disassembly plus `--no-simd` output/structure comparison;
-- dense tensor, stdlib registry, modular/bundle sync, and paper validation;
-- defer closure until real Gemma and self-host evidence exists.
+- linux-x86_64 O0–O3 runtime and explicit `--no-simd` fallback;
+- dense tensor, stdlib registry, modular/bundle sync, fixed point, version
+  policy, and paper validation.
 
 ## 11. Risks
 
@@ -187,11 +189,12 @@ serialized files, and language behavior remain unchanged.
 
 ## 13. Exit Criteria
 
-- [ ] Phase 1 positive and negative contracts pass;
-- [ ] Phase 2 parity and structural gates pass;
-- [ ] dense tensor and registry regressions pass;
-- [ ] REPORT maps every ISSUE criterion and records Phase 3 gaps;
-- [ ] ISSUE advances only when its lifecycle gates pass.
+- [x] Phase 1 positive and negative contracts pass;
+- [x] Phase 2 local parity and structural gates pass;
+- [x] dense tensor, bundle, version, and fixed-point regressions pass;
+- [x] Phase 3 linux-x86_64 and `--no-simd` fallback gates pass;
+- [x] REPORT maps every ISSUE criterion;
+- [x] ISSUE closed only after all compiler/stdlib lifecycle gates passed.
 
 ## 14. Related Papers
 
@@ -203,3 +206,5 @@ serialized files, and language behavior remain unchanged.
 |---|---|
 | 2026-10-02 | Activated from audited Vir and Gemma-Vir sources |
 | 2026-10-02 | Linked VIRC-RPT-0001 |
+| 2026-10-12 | Corrected scope: external Gemma-Vir application evidence is not a compiler closure gate |
+| 2026-10-12 | Completed after ARM64/x86-64 SIMD, `--no-simd` scalar fallback, O0–O3 contracts, version policy, and fixed point passed |

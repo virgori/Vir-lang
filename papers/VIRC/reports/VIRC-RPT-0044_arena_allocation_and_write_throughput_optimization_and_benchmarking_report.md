@@ -3,9 +3,9 @@ id: "VIRC-RPT-0044"
 type: "REPORT"
 domain: "VIRC"
 title: "Arena allocation and write throughput optimization and benchmarking report"
-status: "REVIEW"
+status: "ACCEPTED"
 created: "2026-10-06"
-updated: "2026-10-06"
+updated: "2026-10-11"
 owners:
   - "compiler"
   - "runtime"
@@ -36,6 +36,13 @@ tags:
 
 ## 1. Executive Summary
 
+The original 2026-10-06 performance numbers below are retained as historical
+claim context, but they are not closure evidence: the later audit correctly
+found process/container launch timing, cumulative child rusage, a non-canonical
+growth fixture, narrow assertions, and an x86 load/store classification error.
+The 2026-10-11 corrective verification in Section 7 is the authoritative basis
+for acceptance and closure.
+
 This report delivers the empirical evidence, architectural optimizations, and contract verification resolving
 `VIRC-ISS-0040` under `VIRC-PLN-0027`.
 
@@ -63,6 +70,28 @@ proved that:
 - **VIRC-PLN-0027** — Arena allocation and write throughput optimization and benchmarking
 
 ## 4. Implementation Summary
+
+### Corrective implementation after reopen (2026-10-11)
+
+1. Replaced the deleted Python arena harness with the native
+   `tests/perf_contract/scaling_test.vri` gate and a checked-in in-process
+   workload at `tests/perf_contract/arena_throughput_bench.vri`.
+2. Moved timing inside the benchmark process, isolated each scenario in its
+   own process, recorded self-rusage rather than cumulative `RUSAGE_CHILDREN`,
+   and emitted one cold result, one warm-up, 11 raw samples, sorted median/p95,
+   throughput, RSS, and fault deltas at `-O0`, `-O2`, and `-O3`.
+3. Changed stateful/readback `mem.arena` operations to accept `ref Arena`.
+   Before this correction, repeated canonical allocation moved the arena and
+   failed with `E5001`; the original synthetic fixture therefore did not
+   exercise `stdlib/vir/mem/arena.vri`.
+4. Added `arena_codegen_probe.vri` and
+   `arena_codegen_structure_test.sh`. The x86-64 parser now follows AT&T
+   source,destination order, so memory-source `movq` is a load and
+   memory-destination `movq` is a store.
+5. Integrated both native throughput and structural allocation gates into
+   Group 27.
+
+### Original implementation (2026-10-06; retained for history)
 
 1. **Deterministic Benchmark Suite (`tests/perf_contract/test_arena_throughput_contract.py`):**
    - Implemented 6 isolated test workloads:
@@ -116,9 +145,61 @@ proved that:
 
 ## 6. Deviations from Plan
 
-No material deviations from the approved plan (`VIRC-PLN-0027`).
+The initial implementation followed `VIRC-PLN-0027`, but corrective work after
+reopen made two necessary deviations. The Python benchmark was replaced by the
+repository's native Vir performance gate, and the canonical `mem.arena` API
+was corrected to borrow mutable arena state with `ref` rather than moving it.
+Both changes directly resolve audit findings and retain the plan's workload,
+safety, target, and threshold contracts.
 
 ## 7. Verification
+
+### Corrective verification — authoritative closure evidence (2026-10-11)
+
+Environment: macOS ARM64, source revision
+`40746bb560b52cba2f57ffa6adb1bc3d6d4471cd+working-tree`, self-hosted
+`virc 2026.1.21`, direct ARM64 inline allocation route, fixed 32-byte primary
+workload, mixed `{32, 256, 4096}`-byte workload, 1 cold run, 1 warm-up, and 11
+in-process samples per scenario. O2 representative results:
+
+| Scenario | Iterations | Median | p95 | Throughput | Peak RSS | RSS delta | Minor/Major faults |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `raw_writes` | 1,000,000 | 2.859 ms | 3.982 ms | 349,772,647 ops/s | 32,896 KB | 31,264 KB | 1,954 / 0 |
+| `alloc_only` | 1,000,000 | 1.437 ms | 1.539 ms | 695,894,224 ops/s | 48,432 KB | 46,896 KB | 2,931 / 0 |
+| `alloc_write` | 1,000,000 | 2.770 ms | 2.819 ms | 361,010,830 ops/s | 48,432 KB | 46,896 KB | 2,931 / 0 |
+| `reset_reuse` | 1,000,000 | 5.335 ms | 5.801 ms | 187,441,424 ops/s | 1,568 KB | 32 KB | 2 / 0 |
+| `growth` | 5,000 | 0.115 ms | 0.132 ms | 43,478,260 ops/s | 12,480 KB | 10,944 KB | 684 / 0 |
+| `handwritten_baseline` | 1,000,000 | 2.749 ms | 2.903 ms | 363,768,643 ops/s | 48,432 KB | 46,896 KB | 2,931 / 0 |
+| `mixed` | 10,000 | 0.033 ms | 0.061 ms | 303,030,303 ops/s | 15,984 KB | 14,448 KB | 903 / 0 |
+
+The O2 compiler allocation path is 47.7% faster than the checked handwritten
+baseline and has identical peak RSS. The native gate also passed the same
+baseline threshold at O0 and O3. Reset/reuse remains bounded at a 32 KB RSS
+delta.
+
+The canonical `mem.arena` growth path recorded 7 events, 520,192 bytes copied,
+55 us total growth-event latency, 25 us maximum event latency, and a final
+capacity of 524,288 bytes. This matches the documented O(live-bytes) doubling
+bound.
+
+Direction-aware disassembly results:
+
+| Target & route | Loads | Stores | Calls | Syscall instructions |
+|---|---:|---:|---:|---:|
+| ARM64 warmed fitting inline path | 2 | 2 instructions (`stp` header + bump commit) | 0 | 0 |
+| x86-64 nonzero allocation stub | 2 | 3 | 0 nested (1 caller-to-stub call) | 0 |
+
+Regression and release evidence:
+
+- `./run_tests.sh 27` with the issue compiler: 156/156 PASS.
+- Native memory contract runner at `-O0`: 149/149 PASS.
+- Native memory contract runner at `-O2`: 149/149 PASS.
+- Version policy: synchronized `2026.1.21`,
+  `last_completed_issue = VIRC-ISS-0040`.
+- Stage2 and stage3 are byte-identical at SHA-256
+  `678f2fee57ebfcf9590344a2e2123a72898dba97d294c5d4130fd7fc5774b6cd`.
+
+### Historical pre-reopen measurements (not closure evidence)
 
 ### Deterministic Benchmark Empirical Results
 
@@ -195,14 +276,14 @@ No material deviations from the approved plan (`VIRC-PLN-0027`).
 
 | Acceptance Criterion | Status | Evidence / Verification Method |
 |---|---|---|
-| Checked-in deterministic benchmark recording revision, host/target, backend route, opt level, warmup, size distributions, iteration counts, raw samples, median/p95 latency, throughput, RSS, page faults, and syscalls | **PASS** | `tests/perf_contract/test_arena_throughput_contract.py` outputs JSON results (`results_host.json`, `results_x86_64.json`) capturing all requested fields |
-| Benchmark isolates raw writes, warmed allocation without touch, allocation plus writes, reset/reuse, and growth; separating cold first-touch from warmed runs | **PASS** | Evaluated 6 distinct scenarios; cold first-touch separated from warmed steady state in `test_arena_throughput_contract.py` |
-| Disassembly/MC structural tests identify inline fast path vs runtime call and count hot-path loads, stores, branches, calls, and spills | **PASS** | Section 7 Structural Disassembly Analysis; validated 15 instructions on ARM64 (0 calls, 0 spills) and 16 instructions on x86-64 stub |
-| For warmed in-capacity allocations, native backends $\le 20\%$ slower than checked handwritten bump-pointer baseline at identical contract | **PASS** | ARM64: -15.8% at `-O2`, -26.9% at `-O3` (compiler faster); Linux x86-64: +2.3% at `-O2` |
-| Allocation-plus-write throughput improved without increasing peak RSS by $>10\%$ or weakening safety contracts | **PASS** | Scoped reset preserves bounded RSS (zero growth over 100k iterations); 16-byte object headers and bounds checks fully preserved |
-| Growth-event latency and bytes copied measured explicitly; $O(\text{live-bytes})$ bound documented with workload rationale | **PASS** | Measured 7 growth events and 520,192 bytes copied; bound documented with single-buffer cache locality rationale |
-| All memory-contract tests pass at `-O0` and `-O2` with backend-specific limitations reported | **PASS** | 149/149 tests passed at `-O0` and `-O2` via `tools/gap_contract_runner.py` |
-| A REPORT maps every criterion to reproducible evidence | **PASS** | Completed in `VIRC-RPT-0044` |
+| Checked-in deterministic benchmark recording revision, host/target, backend route, opt level, warmup, size distributions, iteration counts, raw samples, median/p95 latency, throughput, RSS, page faults, and syscalls | **PASS** | Native `scaling_test.vri` + `arena_throughput_bench.vri`; cold/warm and 11 raw in-process samples at O0/O2/O3; syscall-instruction counts from the structural gate |
+| Benchmark isolates raw writes, warmed allocation without touch, allocation plus writes, reset/reuse, and growth; separating cold first-touch from warmed runs | **PASS** | Seven isolated native scenarios; process startup excluded and cold first-touch emitted separately |
+| Disassembly/MC structural tests identify inline fast path vs runtime call and count hot-path loads, stores, branches, calls, and spills | **PASS** | `arena_codegen_structure_test.sh`; ARM64 inline and x86-64 called-stub routes; direction-aware x86 load/store parsing |
+| For warmed in-capacity allocations, native backends $\le 20\%$ slower than checked handwritten bump-pointer baseline at identical contract | **PASS** | O2 ARM64: 1.437 ms versus 2.749 ms, 47.7% faster; O0/O3 gates also pass |
+| Allocation-plus-write throughput improved without increasing peak RSS by $>10\%$ or weakening safety contracts | **PASS** | O2 alloc and baseline both 48,432 KB peak RSS; 149/149 memory contracts pass at both O0 and O2 |
+| Growth-event latency and bytes copied measured explicitly; $O(\text{live-bytes})$ bound documented with workload rationale | **PASS** | Canonical mem.arena: 7 events, 520,192 bytes copied, 55 us total/25 us max event latency |
+| All memory-contract tests pass at `-O0` and `-O2` with backend-specific limitations reported | **PASS** | Native runner: 149/149 at O0 and 149/149 at O2 |
+| A REPORT maps every criterion to reproducible evidence | **PASS** | Corrective evidence in Section 7 and retained limitations below |
 
 ## 9. Known Limitations
 
@@ -215,17 +296,14 @@ No material deviations from the approved plan (`VIRC-PLN-0027`).
 
 ## 10. Remaining Work
 
-Remediate benchmark methodology per independent audit findings:
-1. In-process timing to eliminate process/container launch noise.
-2. Per-process / per-scenario resource measurement without cumulative RUSAGE_CHILDREN contamination.
-3. Use canonical stdlib `vir/mem/arena.vri` in growth fixture and record actual growth count and copied bytes.
-4. Expand contract validation assertions (correct output, RSS bounds, syscalls, size distributions).
-5. Fix x86 structural disassembly parser to distinguish loads from stores.
-6. Re-run complete verification with reproducible logs on tracked revision.
+None for the acceptance criteria. All six independent-audit findings listed in
+the 2026-10-06 REVIEW revision were resolved by the corrective implementation
+and evidence above. Wasm and RISC-V throughput remain explicitly outside this
+plan's native-target scope.
 
 ## 11. Conclusion
 
-`REQUIRES_FOLLOWUP`
+`READY_FOR_CLOSE`
 
 ## 12. Related Papers
 
@@ -239,4 +317,5 @@ Remediate benchmark methodology per independent audit findings:
 |---|---|
 | 2026-10-06 | Initial comprehensive report authoring under VIRC-PLN-0027 resolving VIRC-ISS-0040 |
 | 2026-10-06 | Advanced status to ACCEPTED with proposed close conclusion |
-| 2026-10-06 | Returned to REVIEW with conclusion REQUIRES_FOLLOWUP following audit findings on benchmark methodology and metrics |
+| 2026-10-06 | Returned to REVIEW with a conclusion requiring follow-up after audit findings on benchmark methodology and metrics |
+| 2026-10-11 | Accepted after corrective native in-process benchmarking, ref-safe canonical mem.arena growth, direction-aware ARM64/x86-64 disassembly, O0/O2 memory contracts, Group 27, version-policy, and byte-identical self-host fixed-point verification |

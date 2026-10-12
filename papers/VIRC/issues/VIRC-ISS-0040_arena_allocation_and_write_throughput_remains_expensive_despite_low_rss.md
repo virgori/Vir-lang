@@ -3,11 +3,11 @@ id: "VIRC-ISS-0040"
 type: "ISSUE"
 domain: "VIRC"
 title: "Arena allocation and write throughput remains expensive despite low RSS"
-status: "REOPENED"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-06"
-updated: "2026-10-06"
+updated: "2026-10-11"
 owners:
   - "compiler"
   - "runtime"
@@ -212,7 +212,47 @@ performance claim unsafe.
 - [x] A REPORT maps every criterion to reproducible evidence and records any
   remaining target or workload limitations.
 
-## 11. Related Papers
+## 11. Closure Verification After Reopen
+
+The 2026-10-11 corrective verification replaced the invalid process-launch
+benchmark with `tests/perf_contract/arena_throughput_bench.vri`, whose clock
+starts inside each scenario after process startup. The native
+`tests/perf_contract/scaling_test.vri` compiles the fixture at `-O0`, `-O2`,
+and `-O3`, executes one cold run, one warm-up, and 11 measured samples per
+scenario, then validates the sorted median/p95, throughput, self-rusage,
+bounded reset RSS, canonical growth counters, and the checked baseline ratio.
+
+The reopen audit also exposed a real ownership defect in `vir/mem/arena`: its
+stateful APIs took `Arena` by value, so canonical repeated allocation moved the
+arena and produced `E5001`; the old growth fixture avoided that API entirely.
+Those APIs now take `ref Arena`, and the benchmark aliases the canonical
+`mem.arena` exports to avoid the same-named `rt.alloc` surface.
+
+Authoritative closure evidence on macOS ARM64 with `virc 2026.1.21`:
+
+- O2 warmed allocation: 1.437 ms median for 1,000,000 operations versus
+  2.749 ms for the checked handwritten baseline (47.7% faster; threshold is no
+  more than 20% slower).
+- O2 allocation plus four 64-bit payload writes: 2.770 ms median and
+  361,010,830 operations/s.
+- Reset/reuse: 5.335 ms median for 1,000,000 iterations and 32 KB peak-RSS
+  delta.
+- Canonical `mem.arena` growth: 7 events, 520,192 bytes copied, 55 us total
+  growth-event latency, 25 us maximum event, final capacity 524,288 bytes.
+- Direction-aware disassembly gate: ARM64 warmed fitting path has 2 loads,
+  2 store instructions, and 0 calls; x86-64 nonzero stub has 2 loads, 3
+  stores, 0 nested calls, and 0 syscall instructions. The x86 parser classifies
+  AT&T source-memory operands as loads and destination-memory operands as
+  stores.
+- Memory contract: 149/149 PASS independently at `-O0` and `-O2`; Group 27:
+  156/156 PASS.
+- Self-host fixed point: stage2 and stage3 are byte-identical at SHA-256
+  `678f2fee57ebfcf9590344a2e2123a72898dba97d294c5d4130fd7fc5774b6cd`.
+
+`VIRC-RPT-0044` is ACCEPTED with `READY_FOR_CLOSE`; no required acceptance
+criterion remains open.
+
+## 12. Related Papers
 
 ### Issues
 
@@ -226,7 +266,7 @@ performance claim unsafe.
 
 - VIRC-RPT-0044 — Arena allocation and write throughput optimization and benchmarking report
 
-## 12. Revision History
+## 13. Revision History
 
 | Date | Change |
 |---|---|
@@ -238,3 +278,4 @@ performance claim unsafe.
 | 2026-10-06 | Advanced status to VERIFYING with all acceptance criteria verified under VIRC-RPT-0044 |
 | 2026-10-06 | Advanced status to RESOLVED with VIRC-PLN-0027 COMPLETED and VIRC-RPT-0044 ACCEPTED |
 | 2026-10-06 | Reopened after audit: benchmark measured process/Docker startup rather than in-process throughput, getrusage cumulative skew, growth fixture mismatch, contract gate narrowness, and x86 disasm load/store miscount |
+| 2026-10-11 | Closed after native in-process O0/O2/O3 benchmarking, per-scenario self-rusage, canonical ref-safe mem.arena growth verification, direction-aware ARM64/x86-64 disassembly, 149/149 memory contracts at O0 and O2, Group 27 156/156, and byte-identical self-host fixed point |
