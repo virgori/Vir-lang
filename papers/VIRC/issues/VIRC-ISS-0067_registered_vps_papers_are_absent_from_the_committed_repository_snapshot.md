@@ -3,7 +3,7 @@ id: "VIRC-ISS-0067"
 type: "ISSUE"
 domain: "VIRC"
 title: "Registered VPS papers are absent from the committed repository snapshot"
-status: "IMPLEMENTING"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-10"
@@ -84,6 +84,12 @@ cd <empty-directory>
   untracked paper-tree files on 2026-10-10.
 - CONFIRMED: the clean archive of `40746bb5` reports 86 VPS errors because
   referenced papers and reciprocal links are absent from that commit.
+- CONFIRMED: paper-only snapshot commit
+  `00259b90b53ec1276d95237d72969abcf2d5e97c` contains all 308 production
+  papers and 3 examples; both `./paper registry --check` and
+  `./paper validate` pass from a fresh `git archive` extraction.
+- CONFIRMED: the snapshot staged 175 paper paths—118 added and 57 modified—and
+  the staged-path audit found no path outside `papers/`.
 
 ## 7. Scope
 
@@ -120,13 +126,13 @@ does not invalidate focused compiler evidence produced from the current tree.
 
 ## 10. Acceptance Criteria
 
-- [ ] Every production paper referenced by the committed registry is tracked
+- [x] Every production paper referenced by the committed registry is tracked
   in the same commit.
-- [ ] A clean archive or checkout of that commit passes
+- [x] A clean archive or checkout of that commit passes
   `./paper registry --check` and `./paper validate` without overlays.
-- [ ] Unrelated paper batches retain correct ownership, reciprocal links, and
+- [x] Unrelated paper batches retain correct ownership, reciprocal links, and
   revision history during commit preparation.
-- [ ] Evidence records the validated commit identifier and exact paper counts.
+- [x] Evidence records the validated commit identifier and exact paper counts.
 
 ## 11. Related Papers
 
@@ -151,3 +157,4 @@ does not invalidate focused compiler evidence produced from the current tree.
 | 2026-10-12 | Linked VIRC-PLN-0051 |
 | 2026-10-12 | Linked VIRC-RPT-0068 |
 | 2026-10-12 | Moved to IMPLEMENTING for the atomic paper-only snapshot |
+| 2026-10-12 | Closed after VIRC-RPT-0068 accepted clean-archive validation of paper-only snapshot 00259b90b53ec1276d95237d72969abcf2d5e97c |

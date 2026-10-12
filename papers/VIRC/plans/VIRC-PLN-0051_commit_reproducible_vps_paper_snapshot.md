@@ -3,7 +3,7 @@ id: "VIRC-PLN-0051"
 type: "PLAN"
 domain: "VIRC"
 title: "Commit reproducible VPS paper snapshot"
-status: "ACTIVE"
+status: "COMPLETED"
 created: "2026-10-12"
 updated: "2026-10-12"
 owners:
@@ -150,12 +150,12 @@ artifact is modified by this plan.
 
 ## 13. Exit Criteria
 
-- [ ] every registered production paper is tracked in the snapshot commit;
-- [ ] working-tree registry and VPS validation pass;
-- [ ] clean-archive registry and VPS validation pass;
-- [ ] staged-path audits contain only `papers/`;
-- [ ] VIRC-RPT-0068 records the immutable snapshot commit and exact counts;
-- [ ] VIRC-ISS-0067 closes only after the report is accepted.
+- [x] every registered production paper is tracked in the snapshot commit;
+- [x] working-tree registry and VPS validation pass;
+- [x] clean-archive registry and VPS validation pass;
+- [x] staged-path audits contain only `papers/`;
+- [x] VIRC-RPT-0068 records the immutable snapshot commit and exact counts;
+- [x] VIRC-ISS-0067 closes only after the report is accepted.
 
 ## 14. Related Papers
 
@@ -168,3 +168,4 @@ artifact is modified by this plan.
 |---|---|
 | 2026-10-12 | Created and activated the atomic paper-only snapshot plan |
 | 2026-10-12 | Linked VIRC-RPT-0068 |
+| 2026-10-12 | Completed after clean-archive validation of snapshot commit 00259b90b53ec1276d95237d72969abcf2d5e97c |

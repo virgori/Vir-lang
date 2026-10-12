@@ -3,7 +3,7 @@ id: "VIRC-RPT-0068"
 type: "REPORT"
 domain: "VIRC"
 title: "Reproducible VPS committed snapshot verification"
-status: "DRAFT"
+status: "ACCEPTED"
 created: "2026-10-12"
 updated: "2026-10-12"
 owners:
@@ -29,9 +29,10 @@ tags:
 
 ## 1. Executive Summary
 
-Verification is in progress. The working tree contains a synchronized,
-validated production paper set and this report will record the immutable
-paper-only snapshot commit after clean-archive validation.
+VIRC-ISS-0067 is resolved. Commit
+`00259b90b53ec1276d95237d72969abcf2d5e97c` records the complete paper-only
+snapshot: 308 production papers and 3 examples. Both VPS gates pass from a
+fresh `git archive` extraction with no working-tree overlay.
 
 ## 2. Source Issues
 
@@ -46,7 +47,11 @@ paper-only snapshot commit after clean-archive validation.
 - Inventoried every modified and untracked path below `papers/`.
 - Preserved existing paper identities, domain ownership, links, and revision
   history while synchronizing the registry.
-- Prepared an atomic paper-only snapshot; no compiler or test path is included.
+- Created an atomic paper-only snapshot containing 175 paths: 118 newly
+  tracked and 57 updated.
+- Audited the staged path list before commit; every path was below `papers/`.
+- Validated the immutable snapshot commit from a fresh archive extraction; no
+  compiler, test, binary, or application path was included.
 
 ## 5. Changes by Component
 
@@ -72,11 +77,11 @@ No material deviations from the approved plan.
 
 | Test | Result | Evidence |
 |---|---|---|
-| Working-tree registry check | PENDING | Run before snapshot commit |
-| Working-tree VPS validation | PENDING | Run before snapshot commit |
-| Staged-path scope audit | PENDING | Must contain only `papers/` |
-| Clean archive registry check | PENDING | Run from immutable snapshot commit |
-| Clean archive VPS validation | PENDING | Run from immutable snapshot commit |
+| Working-tree registry check | PASS | `./paper registry --check`: synchronized |
+| Working-tree VPS validation | PASS | `./paper validate`: 308 production papers, 3 examples |
+| Staged-path scope audit | PASS | 175 paths; 118 added, 57 modified; all below `papers/` |
+| Clean archive registry check | PASS | commit `00259b90b53ec1276d95237d72969abcf2d5e97c`; synchronized |
+| Clean archive VPS validation | PASS | same commit; 308 production papers, 3 examples |
 
 ### Regression
 
@@ -90,25 +95,26 @@ closure evidence. The canonical `./paper` validator is the conformance gate.
 
 ## 8. Acceptance Criteria
 
-- [ ] Every production paper referenced by the committed registry is tracked
+- [x] Every production paper referenced by the committed registry is tracked
   in the same commit.
-- [ ] A clean archive of that commit passes both paper gates without overlays.
-- [ ] Domain ownership, reciprocal links, and revision history validate.
-- [ ] The immutable snapshot commit identifier and exact counts are recorded.
+- [x] A clean archive of that commit passes both paper gates without overlays.
+- [x] Domain ownership, reciprocal links, and revision history validate.
+- [x] The immutable snapshot commit identifier and exact counts are recorded.
 
 ## 9. Known Limitations
 
-The closure commit cannot embed its own hash. This report will record the
-preceding immutable snapshot commit that contains the complete registered paper
-set; the closure commit changes only already-tracked VPS lifecycle metadata.
+The closure commit cannot embed its own hash. This report therefore records the
+preceding immutable snapshot commit containing the complete registered paper
+set. The closure commit changes only already-tracked VPS lifecycle metadata and
+the deterministic registry statuses.
 
 ## 10. Remaining Work
 
-Clean-archive verification and lifecycle closure remain before acceptance.
+None for VIRC-ISS-0067.
 
 ## 11. Conclusion
 
-REQUIRES_FOLLOWUP
+READY_FOR_CLOSE
 
 ## 12. Related Papers
 
@@ -120,3 +126,4 @@ REQUIRES_FOLLOWUP
 | Date | Change |
 |---|---|
 | 2026-10-12 | Created the verification report before immutable snapshot validation |
+| 2026-10-12 | Accepted after clean-archive verification of commit 00259b90b53ec1276d95237d72969abcf2d5e97c |
