@@ -88,6 +88,22 @@ issue before reporting completion. Verify canonical metadata, generated-source
 sync, the rebuilt binary's `--version`, and the version-policy regression. An
 issue is not compiler-complete while those checks are missing or stale.
 
+Before any internal bump, verify the newest official calendar-release baseline
+from the authoritative repository release/tag, not only from the current
+checkout's `compiler/version.json`. Inspect fetched `vYYYY.R.0` tags first; if
+the tag set may be stale, check the configured authoritative remote release and
+read its `compiler/version.json`. If that official `(year, release)` tuple is
+newer than the working record, stop the ordinary bump sequence: reconcile the
+working record to the official baseline, then replay exactly one internal patch
+for each compiler-changing ISSUE completed after that release, in chronological
+order. Do not carry an old release's patch number into the new release, and do
+not count test-only, paper-only, application-only, or verification-only ISSUEs.
+Record the official tag/commit and the post-release ISSUE ledger as evidence;
+if either cannot be established, do not guess a patch number or close the
+compiler-changing ISSUE. Pass the verified base to the bump tool through the
+mandatory `--official-baseline YYYY.R` argument; a missing or mismatched base
+must stop the bump.
+
 When a `VLSP-ISS` changes the native language server, read
 `tools/vir-lsp/VERSIONING.md` and bump the independent LSP Semantic Version
 exactly once before reporting completion. Rebuild the server and verify both

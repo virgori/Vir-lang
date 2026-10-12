@@ -19,7 +19,9 @@ generated compiler source, or shipped compiler assets must bump the compiler
 version exactly once before the issue is reported complete:
 
 ```sh
-python3 tools/bump_virc_version.py --bump-internal VIRC-ISS-0000
+python3 tools/bump_virc_version.py \
+  --bump-internal VIRC-ISS-0000 \
+  --official-baseline 2026.2
 ```
 
 The command is idempotent for the same issue ID. It updates the canonical
@@ -27,12 +29,48 @@ record, the compiler source metadata, and the generated compiler bundle. The
 issue's verification evidence must include the new version, generated-source
 sync, and a rebuilt `bin/virc --version` result.
 
+## Official baseline gate
+
+Before `--bump-internal`, establish the newest official release from the
+authoritative repository tag and its `compiler/version.json`. Do not assume the
+current checkout or its local tag set is current. If the authoritative official
+`(year, release)` tuple is newer than the working record, an internal bump from
+the stale record is invalid.
+
+Reconcile to the official baseline first, where `internal_patch` is `0`, then
+replay one internal patch for each compiler-changing `VIR-ISS` or `VIRC-ISS`
+completed after that release, in chronological order. The first such issue is
+`YYYY.R.1`. Do not carry the prior release's patch ordinal forward. Test-only,
+paper-only, application-only, and verification-only issues do not consume a
+compiler patch version. Record the official tag/commit and the exact
+post-release issue ledger in the correction or release evidence; do not infer
+or guess the patch count. `--official-baseline` is mandatory and must equal the
+verified official base; the bump tool rejects a missing or mismatched value.
+
 An explicitly approved official release increments `R`, resets `P` to `0`, and
 uses the two-component public form:
 
 ```sh
-python3 tools/bump_virc_version.py --set-official 2026.2 --issue VIR-ISS-0000
+python3 tools/bump_virc_version.py --set-official 2026.3 --issue VIR-ISS-0000
 ```
+
+### 2026.2 lineage correction
+
+The authoritative `v2026.2.0` release at commit
+`5d26482681f774ed21022db1b8cd2c9297bdb1d2` resets the public compiler version
+to `2026.2` with internal patch `0`. The verified compiler-changing ISSUE ledger
+after that release is:
+
+| Version | ISSUE | Change class |
+|---|---|---|
+| `2026.2.1` | `VIRC-ISS-0049` | compiler/runtime behavior |
+| `2026.2.2` | `VIRC-ISS-0069` | compiler name resolution and lowering |
+| `2026.2.3` | `VIRC-ISS-0040` | compiler/runtime allocation path |
+| `2026.2.4` | `VIRC-ISS-0017` | compiler SIMD lowering |
+| `2026.2.5` | `VIRC-ISS-0003` | compiler Q8 dispatch and external-view semantics |
+
+`VIRC-ISS-0020` and `VIRC-ISS-0067` are excluded because their completed work
+changes tests/governance only, not the compiler or shipped compiler assets.
 
 Do not bump historical papers, external protocol versions, stdlib ABI versions,
 or editor-extension versions merely because the compiler version changes.

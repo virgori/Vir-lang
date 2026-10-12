@@ -152,6 +152,11 @@ def main() -> int:
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--bump-internal", metavar="ISSUE")
     mode.add_argument("--set-official", metavar="YYYY_RELEASE")
+    parser.add_argument(
+        "--official-baseline",
+        metavar="YYYY.R",
+        help="authoritative official release verified before --bump-internal",
+    )
     parser.add_argument("--issue", help="issue ID for --set-official")
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -159,8 +164,8 @@ def main() -> int:
 
     try:
         if args.check:
-            if args.issue:
-                parser.error("--issue is only valid with --set-official")
+            if args.issue or args.official_baseline:
+                parser.error("--issue and --official-baseline are not valid with --check")
             check(root)
             print("Vir compiler version metadata is synchronized.")
             return 0
@@ -171,12 +176,30 @@ def main() -> int:
             issue = args.bump_internal
             if args.issue:
                 parser.error("--issue is only valid with --set-official")
+            if not args.official_baseline:
+                parser.error(
+                    "--bump-internal requires --official-baseline YYYY.R "
+                    "verified from the authoritative release/tag"
+                )
+            baseline_match = OFFICIAL_RE.fullmatch(args.official_baseline)
+            if baseline_match is None:
+                parser.error("official baseline must use YYYY.R with R >= 1")
+            baseline = (int(baseline_match.group(1)), int(baseline_match.group(2)))
+            current_base = (current.year, current.release)
+            if baseline != current_base:
+                parser.error(
+                    f"official baseline {baseline[0]}.{baseline[1]} does not match "
+                    f"working compiler base {current.year}.{current.release}; reconcile "
+                    "compiler/version.json before bumping"
+                )
             if record["last_completed_issue"] == issue:
                 check(root)
                 print(f"{issue} already owns compiler version {current.public}; no bump needed.")
                 return 0
             next_version = Version(current.year, current.release, current.internal_patch + 1)
         else:
+            if args.official_baseline:
+                parser.error("--official-baseline is only valid with --bump-internal")
             if not args.issue:
                 parser.error("--set-official requires --issue")
             match = OFFICIAL_RE.fullmatch(args.set_official)
