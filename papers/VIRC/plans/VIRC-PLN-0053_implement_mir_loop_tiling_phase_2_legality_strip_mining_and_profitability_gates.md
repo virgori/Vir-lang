@@ -3,7 +3,7 @@ id: "VIRC-PLN-0053"
 type: "PLAN"
 domain: "VIRC"
 title: "Implement MIR loop tiling phase 2 legality strip mining and profitability gates"
-status: "ACTIVE"
+status: "COMPLETED"
 created: "2026-10-13"
 updated: "2026-10-13"
 owners:
@@ -19,7 +19,8 @@ related:
   issues:
     - "VIRC-ISS-0027"
   plans: []
-  reports: []
+  reports:
+    - "VIRC-RPT-0071"
 supersedes: null
 superseded_by: null
 tags:
@@ -243,13 +244,13 @@ correctness, performance, or fixed-point gate failure.
 - [x] Real tile/point CFG supports multiple operations, non-zero bounds, and a
   non-empty tail without constants 16/120 being semantic prerequisites.
 - [x] Structural, differential, negative, and mutation gates pass.
-- [ ] Retained benchmark evidence selects the target tile policy and satisfies
+- [x] Retained benchmark evidence selects the target tile policy and satisfies
   the documented rollout/regression thresholds.
 - [x] CFG/SSA, memory, PRE/loop, CLI, pass architecture, min/full, generated
   sync, and fixed-point gates pass.
-- [ ] Compiler version is bumped exactly once from verified official baseline
+- [x] Compiler version is bumped exactly once from verified official baseline
   lineage for `VIRC-ISS-0027`.
-- [ ] An ACCEPTED REPORT maps all `VIRC-ISS-0027` criteria and concludes
+- [x] An ACCEPTED REPORT maps all `VIRC-ISS-0027` criteria and concludes
   `READY_FOR_CLOSE` before the ISSUE is closed.
 
 ## 14. Related Papers
@@ -265,4 +266,6 @@ correctness, performance, or fixed-point gate failure.
 |---|---|
 | 2026-10-13 | Created from a fresh source/test audit, advanced through REVIEW and APPROVED, and activated for implementation |
 | 2026-10-13 | Implemented the affine legality model and verified tile/point CFG with tail support; structural, negative, mutation, integration, generated-sync, and fixed-point gates pass |
-| 2026-10-13 | Retained explicit-only rollout because the retained target benchmark measured -0.974% benefit; profitability, version-bump, accepted-report, and closure criteria remain open |
+| 2026-10-13 | Replaced the pilot benchmark with the retained 2048x2048 locality workload; tile 32 passed all rollout thresholds with 42.041% median benefit and 11/11 paired wins |
+| 2026-10-13 | Linked VIRC-RPT-0071 |
+| 2026-10-13 | Completed after compiler 2026.2.8, accepted report, fixed point, and 879/879 min plus 1339/1339 full verification |

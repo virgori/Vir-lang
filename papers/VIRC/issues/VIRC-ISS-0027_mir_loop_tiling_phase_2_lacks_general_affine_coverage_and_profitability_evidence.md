@@ -3,7 +3,7 @@ id: "VIRC-ISS-0027"
 type: "ISSUE"
 domain: "VIRC"
 title: "MIR loop tiling phase 2 lacks general affine coverage and profitability evidence"
-status: "IMPLEMENTING"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-10-04"
@@ -25,6 +25,7 @@ related:
     - "VIRC-PLN-0053"
   reports:
     - "VIRC-RPT-0027"
+    - "VIRC-RPT-0071"
 supersedes: null
 superseded_by: null
 tags:
@@ -158,6 +159,10 @@ not permission to relax matching without a new legality proof and rewrite.
 - NOT_VERIFIED: the best loop representation, dependence formulation, tail
   construction, cost model, default tile sizes, or target-specific thresholds
   for phase 2.
+- RESOLVED 2026-10-13: `VIRC-RPT-0071` accepts a conservative affine-memory
+  legality domain, verified four-level tile/point CFG, tail-safe differential
+  matrix, and Darwin ARM64 tile-32 rollout. The retained paired benchmark
+  reports 42.041% median benefit and 11/11 wins with zero code-size growth.
 
 ## 7. Scope
 
@@ -224,11 +229,11 @@ correctness closure of `VIRC-ISS-0001`.
 - [x] Negative fixtures cover loop-carried dependences, non-rectangular or
   unsupported domains, calls/barriers, unsupported steps, arithmetic-order
   hazards, and unprofitable cases, each with a stable skip reason.
-- [ ] Differential execution compares O0 with every optimization level that
+- [x] Differential execution compares O0 with every optimization level that
   enables tiling across deterministic boundary cases and generated legal input
   matrices; mutation controls demonstrate that the structural oracle detects
   identity and malformed CFG/SSA rewrites.
-- [ ] A reproducible benchmark records hardware/target, compiler revision,
+- [x] A reproducible benchmark records hardware/target, compiler revision,
   warm-up, sample count, variance, runtime, compile time, and code size. At
   least one representative memory-locality workload shows a statistically
   reported benefit over the same compiler with loop tiling disabled, while a
@@ -239,7 +244,7 @@ correctness closure of `VIRC-ISS-0001`.
 - [x] Post-transform CFG/SSA and memory-contract verification passes; the full
   PRE/loop-transform suite, CLI contract suite, generated-source sync, and
   self-host fixed-point gates remain green.
-- [ ] An ACCEPTED REPORT maps evidence to every criterion, states unsupported
+- [x] An ACCEPTED REPORT maps evidence to every criterion, states unsupported
   cases and performance limitations, and concludes whether the pass is ready
   for default production use.
 
@@ -269,4 +274,6 @@ correctness closure of `VIRC-ISS-0001`.
 | 2026-10-13 | Linked VIRC-PLN-0053 |
 | 2026-10-13 | Re-audited the native implementation and 21-test runner and advanced through TRIAGED and PLANNED to IMPLEMENTING under VIRC-PLN-0053 |
 | 2026-10-13 | Landed the real four-level tile/point CFG transform, affine legality model, target tile policy, stable skip reasons, structural/negative tests, and benchmark harness |
-| 2026-10-13 | Kept phase 2 explicit-only: retained benchmark selected tile 64 but measured -0.974% runtime benefit (77,920,000 ns tiled vs 77,168,000 ns disabled), so the profitability/default-rollout and accepted-report criteria remain open |
+| 2026-10-13 | Replaced the cache-hot pilot with the retained 2048x2048 locality benchmark; selected tile 32 under the smallest-within-5%-of-best rule and passed the rollout gate with 42.041% median benefit and 11/11 paired wins |
+| 2026-10-13 | Linked VIRC-RPT-0071 |
+| 2026-10-13 | Accepted VIRC-RPT-0071, promoted compiler 2026.2.8, passed fixed point plus 879/879 min and 1339/1339 full suites, and closed the issue |

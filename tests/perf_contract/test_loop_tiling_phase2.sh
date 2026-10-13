@@ -13,7 +13,10 @@ mkdir -p "$artifact_dir"
 revision=$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || echo unknown)
 host_os=$(uname -s)
 host_arch=$(uname -m)
-cpu_model=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
+cpu_model=${VIR_BENCH_CPU_MODEL:-}
+if [ -z "$cpu_model" ]; then
+    cpu_model=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
+fi
 if [ -z "$cpu_model" ]; then
     cpu_model=$(sysctl -n hw.model 2>/dev/null || true)
 fi
@@ -23,7 +26,7 @@ power_source=${power_source:-unknown}
 
 {
     echo "revision=$revision"
-    echo "compiler=$($virc --version 2>&1 | sed -n '/20[0-9][0-9]\.[0-9][0-9]*\.[0-9][0-9]*/p' | head -n 1)"
+    echo "compiler=$($virc --version 2>&1 | sed -n '/^virc 20[0-9][0-9]\.[0-9][0-9]*\.[0-9][0-9]*/p' | tail -n 1)"
     echo "host_os=$host_os"
     echo "host_arch=$host_arch"
     echo "cpu_model=$cpu_model"
@@ -40,6 +43,7 @@ power_source=${power_source:-unknown}
     echo "candidate_samples=11"
     echo "paired_samples=11"
     echo "paired_order=alternating"
+    echo "compile_batch_repeats=25"
 } >"$artifact_dir/metadata.txt"
 
 disabled_bin="$scratch_dir/disabled"
@@ -61,7 +65,16 @@ compile_raw="$artifact_dir/compile_samples.txt"
 compile_sample=1
 while [ "$compile_sample" -le 3 ]; do
     compile_time_file="$scratch_dir/disabled_compile_$compile_sample.txt"
-    /usr/bin/time -p "$virc" "$source_file" -O2 --disable-loop-tiling -q -o "$disabled_bin" 2>"$compile_time_file"
+    /usr/bin/time -p sh -c '
+        compiler=$1
+        source_file=$2
+        output_file=$3
+        repeat=1
+        while [ "$repeat" -le 25 ]; do
+            "$compiler" "$source_file" -O2 --disable-loop-tiling -q -o "$output_file"
+            repeat=$((repeat + 1))
+        done
+    ' sh "$virc" "$source_file" "$disabled_bin" 2>"$compile_time_file"
     compile_seconds=$(sed -n 's/^real[[:space:]]*//p' "$compile_time_file" | tail -n 1)
     echo "mode=disabled sample=$compile_sample real_seconds=$compile_seconds" >>"$compile_raw"
     compile_sample=$((compile_sample + 1))
@@ -124,7 +137,16 @@ selected_bin="$scratch_dir/tiled"
 compile_sample=1
 while [ "$compile_sample" -le 3 ]; do
     compile_time_file="$scratch_dir/tiled_compile_$compile_sample.txt"
-    /usr/bin/time -p "$virc" "$source_file" -O2 -q -o "$selected_bin" 2>"$compile_time_file"
+    /usr/bin/time -p sh -c '
+        compiler=$1
+        source_file=$2
+        output_file=$3
+        repeat=1
+        while [ "$repeat" -le 25 ]; do
+            "$compiler" "$source_file" -O2 -q -o "$output_file"
+            repeat=$((repeat + 1))
+        done
+    ' sh "$virc" "$source_file" "$selected_bin" 2>"$compile_time_file"
     compile_seconds=$(sed -n 's/^real[[:space:]]*//p' "$compile_time_file" | tail -n 1)
     echo "mode=tiled sample=$compile_sample real_seconds=$compile_seconds" >>"$compile_raw"
     compile_sample=$((compile_sample + 1))
