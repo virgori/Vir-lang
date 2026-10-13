@@ -1,0 +1,281 @@
+##
+ * vir/compiler/ir/mir/opt/recursion_reduce.vri
+ * =================================================
+ * Conservative reduction of one exact additive self-recursion shape to a
+ * target-neutral MIR loop (VIRC-ISS-0052).
+ *
+ * Accepted source recurrence:
+ *   f(n) = B                       when n <= 0
+ *   f(n) = n + f(n - 1)           otherwise
+ * (the operands of the final Add may be commuted).  The matcher intentionally
+ * recognizes the complete current post-SSA lowering shape.  Any extra call,
+ * effect, cleanup, arithmetic operation, parameter, or alternate recurrence is
+ * rejected rather than partially rewritten.
+ ##
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include mir
+include mir_opt_context
+
+func mir_rr_is_imm(opnd: &MirOperand, value: i64) -> bool:
+    if (opnd as i64) == 0 do out false end
+    if mir_opnd_type(opnd) != MirOperandType.Imm do out false end
+    out mir_opnd_imm_val(opnd) == value
+end.
+
+func mir_rr_is_vreg(opnd: &MirOperand, vreg: i64) -> bool:
+    if (opnd as i64) == 0 do out false end
+    if mir_opnd_type(opnd) != MirOperandType.VReg do out false end
+    out mir_opnd_vreg_id(opnd) == vreg
+end.
+
+func mir_rr_has_ops(instrs: i64, count: i64, op0: i64, op1: i64, op2: i64) -> bool:
+    if instrs < 0 do out false end
+    if vec_len_rt(instrs) != count do out false end
+    # Vir boolean operators are eager, so guard each indexed read explicitly.
+    if count > 0 do
+        if mir_instr_op(vec_get_rt(instrs, 0)) != op0 do out false end
+    end
+    if count > 1 do
+        if mir_instr_op(vec_get_rt(instrs, 1)) != op1 do out false end
+    end
+    if count > 2 do
+        if mir_instr_op(vec_get_rt(instrs, 2)) != op2 do out false end
+    end
+    out true
+end.
+
+func mir_rr_phi_has_edge(phi: i64, block_index: i64, vreg: i64) -> bool:
+    let blocks = mir_phi_incoming_blocks(phi)
+    let values = mir_phi_incoming_values(phi)
+    if blocks < 0 or values < 0 do out false end
+    if vec_len_rt(blocks) != vec_len_rt(values) do out false end
+    var at = 0
+    when at < vec_len_rt(blocks) loop
+        if vec_get_rt(blocks, at) == block_index and mir_rr_is_vreg(vec_get_rt(values, at), vreg) do
+            out true
+        end
+        at = at + 1
+    end
+    out false
+end.
+
+func mir_rr_self_call(call_ins: i64) -> bool:
+    if g_mir_opt_current_func == 0 do out false end
+    if not mir_rr_is_imm(mir_instr_src1(call_ins), 1) do out false end
+    let callee_opnd = mir_instr_src2(call_ins)
+    if mir_opnd_type(callee_opnd) != MirOperandType.Imm do out false end
+    let strings = mir_func_strings(g_mir_opt_current_func)
+    let pool_id = mir_opnd_imm_val(callee_opnd)
+    if strings < 0 or pool_id < 0 do out false end
+    if pool_id >= vec_len_rt(strings) do out false end
+    let callee = vec_get_rt(strings, pool_id)
+    out fat_str_eq(callee as int, mir_func_name(g_mir_opt_current_func) as int) == 1
+end.
+
+# Returns (eligible, parameter-vreg, base-immediate, original PARAM instruction).
+func mir_rr_classify(blocks: i64):
+    mir_opt_set_skip_reason("unsupported_recursion_shape")
+    if g_mir_opt_current_func == 0 or vec_len_rt(blocks) != 9 do
+        out (false, 0 - 1, 0, 0)
+    end
+
+    let entry = vec_get_rt(blocks, 0)
+    let normal_ret = vec_get_rt(blocks, 1)
+    let error_ret = vec_get_rt(blocks, 2)
+    let base = vec_get_rt(blocks, 3)
+    let recurse = vec_get_rt(blocks, 4)
+    let bridge = vec_get_rt(blocks, 5)
+    let success = vec_get_rt(blocks, 6)
+    let error_path = vec_get_rt(blocks, 7)
+    let return_bridge = vec_get_rt(blocks, 8)
+
+    let e = mir_block_head(entry)
+    let nr = mir_block_head(normal_ret)
+    let er = mir_block_head(error_ret)
+    let b = mir_block_head(base)
+    let r = mir_block_head(recurse)
+    let br = mir_block_head(bridge)
+    let s = mir_block_head(success)
+    let err = mir_block_head(error_path)
+    let rb = mir_block_head(return_bridge)
+
+    # The accepted lowering has one join phi and no hidden dataflow in any
+    # block that will be removed by the rewrite.
+    if vec_len_rt(mir_block_phis(entry)) != 0 do out (false, -1, 0, 0) end
+    if vec_len_rt(mir_block_phis(error_ret)) != 0 do out (false, -1, 0, 0) end
+    if vec_len_rt(mir_block_phis(base)) != 0 do out (false, -1, 0, 0) end
+    if vec_len_rt(mir_block_phis(recurse)) != 0 do out (false, -1, 0, 0) end
+    if vec_len_rt(mir_block_phis(bridge)) != 0 do out (false, -1, 0, 0) end
+    if vec_len_rt(mir_block_phis(success)) != 0 do out (false, -1, 0, 0) end
+    if vec_len_rt(mir_block_phis(error_path)) != 0 do out (false, -1, 0, 0) end
+    if vec_len_rt(mir_block_phis(return_bridge)) != 0 do out (false, -1, 0, 0) end
+
+    if not mir_rr_has_ops(e, 7, MirOp.Intrinsic, MirOp.Move, MirOp.Move) do out (false, -1, 0, 0) end
+    if mir_instr_op(vec_get_rt(e, 3)) != MirOp.Move or mir_instr_op(vec_get_rt(e, 4)) != MirOp.CmpLe or mir_instr_op(vec_get_rt(e, 5)) != MirOp.JumpIf or mir_instr_op(vec_get_rt(e, 6)) != MirOp.Jump do out (false, -1, 0, 0) end
+    if not mir_rr_has_ops(nr, 2, MirOp.Intrinsic, MirOp.Return, MirOp.Nop) do out (false, -1, 0, 0) end
+    if not mir_rr_has_ops(er, 2, MirOp.Intrinsic, MirOp.Return, MirOp.Nop) do out (false, -1, 0, 0) end
+    if not mir_rr_has_ops(b, 3, MirOp.Move, MirOp.Move, MirOp.Jump) do out (false, -1, 0, 0) end
+    if not mir_rr_has_ops(r, 8, MirOp.Move, MirOp.Sub, MirOp.Intrinsic) do out (false, -1, 0, 0) end
+    if mir_instr_op(vec_get_rt(r, 3)) != MirOp.SetArg or mir_instr_op(vec_get_rt(r, 4)) != MirOp.Call or mir_instr_op(vec_get_rt(r, 5)) != MirOp.Intrinsic or mir_instr_op(vec_get_rt(r, 6)) != MirOp.JumpIfNot or mir_instr_op(vec_get_rt(r, 7)) != MirOp.Jump do out (false, -1, 0, 0) end
+    if not mir_rr_has_ops(br, 1, MirOp.Jump, MirOp.Nop, MirOp.Nop) do out (false, -1, 0, 0) end
+    if not mir_rr_has_ops(s, 3, MirOp.Add, MirOp.Move, MirOp.Jump) do out (false, -1, 0, 0) end
+    if not mir_rr_has_ops(err, 2, MirOp.Move, MirOp.Jump, MirOp.Nop) do out (false, -1, 0, 0) end
+    if not mir_rr_has_ops(rb, 1, MirOp.Jump, MirOp.Nop, MirOp.Nop) do out (false, -1, 0, 0) end
+
+    if not mir_rr_is_imm(mir_instr_src2(vec_get_rt(nr, 0)), MIR_INTR_ERX) do out (false, -1, 0, 0) end
+    if not mir_rr_is_imm(mir_instr_src2(vec_get_rt(er, 0)), MIR_INTR_ERX) do out (false, -1, 0, 0) end
+    if not mir_rr_is_imm(mir_instr_src2(vec_get_rt(r, 2)), MIR_INTR_ERX) do out (false, -1, 0, 0) end
+    if not mir_rr_is_imm(mir_instr_src2(vec_get_rt(r, 5)), MIR_INTR_ERX) do out (false, -1, 0, 0) end
+
+    let param_ins = vec_get_rt(e, 0)
+    let param_dst = mir_instr_dst(param_ins)
+    if mir_opnd_type(param_dst) != MirOperandType.VReg or not mir_rr_is_imm(mir_instr_src1(param_ins), 0) or not mir_rr_is_imm(mir_instr_src2(param_ins), MIR_INTR_PARAM) do out (false, -1, 0, 0) end
+    let param_vreg = mir_opnd_vreg_id(param_dst)
+
+    # Reject typed floating-point, pointer, vector and tensor forms even if an
+    # imported MIR function happens to mimic the scalar instruction skeleton.
+    var block_at = 0
+    when block_at < vec_len_rt(blocks) loop
+        let instrs = mir_block_head(vec_get_rt(blocks, block_at))
+        var ins_at = 0
+        when ins_at < vec_len_rt(instrs) loop
+            let ty = mir_instr_type(vec_get_rt(instrs, ins_at))
+            if ty == MirType.F16 or ty == MirType.F32 or ty == MirType.F64 or ty == MirType.Ptr or ty == MirType.Vector or ty == MirType.Tensor do
+                mir_opt_set_skip_reason("non_integer_recursion")
+                out (false, -1, 0, 0)
+            end
+            ins_at = ins_at + 1
+        end
+        block_at = block_at + 1
+    end
+
+    let zero_move = vec_get_rt(e, 3)
+    let zero_dst = mir_instr_dst(zero_move)
+    let cmp = vec_get_rt(e, 4)
+    if mir_opnd_type(zero_dst) != MirOperandType.VReg or not mir_rr_is_imm(mir_instr_src1(zero_move), 0) do out (false, -1, 0, 0) end
+    if not mir_rr_is_vreg(mir_instr_src1(cmp), param_vreg) or not mir_rr_is_vreg(mir_instr_src2(cmp), mir_opnd_vreg_id(zero_dst)) do out (false, -1, 0, 0) end
+    if not mir_rr_is_vreg(mir_instr_src1(vec_get_rt(e, 5)), mir_opnd_vreg_id(mir_instr_dst(cmp))) do out (false, -1, 0, 0) end
+    if not mir_rr_is_imm(mir_instr_src2(vec_get_rt(e, 5)), mir_block_id(base)) or not mir_rr_is_imm(mir_instr_src1(vec_get_rt(e, 6)), mir_block_id(recurse)) do out (false, -1, 0, 0) end
+
+    let base_first = vec_get_rt(b, 0)
+    let base_second = vec_get_rt(b, 1)
+    if mir_opnd_type(mir_instr_dst(base_first)) != MirOperandType.VReg or mir_opnd_type(mir_instr_src1(base_first)) != MirOperandType.Imm do out (false, -1, 0, 0) end
+    let base_tmp = mir_opnd_vreg_id(mir_instr_dst(base_first))
+    if mir_opnd_type(mir_instr_dst(base_second)) != MirOperandType.VReg or not mir_rr_is_vreg(mir_instr_src1(base_second), base_tmp) do out (false, -1, 0, 0) end
+    let base_result = mir_opnd_vreg_id(mir_instr_dst(base_second))
+    if not mir_rr_is_imm(mir_instr_src1(vec_get_rt(b, 2)), mir_block_id(normal_ret)) do out (false, -1, 0, 0) end
+
+    let one_move = vec_get_rt(r, 0)
+    let decrement = vec_get_rt(r, 1)
+    if mir_opnd_type(mir_instr_dst(one_move)) != MirOperandType.VReg or not mir_rr_is_imm(mir_instr_src1(one_move), 1) do out (false, -1, 0, 0) end
+    if mir_opnd_type(mir_instr_dst(decrement)) != MirOperandType.VReg or not mir_rr_is_vreg(mir_instr_src1(decrement), param_vreg) or not mir_rr_is_vreg(mir_instr_src2(decrement), mir_opnd_vreg_id(mir_instr_dst(one_move))) do out (false, -1, 0, 0) end
+    let decrement_vreg = mir_opnd_vreg_id(mir_instr_dst(decrement))
+    let set_arg = vec_get_rt(r, 3)
+    if not mir_rr_is_imm(mir_instr_src1(set_arg), 0) or not mir_rr_is_vreg(mir_instr_src2(set_arg), decrement_vreg) do out (false, -1, 0, 0) end
+    let call_ins = vec_get_rt(r, 4)
+    if mir_opnd_type(mir_instr_dst(call_ins)) != MirOperandType.VReg or not mir_rr_self_call(call_ins) do out (false, -1, 0, 0) end
+    let call_vreg = mir_opnd_vreg_id(mir_instr_dst(call_ins))
+    if not mir_rr_is_imm(mir_instr_src2(vec_get_rt(r, 6)), mir_block_id(success)) or not mir_rr_is_imm(mir_instr_src1(vec_get_rt(r, 7)), mir_block_id(error_path)) do out (false, -1, 0, 0) end
+
+    let add = vec_get_rt(s, 0)
+    let add_left_ok = mir_rr_is_vreg(mir_instr_src1(add), param_vreg) and mir_rr_is_vreg(mir_instr_src2(add), call_vreg)
+    let add_right_ok = mir_rr_is_vreg(mir_instr_src1(add), call_vreg) and mir_rr_is_vreg(mir_instr_src2(add), param_vreg)
+    if mir_opnd_type(mir_instr_dst(add)) != MirOperandType.VReg or not (add_left_ok or add_right_ok) do
+        mir_opt_set_skip_reason("unsupported_additive_term")
+        out (false, -1, 0, 0)
+    end
+    let recursive_move = vec_get_rt(s, 1)
+    if mir_opnd_type(mir_instr_dst(recursive_move)) != MirOperandType.VReg or not mir_rr_is_vreg(mir_instr_src1(recursive_move), mir_opnd_vreg_id(mir_instr_dst(add))) do out (false, -1, 0, 0) end
+    let recursive_result = mir_opnd_vreg_id(mir_instr_dst(recursive_move))
+    if not mir_rr_is_imm(mir_instr_src1(vec_get_rt(s, 2)), mir_block_id(normal_ret)) do out (false, -1, 0, 0) end
+
+    let ret_phis = mir_block_phis(normal_ret)
+    if ret_phis < 0 do out (false, -1, 0, 0) end
+    if vec_len_rt(ret_phis) != 1 do out (false, -1, 0, 0) end
+    let ret_phi = vec_get_rt(ret_phis, 0)
+    if vec_len_rt(mir_phi_incoming_values(ret_phi)) != 3 do out (false, -1, 0, 0) end
+    if not mir_rr_phi_has_edge(ret_phi, 3, base_result) or not mir_rr_phi_has_edge(ret_phi, 6, recursive_result) do out (false, -1, 0, 0) end
+    if not mir_rr_is_vreg(mir_instr_src1(vec_get_rt(nr, 1)), mir_phi_dst(ret_phi)) do out (false, -1, 0, 0) end
+
+    mir_opt_set_skip_reason("eligible_additive_self_recursion")
+    out (true, param_vreg, mir_opnd_imm_val(mir_instr_src1(base_first)), param_ins)
+end.
+
+func mir_rr_push_instr(instrs: i64, op: i64, dst: i64, src1: i64, src2: i64):
+    out vec_push_rt(instrs, mir_instr_new(op, dst, src1, src2))
+end.
+
+func mir_opt_recursion_reduce(blocks: i64):
+    let (eligible, parameter_vreg, base_value, parameter_ins) = mir_rr_classify(blocks)
+    if not eligible do
+        out blocks
+    end
+
+    let preheader_id = mir_block_id(vec_get_rt(blocks, 0))
+    let header_id = mir_opt_fresh_block_id(blocks)
+    let latch_id = mir_opt_fresh_block_id(blocks)
+    let exit_id = mir_opt_fresh_block_id(blocks)
+    let n_phi_vreg = mir_opt_fresh_vreg(blocks)
+    let acc_phi_vreg = mir_opt_fresh_vreg(blocks)
+    let condition_vreg = mir_opt_fresh_vreg(blocks)
+    let acc_next_vreg = mir_opt_fresh_vreg(blocks)
+    let n_next_vreg = mir_opt_fresh_vreg(blocks)
+
+    let preheader = mir_create_block(preheader_id)
+    var preheader_instrs = vec_new_rt()
+    preheader_instrs = vec_push_rt(preheader_instrs, parameter_ins)
+    preheader_instrs = mir_rr_push_instr(preheader_instrs, MirOp.Jump, mir_opnd_none(), mir_opnd_imm(header_id), mir_opnd_none())
+    mir_block_replace_head(preheader, preheader_instrs)
+
+    let header = mir_create_block(header_id)
+    var n_values = vec_new_rt()
+    n_values = vec_push_rt(n_values, mir_opnd_vreg(parameter_vreg))
+    n_values = vec_push_rt(n_values, mir_opnd_vreg(n_next_vreg))
+    var n_blocks = vec_new_rt()
+    # Phi predecessor references are block-vector indices, not branch IDs.
+    # The replacement layout is fixed as preheader/header/latch/exit.
+    n_blocks = vec_push_rt(n_blocks, 0)
+    n_blocks = vec_push_rt(n_blocks, 2)
+    var acc_values = vec_new_rt()
+    acc_values = vec_push_rt(acc_values, mir_opnd_imm(base_value))
+    acc_values = vec_push_rt(acc_values, mir_opnd_vreg(acc_next_vreg))
+    var acc_blocks = vec_new_rt()
+    acc_blocks = vec_push_rt(acc_blocks, 0)
+    acc_blocks = vec_push_rt(acc_blocks, 2)
+    var header_phis = vec_new_rt()
+    header_phis = vec_push_rt(header_phis, mir_phi_new(n_phi_vreg, n_phi_vreg, n_values, n_blocks, 0))
+    header_phis = vec_push_rt(header_phis, mir_phi_new(acc_phi_vreg, acc_phi_vreg, acc_values, acc_blocks, 0))
+    mir_block_replace_phis(header, header_phis)
+    var header_instrs = vec_new_rt()
+    header_instrs = mir_rr_push_instr(header_instrs, MirOp.CmpLe, mir_opnd_vreg(condition_vreg), mir_opnd_vreg(n_phi_vreg), mir_opnd_imm(0))
+    header_instrs = mir_rr_push_instr(header_instrs, MirOp.JumpIf, mir_opnd_none(), mir_opnd_vreg(condition_vreg), mir_opnd_imm(exit_id))
+    header_instrs = mir_rr_push_instr(header_instrs, MirOp.Jump, mir_opnd_none(), mir_opnd_imm(latch_id), mir_opnd_none())
+    mir_block_replace_head(header, header_instrs)
+
+    let latch = mir_create_block(latch_id)
+    var latch_instrs = vec_new_rt()
+    latch_instrs = mir_rr_push_instr(latch_instrs, MirOp.Add, mir_opnd_vreg(acc_next_vreg), mir_opnd_vreg(acc_phi_vreg), mir_opnd_vreg(n_phi_vreg))
+    latch_instrs = mir_rr_push_instr(latch_instrs, MirOp.Sub, mir_opnd_vreg(n_next_vreg), mir_opnd_vreg(n_phi_vreg), mir_opnd_imm(1))
+    latch_instrs = mir_rr_push_instr(latch_instrs, MirOp.Jump, mir_opnd_none(), mir_opnd_imm(header_id), mir_opnd_none())
+    mir_block_replace_head(latch, latch_instrs)
+
+    let exit = mir_create_block(exit_id)
+    var exit_instrs = vec_new_rt()
+    exit_instrs = mir_rr_push_instr(exit_instrs, MirOp.Intrinsic, mir_opnd_none(), mir_opnd_imm(0), mir_opnd_imm(MIR_INTR_ERX))
+    exit_instrs = mir_rr_push_instr(exit_instrs, MirOp.Return, mir_opnd_none(), mir_opnd_vreg(acc_phi_vreg), mir_opnd_none())
+    mir_block_replace_head(exit, exit_instrs)
+
+    vec_clear_rt(blocks)
+    blocks = vec_push_rt(blocks, preheader)
+    blocks = vec_push_rt(blocks, header)
+    blocks = vec_push_rt(blocks, latch)
+    blocks = vec_push_rt(blocks, exit)
+    mir_opt_set_skip_reason("changed")
+    mir_opt_note_change()
+    out blocks
+end.
+
+export mir_opt_recursion_reduce
