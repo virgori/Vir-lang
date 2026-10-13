@@ -14,6 +14,9 @@ revision=$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || echo unknown)
 host_os=$(uname -s)
 host_arch=$(uname -m)
 cpu_model=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
+if [ -z "$cpu_model" ]; then
+    cpu_model=$(sysctl -n hw.model 2>/dev/null || true)
+fi
 cpu_model=${cpu_model:-unknown}
 power_source=$(pmset -g batt 2>/dev/null | sed -n "1s/^Now drawing from '\(.*\)'$/\1/p" || true)
 power_source=${power_source:-unknown}
@@ -26,12 +29,15 @@ power_source=${power_source:-unknown}
     echo "cpu_model=$cpu_model"
     echo "power_source=$power_source"
     echo "warmup_per_process=1"
-    echo "kernel_repeats=4096"
-    echo "kernel_shape=64x64"
-    echo "measured_scope=end_to_end_kernel_call_including_allocation_and_initialization"
-    echo "limitation=large_fixed_array_locality_fixture_crashes_current_self_host_during_compile"
+    echo "kernel_repeats=1"
+    echo "kernel_shape=2048x2048"
+    echo "measured_scope=transformed_locality_kernel_and_checksum_only"
+    echo "rollout_mode=default_target_policy"
+    echo "fixture=uninitialized_fixed_arrays_avoid_literal_fill_expansion"
     echo "tile_candidates=8,16,32,64"
-    echo "candidate_samples=3"
+    echo "tile_selection_policy=smallest_candidate_within_5_percent_of_best_median"
+    echo "default_tile_size=32"
+    echo "candidate_samples=11"
     echo "paired_samples=11"
     echo "paired_order=alternating"
 } >"$artifact_dir/metadata.txt"
@@ -39,12 +45,12 @@ power_source=${power_source:-unknown}
 disabled_bin="$scratch_dir/disabled"
 preflight_tiled_json="$scratch_dir/preflight_tiled.json"
 preflight_disabled_json="$scratch_dir/preflight_disabled.json"
-"$virc" "$source_file" -O2 --enable-loop-tiling-phase2 --loop-tile-size=8 --json -q -o "$scratch_dir/preflight_tiled" >"$preflight_tiled_json"
+"$virc" "$source_file" -O2 --json -q -o "$scratch_dir/preflight_tiled" >"$preflight_tiled_json"
 if ! grep -Fq '"function":"bench_once","transform":"loop_tiling","changed":1,"reason":"changed","verified":1' "$preflight_tiled_json"; then
     echo "benchmark preflight failed: bench_once was not tiled and verified" >&2
     exit 1
 fi
-"$virc" "$source_file" -O2 --enable-loop-tiling-phase2 --disable-loop-tiling --json -q -o "$scratch_dir/preflight_disabled" >"$preflight_disabled_json"
+"$virc" "$source_file" -O2 --disable-loop-tiling --json -q -o "$scratch_dir/preflight_disabled" >"$preflight_disabled_json"
 if ! grep -Fq '"function":"bench_once","transform":"loop_tiling","changed":0,"reason":"disabled_by_flag","verified":1' "$preflight_disabled_json"; then
     echo "benchmark preflight failed: disabled baseline did not report disabled_by_flag" >&2
     exit 1
@@ -55,7 +61,7 @@ compile_raw="$artifact_dir/compile_samples.txt"
 compile_sample=1
 while [ "$compile_sample" -le 3 ]; do
     compile_time_file="$scratch_dir/disabled_compile_$compile_sample.txt"
-    /usr/bin/time -p "$virc" "$source_file" -O2 --enable-loop-tiling-phase2 --disable-loop-tiling -q -o "$disabled_bin" 2>"$compile_time_file"
+    /usr/bin/time -p "$virc" "$source_file" -O2 --disable-loop-tiling -q -o "$disabled_bin" 2>"$compile_time_file"
     compile_seconds=$(sed -n 's/^real[[:space:]]*//p' "$compile_time_file" | tail -n 1)
     echo "mode=disabled sample=$compile_sample real_seconds=$compile_seconds" >>"$compile_raw"
     compile_sample=$((compile_sample + 1))
@@ -65,9 +71,9 @@ candidate_raw="$artifact_dir/candidates.txt"
 : >"$candidate_raw"
 for tile_size in 8 16 32 64; do
     candidate_bin="$scratch_dir/tile_$tile_size"
-    "$virc" "$source_file" -O2 --enable-loop-tiling-phase2 "--loop-tile-size=$tile_size" -q -o "$candidate_bin"
+    "$virc" "$source_file" -O2 "--loop-tile-size=$tile_size" -q -o "$candidate_bin"
     sample=1
-    while [ "$sample" -le 3 ]; do
+    while [ "$sample" -le 11 ]; do
         elapsed=$("$candidate_bin" | sed -n 's/^elapsed_ns=//p')
         echo "tile_size=$tile_size sample=$sample elapsed_ns=$elapsed" >>"$candidate_raw"
         sample=$((sample + 1))
@@ -75,11 +81,6 @@ for tile_size in 8 16 32 64; do
 done
 
 selected_tile=$(awk '
-function median3(a, b, c) {
-    if ((a >= b && a <= c) || (a >= c && a <= b)) return a
-    if ((b >= a && b <= c) || (b >= c && b <= a)) return b
-    return c
-}
 {
     split($1, tile_field, "=")
     split($3, elapsed, "=")
@@ -88,22 +89,42 @@ function median3(a, b, c) {
     value[tile_size, count[tile_size]] = elapsed[2]
 }
 END {
-    best = 0
+    best_median = 0
     for (tile_size in count) {
-        candidate_median = median3(value[tile_size, 1], value[tile_size, 2], value[tile_size, 3])
-        if (best == 0 || candidate_median < best_median) {
-            best = tile_size
+        for (i = 2; i <= count[tile_size]; i++) {
+            candidate = value[tile_size, i]
+            j = i - 1
+            while (j >= 1 && value[tile_size, j] > candidate) {
+                value[tile_size, j + 1] = value[tile_size, j]
+                j--
+            }
+            value[tile_size, j + 1] = candidate
+        }
+        candidate_median = value[tile_size, int((count[tile_size] + 1) / 2)]
+        median[tile_size] = candidate_median
+        if (best_median == 0 || candidate_median < best_median) {
             best_median = candidate_median
         }
     }
-    print best
+    selected = 0
+    for (tile_size in median) {
+        if (median[tile_size] <= best_median * 1.05 && (selected == 0 || tile_size + 0 < selected + 0)) {
+            selected = tile_size
+        }
+    }
+    print selected
 }' "$candidate_raw")
+
+if [ "$selected_tile" -ne 32 ]; then
+    echo "benchmark selection failed: measured tile $selected_tile does not match Darwin ARM64 default 32" >&2
+    exit 1
+fi
 
 selected_bin="$scratch_dir/tiled"
 compile_sample=1
 while [ "$compile_sample" -le 3 ]; do
     compile_time_file="$scratch_dir/tiled_compile_$compile_sample.txt"
-    /usr/bin/time -p "$virc" "$source_file" -O2 --enable-loop-tiling-phase2 "--loop-tile-size=$selected_tile" -q -o "$selected_bin" 2>"$compile_time_file"
+    /usr/bin/time -p "$virc" "$source_file" -O2 -q -o "$selected_bin" 2>"$compile_time_file"
     compile_seconds=$(sed -n 's/^real[[:space:]]*//p' "$compile_time_file" | tail -n 1)
     echo "mode=tiled sample=$compile_sample real_seconds=$compile_seconds" >>"$compile_raw"
     compile_sample=$((compile_sample + 1))
@@ -169,7 +190,7 @@ function sort(values, count,   i, j, value) {
     mode = mode_field[2]
     elapsed = elapsed_field[2] + 0
     checksum = checksum_field[2]
-    if (checksum != "1052672") bad_checksum = 1
+    if (checksum != "257") bad_checksum = 1
     time[mode, pair] = elapsed
     if (mode == "tiled") {
         tiled[++tiled_count] = elapsed

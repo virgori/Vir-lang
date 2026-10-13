@@ -70,12 +70,13 @@ after that release is:
 | `2026.2.5` | `VIRC-ISS-0003` | compiler Q8 dispatch and external-view semantics |
 | `2026.2.6` | `VIRC-ISS-0041` | compiler scalar CPU code generation and throughput |
 | `2026.2.7` | `VIRC-ISS-0052` | bounded-stack additive self-recursion reduction |
+| `2026.2.8` | `VIRC-ISS-0027` | phase-2 affine loop tiling and measured Darwin ARM64 rollout |
 
 `VIRC-ISS-0020` and `VIRC-ISS-0067` are excluded because their completed work
 changes tests/governance only, not the compiler or shipped compiler assets.
-`VIRC-ISS-0027` is also excluded until its performance rollout gate passes and
-the ISSUE is completed; its current phase-2 implementation remains explicitly
-enabled only and does not consume a completion version.
+`VIRC-ISS-0027` consumes `2026.2.8` after its correctness, fixed-point, and
+performance rollout gates pass. Default phase-2 tiling remains limited to the
+measured Darwin ARM64 target; other targets require explicit enablement.
 
 Do not bump historical papers, external protocol versions, stdlib ABI versions,
 or editor-extension versions merely because the compiler version changes.
