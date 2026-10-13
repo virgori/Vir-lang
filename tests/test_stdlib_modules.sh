@@ -29,6 +29,8 @@ MODULES=(
     "stdlib/vir/error/error.vri"
     "stdlib/vir/io/stdio.vri"
     "stdlib/vir/math/basic.vri"
+    "stdlib/vir/rand/rand.vri"
+    "stdlib/vir/crypto/rng.vri"
 )
 
 PASS_COUNT=0

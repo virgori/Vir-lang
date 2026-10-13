@@ -85,7 +85,8 @@ Examples:
 |---|---|
 | `sha256_hash` | `crypto.hash.sha256` |
 | `hmac_sha256_verify` | `crypto.hmac.verify` |
-| `crypto_random_bytes` / `csprng_fill` | `crypto.rng.bytes` / `crypto.rng.fill` |
+| `crypto_random_bytes` / `csprng_fill` | `crypto.rng.fill` |
+| `csprng_128` / `csprng_256` | `crypto.rng.bytes` |
 | `constant_time_eq` / `ct_equal` | `crypto.subtle.equal` |
 | `x509_validate` | `crypto.x509.validate` |
 
@@ -190,7 +191,10 @@ Crypto does **not** bypass the Vir borrow checker.
 | `include crypto` umbrella | `crypto.hash` / `hmac` / `rng` / … | **split**; stop new deps on umbrella |
 | `sha256_hash` / `sha256_hex` | `crypto.hash.sha256` (+ hex helper or `encoding.hex`) | **rename** |
 | `hmac_sha256` / `hmac_sha256_verify` | `crypto.hmac.sha256` / `crypto.hmac.verify` | **rename** |
-| `csprng_fill` / `crypto_random_bytes` | `crypto.rng.fill` / `crypto.rng.bytes` | **rename** |
+| `crypto_random_bytes` | `crypto.rng.fill` | **rename** |
+| `csprng_fill` | `crypto.rng.fill` | **rename** |
+| `csprng_128` | `crypto.rng.bytes` | **migrate** |
+| `csprng_256` | `crypto.rng.bytes` | **migrate** |
 | `ct_equal` / `constant_time_eq` | `crypto.subtle.equal` | **rename** |
 | `x509_validate` | `crypto.x509.validate` | **rename**; stay fail-closed until real verifier |
 | `rsa_*_raw_unsafe` | `crypto.rsa.raw.*` | **namespace** unsafe |
@@ -262,8 +266,8 @@ RFC 4231 case 1 + bad length / tampered tag. CT-style xor-accumulate compare.
 ### `crypto.rng` — experimental (milestone 1)
 
 ```text
-crypto.rng.bytes → bytes(len) → Result
-crypto.rng.fill  → fill(buf, len) → Result
+crypto.rng.bytes → bytes(length) → Result of ([int])
+crypto.rng.fill  → fill(buffer, length) → Result
 ```
 
 ### `crypto.subtle` — blocked
@@ -369,8 +373,8 @@ vectors, no hidden FFI failure.
 | `crypto.hash.sha512` | `crypto.hash.sha512` | `(data) -> Digest` | proposed |
 | `crypto.hmac.sha256` | `crypto.hmac.sha256` | `(key, msg) -> Tag` | proposed |
 | `crypto.hmac.verify` | `crypto.hmac.verify` | `(key, msg, tag) -> Result` / bool+Result TBD | proposed |
-| `crypto.rng.bytes` | `crypto.rng.bytes` | `(n) -> Result of (Buffer)` | proposed |
-| `crypto.rng.fill` | `crypto.rng.fill` | `(buf) -> Result` | proposed |
+| `crypto.rng.bytes` | `crypto.rng.bytes` | `(length: int) -> Result of ([int])` | proposed |
+| `crypto.rng.fill` | `crypto.rng.fill` | `(buffer: [int], length: int) -> Result` | proposed |
 | `crypto.subtle.equal` | `crypto.subtle.equal` | `(a, b) -> bool` (CT) | proposed |
 | `crypto.ed25519.sign` | `crypto.ed25519.sign` | `… -> Result of (Signature)` | planned (fail-closed now) |
 | `crypto.ed25519.verify` | `crypto.ed25519.verify` | `… -> Result` / verification outcome | planned (fail-closed now) |
