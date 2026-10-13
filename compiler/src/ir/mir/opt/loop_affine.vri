@@ -1,0 +1,278 @@
+##
+ * compiler/src/ir/mir/opt/loop_affine.vri — Conservative affine loop facts
+ * =============================================================================
+ * Phase-2 tiling accepts only integer, straight-line memory kernels whose
+ * subscripts are constant affine forms of the two induction variables.  The
+ * sole store must be injective and every load must have a distinct proven
+ * owned-allocation root.
+ ##
+
+include types_prelude
+include rt_vec_rt
+include mir
+include mir_opt_context
+include mir_opt_loop_legality
+
+const MIR_AFFINE_OK: 0
+const MIR_AFFINE_UNSUPPORTED_BODY: 1
+const MIR_AFFINE_NON_AFFINE_INDEX: 2
+const MIR_AFFINE_UNKNOWN_ALIAS: 3
+const MIR_AFFINE_NON_INJECTIVE_STORE: 4
+const MIR_AFFINE_ESCAPING_DEF: 5
+const MIR_AFFINE_LIMIT: 1073741824
+
+func mir_affine_abs(value: i64):
+    if value < 0 do out 0 - value end
+    out value
+end.
+
+func mir_affine_in_range(value: i64) -> bool:
+    out value >= 0 - MIR_AFFINE_LIMIT and value <= MIR_AFFINE_LIMIT
+end.
+
+func mir_affine_find_def_before(instrs: i64, limit: int, vreg: i64):
+    var at = limit - 1
+    when at >= 0 loop
+        let ins = vec_get_rt(instrs, at)
+        let dst = mir_instr_dst(ins)
+        if mir_opnd_type(dst) == MirOperandType.VReg and mir_opnd_vreg_id(dst) == vreg do
+            out ins
+        end
+        at = at - 1
+    end
+    out 0 - 1
+end.
+
+# Returns (ok, outer coefficient, inner coefficient, constant).
+func mir_affine_expr(instrs: i64, limit: int, operand: i64, iv_outer: i64, iv_inner: i64, depth: int):
+    if depth > 24 do out (false, 0, 0, 0) end
+    if mir_opnd_type(operand) == MirOperandType.Imm do
+        out (true, 0, 0, mir_opnd_imm_val(operand))
+    end
+    if mir_opnd_type(operand) != MirOperandType.VReg do
+        out (false, 0, 0, 0)
+    end
+
+    let vreg = mir_opnd_vreg_id(operand)
+    if vreg == iv_outer do out (true, 1, 0, 0) end
+    if vreg == iv_inner do out (true, 0, 1, 0) end
+
+    let def = mir_affine_find_def_before(instrs, limit, vreg)
+    if def < 0 do out (false, 0, 0, 0) end
+    let op = mir_instr_op(def)
+    if op == MirOp.Move do
+        out mir_affine_expr(instrs, limit, mir_instr_src1(def), iv_outer, iv_inner, depth + 1)
+    end
+
+    if op == MirOp.Add or op == MirOp.Sub do
+        let (ok_left, oi_left, ii_left, c_left) = mir_affine_expr(instrs, limit, mir_instr_src1(def), iv_outer, iv_inner, depth + 1)
+        let (ok_right, oi_right, ii_right, c_right) = mir_affine_expr(instrs, limit, mir_instr_src2(def), iv_outer, iv_inner, depth + 1)
+        if not ok_left or not ok_right do out (false, 0, 0, 0) end
+        if op == MirOp.Add do
+            out (true, oi_left + oi_right, ii_left + ii_right, c_left + c_right)
+        end
+        out (true, oi_left - oi_right, ii_left - ii_right, c_left - c_right)
+    end
+
+    if op == MirOp.Mul do
+        let left = mir_instr_src1(def)
+        let right = mir_instr_src2(def)
+        if mir_opnd_type(left) == MirOperandType.Imm do
+            let (ok_right, oi_right, ii_right, c_right) = mir_affine_expr(instrs, limit, right, iv_outer, iv_inner, depth + 1)
+            if not ok_right do out (false, 0, 0, 0) end
+            let scale_left = mir_opnd_imm_val(left)
+            out (true, oi_right * scale_left, ii_right * scale_left, c_right * scale_left)
+        end
+        if mir_opnd_type(right) == MirOperandType.Imm do
+            let (ok_left, oi_left, ii_left, c_left) = mir_affine_expr(instrs, limit, left, iv_outer, iv_inner, depth + 1)
+            if not ok_left do out (false, 0, 0, 0) end
+            let scale_right = mir_opnd_imm_val(right)
+            out (true, oi_left * scale_right, ii_left * scale_right, c_left * scale_right)
+        end
+        out (false, 0, 0, 0)
+    end
+
+    if op == MirOp.Shl and mir_opnd_type(mir_instr_src2(def)) == MirOperandType.Imm do
+        let shift = mir_opnd_imm_val(mir_instr_src2(def))
+        if shift < 0 or shift > 30 do out (false, 0, 0, 0) end
+        let (ok_src, oi_src, ii_src, c_src) = mir_affine_expr(instrs, limit, mir_instr_src1(def), iv_outer, iv_inner, depth + 1)
+        if not ok_src do out (false, 0, 0, 0) end
+        let scale = 1 shl shift
+        out (true, oi_src * scale, ii_src * scale, c_src * scale)
+    end
+    out (false, 0, 0, 0)
+end.
+
+func mir_affine_find_function_def(blocks: i64, vreg: i64):
+    var block_index = 0
+    when block_index < vec_len_rt(blocks) loop
+        let instrs = mir_block_head(vec_get_rt(blocks, block_index))
+        var instr_index = 0
+        when instr_index < mir_loop_vec_len(instrs) loop
+            let ins = vec_get_rt(instrs, instr_index)
+            let dst = mir_instr_dst(ins)
+            if mir_opnd_type(dst) == MirOperandType.VReg and mir_opnd_vreg_id(dst) == vreg do
+                out ins
+            end
+            instr_index = instr_index + 1
+        end
+        block_index = block_index + 1
+    end
+    out 0 - 1
+end.
+
+# Resolve a base through SSA moves to an owned allocation root. Unknown roots
+# are deliberately rejected instead of assuming function parameters do not alias.
+func mir_affine_allocation_id(blocks: i64, operand: i64):
+    if mir_opnd_type(operand) != MirOperandType.VReg do out 0 - 1 end
+    var vreg = mir_opnd_vreg_id(operand)
+    var depth = 0
+    when depth < 32 loop
+        let def = mir_affine_find_function_def(blocks, vreg)
+        if def < 0 do out 0 - 1 end
+        let alloc_id = mir_instr_alloc_id(def)
+        if alloc_id > 0 and mir_instr_provenance(def) == 1 do out alloc_id end
+        if mir_instr_op(def) != MirOp.Move do out 0 - 1 end
+        let source = mir_instr_src1(def)
+        if mir_opnd_type(source) != MirOperandType.VReg do out 0 - 1 end
+        vreg = mir_opnd_vreg_id(source)
+        depth = depth + 1
+    end
+    out 0 - 1
+end.
+
+func mir_affine_vreg_used_outside(blocks: i64, body_index: int, vreg: i64) -> bool:
+    var block_index = 0
+    when block_index < vec_len_rt(blocks) loop
+        if block_index != body_index do
+            let block = vec_get_rt(blocks, block_index)
+            let instrs = mir_block_head(block)
+            var instr_index = 0
+            when instr_index < mir_loop_vec_len(instrs) loop
+                if mir_loop_instr_use_count(vec_get_rt(instrs, instr_index), vreg) > 0 do out true end
+                instr_index = instr_index + 1
+            end
+            let phis = mir_block_phis(block)
+            var phi_index = 0
+            when phi_index < mir_loop_vec_len(phis) loop
+                if mir_loop_phi_use_count(vec_get_rt(phis, phi_index), vreg) > 0 do out true end
+                phi_index = phi_index + 1
+            end
+        end
+        block_index = block_index + 1
+    end
+    out false
+end.
+
+func mir_affine_scalar_body_op(op: i64) -> bool:
+    if op == MirOp.Nop or op == MirOp.Move or op == MirOp.Add or op == MirOp.Sub or op == MirOp.Mul do out true end
+    if op == MirOp.Shl or op == MirOp.Shr or op == MirOp.And or op == MirOp.Or or op == MirOp.Xor or op == MirOp.Not do out true end
+    if op == MirOp.CmpEq or op == MirOp.CmpNe or op == MirOp.CmpGt or op == MirOp.CmpLt or op == MirOp.CmpGe or op == MirOp.CmpLe do out true end
+    out false
+end.
+
+# Return a MIR_AFFINE_* result code for a canonical phase-2 memory body.
+func mir_affine_tiling_body_legality(blocks: i64, body_index: int, iv_outer: i64, iv_inner: i64, add_index: int, move_index: int, outer_trip: i64, inner_trip: i64):
+    let instrs = mir_block_head(vec_get_rt(blocks, body_index))
+    let count = mir_loop_vec_len(instrs)
+    if count < 4 do out MIR_AFFINE_UNSUPPORTED_BODY end
+
+    var load_roots = vec_new_rt()
+    var store_count = 0
+    var store_root = 0 - 1
+    var store_outer_coeff = 0
+    var store_inner_coeff = 0
+    var index = 0
+    when index < count loop
+        let ins = vec_get_rt(instrs, index)
+        let op = mir_instr_op(ins)
+        if index == add_index or index == move_index do
+            # Canonical induction chain is replaced by the tiled point loop.
+        eif op == MirOp.Jump do
+            if index != count - 1 do out MIR_AFFINE_UNSUPPORTED_BODY end
+        eif op == MirOp.SetArg do
+            let arg_index = mir_instr_src1(ins)
+            if mir_opnd_type(arg_index) != MirOperandType.Imm do out MIR_AFFINE_UNSUPPORTED_BODY end
+            let arg_number = mir_opnd_imm_val(arg_index)
+            if arg_number < 0 or arg_number > 1 do out MIR_AFFINE_UNSUPPORTED_BODY end
+        eif op == MirOp.Intrinsic do
+            let kind_operand = mir_instr_src2(ins)
+            if mir_opnd_type(kind_operand) != MirOperandType.Imm do out MIR_AFFINE_UNSUPPORTED_BODY end
+            let kind = mir_opnd_imm_val(kind_operand)
+            if mir_instr_type(ins) > MirType.Int64 as i64 do out MIR_AFFINE_UNSUPPORTED_BODY end
+
+            if kind == MIR_INTR_INDEX do
+                if index < 1 do out MIR_AFFINE_UNSUPPORTED_BODY end
+                let set_index = vec_get_rt(instrs, index - 1)
+                if mir_instr_op(set_index) != MirOp.SetArg or mir_opnd_imm_val(mir_instr_src1(set_index)) != 0 do
+                    out MIR_AFFINE_UNSUPPORTED_BODY
+                end
+                let (index_ok, load_outer, load_inner, load_constant) = mir_affine_expr(instrs, index - 1, mir_instr_src2(set_index), iv_outer, iv_inner, 0)
+                if not index_ok do out MIR_AFFINE_NON_AFFINE_INDEX end
+                if not mir_affine_in_range(load_outer) or not mir_affine_in_range(load_inner) or not mir_affine_in_range(load_constant) do
+                    out MIR_AFFINE_NON_AFFINE_INDEX
+                end
+                let load_root = mir_affine_allocation_id(blocks, mir_instr_src1(ins))
+                if load_root < 0 do out MIR_AFFINE_UNKNOWN_ALIAS end
+                load_roots = vec_push_rt(load_roots, load_root)
+            eif kind == MIR_INTR_INDEX_STORE do
+                if index < 2 do out MIR_AFFINE_UNSUPPORTED_BODY end
+                let set_index = vec_get_rt(instrs, index - 2)
+                let set_value = vec_get_rt(instrs, index - 1)
+                if mir_instr_op(set_index) != MirOp.SetArg or mir_instr_op(set_value) != MirOp.SetArg do
+                    out MIR_AFFINE_UNSUPPORTED_BODY
+                end
+                if mir_opnd_imm_val(mir_instr_src1(set_index)) != 0 or mir_opnd_imm_val(mir_instr_src1(set_value)) != 1 do
+                    out MIR_AFFINE_UNSUPPORTED_BODY
+                end
+                let (index_ok, outer_coeff, inner_coeff, store_constant) = mir_affine_expr(instrs, index - 2, mir_instr_src2(set_index), iv_outer, iv_inner, 0)
+                if not index_ok do out MIR_AFFINE_NON_AFFINE_INDEX end
+                if not mir_affine_in_range(outer_coeff) or not mir_affine_in_range(inner_coeff) or not mir_affine_in_range(store_constant) do
+                    out MIR_AFFINE_NON_AFFINE_INDEX
+                end
+                store_count = store_count + 1
+                store_root = mir_affine_allocation_id(blocks, mir_instr_src1(ins))
+                store_outer_coeff = outer_coeff
+                store_inner_coeff = inner_coeff
+                if store_root < 0 do out MIR_AFFINE_UNKNOWN_ALIAS end
+            else
+                out MIR_AFFINE_UNSUPPORTED_BODY
+            end
+        eif mir_affine_scalar_body_op(op) do
+            if mir_instr_type(ins) > MirType.Int64 as i64 do out MIR_AFFINE_UNSUPPORTED_BODY end
+        else
+            out MIR_AFFINE_UNSUPPORTED_BODY
+        end
+
+        if index != add_index and index != move_index do
+            let dst = mir_instr_dst(ins)
+            if mir_opnd_type(dst) == MirOperandType.VReg do
+                if mir_affine_vreg_used_outside(blocks, body_index, mir_opnd_vreg_id(dst)) do
+                    out MIR_AFFINE_ESCAPING_DEF
+                end
+            end
+        end
+        index = index + 1
+    end
+
+    if store_count != 1 or vec_len_rt(load_roots) < 1 do out MIR_AFFINE_UNSUPPORTED_BODY end
+    var load_index = 0
+    when load_index < vec_len_rt(load_roots) loop
+        if vec_get_rt(load_roots, load_index) == store_root do out MIR_AFFINE_UNKNOWN_ALIAS end
+        load_index = load_index + 1
+    end
+
+    let abs_outer = mir_affine_abs(store_outer_coeff)
+    let abs_inner = mir_affine_abs(store_inner_coeff)
+    if abs_outer <= 0 or abs_inner <= 0 do out MIR_AFFINE_NON_INJECTIVE_STORE end
+    # Division form avoids overflowing the proof itself for hostile constants.
+    if inner_trip <= abs_outer / abs_inner do out MIR_AFFINE_OK end
+    if outer_trip <= abs_inner / abs_outer do out MIR_AFFINE_OK end
+    out MIR_AFFINE_NON_INJECTIVE_STORE
+end.
+
+export MIR_AFFINE_OK, MIR_AFFINE_UNSUPPORTED_BODY, MIR_AFFINE_NON_AFFINE_INDEX,
+       MIR_AFFINE_UNKNOWN_ALIAS, MIR_AFFINE_NON_INJECTIVE_STORE,
+       MIR_AFFINE_ESCAPING_DEF, MIR_AFFINE_LIMIT, mir_affine_abs, mir_affine_in_range,
+       mir_affine_expr,
+       mir_affine_tiling_body_legality

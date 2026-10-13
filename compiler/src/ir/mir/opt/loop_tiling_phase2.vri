@@ -1,0 +1,340 @@
+##
+ * compiler/src/ir/mir/opt/loop_tiling_phase2.vri — Real 2-D MIR strip-mining
+ * =============================================================================
+ * Rewrites a proven perfect affine nest into tile-i, tile-j, point-i and
+ * point-j loops. Point guards compare against both the original bound and the
+ * tile end, so non-divisible tails execute without scalar cleanup cloning.
+ ##
+
+include types_prelude
+include rt_vec_rt
+include mir
+include target
+include mir_opt_context
+include mir_opt_loop_legality
+include mir_opt_loop_affine
+
+func mir_tile_find_branch(instrs: i64):
+    if mir_loop_vec_len(instrs) < 2 do out (0 - 1, 0 - 1) end
+    var exit_id = 0 - 1
+    var body_id = 0 - 1
+    var index = 0
+    when index < vec_len_rt(instrs) loop
+        let ins = vec_get_rt(instrs, index)
+        if mir_instr_op(ins) == MirOp.JumpIfNot do
+            let target = mir_instr_src2(ins)
+            if mir_opnd_type(target) == MirOperandType.Imm do exit_id = mir_opnd_imm_val(target) end
+        eif mir_instr_op(ins) == MirOp.Jump do
+            let target = mir_instr_src1(ins)
+            if mir_opnd_type(target) == MirOperandType.Imm do body_id = mir_opnd_imm_val(target) end
+        end
+        index = index + 1
+    end
+    out (exit_id, body_id)
+end.
+
+func mir_tile_last_jump_targets(blocks: i64, block_index: int, block_id: i64) -> bool:
+    if block_index < 0 do out false end
+    let instrs = mir_block_head(vec_get_rt(blocks, block_index))
+    let count = mir_loop_vec_len(instrs)
+    if count < 1 do out false end
+    let jump = vec_get_rt(instrs, count - 1)
+    if mir_instr_op(jump) != MirOp.Jump do out false end
+    out mir_opnd_type(mir_instr_src1(jump)) == MirOperandType.Imm and mir_opnd_imm_val(mir_instr_src1(jump)) == block_id
+end.
+
+# Returns (inner header, body, outer latch) for a perfect nest. Canonical MIR
+# may retain a short outer-body/preheader chain that initializes the inner IV;
+# those blocks remain in place and are followed only through unconditional
+# jumps.
+func mir_tile_find_perfect_nest(blocks: i64, outer_header: int):
+    let outer_block = vec_get_rt(blocks, outer_header)
+    let (outer_exit_id, inner_header_id) = mir_tile_find_branch(mir_block_head(outer_block))
+    if outer_exit_id < 0 or inner_header_id < 0 do out (0 - 1, 0 - 1, 0 - 1) end
+    var inner_header = mir_find_block_index(blocks, inner_header_id)
+    var bridge_count = 0
+    var found_inner = false
+    when inner_header >= 0 and inner_header != outer_header and bridge_count < 8 and not found_inner loop
+        let candidate_instrs = mir_block_head(vec_get_rt(blocks, inner_header))
+        let (candidate_exit_id, candidate_body_id) = mir_tile_find_branch(candidate_instrs)
+        if candidate_exit_id >= 0 and candidate_body_id >= 0 do
+            found_inner = true
+        else
+            let candidate_count = mir_loop_vec_len(candidate_instrs)
+            if candidate_count < 1 do out (0 - 1, 0 - 1, 0 - 1) end
+            let candidate_jump = vec_get_rt(candidate_instrs, candidate_count - 1)
+            if mir_instr_op(candidate_jump) != MirOp.Jump do out (0 - 1, 0 - 1, 0 - 1) end
+            inner_header = mir_find_block_index(blocks, mir_opnd_imm_val(mir_instr_src1(candidate_jump)))
+            bridge_count = bridge_count + 1
+        end
+    end
+    if not found_inner do out (0 - 1, 0 - 1, 0 - 1) end
+
+    let inner_block = vec_get_rt(blocks, inner_header)
+    let (outer_latch_id, body_id) = mir_tile_find_branch(mir_block_head(inner_block))
+    if outer_latch_id < 0 or body_id < 0 do out (0 - 1, 0 - 1, 0 - 1) end
+    let body = mir_find_block_index(blocks, body_id)
+    let outer_latch = mir_find_block_index(blocks, outer_latch_id)
+    if body < 0 or outer_latch < 0 do out (0 - 1, 0 - 1, 0 - 1) end
+    if not mir_tile_last_jump_targets(blocks, body, mir_block_id(inner_block)) do
+        out (0 - 1, 0 - 1, 0 - 1)
+    end
+    if not mir_tile_last_jump_targets(blocks, outer_latch, mir_block_id(outer_block)) do
+        out (0 - 1, 0 - 1, 0 - 1)
+    end
+    out (inner_header, body, outer_latch)
+end.
+
+func mir_tile_size_for_target():
+    if g_mir_loop_tile_size_override > 0 do out g_mir_loop_tile_size_override end
+    # Eight scalar i64 lanes form a conservative 64-byte tile edge on native
+    # targets. Smaller WebAssembly/RISC-V tiles limit code and register pressure.
+    let target_id = get_codegen_target()
+    if target_id == TargetArch.Wasm32 or target_id == TargetArch.RISCV64 do out 4 end
+    out 8
+end.
+
+func mir_tile_substitute_operand(operand: i64, iv_outer: i64, iv_inner: i64, point_outer: i64, point_inner: i64):
+    if mir_opnd_type(operand) == MirOperandType.VReg do
+        let vreg = mir_opnd_vreg_id(operand)
+        if vreg == iv_outer do out mir_opnd_vreg(point_outer) end
+        if vreg == iv_inner do out mir_opnd_vreg(point_inner) end
+    end
+    out operand
+end.
+
+func mir_tile_clone_point_instr(ins: i64, iv_outer: i64, iv_inner: i64, point_outer: i64, point_inner: i64):
+    let src1 = mir_tile_substitute_operand(mir_instr_src1(ins), iv_outer, iv_inner, point_outer, point_inner)
+    let src2 = mir_tile_substitute_operand(mir_instr_src2(ins), iv_outer, iv_inner, point_outer, point_inner)
+    let cloned = mir_instr_new(mir_instr_op(ins), mir_instr_dst(ins), src1, src2)
+    mir_copy_instr_metadata(ins, cloned)
+    out cloned
+end.
+
+func mir_tile_replace_jump_target(instrs: i64, new_target: i64, corrupt: bool):
+    var rewritten = vec_new_rt()
+    var index = 0
+    when index < vec_len_rt(instrs) loop
+        let ins = vec_get_rt(instrs, index)
+        if mir_instr_op(ins) == MirOp.Jump do
+            var target = new_target
+            if corrupt do target = 999999 end
+            let replacement = mir_instr_new(MirOp.Jump, mir_instr_dst(ins), mir_opnd_imm(target), mir_instr_src2(ins))
+            mir_copy_instr_metadata(ins, replacement)
+            rewritten = vec_push_rt(rewritten, replacement)
+        else
+            rewritten = vec_push_rt(rewritten, ins)
+        end
+        index = index + 1
+    end
+    out rewritten
+end.
+
+func mir_tile_replace_phi(phis: i64, target_vreg: i64, replacement: i64) -> bool:
+    var index = 0
+    when index < mir_loop_vec_len(phis) loop
+        if mir_phi_dst(vec_get_rt(phis, index)) == target_vreg do
+            vec_set_rt(phis, index, replacement)
+            out true
+        end
+        index = index + 1
+    end
+    out false
+end.
+
+func mir_tile_legality_reason(code: int) -> string:
+    if code == MIR_AFFINE_NON_AFFINE_INDEX do out "non_affine_index" end
+    if code == MIR_AFFINE_UNKNOWN_ALIAS do out "unknown_alias" end
+    if code == MIR_AFFINE_NON_INJECTIVE_STORE do out "non_injective_store" end
+    if code == MIR_AFFINE_ESCAPING_DEF do out "escaping_body_definition" end
+    out "unsupported_loop_body"
+end.
+
+func mir_tile_rewrite(blocks: i64, outer_header: int, inner_header: int, body_index: int, outer_latch: int, inner_entry: int, iv_outer: i64, iv_inner: i64, init_inner: i64, bound_outer: i64, bound_inner: i64, add_outer: int, add_inner: int, move_inner: int, tile_size: i64):
+    let outer_block = vec_get_rt(blocks, outer_header)
+    let inner_block = vec_get_rt(blocks, inner_header)
+    let body_block = vec_get_rt(blocks, body_index)
+    let latch_block = vec_get_rt(blocks, outer_latch)
+
+    let point_outer_header_id = mir_opt_fresh_block_id(blocks)
+    let point_inner_header_id = mir_opt_fresh_block_id(blocks)
+    let point_outer_latch_id = mir_opt_fresh_block_id(blocks)
+    let tile_inner_latch_id = mir_opt_fresh_block_id(blocks)
+
+    # Phi incoming blocks are block-vector indices, unlike jump operands which
+    # carry stable block IDs. The four new blocks are appended in this order.
+    let point_outer_header = vec_len_rt(blocks)
+    let point_inner_header = point_outer_header + 1
+    let point_outer_latch = point_outer_header + 2
+    let tile_inner_latch = point_outer_header + 3
+
+    let tile_inner_next = mir_opt_fresh_vreg(blocks)
+    let point_outer = mir_opt_fresh_vreg(blocks)
+    let point_outer_next = mir_opt_fresh_vreg(blocks)
+    let point_inner = mir_opt_fresh_vreg(blocks)
+    let point_inner_next = mir_opt_fresh_vreg(blocks)
+    let outer_tile_end = mir_opt_fresh_vreg(blocks)
+    let outer_bound_cmp = mir_opt_fresh_vreg(blocks)
+    let outer_tile_cmp = mir_opt_fresh_vreg(blocks)
+    let outer_guard = mir_opt_fresh_vreg(blocks)
+    let inner_tile_end = mir_opt_fresh_vreg(blocks)
+    let inner_bound_cmp = mir_opt_fresh_vreg(blocks)
+    let inner_tile_cmp = mir_opt_fresh_vreg(blocks)
+    let inner_guard = mir_opt_fresh_vreg(blocks)
+
+    # The original outer header becomes the tile-i header. Its existing phi is
+    # retained; only the latch step changes from one to the selected tile size.
+    let latch_instrs = mir_block_head(latch_block)
+    var new_latch_instrs = vec_new_rt()
+    var latch_index = 0
+    when latch_index < vec_len_rt(latch_instrs) loop
+        let ins = vec_get_rt(latch_instrs, latch_index)
+        if latch_index == add_outer do
+            let replacement = mir_instr_new(MirOp.Add, mir_instr_dst(ins), mir_opnd_vreg(iv_outer), mir_opnd_imm(tile_size))
+            mir_copy_instr_metadata(ins, replacement)
+            new_latch_instrs = vec_push_rt(new_latch_instrs, replacement)
+        else
+            new_latch_instrs = vec_push_rt(new_latch_instrs, ins)
+        end
+        latch_index = latch_index + 1
+    end
+    mir_block_replace_head(latch_block, new_latch_instrs)
+
+    # The original inner header becomes the tile-j header. Its backedge now
+    # arrives from a fresh tile latch and its true edge enters point-i.
+    let old_inner_phi = mir_loop_find_phi(inner_block, iv_inner)
+    var inner_values = vec_new_rt()
+    inner_values = vec_push_rt(inner_values, init_inner)
+    inner_values = vec_push_rt(inner_values, mir_opnd_vreg(tile_inner_next))
+    var inner_blocks = vec_new_rt()
+    inner_blocks = vec_push_rt(inner_blocks, inner_entry)
+    inner_blocks = vec_push_rt(inner_blocks, tile_inner_latch)
+    let inner_phi = mir_phi_new(iv_inner, mir_phi_orig_vreg(old_inner_phi), inner_values, inner_blocks, 0 - 1)
+    mir_tile_replace_phi(mir_block_phis(inner_block), iv_inner, inner_phi)
+    let corrupt_cfg = g_mir_mutate_mode == 11
+    mir_block_replace_head(inner_block, mir_tile_replace_jump_target(mir_block_head(inner_block), point_outer_header_id, corrupt_cfg))
+
+    # Fresh point-i header with min(bound, tile_end) expressed as two compares.
+    let point_outer_block = mir_create_block(point_outer_header_id)
+    var point_outer_values = vec_new_rt()
+    point_outer_values = vec_push_rt(point_outer_values, mir_opnd_vreg(iv_outer))
+    point_outer_values = vec_push_rt(point_outer_values, mir_opnd_vreg(point_outer_next))
+    var point_outer_blocks = vec_new_rt()
+    point_outer_blocks = vec_push_rt(point_outer_blocks, inner_header)
+    point_outer_blocks = vec_push_rt(point_outer_blocks, point_outer_latch)
+    var point_outer_phis = vec_new_rt()
+    point_outer_phis = vec_push_rt(point_outer_phis, mir_phi_new(point_outer, point_outer, point_outer_values, point_outer_blocks, 0 - 1))
+    mir_block_replace_phis(point_outer_block, point_outer_phis)
+    var point_outer_instrs = vec_new_rt()
+    point_outer_instrs = vec_push_rt(point_outer_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(outer_tile_end), mir_opnd_vreg(iv_outer), mir_opnd_imm(tile_size)))
+    point_outer_instrs = vec_push_rt(point_outer_instrs, mir_instr_new(MirOp.CmpLt, mir_opnd_vreg(outer_bound_cmp), mir_opnd_vreg(point_outer), bound_outer))
+    point_outer_instrs = vec_push_rt(point_outer_instrs, mir_instr_new(MirOp.CmpLt, mir_opnd_vreg(outer_tile_cmp), mir_opnd_vreg(point_outer), mir_opnd_vreg(outer_tile_end)))
+    point_outer_instrs = vec_push_rt(point_outer_instrs, mir_instr_new(MirOp.And, mir_opnd_vreg(outer_guard), mir_opnd_vreg(outer_bound_cmp), mir_opnd_vreg(outer_tile_cmp)))
+    point_outer_instrs = vec_push_rt(point_outer_instrs, mir_instr_new(MirOp.JumpIfNot, mir_opnd_none(), mir_opnd_vreg(outer_guard), mir_opnd_imm(tile_inner_latch_id)))
+    point_outer_instrs = vec_push_rt(point_outer_instrs, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(point_inner_header_id), mir_opnd_none()))
+    mir_block_replace_head(point_outer_block, point_outer_instrs)
+
+    # Fresh point-j header and tail guard.
+    let point_inner_block = mir_create_block(point_inner_header_id)
+    var point_inner_values = vec_new_rt()
+    point_inner_values = vec_push_rt(point_inner_values, mir_opnd_vreg(iv_inner))
+    point_inner_values = vec_push_rt(point_inner_values, mir_opnd_vreg(point_inner_next))
+    var point_inner_blocks = vec_new_rt()
+    point_inner_blocks = vec_push_rt(point_inner_blocks, point_outer_header)
+    point_inner_blocks = vec_push_rt(point_inner_blocks, body_index)
+    var point_inner_phis = vec_new_rt()
+    point_inner_phis = vec_push_rt(point_inner_phis, mir_phi_new(point_inner, point_inner, point_inner_values, point_inner_blocks, 0 - 1))
+    mir_block_replace_phis(point_inner_block, point_inner_phis)
+    var point_inner_instrs = vec_new_rt()
+    point_inner_instrs = vec_push_rt(point_inner_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(inner_tile_end), mir_opnd_vreg(iv_inner), mir_opnd_imm(tile_size)))
+    point_inner_instrs = vec_push_rt(point_inner_instrs, mir_instr_new(MirOp.CmpLt, mir_opnd_vreg(inner_bound_cmp), mir_opnd_vreg(point_inner), bound_inner))
+    point_inner_instrs = vec_push_rt(point_inner_instrs, mir_instr_new(MirOp.CmpLt, mir_opnd_vreg(inner_tile_cmp), mir_opnd_vreg(point_inner), mir_opnd_vreg(inner_tile_end)))
+    point_inner_instrs = vec_push_rt(point_inner_instrs, mir_instr_new(MirOp.And, mir_opnd_vreg(inner_guard), mir_opnd_vreg(inner_bound_cmp), mir_opnd_vreg(inner_tile_cmp)))
+    point_inner_instrs = vec_push_rt(point_inner_instrs, mir_instr_new(MirOp.JumpIfNot, mir_opnd_none(), mir_opnd_vreg(inner_guard), mir_opnd_imm(point_outer_latch_id)))
+    point_inner_instrs = vec_push_rt(point_inner_instrs, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(mir_block_id(body_block)), mir_opnd_none()))
+    mir_block_replace_head(point_inner_block, point_inner_instrs)
+
+    # Reuse the original memory body, substituting point IVs and replacing the
+    # old inner induction chain with the point-j latch update.
+    let old_body_instrs = mir_block_head(body_block)
+    var new_body_instrs = vec_new_rt()
+    var body_instr_index = 0
+    when body_instr_index < vec_len_rt(old_body_instrs) - 1 loop
+        if body_instr_index != add_inner and body_instr_index != move_inner do
+            new_body_instrs = vec_push_rt(new_body_instrs, mir_tile_clone_point_instr(vec_get_rt(old_body_instrs, body_instr_index), iv_outer, iv_inner, point_outer, point_inner))
+        end
+        body_instr_index = body_instr_index + 1
+    end
+    new_body_instrs = vec_push_rt(new_body_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(point_inner_next), mir_opnd_vreg(point_inner), mir_opnd_imm(1)))
+    new_body_instrs = vec_push_rt(new_body_instrs, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(point_inner_header_id), mir_opnd_none()))
+    mir_block_replace_head(body_block, new_body_instrs)
+
+    let point_outer_latch_block = mir_create_block(point_outer_latch_id)
+    var point_outer_latch_instrs = vec_new_rt()
+    point_outer_latch_instrs = vec_push_rt(point_outer_latch_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(point_outer_next), mir_opnd_vreg(point_outer), mir_opnd_imm(1)))
+    point_outer_latch_instrs = vec_push_rt(point_outer_latch_instrs, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(point_outer_header_id), mir_opnd_none()))
+    mir_block_replace_head(point_outer_latch_block, point_outer_latch_instrs)
+
+    let tile_inner_latch_block = mir_create_block(tile_inner_latch_id)
+    var tile_inner_latch_instrs = vec_new_rt()
+    tile_inner_latch_instrs = vec_push_rt(tile_inner_latch_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(tile_inner_next), mir_opnd_vreg(iv_inner), mir_opnd_imm(tile_size)))
+    tile_inner_latch_instrs = vec_push_rt(tile_inner_latch_instrs, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(mir_block_id(inner_block)), mir_opnd_none()))
+    mir_block_replace_head(tile_inner_latch_block, tile_inner_latch_instrs)
+
+    blocks = vec_push_rt(blocks, point_outer_block)
+    blocks = vec_push_rt(blocks, point_inner_block)
+    blocks = vec_push_rt(blocks, point_outer_latch_block)
+    blocks = vec_push_rt(blocks, tile_inner_latch_block)
+    out blocks
+end.
+
+func mir_opt_loop_tiling_phase2(blocks: i64):
+    let tile_size = mir_tile_size_for_target()
+    let original_block_count = vec_len_rt(blocks)
+    var outer_header = 0
+    when outer_header < original_block_count loop
+        let (inner_header, body_index, outer_latch) = mir_tile_find_perfect_nest(blocks, outer_header)
+        if inner_header >= 0 do
+            let (outer_ok, iv_outer, step_outer, cmp_outer, init_outer, bound_outer, _, add_outer, _) = mir_loop_header_info(blocks, outer_header, outer_latch)
+            let (inner_ok, iv_inner, step_inner, cmp_inner, init_inner, bound_inner, inner_entry, add_inner, move_inner) = mir_loop_header_info(blocks, inner_header, body_index)
+            if not outer_ok or not inner_ok do
+                mir_opt_set_skip_reason("unsupported_loop_shape")
+            eif mir_loop_vec_len(mir_block_phis(vec_get_rt(blocks, outer_header))) != 1 or mir_loop_vec_len(mir_block_phis(vec_get_rt(blocks, inner_header))) != 1 do
+                mir_opt_set_skip_reason("loop_carried_value")
+            eif step_outer != 1 or step_inner != 1 or cmp_outer != MirOp.CmpLt or cmp_inner != MirOp.CmpLt do
+                mir_opt_set_skip_reason("unsupported_step")
+            eif mir_opnd_type(init_outer) != MirOperandType.Imm or mir_opnd_type(init_inner) != MirOperandType.Imm or mir_opnd_type(bound_outer) != MirOperandType.Imm or mir_opnd_type(bound_inner) != MirOperandType.Imm do
+                mir_opt_set_skip_reason("non_constant_bounds")
+            eif not mir_affine_in_range(mir_opnd_imm_val(init_outer)) or not mir_affine_in_range(mir_opnd_imm_val(init_inner)) or not mir_affine_in_range(mir_opnd_imm_val(bound_outer)) or not mir_affine_in_range(mir_opnd_imm_val(bound_inner)) do
+                mir_opt_set_skip_reason("unsupported_bounds_range")
+            else
+                let outer_trip = mir_opnd_imm_val(bound_outer) - mir_opnd_imm_val(init_outer)
+                let inner_trip = mir_opnd_imm_val(bound_inner) - mir_opnd_imm_val(init_inner)
+                let minimum_work = tile_size * tile_size * 2
+                if outer_trip <= 0 or inner_trip <= 0 do
+                    mir_opt_set_skip_reason("empty_iteration_space")
+                eif outer_trip <= tile_size and inner_trip <= tile_size do
+                    mir_opt_set_skip_reason("not_profitable")
+                # Multiplication is evaluated only when both operands are less
+                # than the small threshold, so adversarial constant bounds
+                # cannot overflow the profitability decision.
+                eif outer_trip < minimum_work and inner_trip < minimum_work and outer_trip * inner_trip < minimum_work do
+                    mir_opt_set_skip_reason("not_profitable")
+                else
+                    let legality = mir_affine_tiling_body_legality(blocks, body_index, iv_outer, iv_inner, add_inner, move_inner, outer_trip, inner_trip)
+                    if legality != MIR_AFFINE_OK do
+                        mir_opt_set_skip_reason(mir_tile_legality_reason(legality))
+                    else
+                        blocks = mir_tile_rewrite(blocks, outer_header, inner_header, body_index, outer_latch, inner_entry, iv_outer, iv_inner, init_inner, bound_outer, bound_inner, add_outer, add_inner, move_inner, tile_size)
+                        mir_opt_note_change()
+                        out blocks
+                    end
+                end
+            end
+        end
+        outer_header = outer_header + 1
+    end
+    out blocks
+end.
+
+export mir_opt_loop_tiling_phase2, mir_tile_size_for_target
