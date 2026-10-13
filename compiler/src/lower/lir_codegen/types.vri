@@ -14,6 +14,12 @@ include ffi_imports
 include codegen
 include target
 
+# Stable target choice for one ARM64 module emission. Stub builders make many
+# nested calls, so they must not rely on a long-lived register copy of the flag.
+var g_lir_target_is_linux: i64 = 0
+var g_codegen_shl_src: i64 = 0
+var g_codegen_shl_amt: i64 = 0
+
 func vec_new_cap_rt(cap: int):
     base = alloc(16 + cap * 8)
     data = base + 16
@@ -64,6 +70,10 @@ func resolve_reg(opnd: &LirOperand, assigned_phys: i64):
                 if col >= 0 and col < 8 do
                     out (col + 20)
                 end
+                if col == 8 do out 8 end
+                if col == 9 do out 13 end
+                if col == 10 do out 16 end
+                if col == 11 do out 17 end
                 out col
             end
         end
@@ -146,6 +156,19 @@ func robust_src_reg(cb: &CodeBuf, opnd: i64, assigned_phys: i64, scratch: i64):
     out r
 end.
 
+func src_or_imm_reg:
+    in
+        cb: &CodeBuf
+        opnd: &LirOperand
+        rs_loaded: i64
+        assigned_phys: i64
+        scratch: i64
+    if rs_loaded >= 0 do
+        out rs_loaded
+    end
+    out resolve_or_imm_reg(cb, opnd, assigned_phys, scratch)
+end.
+
 func lir_load_opnd_to_reg(cb: &CodeBuf, opnd: i64, assigned_phys: i64, scratch: i64):
     if opnd == 0 do
         out (cb, scratch)
@@ -191,8 +214,8 @@ func emit_spill_store(cb: &CodeBuf, opnd: i64, src_reg: i64):
         cb = arm64_stur(cb, src_reg as int, 29, off as int)
     else
         if off < 0 do
-            cb = emit_fp_sub_addr(cb, 13, 0 - off)
-            cb = arm64_str_uoff(cb, src_reg as int, 13, 0)
+            cb = emit_fp_sub_addr(cb, 9, 0 - off)
+            cb = arm64_str_uoff(cb, src_reg as int, 9, 0)
         end
     end
     out cb
@@ -241,20 +264,36 @@ func lir_opnd_matches(o1: i64, o2: i64):
     t1 = native_read_i64(o1, 0)
     t2 = native_read_i64(o2, 0)
     if t1 != t2 do out 0 end
-    if t1 == 1 do
+    if t1 == 1 or t1 == 2 do
         v1 = native_read_i64(o1, 8)
         v2 = native_read_i64(o2, 8)
         if v1 == v2 do out 1 end
     end
-    if t1 == 2 do
+    if t1 == 3 do
         v1 = native_read_i64(o1, 16)
         v2 = native_read_i64(o2, 16)
+        if v1 == v2 do out 1 end
+    end
+    if t1 == 4 do
+        v1 = native_read_i64(o1, 24)
+        v2 = native_read_i64(o2, 24)
         if v1 == v2 do out 1 end
     end
     out 0
 end.
 
 func arm64_and_mask(cb: &CodeBuf, rd: int, rn: int, mask: i64):
+    if mask > 0 and mask <= 4294967295 and ((mask + 1) and mask) == 0 and rd >= 0 and rd < 31 and rn >= 0 and rn < 31 do
+        var k = 0
+        var m = mask
+        when m > 0 loop
+            m = m shr 1
+            k = k + 1
+        end
+        let imms = (k - 1) and 0x3F
+        # ANDS Xd, Xn, #((1<<k)-1) -> computes Xd = Xn & mask and sets NZCV (Z = (Xd == 0))
+        out codebuf_emit_u32(cb, 0xF2400000 or ((imms as int) shl 10) or ((rn and 0x1F) shl 5) or (rd and 0x1F))
+    end
     if mask == 255 do       # 0xFF (8-bit) -> uxtb w_rd, w_rn
         out codebuf_emit_u32(cb, 0x53001C00 or ((rn and 0x1F) shl 5) or (rd and 0x1F))
     end
@@ -268,6 +307,26 @@ func arm64_and_mask(cb: &CodeBuf, rd: int, rn: int, mask: i64):
         out codebuf_emit_u32(cb, 0x2A0003E0 or ((rn and 0x1F) shl 16) or (rd and 0x1F))
     end
     out cb
+end.
+
+func arm64_ccmp_false_nzcv(pred2: i64):
+    if pred2 == LIR_CMP_NE or pred2 == LIR_CMP_GT do
+        out 4
+    end
+    if pred2 == LIR_CMP_GE do
+        out 8
+    end
+    out 0
+end.
+
+func arm64_ccmp_rr(cb: &CodeBuf, rn: int, rm: int, nzcv: int, cond: int):
+    let word = 0xFA400000 or ((rm and 0x1F) shl 16) or ((cond and 0xF) shl 12) or ((rn and 0x1F) shl 5) or (nzcv and 0xF)
+    out codebuf_emit_u32(cb, word)
+end.
+
+func arm64_ccmp_imm5(cb: &CodeBuf, rn: int, imm5: int, nzcv: int, cond: int):
+    let word = 0xFA400800 or ((imm5 and 0x1F) shl 16) or ((cond and 0xF) shl 12) or ((rn and 0x1F) shl 5) or (nzcv and 0xF)
+    out codebuf_emit_u32(cb, word)
 end.
 
 # ── ARM64 NEON 128-bit SIMD Emitters ──────────────────────────────
@@ -377,12 +436,618 @@ func is_opnd_used_later(instrs: i64, start_idx: i64, n_instrs: i64, target_opnd:
             out 1
         end
         d = native_read_i64(ins as i64, 16)
-        if lir_opnd_matches(target_opnd, d) == 1 do
+        if lir_instr_has_def(ins) == 1 and lir_opnd_matches(target_opnd, d) == 1 do
             out 0
         end
         idx = idx + 1
     end
     out 0
+end.
+
+func compute_upward_phys_mask(blocks: i64):
+    var up_mask = 0
+    let n_blocks = vec_len_rt(blocks)
+    var b_i = 0
+    when b_i < n_blocks loop
+        let b_obj = vec_get_rt(blocks, b_i)
+        let b_instrs = native_read_i64(b_obj as i64, 8)
+        let limit = vec_len_rt(b_instrs)
+        var def_mask = 0
+        var k = 0
+        when k < limit loop
+            let ins = vec_get_rt(b_instrs, k)
+            let s1 = native_read_i64(ins as i64, 24); s2 = native_read_i64(ins as i64, 32)
+            if s1 != 0 do
+                if native_read_i64(s1, 0) == 3 do
+                    let r1 = native_read_i64(s1, 16)
+                    if r1 >= 0 and r1 < 62 and ((def_mask shr r1) and 1) == 0 do
+                        up_mask = up_mask or (1 shl r1)
+                    end
+                end
+            end
+            if s2 != 0 do
+                if native_read_i64(s2, 0) == 3 do
+                    let r2 = native_read_i64(s2, 16)
+                    if r2 >= 0 and r2 < 62 and ((def_mask shr r2) and 1) == 0 do
+                        up_mask = up_mask or (1 shl r2)
+                    end
+                end
+            end
+            let d = native_read_i64(ins as i64, 16)
+            if lir_instr_has_def(ins) == 1 and d != 0 do
+                if native_read_i64(d, 0) == 3 do
+                    let rd = native_read_i64(d, 16)
+                    if rd >= 0 and rd < 62 do
+                        def_mask = def_mask or (1 shl rd)
+                    end
+                end
+            end
+            k = k + 1
+        end
+        b_i = b_i + 1
+    end
+    out up_mask
+end.
+
+func lir_imm_opnd_val(opnd: i64):
+    if opnd == 0 do out 0 - 1 end
+    if native_read_i64(opnd, 0) == 5 do
+        out native_read_i64(opnd, 32)
+    end
+    out 0 - 1
+end.
+
+func lir_opnd_is_phys(opnd: i64):
+    if opnd == 0 do out 0 end
+    if native_read_i64(opnd, 0) == 3 do
+        out 1
+    end
+    out 0
+end.
+
+func find_lir_block_idx(blocks: i64, target_bid: i64):
+    if target_bid < 0 do
+        out 0 - 1
+    end
+    let n_b = vec_len_rt(blocks)
+    if target_bid < n_b do
+        let b_fast = vec_get_rt(blocks, target_bid)
+        if native_read_i64(b_fast as i64, 0) == target_bid do
+            out target_bid
+        end
+    end
+    var i = 0
+    when i < n_b loop
+        let b_obj = vec_get_rt(blocks, i)
+        if native_read_i64(b_obj as i64, 0) == target_bid do
+            out i
+        end
+        i = i + 1
+    end
+    out 0 - 1
+end.
+
+func lir_opnd_target_bid(opnd: i64):
+    if opnd == 0 do
+        out 0 - 1
+    end
+    let t = native_read_i64(opnd, 0)
+    if t == 6 do
+        out native_read_i64(opnd, 40)
+    eif t == 5 do
+        out native_read_i64(opnd, 32)
+    end
+    out 0 - 1
+end.
+
+func is_noop_or_marker_lir(ins: i64):
+    if ins == 0 do out 1 end
+    let op = native_read_i64(ins, 0)
+    if op == (LirOp.Nop as i64) do out 1 end
+    if op == (LirOp.Intrinsic as i64) do
+        if lir_intr_is_marker(native_read_i64(ins, 40)) == 1 do out 1 end
+    end
+    out 0
+end.
+
+func next_real_lir_idx(instrs: i64, start_ii: i64, n_instrs: i64):
+    var k = start_ii
+    when k < n_instrs loop
+        let ins = vec_get_rt(instrs, k)
+        if is_noop_or_marker_lir(ins as i64) == 0 do
+            out k
+        end
+        k = k + 1
+    end
+    out n_instrs
+end.
+
+func is_phys_reg_live_from_block:
+    in
+        blocks: i64
+        bi: i64
+        orig_bi: i64
+        orig_cmp_ii: i64
+        orig_jmp_ii: i64
+        reg_id: i64
+        visited_mask: i64
+        depth: i64
+    let n_blocks = vec_len_rt(blocks)
+    if bi < 0 or bi >= n_blocks do
+        out 0
+    end
+    if reg_id == 19 do
+        out 1
+    end
+    if depth <= 0 do
+        out 1
+    end
+    let b_obj = vec_get_rt(blocks, bi)
+    let b_instrs = native_read_i64(b_obj as i64, 8)
+    let n_ins = vec_len_rt(b_instrs)
+    if bi == orig_bi do
+        var k0 = 0
+        when k0 < orig_cmp_ii loop
+            let ins0 = vec_get_rt(b_instrs, k0)
+            let op0 = native_read_i64(ins0 as i64, 0)
+            if op0 == (LirOp.Call as i64) or op0 == (LirOp.TailCall as i64) or op0 == (LirOp.MatMul as i64) or op0 == (LirOp.Fma as i64) or op0 == (LirOp.Pow as i64) do
+                out 1
+            end
+            let s1_0 = native_read_i64(ins0 as i64, 24); s2_0 = native_read_i64(ins0 as i64, 32)
+            if s1_0 != 0 do
+                if native_read_i64(s1_0, 0) == 3 and native_read_i64(s1_0, 16) == reg_id do
+                    out 1
+                end
+            end
+            if s2_0 != 0 do
+                if native_read_i64(s2_0, 0) == 3 and native_read_i64(s2_0, 16) == reg_id do
+                    out 1
+                end
+            end
+            let d0 = native_read_i64(ins0 as i64, 16)
+            if lir_instr_has_def(ins0) == 1 and d0 != 0 do
+                if native_read_i64(d0, 0) == 3 and native_read_i64(d0, 16) == reg_id do
+                    if op0 != (LirOp.Cmp as i64) and op0 != (LirOp.And as i64) and op0 != (LirOp.Shl as i64) do
+                        out 0
+                    end
+                end
+            end
+            k0 = k0 + 1
+        end
+        var k1 = orig_cmp_ii
+        when k1 < orig_jmp_ii loop
+            let ins1 = vec_get_rt(b_instrs, k1)
+            let op1 = native_read_i64(ins1 as i64, 0)
+            if op1 == (LirOp.Cmp as i64) or k1 == orig_cmp_ii do
+                let s1_1 = native_read_i64(ins1 as i64, 24); s2_1 = native_read_i64(ins1 as i64, 32)
+                if s1_1 != 0 do
+                    if native_read_i64(s1_1, 0) == 3 and native_read_i64(s1_1, 16) == reg_id do
+                        out 1
+                    end
+                end
+                if s2_1 != 0 do
+                    if native_read_i64(s2_1, 0) == 3 and native_read_i64(s2_1, 16) == reg_id do
+                        out 1
+                    end
+                end
+            end
+            k1 = k1 + 1
+        end
+        out 0
+    end
+    if bi >= 0 and bi < 62 do
+        if ((visited_mask shr bi) and 1) != 0 do
+            out 0
+        end
+    end
+    var next_visited = visited_mask
+    if bi >= 0 and bi < 62 do
+        next_visited = visited_mask or (1 shl bi)
+    end
+    var local_elidable_def = 0
+    var k = 0
+    when k < n_ins loop
+        let ins = vec_get_rt(b_instrs, k)
+        let op = native_read_i64(ins as i64, 0)
+        if op == (LirOp.Call as i64) or op == (LirOp.TailCall as i64) or op == (LirOp.MatMul as i64) or op == (LirOp.Fma as i64) or op == (LirOp.Pow as i64) do
+            out 1
+        end
+        let s1 = native_read_i64(ins as i64, 24); s2 = native_read_i64(ins as i64, 32)
+        if local_elidable_def == 0 do
+            if s1 != 0 do
+                if native_read_i64(s1, 0) == 3 and native_read_i64(s1, 16) == reg_id do
+                    out 1
+                end
+            end
+            if s2 != 0 do
+                if native_read_i64(s2, 0) == 3 and native_read_i64(s2, 16) == reg_id do
+                    out 1
+                end
+            end
+        end
+        if op == (LirOp.Ret as i64) do
+            out 0
+        end
+        if op == (LirOp.Jmp as i64) do
+            let t_bid = lir_opnd_target_bid(s1)
+            let t_bi = find_lir_block_idx(blocks, t_bid)
+            if t_bi < 0 do
+                out 1
+            end
+            out is_phys_reg_live_from_block(blocks, t_bi, orig_bi, orig_cmp_ii, orig_jmp_ii, reg_id, next_visited, depth - 1)
+        end
+        if op == (LirOp.JmpCond as i64) do
+            let t_bid = lir_opnd_target_bid(s2)
+            let t_bi = find_lir_block_idx(blocks, t_bid)
+            if t_bi < 0 do
+                out 1
+            end
+            var next_bi = bi + 1
+            let next_real_k = next_real_lir_idx(b_instrs, k + 1, n_ins)
+            if next_real_k < n_ins do
+                let next_ins = vec_get_rt(b_instrs, next_real_k)
+                if native_read_i64(next_ins as i64, 0) == (LirOp.Jmp as i64) do
+                    next_bi = find_lir_block_idx(blocks, lir_opnd_target_bid(native_read_i64(next_ins as i64, 24)))
+                end
+            end
+            if next_bi < 0 do
+                out 1
+            end
+            if is_phys_reg_live_from_block(blocks, t_bi, orig_bi, orig_cmp_ii, orig_jmp_ii, reg_id, next_visited, depth - 1) == 1 do
+                out 1
+            end
+            out is_phys_reg_live_from_block(blocks, next_bi, orig_bi, orig_cmp_ii, orig_jmp_ii, reg_id, next_visited, depth - 1)
+        end
+        let d = native_read_i64(ins as i64, 16)
+        if lir_instr_has_def(ins) == 1 and d != 0 do
+            if native_read_i64(d, 0) == 3 and native_read_i64(d, 16) == reg_id do
+                if op == (LirOp.Cmp as i64) or op == (LirOp.And as i64) or op == (LirOp.Shl as i64) do
+                    local_elidable_def = 1
+                else
+                    out 0
+                end
+            end
+        end
+        k = k + 1
+    end
+    out is_phys_reg_live_from_block(blocks, bi + 1, orig_bi, orig_cmp_ii, orig_jmp_ii, reg_id, next_visited, depth - 1)
+end.
+
+func is_opnd_used_elsewhere_in_func:
+    in
+        blocks: i64
+        cur_bi: i64
+        cmp_ii: i64
+        jmp_ii: i64
+        target_opnd: i64
+        upward_phys_mask: i64
+    if target_opnd == 0 do
+        out 0
+    end
+    let cur_b = vec_get_rt(blocks, cur_bi)
+    let cur_instrs = native_read_i64(cur_b as i64, 8)
+    let n_cur = vec_len_rt(cur_instrs)
+    if is_opnd_used_later(cur_instrs, jmp_ii + 1, n_cur, target_opnd) == 1 do
+        out 1
+    end
+    if native_read_i64(target_opnd, 0) == 3 do
+        let r = native_read_i64(target_opnd, 16)
+        if r >= 0 and r < 62 do
+            if ((upward_phys_mask shr r) and 1) == 0 do
+                out 0
+            end
+            var is_term_jc = 0
+            var fall_bi = cur_bi + 1
+            let after_jmp = next_real_lir_idx(cur_instrs, jmp_ii + 1, n_cur)
+            if after_jmp == n_cur do
+                is_term_jc = 1
+            eif next_real_lir_idx(cur_instrs, after_jmp + 1, n_cur) == n_cur do
+                let last_ins = vec_get_rt(cur_instrs, after_jmp)
+                if native_read_i64(last_ins as i64, 0) == (LirOp.Jmp as i64) do
+                    is_term_jc = 1
+                    fall_bi = find_lir_block_idx(blocks, lir_opnd_target_bid(native_read_i64(last_ins as i64, 24)))
+                end
+            end
+            if is_term_jc == 1 and fall_bi >= 0 do
+                let term_ins = vec_get_rt(cur_instrs, jmp_ii)
+                if native_read_i64(term_ins as i64, 0) == (LirOp.JmpCond as i64) do
+                    let t_bid = lir_opnd_target_bid(native_read_i64(term_ins as i64, 32))
+                    let t_bi = find_lir_block_idx(blocks, t_bid)
+                    if t_bi >= 0 do
+                        if is_phys_reg_live_from_block(blocks, t_bi, cur_bi, cmp_ii, jmp_ii, r, 0, 24) == 0 do
+                            if is_phys_reg_live_from_block(blocks, fall_bi, cur_bi, cmp_ii, jmp_ii, r, 0, 24) == 0 do
+                                out 0
+                            end
+                        end
+                    end
+                eif after_jmp == n_cur and native_read_i64(term_ins as i64, 0) == (LirOp.Jmp as i64) do
+                    let t_bid = lir_opnd_target_bid(native_read_i64(term_ins as i64, 24))
+                    let t_bi = find_lir_block_idx(blocks, t_bid)
+                    if t_bi >= 0 do
+                        if is_phys_reg_live_from_block(blocks, t_bi, cur_bi, cmp_ii, jmp_ii, r, 0, 24) == 0 do
+                            out 0
+                        end
+                    end
+                end
+            end
+            out 1
+        end
+    end
+    let n_blocks = vec_len_rt(blocks)
+    var b_i = 0
+    when b_i < n_blocks loop
+        let b_obj = vec_get_rt(blocks, b_i)
+        let b_instrs = native_read_i64(b_obj as i64, 8)
+        var limit = vec_len_rt(b_instrs)
+        if b_i == cur_bi do
+            limit = cmp_ii
+        end
+        var k = 0
+        when k < limit loop
+            let ins = vec_get_rt(b_instrs, k)
+            let s1 = native_read_i64(ins as i64, 24); s2 = native_read_i64(ins as i64, 32)
+            if lir_opnd_matches(target_opnd, s1) == 1 or lir_opnd_matches(target_opnd, s2) == 1 do
+                out 1
+            end
+            let d = native_read_i64(ins as i64, 16)
+            if lir_instr_has_def(ins) == 1 and lir_opnd_matches(target_opnd, d) == 1 do
+                k = limit
+            else
+                k = k + 1
+            end
+        end
+        b_i = b_i + 1
+    end
+    out 0
+end.
+
+func can_eval_single_alu_arm64(ins: i64, assigned_phys: i64, prev_d: i64):
+    if ins == 0 do out 0 end
+    if native_read_i64(ins, 8) == (LirType.F64 as i64) do out 0 end
+    let op = native_read_i64(ins, 0); d = native_read_i64(ins, 16); s1 = native_read_i64(ins, 24); s2 = native_read_i64(ins, 32)
+    if d == 0 or lir_opnd_spill_off(d) < 0 do out 0 end
+    let rd = resolve_reg(d as LirOperand, assigned_phys)
+    if rd < 0 or rd >= 31 do out 0 end
+    var r1 = 0 - 1
+    if prev_d != 0 and lir_opnd_matches(s1, prev_d) == 1 do
+        r1 = 9
+    eif s1 != 0 and lir_opnd_spill_off(s1) >= 0 do
+        r1 = resolve_reg(s1 as LirOperand, assigned_phys)
+    end
+    let imm1 = lir_imm_opnd_val(s1)
+    if op == (LirOp.Mov as i64) do
+        if (r1 >= 0 and r1 < 31) or (imm1 >= 0 and imm1 <= 65535) do out 1 end
+        out 0
+    end
+    var r2 = 0 - 1; imm2 = 0 - 1
+    if prev_d != 0 and lir_opnd_matches(s2, prev_d) == 1 do
+        r2 = 9
+    else
+        imm2 = lir_imm_opnd_val(s2)
+        if imm2 < 0 and s2 != 0 and lir_opnd_spill_off(s2) >= 0 do
+            r2 = resolve_reg(s2 as LirOperand, assigned_phys)
+        end
+    end
+    if r1 < 0 and imm1 >= 0 and r2 >= 0 and (op == (LirOp.Add as i64) or op == (LirOp.Mul as i64)) do
+        r1 = r2
+        imm2 = imm1
+        r2 = 0 - 1
+    end
+    if r1 < 0 or r1 >= 31 do out 0 end
+    if op == (LirOp.Add as i64) or op == (LirOp.Sub as i64) do
+        if (r2 >= 0 and r2 < 31) or (imm2 >= 0 and imm2 <= 4095) do out 1 end
+        out 0
+    end
+    if op == (LirOp.Mul as i64) do
+        if (r2 >= 0 and r2 < 31) or (imm2 >= 0 and imm2 <= 65535) do out 1 end
+        out 0
+    end
+    if op == (LirOp.Div as i64) do
+        if imm2 > 1 and (imm2 and (imm2 - 1)) == 0 do out 1 end
+        out 0
+    end
+    if op == (LirOp.Shl as i64) or op == (LirOp.Shr as i64) do
+        if (r2 >= 0 and r2 < 31) or (imm2 >= 0 and imm2 <= 63) do out 1 end
+        out 0
+    end
+    if op == (LirOp.And as i64) or op == (LirOp.Or as i64) or op == (LirOp.Xor as i64) do
+        if r2 >= 0 and r2 < 31 do out 1 end
+        out 0
+    end
+    out 0
+end.
+
+func diamond_arm_join_bid(b_instrs: i64):
+    let n = vec_len_rt(b_instrs)
+    let i0 = next_real_lir_idx(b_instrs, 0, n)
+    if i0 >= n do out 0 - 1 end
+    let i1 = next_real_lir_idx(b_instrs, i0 + 1, n)
+    if i1 >= n do out 0 - 1 end
+    let i2 = next_real_lir_idx(b_instrs, i1 + 1, n)
+    if i2 == n do
+        let j_ins = vec_get_rt(b_instrs, i1)
+        if native_read_i64(j_ins as i64, 0) == (LirOp.Jmp as i64) do
+            out lir_opnd_target_bid(native_read_i64(j_ins as i64, 24))
+        end
+        out 0 - 1
+    end
+    let i3 = next_real_lir_idx(b_instrs, i2 + 1, n)
+    if i3 == n do
+        let j_ins = vec_get_rt(b_instrs, i2)
+        if native_read_i64(j_ins as i64, 0) == (LirOp.Jmp as i64) do
+            out lir_opnd_target_bid(native_read_i64(j_ins as i64, 24))
+        end
+    end
+    out 0 - 1
+end.
+
+func diamond_arm_target_reg:
+    in
+        blocks: i64
+        arm_bi: i64
+        assigned_phys: i64
+        upward_phys_mask: i64
+        cond_opnd: i64
+        cond_dead: i64
+    let b_obj = vec_get_rt(blocks, arm_bi)
+    let b_instrs = native_read_i64(b_obj as i64, 8)
+    let n = vec_len_rt(b_instrs)
+    let i0 = next_real_lir_idx(b_instrs, 0, n)
+    if i0 >= n do out 0 - 1 end
+    let i1 = next_real_lir_idx(b_instrs, i0 + 1, n)
+    if i1 >= n do out 0 - 1 end
+    let i2 = next_real_lir_idx(b_instrs, i1 + 1, n)
+    let ins0 = vec_get_rt(b_instrs, i0) as i64
+    if i2 == n do
+        if can_eval_single_alu_arm64(ins0, assigned_phys, 0) == 1 do
+            let d0 = native_read_i64(ins0, 16)
+            out resolve_reg(d0 as LirOperand, assigned_phys)
+        end
+        out 0 - 1
+    end
+    let i3 = next_real_lir_idx(b_instrs, i2 + 1, n)
+    if i3 == n do
+        let ins1 = vec_get_rt(b_instrs, i1) as i64
+        let d0 = native_read_i64(ins0, 16); d1 = native_read_i64(ins1, 16)
+        if can_eval_single_alu_arm64(ins0, assigned_phys, 0) == 1 and can_eval_single_alu_arm64(ins1, assigned_phys, d0) == 1 do
+            let s1_1 = native_read_i64(ins1, 24); s2_1 = native_read_i64(ins1, 32)
+            if lir_opnd_matches(s1_1, d0) == 1 or lir_opnd_matches(s2_1, d0) == 1 do
+                if lir_opnd_matches(d0, d1) == 1 or (cond_dead == 1 and lir_opnd_matches(d0, cond_opnd) == 1) or is_opnd_used_elsewhere_in_func(blocks, arm_bi, i0, i2, d0, upward_phys_mask) == 0 do
+                    out resolve_reg(d1 as LirOperand, assigned_phys)
+                end
+            end
+        end
+    end
+    out 0 - 1
+end.
+
+func emit_single_alu_arm64:
+    in
+        cb: &CodeBuf
+        ins: i64
+        assigned_phys: i64
+        dst_reg: i64
+        prev_d: i64
+        prev_reg: i64
+    let op = native_read_i64(ins, 0); s1 = native_read_i64(ins, 24); s2 = native_read_i64(ins, 32)
+    var r1 = 0 - 1
+    if prev_d != 0 and lir_opnd_matches(s1, prev_d) == 1 do
+        r1 = prev_reg
+    eif s1 != 0 and lir_opnd_spill_off(s1) >= 0 do
+        r1 = resolve_reg(s1 as LirOperand, assigned_phys)
+    end
+    let imm1 = lir_imm_opnd_val(s1)
+    if op == (LirOp.Mov as i64) do
+        if r1 >= 0 do
+            if dst_reg != r1 do
+                cb = arm64_mov_rr(cb, dst_reg as int, r1 as int)
+            end
+        eif imm1 >= 0 do
+            cb = arm64_movz_imm64(cb, dst_reg as int, imm1 as int)
+        end
+        out cb
+    end
+    var r2 = 0 - 1; imm2 = 0 - 1
+    if prev_d != 0 and lir_opnd_matches(s2, prev_d) == 1 do
+        r2 = prev_reg
+    else
+        imm2 = lir_imm_opnd_val(s2)
+        if imm2 < 0 and s2 != 0 and lir_opnd_spill_off(s2) >= 0 do
+            r2 = resolve_reg(s2 as LirOperand, assigned_phys)
+        end
+    end
+    if r1 < 0 and imm1 >= 0 and r2 >= 0 and (op == (LirOp.Add as i64) or op == (LirOp.Mul as i64)) do
+        r1 = r2
+        imm2 = imm1
+        r2 = 0 - 1
+    end
+    if op == (LirOp.Add as i64) do
+        if imm2 >= 0 do
+            cb = arm64_add_imm(cb, dst_reg as int, r1 as int, imm2 as int)
+        else
+            cb = arm64_add_rrr(cb, dst_reg as int, r1 as int, r2 as int)
+        end
+        out cb
+    end
+    if op == (LirOp.Sub as i64) do
+        if imm2 >= 0 do
+            cb = arm64_sub_imm(cb, dst_reg as int, r1 as int, imm2 as int)
+        else
+            cb = arm64_sub_rrr(cb, dst_reg as int, r1 as int, r2 as int)
+        end
+        out cb
+    end
+    if op == (LirOp.Mul as i64) do
+        if imm2 == 3 do
+            cb = codebuf_emit_u32(cb, 0x8B000400 or ((r1 as int and 0x1F) shl 16) or ((r1 as int and 0x1F) shl 5) or (dst_reg as int and 0x1F))
+        eif imm2 >= 0 do
+            cb = arm64_movz_imm64(cb, 10, imm2 as int)
+            cb = arm64_mul_rrr(cb, dst_reg as int, r1 as int, 10)
+        else
+            cb = arm64_mul_rrr(cb, dst_reg as int, r1 as int, r2 as int)
+        end
+        out cb
+    end
+    if op == (LirOp.Div as i64) do
+        var div_k = 0; tmp_d = imm2
+        when tmp_d > 1 loop
+            tmp_d = tmp_d / 2
+            div_k = div_k + 1
+        end
+        if div_k == 1 do
+            cb = codebuf_emit_u32(cb, 0x8B40FC00 or ((r1 as int and 0x1F) shl 16) or ((r1 as int and 0x1F) shl 5) or 10)
+            cb = arm64_asr_imm(cb, dst_reg as int, 10, 1)
+        else
+            cb = arm64_asr_imm(cb, 12, r1 as int, 63)
+            cb = codebuf_emit_u32(cb, 0x8B400000 or (((64 - div_k) as int and 0x3F) shl 10) or (12 shl 16) or ((r1 as int and 0x1F) shl 5) or 10)
+            cb = arm64_asr_imm(cb, dst_reg as int, 10, div_k as int)
+        end
+        out cb
+    end
+    if op == (LirOp.Shl as i64) do
+        if imm2 >= 0 do
+            cb = arm64_lsl_imm(cb, dst_reg as int, r1 as int, imm2 as int)
+        else
+            cb = arm64_lsl_rrr(cb, dst_reg as int, r1 as int, r2 as int)
+        end
+        out cb
+    end
+    if op == (LirOp.Shr as i64) do
+        if imm2 >= 0 do
+            cb = arm64_asr_imm(cb, dst_reg as int, r1 as int, imm2 as int)
+        else
+            cb = arm64_asr_rrr(cb, dst_reg as int, r1 as int, r2 as int)
+        end
+        out cb
+    end
+    if op == (LirOp.And as i64) do
+        cb = arm64_and_rrr(cb, dst_reg as int, r1 as int, r2 as int)
+        out cb
+    end
+    if op == (LirOp.Or as i64) do
+        cb = arm64_orr_rrr(cb, dst_reg as int, r1 as int, r2 as int)
+        out cb
+    end
+    if op == (LirOp.Xor as i64) do
+        cb = arm64_eor_rrr(cb, dst_reg as int, r1 as int, r2 as int)
+        out cb
+    end
+    out cb
+end.
+
+func emit_diamond_arm_arm64(cb: &CodeBuf, b_instrs: i64, assigned_phys: i64, dst_reg: i64):
+    let n = vec_len_rt(b_instrs)
+    let i0 = next_real_lir_idx(b_instrs, 0, n)
+    let i1 = next_real_lir_idx(b_instrs, i0 + 1, n)
+    let i2 = next_real_lir_idx(b_instrs, i1 + 1, n)
+    let ins0 = vec_get_rt(b_instrs, i0) as i64
+    cb = emit_single_alu_arm64(cb, ins0, assigned_phys, dst_reg, 0, 0 - 1)
+    if i2 < n do
+        let ins1 = vec_get_rt(b_instrs, i1) as i64
+        let d0 = native_read_i64(ins0, 16)
+        cb = emit_single_alu_arm64(cb, ins1, assigned_phys, dst_reg, d0, dst_reg)
+    end
+    out cb
 end.
 
 func is_inlined_imm_consumer(instrs: i64, ii: i64, n_instrs: i64, imm_dst: i64, imm_val: i64):
@@ -422,7 +1087,7 @@ func is_inlined_builtin_arg(instrs: i64, ii: i64, n_instrs: i64):
                     tsrc1 = native_read_i64(target_ins as i64, 24)
                     if (tsrc1 as i64) != 0 do
                         tbid = native_read_i64(tsrc1 as i64, 32)
-                        if tbid == 3 or tbid == 5 or tbid == 6 or tbid == 7 or tbid == 8 or tbid == 32 do
+                        if tbid == 5 or tbid == 6 or tbid == 7 or tbid == 8 or tbid == 10 or tbid == 32 or tbid == 46 or tbid == 47 do
                             out 1
                         end
                     end
@@ -474,17 +1139,21 @@ func lir_instr_has_def(ins: LirInstr):
         end
         if kind == MIR_INTR_ARENA or kind == MIR_MEM_MARK or kind == MIR_MEM_RESET or kind == MIR_MEM_DROP do
             s1 = native_read_i64(ins_i, 24)
-            if s1 != 0 and native_read_i64(s1, 0) != 0 do
-                out 0
+            if s1 != 0 do
+                if native_read_i64(s1, 0) != 0 do
+                    out 0
+                end
             end
             out 1
         end
         if kind == MIR_INTR_BUILTIN do
             s1 = native_read_i64(ins_i, 24)
-            if s1 != 0 and native_read_i64(s1, 0) == 5 do
-                bid = native_read_i64(s1, 32)
-                if bid == 6 or bid == 8 or bid == 47 or bid == 32 or bid == 51 or bid == 18 do
-                    out 0
+            if s1 != 0 do
+                if native_read_i64(s1, 0) == 5 do
+                    bid = native_read_i64(s1, 32)
+                    if bid == 6 or bid == 8 or bid == 47 or bid == 32 or bid == 51 or bid == 18 do
+                        out 0
+                    end
                 end
             end
         end
@@ -513,10 +1182,14 @@ func lir_stub_for_builtin_id(bid: i64):
     if bid == 8 or bid == 47 do out LIR_RT_NATIVE_WRITE_I64 end
     if bid == 23 do out LIR_RT_GET_ARG end
     if bid == 24 do out LIR_RT_ARG_COUNT end
-    if bid == 54 or bid == 60 or bid == 62 do out LIR_RT_VOLATILE_READ end
-    if bid == 55 or bid == 61 or bid == 63 do out LIR_RT_VOLATILE_WRITE end
-    if bid == 56 or bid == 58 do out LIR_RT_VOLATILE_READ8 end
-    if bid == 57 or bid == 59 do out LIR_RT_VOLATILE_WRITE8 end
+    if bid == 54 or bid == 62 do out LIR_RT_VOLATILE_READ end
+    if bid == 55 or bid == 63 do out LIR_RT_VOLATILE_WRITE end
+    if bid == 56 do out LIR_RT_VOLATILE_READ8 end
+    if bid == 57 do out LIR_RT_VOLATILE_WRITE8 end
+    if bid == 58 do out LIR_RT_VOLATILE_READ16 end
+    if bid == 59 do out LIR_RT_VOLATILE_WRITE16 end
+    if bid == 60 do out LIR_RT_VOLATILE_READ32 end
+    if bid == 61 do out LIR_RT_VOLATILE_WRITE32 end
     if bid == 64 or bid == 39 do out LIR_RT_DMB end
     if bid == 65 do out LIR_RT_DSB end
     if bid == 66 do out LIR_RT_ISB end

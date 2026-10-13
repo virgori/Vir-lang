@@ -27,17 +27,6 @@ func emit_lir_rt_matmul_stub(cb: &CodeBuf):
     # Save is_32bit (passed in X5) to X17 before X5 is overwritten
     cb = arm64_mov_rr(cb, 17, 5)
 
-    # 0. If autodiff is active (*(X28 + 8) == 1), record X0, X1, M, K, N
-    cb = arm64_ldr_uoff(cb, 14, 28, 8)
-    cb = arm64_movz_imm64(cb, 15, 1)
-    cb = arm64_cmp_rr(cb, 14, 15)
-    cb = arm64_bne_imm19(cb, 6 * 4)
-    cb = arm64_str_uoff(cb, 0, 28, 16)
-    cb = arm64_str_uoff(cb, 1, 28, 24)
-    cb = arm64_str_uoff(cb, 2, 28, 32)
-    cb = arm64_str_uoff(cb, 3, 28, 40)
-    cb = arm64_str_uoff(cb, 4, 28, 48)
-
     # 1. Total elements in C: numel = M * N
     cb = arm64_mul_rrr(cb, 5, 2, 4) # X5 = numel
 
@@ -64,17 +53,6 @@ func emit_lir_rt_matmul_stub(cb: &CodeBuf):
     # 4. Store header (len=numel, cap=numel)
     cb = arm64_str_uoff(cb, 5, 14, 0)   # C->len = numel
     cb = arm64_str_uoff(cb, 5, 14, 8)   # C->cap = numel
-
-    # If autodiff is active, record C, tape_count, and is_float=0:
-    cb = arm64_ldr_uoff(cb, 15, 28, 8)
-    cb = arm64_cmp_imm0(cb, 15)
-    cb = arm64_beq_imm19(cb, 7 * 4)
-    cb = arm64_str_uoff(cb, 14, 28, 56) # C
-    cb = arm64_ldr_uoff(cb, 15, 28, 64) # tape_count
-    cb = arm64_add_imm(cb, 15, 15, 1)
-    cb = arm64_str_uoff(cb, 15, 28, 64)
-    cb = arm64_movz_imm64(cb, 15, 0)     # is_float = 0
-    cb = arm64_str_uoff(cb, 15, 28, 72)
 
     # 5. Base of data pointers
     cb = arm64_add_imm(cb, 0, 0, 16)    # X0 = &A[0]
@@ -184,6 +162,145 @@ func emit_lir_rt_fma_stub(cb: &CodeBuf):
     out emit_lir_rt_matmul_stub(cb)
 end.
 
+# Four-column f64 microkernel. B and C are row-major, so adjacent output
+# columns map to two NEON v2d accumulators. A two-column vector tail and a
+# scalar odd-column tail complete each row.
+func emit_arm64_matmul_f64_neon_kernel(cb: &CodeBuf):
+    cb = arm64_movz_imm64(cb, 6, 0)     # i = 0
+    let loop_i = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 6, 2)
+    cb = arm64_bge_imm19(cb, 0)
+    let exit_i_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_movz_imm64(cb, 7, 0)     # j = 0
+    let loop_quad = codebuf_offset(cb)
+    cb = arm64_add_imm(cb, 16, 7, 3)
+    cb = arm64_cmp_rr(cb, 16, 4)
+    cb = arm64_bge_imm19(cb, 0)
+    let pair_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_eor_v16b(cb, 9, 9, 9)
+    cb = arm64_eor_v16b(cb, 12, 12, 12)
+    cb = arm64_movz_imm64(cb, 8, 0)
+    let loop_quad_k = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 8, 3)
+    cb = arm64_bge_imm19(cb, 0)
+    let exit_quad_k_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_mul_rrr(cb, 10, 6, 3)
+    cb = arm64_add_rrr(cb, 10, 10, 8)
+    cb = arm64_ldr_reg_lsl3(cb, 11, 0, 10)
+    cb = arm64_dup_2d(cb, 10, 11)
+
+    cb = arm64_mul_rrr(cb, 16, 8, 4)
+    cb = arm64_add_rrr(cb, 16, 16, 7)
+    cb = arm64_lsl_imm(cb, 16, 16, 3)
+    cb = arm64_ldr_q_reg(cb, 11, 1, 16)
+    cb = arm64_add_imm(cb, 16, 16, 16)
+    cb = arm64_ldr_q_reg(cb, 13, 1, 16)
+    cb = arm64_fmla_v2d(cb, 9, 10, 11)
+    cb = arm64_fmla_v2d(cb, 12, 10, 13)
+
+    cb = arm64_add_imm(cb, 8, 8, 1)
+    cb = arm64_b_imm26(cb, (loop_quad_k - codebuf_offset(cb)) as int)
+
+    let exit_quad_k = codebuf_offset(cb) as int
+    let exit_quad_k_imm = ((exit_quad_k - exit_quad_k_fixup) shr 2) and 0x7FFFF
+    cb = codebuf_patch_u32(cb, exit_quad_k_fixup, (0x5400000A or (exit_quad_k_imm shl 5)) as int)
+
+    cb = arm64_mul_rrr(cb, 10, 6, 4)
+    cb = arm64_add_rrr(cb, 10, 10, 7)
+    cb = arm64_lsl_imm(cb, 10, 10, 3)
+    cb = arm64_str_q_reg(cb, 9, 5, 10)
+    cb = arm64_add_imm(cb, 10, 10, 16)
+    cb = arm64_str_q_reg(cb, 12, 5, 10)
+    cb = arm64_add_imm(cb, 7, 7, 4)
+    cb = arm64_b_imm26(cb, (loop_quad - codebuf_offset(cb)) as int)
+
+    let pair = codebuf_offset(cb) as int
+    let pair_imm = ((pair - pair_fixup) shr 2) and 0x7FFFF
+    cb = codebuf_patch_u32(cb, pair_fixup, (0x5400000A or (pair_imm shl 5)) as int)
+    let loop_pair = codebuf_offset(cb)
+    cb = arm64_add_imm(cb, 16, 7, 1)
+    cb = arm64_cmp_rr(cb, 16, 4)
+    cb = arm64_bge_imm19(cb, 0)
+    let tail_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_eor_v16b(cb, 9, 9, 9)   # accumulator = {0.0, 0.0}
+    cb = arm64_movz_imm64(cb, 8, 0)     # k = 0
+    let loop_k = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 8, 3)
+    cb = arm64_bge_imm19(cb, 0)
+    let exit_k_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_mul_rrr(cb, 10, 6, 3)
+    cb = arm64_add_rrr(cb, 10, 10, 8)
+    cb = arm64_ldr_reg_lsl3(cb, 11, 0, 10)
+    cb = arm64_dup_2d(cb, 10, 11)
+
+    cb = arm64_mul_rrr(cb, 12, 8, 4)
+    cb = arm64_add_rrr(cb, 12, 12, 7)
+    cb = arm64_lsl_imm(cb, 12, 12, 3)
+    cb = arm64_ldr_q_reg(cb, 11, 1, 12)
+    cb = arm64_fmla_v2d(cb, 9, 10, 11)
+
+    cb = arm64_add_imm(cb, 8, 8, 1)
+    cb = arm64_b_imm26(cb, (loop_k - codebuf_offset(cb)) as int)
+
+    let exit_k = codebuf_offset(cb) as int
+    let exit_k_imm = ((exit_k - exit_k_fixup) shr 2) and 0x7FFFF
+    cb = codebuf_patch_u32(cb, exit_k_fixup, (0x5400000A or (exit_k_imm shl 5)) as int)
+
+    cb = arm64_mul_rrr(cb, 10, 6, 4)
+    cb = arm64_add_rrr(cb, 10, 10, 7)
+    cb = arm64_lsl_imm(cb, 10, 10, 3)
+    cb = arm64_str_q_reg(cb, 9, 5, 10)
+    cb = arm64_add_imm(cb, 7, 7, 2)
+    cb = arm64_b_imm26(cb, (loop_pair - codebuf_offset(cb)) as int)
+
+    let tail = codebuf_offset(cb) as int
+    let tail_imm = ((tail - tail_fixup) shr 2) and 0x7FFFF
+    cb = codebuf_patch_u32(cb, tail_fixup, (0x5400000A or (tail_imm shl 5)) as int)
+    cb = arm64_cmp_rr(cb, 7, 4)
+    cb = arm64_bge_imm19(cb, 0)
+    let row_done_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_eor_v16b(cb, 9, 9, 9)
+    cb = arm64_movz_imm64(cb, 8, 0)
+    let tail_k = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 8, 3)
+    cb = arm64_bge_imm19(cb, 0)
+    let tail_k_done_fixup = (codebuf_offset(cb) - 4) as int
+    cb = arm64_mul_rrr(cb, 10, 6, 3)
+    cb = arm64_add_rrr(cb, 10, 10, 8)
+    cb = arm64_ldr_d_reg_lsl3(cb, 10, 0, 10)
+    cb = arm64_mul_rrr(cb, 11, 8, 4)
+    cb = arm64_add_rrr(cb, 11, 11, 7)
+    cb = arm64_ldr_d_reg_lsl3(cb, 11, 1, 11)
+    cb = arm64_fmadd_dddd(cb, 9, 10, 11, 9)
+    cb = arm64_add_imm(cb, 8, 8, 1)
+    cb = arm64_b_imm26(cb, (tail_k - codebuf_offset(cb)) as int)
+
+    let tail_k_done = codebuf_offset(cb) as int
+    let tail_k_imm = ((tail_k_done - tail_k_done_fixup) shr 2) and 0x7FFFF
+    cb = codebuf_patch_u32(cb, tail_k_done_fixup, (0x5400000A or (tail_k_imm shl 5)) as int)
+    cb = arm64_mul_rrr(cb, 10, 6, 4)
+    cb = arm64_add_rrr(cb, 10, 10, 7)
+    cb = arm64_str_d_reg_lsl3(cb, 9, 5, 10)
+
+    let row_done = codebuf_offset(cb) as int
+    let row_done_imm = ((row_done - row_done_fixup) shr 2) and 0x7FFFF
+    cb = codebuf_patch_u32(cb, row_done_fixup, (0x5400000A or (row_done_imm shl 5)) as int)
+    cb = arm64_add_imm(cb, 6, 6, 1)
+    cb = arm64_b_imm26(cb, (loop_i - codebuf_offset(cb)) as int)
+
+    let exit_i = codebuf_offset(cb) as int
+    let exit_i_imm = ((exit_i - exit_i_fixup) shr 2) and 0x7FFFF
+    cb = codebuf_patch_u32(cb, exit_i_fixup, (0x5400000A or (exit_i_imm shl 5)) as int)
+    cb = arm64_mov_rr(cb, 0, 14)
+    out cb
+end.
+
 # F64 matmul stub — same ABI as integer matmul but elements are IEEE-754 doubles
 # stored as 8-byte slots (bit-for-bit compatible with f64).
 # Uses FMUL + FADD (no FMA fusion here, acceptable precision for spec).
@@ -191,17 +308,6 @@ end.
 func emit_lir_rt_matmul_f64_stub(cb: &CodeBuf):
     # Save is_32bit (passed in X5) to X17 before X5 is overwritten
     cb = arm64_mov_rr(cb, 17, 5)
-
-    # 0. If autodiff is active (*(X28 + 8) == 1), record X0, X1, M, K, N
-    cb = arm64_ldr_uoff(cb, 14, 28, 8)
-    cb = arm64_movz_imm64(cb, 15, 1)
-    cb = arm64_cmp_rr(cb, 14, 15)
-    cb = arm64_bne_imm19(cb, 6 * 4)
-    cb = arm64_str_uoff(cb, 0, 28, 16)
-    cb = arm64_str_uoff(cb, 1, 28, 24)
-    cb = arm64_str_uoff(cb, 2, 28, 32)
-    cb = arm64_str_uoff(cb, 3, 28, 40)
-    cb = arm64_str_uoff(cb, 4, 28, 48)
 
     # 1. Total elements in C: numel = M * N
     cb = arm64_mul_rrr(cb, 5, 2, 4)  # X5 = numel
@@ -234,17 +340,6 @@ func emit_lir_rt_matmul_f64_stub(cb: &CodeBuf):
     cb = arm64_str_uoff(cb, 5, 14, 0)   # C->len = numel
     cb = arm64_str_uoff(cb, 5, 14, 8)   # C->cap = numel
 
-    # If autodiff is active, record C, tape_count, and is_float=1:
-    cb = arm64_ldr_uoff(cb, 15, 28, 8)
-    cb = arm64_cmp_imm0(cb, 15)
-    cb = arm64_beq_imm19(cb, 7 * 4)
-    cb = arm64_str_uoff(cb, 14, 28, 56) # C
-    cb = arm64_ldr_uoff(cb, 15, 28, 64) # tape_count
-    cb = arm64_add_imm(cb, 15, 15, 1)
-    cb = arm64_str_uoff(cb, 15, 28, 64)
-    cb = arm64_movz_imm64(cb, 15, 1)     # is_float = 1
-    cb = arm64_str_uoff(cb, 15, 28, 72)
-
     # 5. Base of data pointers
     cb = arm64_add_imm(cb, 0, 0, 16)    # X0 = &A[0]
     cb = arm64_add_imm(cb, 1, 1, 16)    # X1 = &B[0]
@@ -254,6 +349,11 @@ func emit_lir_rt_matmul_f64_stub(cb: &CodeBuf):
     cb = arm64_cmp_imm0(cb, 17)
     cb = arm64_bne_imm19(cb, 0)
     let fixup_non64_branch = (codebuf_offset(cb) - 4) as int
+
+    if target_has_neon() == 1 do
+        cb = emit_arm64_matmul_f64_neon_kernel(cb)
+        cb = arm64_ret(cb)
+    end
 
     # 6a. Triple loop (float 64-bit):
     # Outer: for i = 0..M
@@ -522,6 +622,8 @@ func emit_lir_rt_matmul_quantized_stub(cb: &CodeBuf):
     # 1. Read bits and scale from QuantizedTensor header
     cb = arm64_ldr_uoff(cb, 17, 0, 8)  # X17 = bits (4 or 8)
     cb = arm64_ldr_uoff(cb, 16, 0, 16) # X16 = scale
+    cb = arm64_sub_imm(cb, 31, 31, 16)  # allocate stack frame
+    cb = arm64_str_uoff(cb, 5, 31, 0)   # [sp] = width_code (0=f64, 1=f32, 2=f16)
 
     # 2. Total elements in C: numel = M * N
     cb = arm64_mul_rrr(cb, 5, 2, 4)     # X5 = numel
@@ -579,12 +681,12 @@ func emit_lir_rt_matmul_quantized_stub(cb: &CodeBuf):
     cb = arm64_mul_rrr(cb, 10, 6, 3)    # X10 = i * K
     cb = arm64_add_rrr(cb, 10, 10, 8)   # X10 = idx = i * K + k
 
-    # Check bits in X17: if bits != 4, jump to 8-bit branch (15 instructions ahead)
+    # Check bits in X17:
     cb = arm64_movz_imm64(cb, 15, 4)
     cb = arm64_cmp_rr(cb, 17, 15)
-    cb = arm64_bne_imm19(cb, 15 * 4)
+    cb = arm64_bne_imm19(cb, 16 * 4)
 
-    # --- 4-bit unpacking branch (14 instructions) ---
+    # --- 4-bit unpacking branch (15 instructions) ---
     cb = arm64_lsr_imm(cb, 11, 10, 1)   # X11 = byte index = idx >> 1
     cb = arm64_ldrb_reg(cb, 12, 0, 11)  # X12 = A_bytes[byte index]
     cb = arm64_movz_imm64(cb, 15, 1)
@@ -598,36 +700,58 @@ func emit_lir_rt_matmul_quantized_stub(cb: &CodeBuf):
     cb = arm64_cmp_rr(cb, 11, 15)
     cb = arm64_blt_imm19(cb, 2 * 4)     # if nibble < 8, positive
     cb = arm64_sub_imm(cb, 11, 11, 16)  # sign-extend: nibble - 16
-    cb = arm64_b_imm26(cb, 6 * 4)       # jump past 8-bit unpacking (5 instructions)
+    cb = arm64_scvtf_dx(cb, 11, 11)     # D11 = (double)W
+    cb = arm64_b_imm26(cb, 19 * 4)      # jump to B loading
 
-    # --- 8-bit unpacking branch (5 instructions) ---
+    # --- 16-bit branch ---
+    cb = arm64_movz_imm64(cb, 15, 16)
+    cb = arm64_cmp_rr(cb, 17, 15)
+    cb = arm64_bne_imm19(cb, 4 * 4)
+    cb = arm64_ldr_h_reg_lsl1(cb, 11, 0, 10) # H11
+    cb = arm64_fcvt_dh(cb, 11, 11)           # D11 = (double)H11
+    cb = arm64_b_imm26(cb, 13 * 4)           # jump to B loading
+
+    # --- 32-bit branch ---
+    cb = arm64_movz_imm64(cb, 15, 32)
+    cb = arm64_cmp_rr(cb, 17, 15)
+    cb = arm64_bne_imm19(cb, 4 * 4)
+    cb = arm64_ldr_s_reg_lsl2(cb, 11, 0, 10) # S11
+    cb = arm64_fcvt_ds(cb, 11, 11)           # D11 = (double)S11
+    cb = arm64_b_imm26(cb, 7 * 4)            # jump to B loading
+
+    # --- 8-bit unpacking branch (6 instructions) ---
     cb = arm64_ldrb_reg(cb, 11, 0, 10)  # X11 = A_bytes[idx] (0..255)
     cb = arm64_movz_imm64(cb, 15, 128)
     cb = arm64_cmp_rr(cb, 11, 15)
     cb = arm64_blt_imm19(cb, 2 * 4)     # if < 128, positive
     cb = arm64_sub_imm(cb, 11, 11, 256) # sign-extend: X11 - 256
-
-    # Convert quantized weight in X11 to double in D11
     cb = arm64_scvtf_dx(cb, 11, 11)     # D11 = (double)W
 
-    # Load B[k * N + j] into X10
+    # Load activation B[k * N + j] into D10 based on width_code (from stack):
     cb = arm64_mul_rrr(cb, 12, 8, 4)    # X12 = k * N
     cb = arm64_add_rrr(cb, 12, 12, 7)   # X12 = k * N + j
-    cb = arm64_ldr_reg_lsl3(cb, 10, 1, 12) # X10 = B[k * N + j]
 
-    # Convert X10 to double in D10 (preserving IEEE 754 floats without truncation)
-    cb = arm64_mov_imm16(cb, 13, 2047)
-    cb = arm64_lsr_imm(cb, 15, 10, 52)
-    cb = arm64_and_rrr(cb, 15, 15, 13)
-    cb = arm64_cmp_imm0(cb, 15)
-    cb = arm64_beq_imm19(cb, 4 * 4)
-    cb = arm64_cmp_rr(cb, 15, 13)
-    cb = arm64_beq_imm19(cb, 2 * 4)
-    cb = arm64_fmov_dx(cb, 10, 10)
-    cb = arm64_b_imm26(cb, 2 * 4)
-    cb = arm64_scvtf_dx(cb, 10, 10)
+    cb = arm64_ldr_uoff(cb, 13, 31, 0)  # X13 = width_code (0=f64, 1=f32, 2=f16)
+    cb = arm64_movz_imm64(cb, 15, 1)
+    cb = arm64_cmp_rr(cb, 13, 15)
+    cb = arm64_bne_imm19(cb, 4 * 4)
+    # width_code == 1 (32-bit float activation):
+    cb = arm64_ldr_s_reg_lsl2(cb, 10, 1, 12) # S10 = B[idx]
+    cb = arm64_fcvt_ds(cb, 10, 10)           # D10 = (double)S10
+    cb = arm64_b_imm26(cb, 8 * 4)            # jump to fmadd
 
-    # D9 += W (D11) * B (D10)
+    cb = arm64_movz_imm64(cb, 15, 2)
+    cb = arm64_cmp_rr(cb, 13, 15)
+    cb = arm64_bne_imm19(cb, 4 * 4)
+    # width_code == 2 (16-bit half activation):
+    cb = arm64_ldr_h_reg_lsl1(cb, 10, 1, 12) # H10 = B[idx]
+    cb = arm64_fcvt_dh(cb, 10, 10)           # D10 = (double)H10
+    cb = arm64_b_imm26(cb, 2 * 4)            # jump to fmadd
+
+    # Default: width_code == 0 (64-bit double activation):
+    cb = arm64_ldr_d_reg_lsl3(cb, 10, 1, 12) # D10 = B[idx]
+
+    # Accumulate: D9 += W (D11) * B (D10)
     cb = arm64_fmadd_dddd(cb, 9, 11, 10, 9)
 
     # k++
@@ -673,6 +797,7 @@ func emit_lir_rt_matmul_quantized_stub(cb: &CodeBuf):
     codebuf_patch_u32(cb, fixup_exit_i, (0x5400000A or (imm19_i shl 5)) as int)
 
     # Return C pointer in X0
+    cb = arm64_add_imm(cb, 31, 31, 16) # deallocate stack frame
     cb = arm64_mov_rr(cb, 0, 14)
     out arm64_ret(cb)
 end.

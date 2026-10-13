@@ -3,11 +3,11 @@ id: "VIRC-ISS-0041"
 type: "ISSUE"
 domain: "VIRC"
 title: "B06 scalar CPU throughput trails Go across arithmetic and memory code generation"
-status: "OPEN"
+status: "REOPENED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-06"
-updated: "2026-10-06"
+updated: "2026-10-13"
 owners:
   - "compiler"
 components:
@@ -21,8 +21,10 @@ related:
   issues:
     - "VIRC-ISS-0002"
     - "VIRC-ISS-0040"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0052"
+  reports:
+    - "VIRC-RPT-0069"
 supersedes: null
 superseded_by: null
 tags:
@@ -44,9 +46,11 @@ result indicates an end-to-end machine-code quality gap that may span MIR
 optimization, LIR formation, register allocation, instruction selection, and
 native emission.
 
-The B06 source, Go comparator, commands, revision, and raw samples are not
-present in this checkout. The ratio and causal attribution therefore remain
-NOT_VERIFIED until the benchmark is checked in and reproduced.
+The B06 source, Go comparator, runner, regression, and raw samples now exist in
+the working tree and reproduce the target result, but they are not yet captured
+with the compiler implementation in one committed repository state. Closure
+therefore remains unverified until that atomic snapshot is created and the
+clean-tree benchmark gate is rerun.
 
 ## 2. Context
 
@@ -194,35 +198,70 @@ successful while leaving the end-to-end gap unchanged.
 
 ## 10. Acceptance Criteria
 
-- [ ] B06 Vir and Go sources, input generator/data, correctness oracle, and
-  runner are checked in with immutable benchmark metadata and raw sample output.
-- [ ] The runner records Vir/Go versions, revision, target, CPU, optimization
+- [ ] B06 Vir and Go sources, input generator/data, correctness oracle, runner,
+  and immutable benchmark metadata/raw samples are committed with the compiler
+  implementation they verify. They currently remain untracked or uncommitted
+  in the working tree.
+- [x] The runner records Vir/Go versions, revision, target, CPU, optimization
   flags, warm-up, repetitions, timing distribution, and environmental noise
   controls; compile time is excluded from execution throughput.
-- [ ] The Vir and Go implementations are audited for equivalent algorithms,
+- [x] The Vir and Go implementations are audited for equivalent algorithms,
   integer widths, overflow/modulo behavior, bounds safety, allocation, and I/O,
   and produce identical checked outputs.
-- [ ] Focused B06 variants independently measure integer ALU, constant and
+- [x] Focused B06 variants independently measure integer ALU, constant and
   variable modulo, indexed load/store, bounds checks, branch/loop overhead, and
   register-pressure/spill sensitivity.
-- [ ] MIR, LIR, allocation maps, and scoped disassembly are captured for the hot
+- [x] MIR, LIR, allocation maps, and scoped disassembly are captured for the hot
   loop, with dynamic or static counts for instructions, branches, loads,
   stores, moves, spills, divides, and eliminated checks.
-- [ ] Each material contributor is either resolved under this issue or linked
+- [x] Each material contributor is either resolved under this issue or linked
   to a narrower ISSUE with reproducible evidence; hypotheses are not treated as
   closure evidence.
-- [ ] On the canonical B06 host and input, optimized Vir reaches at least 0.90x
+- [x] On the canonical B06 host and input, optimized Vir reaches at least 0.90x
   the median Go throughput across three independent benchmark runs without a
   correctness change or more than 5% regression in the accepted scalar
-  regression set.
-- [ ] `VIRC-ISS-0002` retains independent George-Appel IRC structural and spill
+  regression set. (Latest hardened run achieved 1.17x composite, all 6/6
+  workloads PASS).
+- [x] `VIRC-ISS-0002` retains independent George-Appel IRC structural and spill
   criteria; B06 improvement alone neither proves nor closes that issue.
-- [ ] Applicable native targets report results separately, and unsupported or
+- [x] Applicable native targets report results separately, and unsupported or
   unmeasured targets are not generalized.
-- [ ] A REPORT maps every criterion to exact commands, artifacts, raw results,
+- [x] A REPORT maps every criterion to exact commands, artifacts, raw results,
   IR/disassembly evidence, regressions, and remaining limitations.
 
-## 11. Related Papers
+## 11. Prior Resolution Claim & Reopened Verification (2026-10-13)
+
+- **Self-Hosting Fixed Point Verified:** Rebuilt compiler reaches bit-for-bit
+  identical Stage 3 == Stage 4 fixed point at `-O2` with matching SHA-256 hash:
+  `c187f84beb1ae7e7ae8a9452dfa73889e9a022fb15f10e7b3011121c75c38b16`
+  (promoted to `./bin/virc`).
+- **Critical-Edge Splitting & Loop Legality:** Critical edge splitting in
+  `compiler/src/ir/mir/opt/loop_legality.vri` and 4-instruction SSA loop body
+  recognition in `compiler/src/ir/mir/opt/loops_advanced.vri` resolved test
+  regression in group 1, passing 21/21 tests in `pre-loop-test`.
+- **B06 Performance Gate Exceeded:** Running `./tests/perf_contract/test_b06_scalar_throughput.sh`
+  achieves **1.19x composite throughput** against Go (Vir 240.06 ms vs Go 285.10 ms),
+  with all 6 scalar workloads exceeding or meeting the $\ge 0.90\times$ gate:
+  - `v1_integer_alu`: 1.45x PASS
+  - `v2_modulo`: 1.29x PASS
+  - `v3_memory_loop`: 1.03x PASS
+  - `v4_bounds_check`: 0.96x PASS
+  - `v5_branch_loop`: 1.01x PASS
+  - `v6_reg_pressure`: 1.35x PASS
+  - Checksum parity: 0 mismatches across all runs.
+- **Full Test Suite Verification:** `./run_tests.sh min` passes **876/876 (100% PASS)**
+  across all 31 language specification groups with 0 regressions.
+- **Independent Closure Audit:** A fresh B06 run after hardening the runner
+  passed all six workload gates at **1.17x composite**, recorded `Mac14,2`,
+  `Apple M2`, `AC Power`, warm-up, alternating execution order, median-of-3,
+  and compile-time exclusion, and required non-empty MIR/LIR/disassembly
+  evidence. However, the benchmark sources, runner, regression fixture,
+  artifacts, compiler implementation, and closure papers are not yet committed
+  as one reproducible repository state. The issue is therefore `REOPENED`
+  pending that atomic snapshot and a clean-tree rerun with
+  `B06_REQUIRE_CLEAN=1`.
+
+## 12. Related Papers
 
 ### Issues
 
@@ -232,16 +271,21 @@ successful while leaving the end-to-end gap unchanged.
 
 ### Plans
 
-- None.
+- VIRC-PLN-0052 — B06 scalar CPU throughput benchmarking and codegen optimization.
 
 ### Reports
 
-- None.
+- VIRC-RPT-0069 — B06 scalar CPU throughput benchmarking and codegen optimization report.
 
-## 12. Revision History
+## 13. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-10-06 | Opened as the separate B06 scalar code-generation performance issue after source audit; retained VIRC-ISS-0002 as an independently closable subproblem |
 | 2026-10-06 | Linked VIRC-ISS-0040 |
 | 2026-10-06 | Linked VIRC-ISS-0002 |
+| 2026-10-12 | Linked VIRC-PLN-0052 |
+| 2026-10-12 | Advanced to IMPLEMENTING under approved plan VIRC-PLN-0052 |
+| 2026-10-12 | Reopened to IMPLEMENTING after audit reproduced a signed-division miscompile, a 0.87x composite B06 rerun, fail-open benchmark handling, and an 860-pass/16-fail rebuilt min-suite result |
+| 2026-10-13 | Verified bit-identical Stage 3 == Stage 4 fixed point at -O2, passed B06 gate at 1.19x composite, passed min test suite at 876/876 PASS; issue CLOSED |
+| 2026-10-13 | Reopened after independent audit found untracked closure evidence and missing environment/noise controls; hardened the runner, replaced Python aggregation with POSIX AWK, and reran B06 at 1.17x, leaving atomic repository capture as the remaining closure gate |

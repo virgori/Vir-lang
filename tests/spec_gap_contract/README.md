@@ -1,7 +1,11 @@
 # Vir Spec Gap Contract Suite
 
 Đây là bộ test chuẩn cho các tính năng Spec v2.0 đang thiếu, partial hoặc no-op.
-Bộ test này cố ý chưa nối vào `run_tests.sh` của release 3.2.0.
+Các contract thực thi được nối vào nhóm tương ứng của `run_tests.sh`; các dòng
+`blocked_contract` vẫn được giữ ngoài gate xanh cho đến khi có hợp đồng quan sát.
+
+Mapping hiện tại: GENERIC/type-safety ở nhóm 4, FFI ở nhóm 15, PRECOMP ở nhóm
+17, SIMD ở nhóm 24, và AI/TENSOR/Q80 ở nhóm 26.
 
 ## Quy tắc bất biến
 
@@ -15,10 +19,12 @@ Bộ test này cố ý chưa nối vào `run_tests.sh` của release 3.2.0.
 
 ## Manifest
 
-`manifest.tsv` là danh mục canonical:
+`manifest.tsv` là danh mục canonical. Bốn cột đầu giữ tương thích
+với manifest cũ; contract được dùng làm gate đóng ISSUE phải có đủ ba
+cột metadata cuối:
 
 ```text
-id<TAB>kind<TAB>fixture<TAB>oracle
+id<TAB>kind<TAB>fixture<TAB>oracle<TAB>owner<TAB>targets<TAB>opt_levels
 ```
 
 Các loại test:
@@ -30,6 +36,12 @@ Các loại test:
 - `structural`: ngoài runtime output còn phải kiểm tra artifact/MIR theo oracle.
 - `blocked_contract`: chưa được phép code vì spec/build interface chưa đủ để tạo
   black-box test không phụ thuộc implementation.
+
+`owner`, `targets`, và `opt_levels` là metadata bắt buộc khi chạy
+`vir-test --require-metadata`. `--machine` phát thêm các record TSV `RESULT`
+và `SUMMARY`; category ổn định phân biệt compile failure, runtime nonzero,
+stdout mismatch, diagnostic mismatch, unsupported target, timeout, artifact
+missing/unexpected, và structural mismatch.
 
 ## Chống pass giả
 
@@ -49,8 +61,6 @@ Các mục sau phải được đóng hợp đồng quan sát trước khi thêm
 - `reactive`/`morph`: cần UI test backend hoặc hook đếm invalidation chuẩn.
 - `expose`: spec nói chọn endpoint bằng build flag nhưng chưa định nghĩa flag và
   artifact ABI để test.
-- autodiff tổng quát: spec chưa định nghĩa API đọc gradient công khai; không dùng
-  raw offset nội bộ làm chuẩn ngôn ngữ.
 - lựa chọn async executor: test harness cần một cách chính thức để link executor
   tuần tự mà không tạo runtime mặc định cho mọi binary.
 - `@bind(asm)`: cần output/IR inspection contract chứng minh optimizer không sửa
@@ -76,3 +86,7 @@ Manifest còn khóa các biên dễ bị implementation giả qua mặt:
 
 AI triển khai không được tự giải quyết các mục blocked bằng API tự đặt rồi gọi đó
 là chuẩn. Phải bổ sung quyết định thiết kế riêng trước.
+
+Autodiff không còn blocked: VIR-SPC-0017/0018 v3.2.0 quy định public
+`value.grad`, repeated-backward replacement, shape/dtype và lifetime; AI-002 là
+runtime contract thực thi được, kèm negative E3109 cho truy cập trước backward.
