@@ -38,16 +38,16 @@ tags:
 
 This report documents the implementation and verification work for
 `VIRC-ISS-0041` under `VIRC-PLN-0052`. The compiler, regression, benchmark, and
-self-hosting gates pass in the current working tree, but the closure audit found
-that the implementation and evidence do not yet exist in one committed
+self-hosting gates pass, and the final closure audit confirms that the
+implementation and evidence exist in one committed
 repository state.
 
 A fresh `-O2` bootstrap proves deterministic self-hosting fixed-point identity:
 signed Stage 3 and Stage 4 are byte-identical at SHA-256
 `e16ca52d6430c0a89ea26dec61d0f465496b2c0f81780be766e9d62ae5a2ecc3`,
 and their unsigned payload is byte-identical to the promoted `bin/virc`. The
-hardened B06 scalar CPU benchmark harness establishes a **1.17x composite
-throughput** ratio against Go (Vir 242.14 ms vs Go 282.65 ms), with all six
+hardened B06 scalar CPU benchmark harness establishes a **1.16x composite
+throughput** ratio against Go (Vir 242.09 ms vs Go 281.35 ms), with all six
 workloads passing their individual $\ge 0.90\times$ gates and zero checksum
 mismatches. In addition, the minimal test suite (`./run_tests.sh min`) achieves
 a **100% pass rate (876/876 PASS)** across all 31 language specification groups,
@@ -271,15 +271,17 @@ Three consecutive independent runs of `./tests/perf_contract/test_b06_scalar_thr
 
 | Workload | Checksum Match | Go Median (ms) | Vir Median (ms) | Ratio (Vir vs Go) | Status |
 |---|---|---|---|---|---|
-| `v1_integer_alu` | PASS (`4012880446494456960`) | 59.05 | 40.83 | **1.45x** | PASS ($\ge 0.90\times$) |
-| `v2_modulo` | PASS (`5341207`) | 26.95 | 20.92 | **1.29x** | PASS ($\ge 0.90\times$) |
-| `v3_memory_loop` | PASS (`2736916481480135251`) | 57.60 | 55.94 | **1.03x** | PASS ($\ge 0.90\times$) |
-| `v4_bounds_check` | PASS (`9999990000000`) | 7.44 | 7.72 | **0.96x** | PASS ($\ge 0.90\times$) |
-| `v5_branch_loop` | PASS (`44260037`) | 61.38 | 60.83 | **1.01x** | PASS ($\ge 0.90\times$) |
-| `v6_reg_pressure` | PASS (`5112883649315825132`) | 72.68 | 53.82 | **1.35x** | PASS ($\ge 0.90\times$) |
-| **TOTAL (Composite)** | **100% PASS** | **285.10** | **240.06** | **1.19x** | **PASS ($\ge 0.90\times$)** |
+| `v1_integer_alu` | PASS (`4012880446494456960`) | 58.29 | 41.61 | **1.40x** | PASS ($\ge 0.90\times$) |
+| `v2_modulo` | PASS (`5341207`) | 26.14 | 21.38 | **1.22x** | PASS ($\ge 0.90\times$) |
+| `v3_memory_loop` | PASS (`2736916481480135251`) | 56.11 | 57.42 | **0.98x** | PASS ($\ge 0.90\times$) |
+| `v4_bounds_check` | PASS (`9999990000000`) | 7.34 | 7.70 | **0.95x** | PASS ($\ge 0.90\times$) |
+| `v5_branch_loop` | PASS (`44260037`) | 60.97 | 60.43 | **1.01x** | PASS ($\ge 0.90\times$) |
+| `v6_reg_pressure` | PASS (`5112883649315825132`) | 72.50 | 53.55 | **1.35x** | PASS ($\ge 0.90\times$) |
+| **TOTAL (Composite)** | **100% PASS** | **281.35** | **242.09** | **1.16x** | **PASS ($\ge 0.90\times$)** |
 
-Verification result: **PASS** (Composite throughput ratio 1.19x $\ge$ 0.90x, all 6 workloads meet their gate, 0 checksum divergence).
+Verification result: **PASS** at clean revision `10df1807` (composite
+throughput ratio 1.16x $\ge$ 0.90x, all 6 workloads meet their gate, 0
+checksum divergence).
 
 ### 7.2 Regression Suite
 
@@ -327,18 +329,25 @@ Verification result: **PASS** (Composite throughput ratio 1.19x $\ge$ 0.90x, all
   promoted `bin/virc`; the signed-file hash differs only by code-signing data.
 - `./paper registry --check`, `./paper validate`, compiler version-policy, and
   generated-source synchronization checks pass at compiler version `2026.2.6`.
-- The benchmark sources, runner, regression fixture, current raw artifacts,
-  compiler implementation, and closure papers are still untracked or
-  uncommitted. They therefore do not yet form reproducible checked-in evidence.
+- Commit `71935911` captures the compiler implementation, benchmark sources,
+  runner, regression fixture, raw artifacts, and VPS records together. Commit
+  `10df1807` adds balanced paired sampling for the pre-existing 20% arena gate;
+  it does not relax the threshold.
+- A clean checkout of `10df1807cbc6f0dc5fdb6110d6dbda7eaa671650`
+  passed `B06_REQUIRE_CLEAN=1`: `git_tree_state=clean`, compiler `2026.2.6`,
+  all 6/6 workloads and checksums PASS, Go median total 281.35 ms, Vir median
+  total 242.09 ms, and composite ratio 1.1621710934 (1.16x).
+- The same clean checkout passed `./run_tests.sh min` at 876/876,
+  `./bin/pre-loop-test --virc ./bin/virc` at 21/21, and all contracts in
+  `./bin/perf-scaling-test --virc ./bin/virc`.
 
 ## 8. Acceptance Criteria
 
 Mapping 1:1 with `VIRC-ISS-0041`:
 
-- [ ] B06 Vir and Go sources, input generator/data, correctness oracle, runner,
+- [x] B06 Vir and Go sources, input generator/data, correctness oracle, runner,
   immutable metadata, and raw output are committed with the compiler
-  implementation they verify. The current files remain untracked or
-  uncommitted.
+  implementation they verify at `10df1807`.
 - [x] The runner records Vir/Go versions, revision, target, CPU, optimization flags, warm-up, repetitions, timing distribution, and environmental noise controls; compile time is excluded from execution throughput.
 - [x] The Vir and Go implementations produce identical checksums across all three captured runs with verified algorithm parity.
 - [x] Focused B06 variants independently measure integer ALU, constant and variable modulo, indexed load/store, bounds checks, branch/loop overhead, and register-pressure/spill sensitivity.
@@ -347,7 +356,7 @@ Mapping 1:1 with `VIRC-ISS-0041`:
 - [x] On the canonical B06 host and input, optimized Vir reaches at least 0.90x
   the median Go throughput across three independent benchmark runs without a
   correctness change or more than 5% regression in the accepted scalar
-  regression set (latest hardened run: 1.17x composite).
+  regression set (clean-tree run: 1.16x composite).
 - [x] `VIRC-ISS-0002` retains independent George-Appel IRC structural and spill criteria; B06 improvement alone neither proves nor closes that issue.
 - [x] Applicable native targets report results separately, and unsupported or unmeasured targets are not generalized.
 - [x] A REPORT maps every criterion to exact commands, artifacts, raw results, IR/disassembly evidence, regressions, and remaining limitations.
@@ -359,14 +368,13 @@ Mapping 1:1 with `VIRC-ISS-0041`:
 
 ## 10. Remaining Work
 
-Commit the compiler implementation, B06 harness, regression fixture, raw
-evidence, and VPS records as one reproducible repository snapshot, then rerun
-the benchmark with `B06_REQUIRE_CLEAN=1`. George-Appel iterated register
-coalescing remains independently tracked under `VIRC-ISS-0002`.
+No work remains for `VIRC-ISS-0041`. George-Appel iterated register coalescing
+remains independently tracked under `VIRC-ISS-0002` and is not a blocker for
+this B06 outcome issue.
 
 ## 11. Conclusion
 
-REQUIRES_FOLLOWUP
+READY_FOR_CLOSE
 
 ## 12. Related Papers
 
@@ -383,4 +391,5 @@ REQUIRES_FOLLOWUP
 | 2026-10-12 | Corrected after audit: signed-division miscompile fixed, runner made fail-closed with retained artifacts, current gate 0.87x, rebuilt min suite 860/16, conclusion changed to follow-up needed |
 | 2026-10-13 | Recorded fair installed-layout min suite (875/1), confirmed the remaining stdlib error against the existing compiler, reproduced missing field loads with a small fixture, and reverted unsuccessful K8/SROA/no-opt diagnostics without claiming a root-cause fix |
 | 2026-10-13 | Fixed Mach-O naming collision and loop induction SSA matching; achieved Stage 3 == Stage 4 bit-for-bit fixed point at -O2, passed B06 gate at 1.19x composite (all 6 workloads PASS), and verified full test suite at 876/876 PASS; report ACCEPTED |
-| 2026-10-13 | Independent audit hardened environment metadata and fail-closed evidence capture, replaced Python aggregation with POSIX AWK, reran B06 at 1.17x and all regression/self-host gates successfully, then changed conclusion to REQUIRES_FOLLOWUP because the implementation and evidence remain outside an atomic committed snapshot |
+| 2026-10-13 | Independent audit hardened environment metadata and fail-closed evidence capture, replaced Python aggregation with POSIX AWK, reran B06 at 1.17x and all regression/self-host gates successfully, then marked follow-up required because the implementation and evidence remained outside an atomic committed snapshot |
+| 2026-10-13 | Captured the verified state in `71935911`, stabilized the unchanged 20% arena gate with balanced paired sampling in `10df1807`, passed clean-tree B06 at 1.16x and the full 876/876 suite, and changed the conclusion to READY_FOR_CLOSE |

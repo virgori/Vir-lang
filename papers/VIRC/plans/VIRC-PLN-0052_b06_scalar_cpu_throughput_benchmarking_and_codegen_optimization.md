@@ -3,7 +3,7 @@ id: "VIRC-PLN-0052"
 type: "PLAN"
 domain: "VIRC"
 title: "B06 scalar CPU throughput benchmarking and codegen optimization"
-status: "ACTIVE"
+status: "COMPLETED"
 created: "2026-10-12"
 updated: "2026-10-13"
 owners:
@@ -157,16 +157,18 @@ Revert changes in `compiler/src/ir/mir/` and `compiler/src/target/` and restore 
 
 ## 13. Exit Criteria
 
-- [ ] `b06_bench.vri` and `b06_bench.go` committed under `tests/perf_contract/` with deterministic assertions and the compiler implementation they verify.
+- [x] `b06_bench.vri` and `b06_bench.go` committed under `tests/perf_contract/` with deterministic assertions and the compiler implementation they verify.
 - [x] Runner script `test_b06_scalar_throughput.sh` operational, preserving raw samples, and returning non-zero on a failed gate.
-- [x] MIR strength reduction for power-of-two modulo and division is implemented with proven semantics.
+- [x] MIR strength reduction for power-of-two modulo and safe division
+  identities is implemented with proven signed semantics; the unsafe general
+  signed power-of-two division rewrite was removed.
 - [x] Safe pure-arithmetic LICM and loop optimization verified.
 - [x] Register allocation capacity expanded for leaf functions.
 - [x] Vir achieves $\ge 0.90\times$ Go throughput on every canonical B06
-  workload and the composite gate (latest hardened run: 1.17x composite).
+  workload and the composite gate (clean-tree run: 1.16x composite).
 - [x] All min-suite tests pass with 0 regressions (876/876 PASS).
 - [x] Existing stage fixed-point evidence verified bit-identical at `-O2` (`c187f84beb1ae7e7ae8a9452dfa73889e9a022fb15f10e7b3011121c75c38b16`).
-- [ ] `VIRC-RPT-0069` has a corrected conclusion and complete committed acceptance evidence.
+- [x] `VIRC-RPT-0069` has a corrected conclusion and complete committed acceptance evidence.
 
 ### Reopened Verification (2026-10-13)
 
@@ -182,10 +184,15 @@ Revert changes in `compiler/src/ir/mir/` and `compiler/src/target/` and restore 
 - **Regression Suite:** Clean pass on `./run_tests.sh min` with **876/876 tests passing (100%)** and `./bin/pre-loop-test` with **21/21 tests passing (100%)**.
 - A later closure audit hardened CPU/power/noise metadata collection, alternated
   benchmark execution order, and made MIR/LIR/disassembly capture fail closed.
-  The fresh run passed at 1.17x composite. The plan remains ACTIVE until the
-  implementation, harness, raw evidence, and VPS closure records exist in one
-  committed repository snapshot and the benchmark passes again with
+  The fresh run passed at 1.17x composite. At that audit point the plan remained
+  ACTIVE pending an atomic committed snapshot and a clean-tree rerun with
   `B06_REQUIRE_CLEAN=1`.
+- Final closure verification committed the implementation and evidence in
+  `71935911`, then committed the balanced paired-sampling regression fix in
+  `10df1807`. A clean checkout of `10df1807` passed B06 with
+  `B06_REQUIRE_CLEAN=1` at 1.16x composite, all six workloads and checksums
+  passing, plus `./run_tests.sh min` at 876/876, `pre-loop-test` at 21/21, and
+  all native performance contracts. The plan is complete.
 
 ## 14. Related Papers
 
@@ -205,3 +212,4 @@ Revert changes in `compiler/src/ir/mir/` and `compiler/src/target/` and restore 
 | 2026-10-13 | Fresh O2 bootstrap confirmed exit-139 fixture; min suite blocked at module resolver; unsuccessful DCE guard reverted |
 | 2026-10-13 | Fixed Mach-O symbol collision and loop induction SSA matching; verified bit-identical Stage 3 == Stage 4 fixed point at -O2, passed B06 at 1.19x, passed min test suite at 876/876 PASS; plan COMPLETED |
 | 2026-10-13 | Reopened plan after closure audit found evidence untracked and environment controls unverified; hardened runner and retained atomic repository capture as the remaining exit criterion |
+| 2026-10-13 | Completed after commits `71935911` and `10df1807`; clean-tree B06 passed at 1.16x, minimum suite passed 876/876, and all native focused gates passed |
