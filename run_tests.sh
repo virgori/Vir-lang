@@ -1086,6 +1086,15 @@ run_group_3() {
         GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
         TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
+    if tests/backend_convergence/test_backend_convergence_gates.sh >/dev/null 2>&1; then
+        echo "  [PASS-CONTRACT] backend ownership manifest schema and convergence gate invariants"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] backend ownership manifest schema or convergence gate invariants"
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
     rm -f "$COMPILER_INGEST_OUT"
     local compiler_ingest_ok=0
     if "$VIRC" compiler/src/entry.vri -o "$COMPILER_INGEST_OUT" >/dev/null 2>&1; then
@@ -1119,6 +1128,17 @@ run_group_3() {
         GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
         TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
+    local registry_naming_out
+    if registry_naming_out=$(python3 tools/check_registry_naming.py 2>&1); then
+        echo "  [PASS-CONTRACT] stdlib registry naming conformance and negative gate"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] stdlib registry naming conformance and negative gate"
+        echo "$registry_naming_out" | sed 's/^/    /' | tail -35
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
     if [ "$MODE" = "min" ]; then
         run_test_in_group 3 "tests/bootstrap_codegen/cg_include_basic.vri"
         run_test_in_group 3 "tests/bootstrap_codegen/cg_include_nested.vri"
@@ -1130,6 +1150,8 @@ run_group_3() {
         run_test_in_group 3 "tests/strict_v2/package_toposort_cycle_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/collections_vec_consumer_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/canonical_vec_facade_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/rand_canonical_consumer_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/crypto_rng_canonical_consumer_e2e.vri"
         run_test_in_group 3 "tests/modules/test_flat_include.vri"
         run_test_in_group 3 "tests/modules/test_include_only.vri"
         run_test_in_group 3 "tests/modules/test_multi_include_positive.vri"
@@ -1189,6 +1211,8 @@ run_group_3() {
         run_test_in_group 3 "tests/strict_v2/package_toposort_cycle_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/collections_vec_consumer_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/canonical_vec_facade_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/rand_canonical_consumer_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/crypto_rng_canonical_consumer_e2e.vri"
         run_test_in_group 3 "tests/test_module_system.vri"
         run_test_in_group 3 "tests/test_vir_pkg_native.vri"
         run_test_in_group 3 "tests/vri/test_expose.vri"
@@ -2699,6 +2723,16 @@ run_group_26() {
             "$q80_opt" \
             1
     done
+
+    if VIRC="$VIRC" tests/test_q80_codegen_contract.sh --asm-only >/dev/null 2>&1; then
+        echo "  [PASS-CONTRACT] Q8_0 target-independent assembly dispatch & divergence gate O0-O3"
+        GP_PASS[26]=$((${GP_PASS[26]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] Q8_0 target-independent assembly dispatch & divergence gate O0-O3"
+        GP_FAIL[26]=$((${GP_FAIL[26]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
 
     if [ "$MODE" != "min" ]; then
         if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then

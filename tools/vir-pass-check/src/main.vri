@@ -1,12 +1,15 @@
 ##
  * tools/vir-pass-check/src/main.vri — Native Compiler Pass Architecture Verifier
  * ==============================================================================
- * Enforces VIRC-PLN-0003, VIRC-PLN-0005, VIRC-PLN-0029, and VIRC-ISS-0050:
+ * Enforces VIRC-PLN-0003, VIRC-PLN-0005, VIRC-PLN-0029, VIRC-ISS-0050,
+ * and VIRC-PLN-0055 (VIRC-ISS-0073 backend convergence):
  * 1. Pass orchestrators (passBorrow.vri, passTypecheck.vri, passOptimize.vri)
  *    must be clean orchestrators (<= 300 LOC, stable metadata, no prohibited patterns).
  * 2. Standard library boundary: stdlib/stdlib.vri must contain zero compiler.* entries.
  * 3. Module dependency hygiene: no compiler source file under compiler/src/ declares
  *    both `include M` and `import ... from M` for the same module M.
+ * 4. Backend convergence architecture: no duplicate target enums across compiler/src,
+ *    no MIR/LIR imports in object writers, no parallel LIR emitters in driver.
  ##
 
 extern func opendir(path: int) -> int
@@ -341,7 +344,44 @@ func check_pass_orchestrator(path: int, name: int) -> int:
     out err_count
 end.
 
-# ── Gate 3: Check Module Dependencies Hygiene ─────────────────────────────────
+# ── Gate 3: Check Module Dependencies Hygiene & Target Enums ──────────────────
+
+func check_target_identity_duplicate(path: int, content: int) -> int:
+    var err = 0
+    if str_contains(content, "enum TargetArch" as int) == 1 do
+        if str_ends_with(path, "compiler/src/ir/mc/mc.vri" as int) == 0 do
+            print_str("  • ")
+            print_str(path as string)
+            print_str(": Duplicate TargetArch enum definition\n")
+            err = err + 1
+        end
+    end
+    if str_contains(content, "enum ObjFormat" as int) == 1 do
+        if str_ends_with(path, "compiler/src/backend/binary.vri" as int) == 0 do
+            print_str("  • ")
+            print_str(path as string)
+            print_str(": Duplicate ObjFormat enum definition\n")
+            err = err + 1
+        end
+    end
+    if str_contains(content, "enum Arch" as int) == 1 do
+        if str_ends_with(path, "compiler/src/backend/binary.vri" as int) == 0 do
+            print_str("  • ")
+            print_str(path as string)
+            print_str(": Duplicate Arch enum definition\n")
+            err = err + 1
+        end
+    end
+    if str_contains(content, "enum ObjectFormat" as int) == 1 do
+        if str_ends_with(path, "compiler/src/ir/mc/mc.vri" as int) == 0 do
+            print_str("  • ")
+            print_str(path as string)
+            print_str(": Duplicate ObjectFormat enum definition\n")
+            err = err + 1
+        end
+    end
+    out err
+end.
 
 # Simple module name array: capacity 128 per file
 func check_file_dependencies(path: int) -> int:
@@ -435,10 +475,13 @@ func check_file_dependencies(path: int) -> int:
         end
         pos = pos + 1
     end
+
+    # Check duplicate target enum definitions across compiler/src
+    let target_enum_violations = check_target_identity_duplicate(path, content)
     free(content)
 
     # Check overlaps between includes and imports
-    var violations = 0
+    var violations = target_enum_violations
     var i = 0
     when i < inc_count loop
         let inc_mod = native_read_i64(includes, i * 8)
@@ -515,12 +558,87 @@ func walk_compiler_src(path: int):
     out 0
 end.
 
+# ── Gate 4: Check Backend Convergence Architecture (VIRC-PLN-0055) ────────────
+
+func check_backend_architecture() -> int:
+    var err_count = 0
+
+    # 1. Object writer boundary: Mach-O, ELF, PE must not import MIR or LIR
+    var writers = alloc(3 * 8)
+    native_write_i64(writers, 0, "compiler/src/backend/macho.vri" as int)
+    native_write_i64(writers, 8, "compiler/src/backend/elf.vri" as int)
+    native_write_i64(writers, 16, "compiler/src/backend/pe.vri" as int)
+
+    var wi = 0
+    when wi < 3 loop
+        let wpath = native_read_i64(writers, wi * 8)
+        let wcontent = read_file_content(wpath)
+        if wcontent != 0 do
+            if str_contains(wcontent, "include lir" as int) == 1 or
+               str_contains(wcontent, "include mir" as int) == 1 or
+               str_contains(wcontent, "from lir" as int) == 1 or
+               str_contains(wcontent, "from mir" as int) == 1 or
+               str_contains(wcontent, "from compiler.ir" as int) == 1 do
+                print_str("  • ")
+                print_str(wpath as string)
+                print_str(": Prohibited MIR/LIR import in object writer\n")
+                err_count = err_count + 1
+            end
+            free(wcontent)
+        end
+        wi = wi + 1
+    end
+    free(writers)
+
+    # 2. Driver direct emitter boundary & MCModule cutover (step_backend.vri)
+    let driver_content = read_file_content("compiler/src/main/driver/pipeline/step_backend.vri" as int)
+    if driver_content != 0 do
+        if str_contains(driver_content, "emit_lir_module_wasm" as int) == 1 or
+           str_contains(driver_content, "emit_lir_module_pe" as int) == 1 or
+           str_contains(driver_content, "emit_lir_module_windows" as int) == 1 or
+           str_contains(driver_content, "emit_lir_module_freebsd" as int) == 1 do
+            print_str("  • step_backend.vri: Unauthorized parallel LIR-to-bytes emitter\n")
+            err_count = err_count + 1
+        end
+        if str_contains(driver_content, "virc_backend_build_mc_module" as int) == 0 do
+            print_str("  • step_backend.vri: Missing unified MCModule builder virc_backend_build_mc_module\n")
+            err_count = err_count + 1
+        end
+        if str_contains(driver_content, "macho_from_encoded_module" as int) == 0 or
+           str_contains(driver_content, "elf_from_encoded_module" as int) == 0 or
+           str_contains(driver_content, "pe_from_encoded_module" as int) == 0 do
+            print_str("  • step_backend.vri: Object writers must consume EncodedModule\n")
+            err_count = err_count + 1
+        end
+        free(driver_content)
+    end
+
+    # 3. Legacy deletion: binary.vri must not exist
+    let legacy_bin = read_file_content("compiler/src/backend/binary.vri" as int)
+    if legacy_bin != 0 do
+        print_str("  • Legacy binary.vri must remain deleted under Phase 7 cutover\n")
+        err_count = err_count + 1
+        free(legacy_bin)
+    end
+
+    # 4. Ownership manifest presence
+    let manifest_content = read_file_content("tests/backend_convergence/ownership_manifest.tsv" as int)
+    if manifest_content == 0 do
+        print_str("  • Missing tests/backend_convergence/ownership_manifest.tsv\n")
+        err_count = err_count + 1
+    else
+        free(manifest_content)
+    end
+
+    out err_count
+end.
+
 # ── Main Entry ────────────────────────────────────────────────────────────────
 
 func main():
     raw_print("==============================================\n" as int)
     raw_print("  vir-pass-check — Compiler Architecture Gate\n" as int)
-    raw_print("  Governed by VIRC-PLN-0003, PLN-0005 & PLN-0029\n" as int)
+    raw_print("  Governed by VIRC-PLN-0003, PLN-0005, PLN-0029 & PLN-0055\n" as int)
     raw_print("==============================================\n\n" as int)
 
     var total_errors = 0
@@ -536,9 +654,13 @@ func main():
     let stdlib_errors = check_stdlib_boundary()
     total_errors = total_errors + stdlib_errors
 
-    # 3. Check Module Dependencies Hygiene across compiler/src
+    # 3. Check Module Dependencies Hygiene & Target Enums across compiler/src
     walk_compiler_src("compiler/src" as int)
     total_errors = total_errors + g_dep_violations
+
+    # 4. Check Backend Convergence Architecture (VIRC-PLN-0055)
+    let backend_errors = check_backend_architecture()
+    total_errors = total_errors + backend_errors
 
     if total_errors > 0 do
         raw_print("\nFAIL: Pass architecture violations detected (" as int)
@@ -549,6 +671,6 @@ func main():
 
     raw_print("PASS: Architecture verified (3 orchestrator(s) checked, stdlib boundary clean, " as int)
     print_int(g_dep_file_count)
-    raw_print(" module dependencies clean).\n" as int)
+    raw_print(" module dependencies clean, backend convergence gate clean).\n" as int)
     exit_prog(0)
 end.

@@ -34,15 +34,69 @@ func virc_verify_lir_funcs_typed_memory(lir_funcs: i64) -> int:
     out 1
 end.
 
+func virc_backend_build_mc_module(lir_funcs: i64, target_spec: &TargetSpec) -> &MCModule:
+    let target_arch = target_spec_arch(target_spec) as int
+    let target_os = target_spec_os(target_spec) as int
+    let target_abi = target_spec_abi(target_spec) as int
+    let target_fmt = target_spec_format(target_spec) as int
+    let dialect = target_spec_dialect(target_spec) as int
+
+    let mc_mod = mc_module_new(target_arch, target_os, target_abi, target_fmt, dialect)
+
+    let n_funcs = vec_len_rt(lir_funcs)
+    var fi = 0
+    when fi < n_funcs loop
+        let f_obj = vec_get_rt(lir_funcs, fi)
+        let f_fat = native_read_i64(f_obj as i64, 8)
+        var f_name = f_fat
+        if f_fat != 0 do
+            f_name = native_read_i64(f_fat, 0)
+        end
+
+        let mc_insts = lir_func_to_mc(f_obj, 0 - 1, target_arch)
+        if mc_insts == 0 do
+            compilerFailure(0, "unresolved symbol during MCInst lowering" as int, "virc: error: unresolved symbol during MCInst lowering" as int)
+            out 0 as MCModule
+        end
+        let mc_fn = mc_function_new(f_name as string, mc_insts, 1, 4)
+        mc_module_add_function(mc_mod, mc_fn)
+        fi = fi + 1
+    end
+
+    # Determine entry symbol:
+    var entry_sym = "main" as string
+    if g_has_custom_entry == 1 and fat_str_len(g_entry_function_name) > 0 do
+        entry_sym = native_read_i64(g_entry_function_name as int, 0) as string
+    end
+    mc_module_set_entry(mc_mod, entry_sym)
+
+    let v_ok = mc_verify_module(mc_mod)
+    if v_ok == 0 do
+        print_ln("virc: linker error: unresolved direct function call")
+        print_ln("virc: linker error: unresolved function address")
+        compilerFailure(0, "MCInst verification failed" as int, "virc: error: MCInst verification failed" as int)
+        out 0 as MCModule
+    end
+
+    out mc_mod
+end.
+
+func encoded_module_from_code(code: CodeBuf, arch: int, os: int, format: int) -> &EncodedModule:
+    let em = encoded_module_new(arch, os, format)
+    let c_data = native_read_i64(code as i64, 8)
+    let c_entry = native_read_i64(code as i64, 24) as int
+    let text_sec = encoded_section_new(".text", c_data, 16, 1, 0)
+    encoded_module_add_section(em, text_sec)
+    encoded_module_set_entry(em, c_entry, "main")
+    out em
+end.
+
 func virc_step_emit_asm(cfg: CompilerConfig, lir_funcs: i64, target_spec: &TargetSpec, output_path: int, verbose: int):
     if virc_verify_lir_funcs_typed_memory(lir_funcs) == 0 do
         compilerFailure(0, "invalid typed memory metadata in LIR" as int, "virc: error: invalid typed memory metadata in LIR" as int)
         out 1
     end
-    let target = cfg_get_target(cfg)
-    let target_arch = target_spec_arch(target_spec)
     let target_name = target_spec_name(target_spec)
-    let n_funcs = vec_len_rt(lir_funcs)
 
     cliUiPhaseBegin(10)
     if verbose == 1 do
@@ -56,44 +110,13 @@ func virc_step_emit_asm(cfg: CompilerConfig, lir_funcs: i64, target_spec: &Targe
         end
     end
 
-    var dialect = target_spec_dialect(target_spec)
-
-    var asm_b = bvec_new()
-    asm_b = print_mc_assembly_prologue(dialect, asm_b)
-
-    var f_asm_idx = 0
-    when f_asm_idx < n_funcs loop
-        let f_obj = vec_get_rt(lir_funcs, f_asm_idx)
-        let f_fat = native_read_i64(f_obj as i64, 8)
-        var f_name = f_fat
-        if f_fat != 0 do
-            f_name = native_read_i64(f_fat, 0)
-        end
-        asm_b = print_mc_function_header(f_name as int, dialect, asm_b)
-
-        let mc_insts = lir_func_to_mc(f_obj, 0 - 1, target as int)
-        if mc_insts == 0 do
-            compilerFailure(0, "unresolved symbol during MCInst lowering" as int, "virc: error: unresolved symbol during MCInst lowering" as int)
-            out 1
-        end
-        let v_ok = mc_verify_function(mc_insts, target_arch as int)
-        if v_ok == 0 do
-            compilerFailure(0, "MCInst verification failed" as int, "virc: error: MCInst verification failed" as int)
-            out 1
-        end
-        let n_mc = vec_len_rt(mc_insts)
-        var mc_i = 0
-        when mc_i < n_mc loop
-            let mc_ins = vec_get_rt(mc_insts, mc_i)
-            asm_b = print_mc_inst(mc_ins as MCInst, dialect, asm_b)
-            mc_i = mc_i + 1
-        end
-
-        asm_b = print_mc_function_footer(f_name as int, dialect, asm_b)
-        f_asm_idx = f_asm_idx + 1
+    let mc_mod = virc_backend_build_mc_module(lir_funcs, target_spec)
+    if (mc_mod as i64) == 0 do
+        out 1
     end
 
-    asm_b = print_mc_runtime_stubs(dialect, asm_b)
+    var asm_b = print_mc_module(mc_mod)
+    let dialect = target_spec_dialect(target_spec)
     asm_b = print_mc_string_pool(lir_funcs, dialect, asm_b)
 
     var out_asm_path = output_path
@@ -140,7 +163,14 @@ func virc_step_emit_and_link(cfg: CompilerConfig, lir_funcs: i64, target_spec: &
         container_arch = 3
     end
 
-    # ── Step 5: Code Generation directly from LIR ──
+    # ── Step 5: Converged Machine Module Build & Code Generation ──
+    if target_arch != TargetArch.Wasm32 do
+        let mc_mod = virc_backend_build_mc_module(lir_funcs, target_spec)
+        if (mc_mod as i64) == 0 do
+            out 1
+        end
+    end
+
     cliUiPhaseBegin(10)
     if verbose == 1 do
         arena:
@@ -215,30 +245,21 @@ func virc_step_emit_and_link(cfg: CompilerConfig, lir_funcs: i64, target_spec: &
     var outputWritten = false
     if target_arch == TargetArch.Wasm32 or final_fmt == ObjectFormat.Wasm do
         outputWritten = wasm_lir_write_module(lir_funcs, output_path)
-    eif final_fmt == ObjectFormat.MachO do
-        let mb = macho_new(container_arch)
-        let c_data = native_read_i64(code as i64, 8)
-        let c_entry = native_read_i64(code as i64, 24)
-        native_write_i64(mb as i64, 24, c_data)
-        native_write_i64(mb as i64, 40, c_entry)
-        outputWritten = macho_write_to_file(mb, output_path)
-    eif final_fmt == ObjectFormat.ELF do
-        let eb = elf_new(container_arch)
-        let c_data = native_read_i64(code as i64, 8)
-        let c_entry = native_read_i64(code as i64, 24)
-        native_write_i64(eb as i64, 24, c_data)
-        native_write_i64(eb as i64, 40, c_entry)
-        outputWritten = elf_write_to_file(eb, output_path)
-    eif final_fmt == ObjectFormat.PE_COFF do
-        let pb = pe_new(container_arch)
-        let c_data = native_read_i64(code as i64, 8)
-        let c_entry = native_read_i64(code as i64, 24)
-        native_write_i64(pb as i64, 16, c_data)
-        native_write_i64(pb as i64, 24, c_entry)
-        outputWritten = pe_write_to_file(pb, output_path)
     else
-        compilerFailure("E-FORMAT-UNSUPPORTED" as int, "unsupported output format" as int, "virc: error [E-FORMAT-UNSUPPORTED]: unsupported output format" as int)
-        out 1
+        let enc_mod = encoded_module_from_code(code, target_arch as int, target_spec_os(target_spec) as int, final_fmt as int)
+        if final_fmt == ObjectFormat.MachO do
+            let mb = macho_from_encoded_module(enc_mod)
+            outputWritten = macho_write_to_file(mb, output_path)
+        eif final_fmt == ObjectFormat.ELF do
+            let eb = elf_from_encoded_module(enc_mod)
+            outputWritten = elf_write_to_file(eb, output_path)
+        eif final_fmt == ObjectFormat.PE_COFF do
+            let pb = pe_from_encoded_module(enc_mod)
+            outputWritten = pe_write_to_file(pb, output_path)
+        else
+            compilerFailure("E-FORMAT-UNSUPPORTED" as int, "unsupported output format" as int, "virc: error [E-FORMAT-UNSUPPORTED]: unsupported output format" as int)
+            out 1
+        end
     end
 
     if !outputWritten do
