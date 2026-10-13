@@ -71,6 +71,7 @@ after that release is:
 | `2026.2.6` | `VIRC-ISS-0041` | compiler scalar CPU code generation and throughput |
 | `2026.2.7` | `VIRC-ISS-0052` | bounded-stack additive self-recursion reduction |
 | `2026.2.8` | `VIRC-ISS-0027` | phase-2 affine loop tiling and measured Darwin ARM64 rollout |
+| `2026.2.9` | `VIRC-ISS-0073` | native backend optimization ownership, MCModule, and machine code emission convergence |
 
 `VIRC-ISS-0020` and `VIRC-ISS-0067` are excluded because their completed work
 changes tests/governance only, not the compiler or shipped compiler assets.
