@@ -3,11 +3,11 @@ id: "VIRC-ISS-0052"
 type: "ISSUE"
 domain: "VIRC"
 title: "Eligible non-tail self-recursive reductions are not converted to bounded-stack loops"
-status: "OPEN"
+status: "IMPLEMENTING"
 severity: "S3"
 priority: "P2"
 created: "2026-10-07"
-updated: "2026-10-07"
+updated: "2026-10-13"
 owners:
   - "compiler"
 components:
@@ -20,7 +20,8 @@ components:
 related:
   issues:
     - "VIRC-ISS-0053"
-  plans: []
+  plans:
+    - "VIRC-PLN-0054"
   reports: []
 supersedes: null
 superseded_by: null
@@ -255,3 +256,5 @@ materially improve robustness and performance for an important pattern.
 |---|---|
 | 2026-10-07 | Linked VIRC-ISS-0053 |
 | 2026-10-07 | Opened with a reproduced ARM64 stack-exhaustion case, explicit separation from direct TCO, and proof-gated loop-conversion acceptance criteria |
+| 2026-10-13 | Linked VIRC-PLN-0054 |
+| 2026-10-13 | Re-audited active MIR/LIR and native group-6 coverage and advanced through TRIAGED and PLANNED to IMPLEMENTING under VIRC-PLN-0054 |

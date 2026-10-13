@@ -3,11 +3,11 @@ id: "VIRC-ISS-0027"
 type: "ISSUE"
 domain: "VIRC"
 title: "MIR loop tiling phase 2 lacks general affine coverage and profitability evidence"
-status: "OPEN"
+status: "IMPLEMENTING"
 severity: "S3"
 priority: "P2"
 created: "2026-10-04"
-updated: "2026-10-04"
+updated: "2026-10-13"
 owners:
   - "compiler"
 components:
@@ -21,7 +21,8 @@ components:
 related:
   issues:
     - "VIRC-ISS-0001"
-  plans: []
+  plans:
+    - "VIRC-PLN-0053"
   reports:
     - "VIRC-RPT-0027"
 supersedes: null
@@ -265,3 +266,5 @@ correctness closure of `VIRC-ISS-0001`.
 | 2026-10-04 | Opened phase-2 loop-tiling coverage and profitability issue from direct source, test, and accepted-report inspection |
 | 2026-10-04 | Linked VIRC-ISS-0001 |
 | 2026-10-04 | Linked VIRC-RPT-0027 |
+| 2026-10-13 | Linked VIRC-PLN-0053 |
+| 2026-10-13 | Re-audited the native implementation and 21-test runner and advanced through TRIAGED and PLANNED to IMPLEMENTING under VIRC-PLN-0053 |
