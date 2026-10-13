@@ -3,7 +3,7 @@ id: "VIRC-PLN-0054"
 type: "PLAN"
 domain: "VIRC"
 title: "Convert eligible additive self recursion to bounded stack loops"
-status: "ACTIVE"
+status: "COMPLETED"
 created: "2026-10-13"
 updated: "2026-10-13"
 owners:
@@ -19,7 +19,8 @@ related:
   issues:
     - "VIRC-ISS-0052"
   plans: []
-  reports: []
+  reports:
+    - "VIRC-RPT-0070"
 supersedes: null
 superseded_by: null
 tags:
@@ -213,18 +214,18 @@ uncertainty must skip rather than emit a partial rewrite.
 
 ## 13. Exit Criteria
 
-- [ ] Classifier proves the documented recurrence and rejects every unsupported
+- [x] Classifier proves the documented recurrence and rejects every unsupported
   semantic/effect/lifetime category with a stable reason.
-- [ ] Eligible O2/O3 code is converted to a verified accumulator loop and runs
+- [x] Eligible O2/O3 code is converted to a verified accumulator loop and runs
   at depth at least 1,000,000 with bounded stack and correct result.
-- [ ] MIR/LIR/assembly contains no recursive linked call for the positive
+- [x] MIR/LIR/assembly contains no recursive linked call for the positive
   fixture; all rejected fixtures retain correct calls.
-- [ ] Existing direct TCO and controlled-exhaustion contracts remain green.
-- [ ] Supported target parity and explicit limitations are recorded.
-- [ ] Pass, memory, group 6, min/full, generated-sync, and fixed-point gates pass.
-- [ ] Compiler version is bumped exactly once from verified official baseline
+- [x] Existing direct TCO and controlled-exhaustion contracts remain green.
+- [x] Supported target parity and explicit limitations are recorded.
+- [x] Pass, memory, group 6, min/full, generated-sync, and fixed-point gates pass.
+- [x] Compiler version is bumped exactly once from verified official baseline
   lineage for `VIRC-ISS-0052`.
-- [ ] An ACCEPTED REPORT maps all criteria and concludes `READY_FOR_CLOSE`
+- [x] An ACCEPTED REPORT maps all criteria and concludes `READY_FOR_CLOSE`
   before the ISSUE is closed.
 
 ## 14. Related Papers
@@ -234,9 +235,12 @@ uncertainty must skip rather than emit a partial rewrite.
 - `VIRC-ISS-0030`
 - `VIRC-ISS-0053`
 - `VIRC-SPC-0001`
+- `VIRC-RPT-0070`
 
 ## 15. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-10-13 | Created from a fresh source/spec/test audit, advanced through REVIEW and APPROVED, and activated for implementation |
+| 2026-10-13 | Completed the conservative additive-recursion implementation, validation, generated synchronization, fixed point, and 2026.2.7 version gate; linked accepted VIRC-RPT-0070 |
+| 2026-10-13 | Linked VIRC-RPT-0070 |

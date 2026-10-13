@@ -3,7 +3,7 @@ id: "VIRC-ISS-0052"
 type: "ISSUE"
 domain: "VIRC"
 title: "Eligible non-tail self-recursive reductions are not converted to bounded-stack loops"
-status: "IMPLEMENTING"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-10-07"
@@ -22,7 +22,8 @@ related:
     - "VIRC-ISS-0053"
   plans:
     - "VIRC-PLN-0054"
-  reports: []
+  reports:
+    - "VIRC-RPT-0070"
 supersedes: null
 superseded_by: null
 tags:
@@ -208,30 +209,30 @@ materially improve robustness and performance for an important pattern.
 
 ## 10. Acceptance Criteria
 
-- [ ] Define a conservative, reviewable eligibility contract for the initial
+- [x] Define a conservative, reviewable eligibility contract for the initial
       class of non-tail self-recursive reductions, including base-case and
       progress proof requirements.
-- [ ] Prove and test preservation of evaluation order, overflow semantics,
+- [x] Prove and test preservation of evaluation order, overflow semantics,
       error propagation, cleanup, side effects, ownership, borrows, and arena
       lifetimes; decline the optimization when any proof is unavailable.
-- [ ] Convert at least one registered additive reduction fixture equivalent to
+- [x] Convert at least one registered additive reduction fixture equivalent to
       the reproduction into a bounded-stack loop or accumulator at the selected
       optimization level.
-- [ ] Execute the transformed fixture at depth at least 1,000,000 with the
+- [x] Execute the transformed fixture at depth at least 1,000,000 with the
       correct result and bounded stack consumption.
-- [ ] Add structural MIR/LIR or assembly checks proving the eligible fixture no
+- [x] Add structural MIR/LIR or assembly checks proving the eligible fixture no
       longer contains a recursive linked call.
-- [ ] Add negative fixtures for non-associative operations, observable side
+- [x] Add negative fixtures for non-associative operations, observable side
       effects, checked/trapping arithmetic where order matters, pending cleanup,
       thrown errors, aliases, and lifetime-sensitive arena paths.
-- [ ] Preserve all direct TCO regression tests, including the existing rule
+- [x] Preserve all direct TCO regression tests, including the existing rule
       that pass 11 alone must not misclassify non-tail calls.
-- [ ] Record target parity or explicit linked backend limitations instead of
+- [x] Record target parity or explicit linked backend limitations instead of
       generalizing ARM64 evidence.
-- [ ] When the transformation is declined or unavailable, retain correct call
+- [x] When the transformation is declined or unavailable, retain correct call
       semantics and rely on the controlled exhaustion behavior required by
       `VIRC-ISS-0053` rather than unsafe rewriting.
-- [ ] Create a linked PLAN before implementation and an accepted verification
+- [x] Create a linked PLAN before implementation and an accepted verification
       REPORT before resolution or closure; apply the compiler version policy.
 
 ## 11. Related Papers
@@ -244,11 +245,12 @@ materially improve robustness and performance for an important pattern.
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0054` — implemented and completed the proof-gated additive class.
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0070` — accepted verification report concluding
+  `READY_FOR_CLOSE`.
 
 ## 12. Revision History
 
@@ -258,3 +260,6 @@ materially improve robustness and performance for an important pattern.
 | 2026-10-07 | Opened with a reproduced ARM64 stack-exhaustion case, explicit separation from direct TCO, and proof-gated loop-conversion acceptance criteria |
 | 2026-10-13 | Linked VIRC-PLN-0054 |
 | 2026-10-13 | Re-audited active MIR/LIR and native group-6 coverage and advanced through TRIAGED and PLANNED to IMPLEMENTING under VIRC-PLN-0054 |
+| 2026-10-13 | Implemented the proof-gated O2/O3 accumulator-loop reduction, synchronized generated source, and released internal compiler 2026.2.7 |
+| 2026-10-13 | Linked accepted VIRC-RPT-0070 and closed after 1,000,000-depth, structural, negative, regression, fixed-point, and integration verification |
+| 2026-10-13 | Linked VIRC-RPT-0070 |

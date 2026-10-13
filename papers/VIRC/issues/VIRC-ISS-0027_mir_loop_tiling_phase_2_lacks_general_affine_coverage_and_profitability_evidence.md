@@ -211,17 +211,17 @@ correctness closure of `VIRC-ISS-0001`.
 
 ## 10. Acceptance Criteria
 
-- [ ] A PLAN defines the initial phase-2 legality domain, non-goals, loop/CFG
+- [x] A PLAN defines the initial phase-2 legality domain, non-goals, loop/CFG
   representation, tail strategy, arithmetic-order policy, profitability model,
   target policy, rollout, and rollback.
-- [ ] The production pass removes the exact six-instruction/position dependency
+- [x] The production pass removes the exact six-instruction/position dependency
   for the newly supported domain and performs a real CFG/SSA strip-mining or
   equivalently general transformation whose correctness does not depend on the
   constants 16 and 120.
-- [ ] Positive structural fixtures cover at least: a body with multiple pure
+- [x] Positive structural fixtures cover at least: a body with multiple pure
   operations, a supported non-zero lower bound, and a supported trip count with
   a non-empty tail. Before/after MIR proves actual loop restructuring.
-- [ ] Negative fixtures cover loop-carried dependences, non-rectangular or
+- [x] Negative fixtures cover loop-carried dependences, non-rectangular or
   unsupported domains, calls/barriers, unsupported steps, arithmetic-order
   hazards, and unprofitable cases, each with a stable skip reason.
 - [ ] Differential execution compares O0 with every optimization level that
@@ -233,10 +233,10 @@ correctness closure of `VIRC-ISS-0001`.
   least one representative memory-locality workload shows a statistically
   reported benefit over the same compiler with loop tiling disabled, while a
   documented regression threshold gates default enablement.
-- [ ] Tile-size selection is documented and tested for every enabled target;
+- [x] Tile-size selection is documented and tested for every enabled target;
   hard-coded defaults are permitted only when justified by benchmark evidence
   and retain a safe override or skip policy.
-- [ ] Post-transform CFG/SSA and memory-contract verification passes; the full
+- [x] Post-transform CFG/SSA and memory-contract verification passes; the full
   PRE/loop-transform suite, CLI contract suite, generated-source sync, and
   self-host fixed-point gates remain green.
 - [ ] An ACCEPTED REPORT maps evidence to every criterion, states unsupported
@@ -252,7 +252,7 @@ correctness closure of `VIRC-ISS-0001`.
 
 ### Plans
 
-- None yet. A dedicated phase-2 PLAN is required before implementation.
+- `VIRC-PLN-0053` — active implementation and rollout plan.
 
 ### Reports
 
@@ -268,3 +268,5 @@ correctness closure of `VIRC-ISS-0001`.
 | 2026-10-04 | Linked VIRC-RPT-0027 |
 | 2026-10-13 | Linked VIRC-PLN-0053 |
 | 2026-10-13 | Re-audited the native implementation and 21-test runner and advanced through TRIAGED and PLANNED to IMPLEMENTING under VIRC-PLN-0053 |
+| 2026-10-13 | Landed the real four-level tile/point CFG transform, affine legality model, target tile policy, stable skip reasons, structural/negative tests, and benchmark harness |
+| 2026-10-13 | Kept phase 2 explicit-only: retained benchmark selected tile 64 but measured -0.974% runtime benefit (77,920,000 ns tiled vs 77,168,000 ns disabled), so the profitability/default-rollout and accepted-report criteria remain open |

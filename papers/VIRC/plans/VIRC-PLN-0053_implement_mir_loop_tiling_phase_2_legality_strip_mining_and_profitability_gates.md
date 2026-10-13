@@ -239,13 +239,13 @@ correctness, performance, or fixed-point gate failure.
 
 ## 13. Exit Criteria
 
-- [ ] Initial legality domain and stable negative reasons are implemented.
-- [ ] Real tile/point CFG supports multiple operations, non-zero bounds, and a
+- [x] Initial legality domain and stable negative reasons are implemented.
+- [x] Real tile/point CFG supports multiple operations, non-zero bounds, and a
   non-empty tail without constants 16/120 being semantic prerequisites.
-- [ ] Structural, differential, negative, and mutation gates pass.
+- [x] Structural, differential, negative, and mutation gates pass.
 - [ ] Retained benchmark evidence selects the target tile policy and satisfies
   the documented rollout/regression thresholds.
-- [ ] CFG/SSA, memory, PRE/loop, CLI, pass architecture, min/full, generated
+- [x] CFG/SSA, memory, PRE/loop, CLI, pass architecture, min/full, generated
   sync, and fixed-point gates pass.
 - [ ] Compiler version is bumped exactly once from verified official baseline
   lineage for `VIRC-ISS-0027`.
@@ -264,3 +264,5 @@ correctness, performance, or fixed-point gate failure.
 | Date | Change |
 |---|---|
 | 2026-10-13 | Created from a fresh source/test audit, advanced through REVIEW and APPROVED, and activated for implementation |
+| 2026-10-13 | Implemented the affine legality model and verified tile/point CFG with tail support; structural, negative, mutation, integration, generated-sync, and fixed-point gates pass |
+| 2026-10-13 | Retained explicit-only rollout because the retained target benchmark measured -0.974% benefit; profitability, version-bump, accepted-report, and closure criteria remain open |
