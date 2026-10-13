@@ -68,9 +68,14 @@ after that release is:
 | `2026.2.3` | `VIRC-ISS-0040` | compiler/runtime allocation path |
 | `2026.2.4` | `VIRC-ISS-0017` | compiler SIMD lowering |
 | `2026.2.5` | `VIRC-ISS-0003` | compiler Q8 dispatch and external-view semantics |
+| `2026.2.6` | `VIRC-ISS-0041` | compiler scalar CPU code generation and throughput |
+| `2026.2.7` | `VIRC-ISS-0052` | bounded-stack additive self-recursion reduction |
 
 `VIRC-ISS-0020` and `VIRC-ISS-0067` are excluded because their completed work
 changes tests/governance only, not the compiler or shipped compiler assets.
+`VIRC-ISS-0027` is also excluded until its performance rollout gate passes and
+the ISSUE is completed; its current phase-2 implementation remains explicitly
+enabled only and does not consume a completion version.
 
 Do not bump historical papers, external protocol versions, stdlib ABI versions,
 or editor-extension versions merely because the compiler version changes.
