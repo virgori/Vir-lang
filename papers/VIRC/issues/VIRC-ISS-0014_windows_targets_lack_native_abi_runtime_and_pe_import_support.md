@@ -3,11 +3,11 @@ id: "VIRC-ISS-0014"
 type: "ISSUE"
 domain: "VIRC"
 title: "Windows targets lack native ABI runtime and PE import support"
-status: "TRIAGED"
+status: "REJECTED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-03"
-updated: "2026-10-12"
+updated: "2026-10-13"
 owners:
   - "VIRC"
 components:
@@ -22,10 +22,11 @@ related:
     - "VIRC-ISS-0009"
     - "VIRC-ISS-0013"
     - "VIRC-ISS-0070"
+    - "VIRC-ISS-0071"
   plans: []
   reports: []
 supersedes: null
-superseded_by: null
+superseded_by: "VIRC-ISS-0071"
 tags:
   - "windows"
   - "win64"
@@ -63,6 +64,10 @@ tại thời điểm audit.
 fail-closed capability matrix. `VIRC-RPT-0018` kết luận Windows native runtime
 còn unimplemented và nên có issue riêng khi được lên lịch. Issue này là follow-up
 đó; nó không reopen correctness work đã đóng của ISS-0009.
+
+Issue được đưa về trạng thái terminal `REJECTED` ngày 2026-10-13 vì phạm vi đã
+được thay thế toàn bộ bởi `VIRC-ISS-0071`. Đây là supersession quản trị, không
+phủ nhận evidence kỹ thuật đã ghi nhận trong tài liệu này.
 
 ## 3. Expected Behavior
 
@@ -255,6 +260,8 @@ it can move independently once ABI/PE contract and native runners are available.
 - `VIRC-ISS-0009` — established typed target dimensions and fail-closed handling;
   this issue supplies the intentionally deferred Windows runtime.
 - `VIRC-ISS-0013` — sibling runtime-provider work for macOS ARM64 LibSystem.
+- `VIRC-ISS-0071` — Windows-only successor preserving this issue's verified
+  evidence and acceptance scope.
 
 ### Plans
 
@@ -273,3 +280,4 @@ it can move independently once ABI/PE contract and native runners are available.
 | 2026-10-03 | Opened and triaged native Windows x64/ARM64 ABI, runtime and PE import support. |
 | 2026-10-03 | Linked VIRC-ISS-0009 and sibling VIRC-ISS-0013. |
 | 2026-10-12 | Linked VIRC-ISS-0070 |
+| 2026-10-13 | Rejected as superseded by the Windows-only VIRC-ISS-0071; preserved prior audit evidence. |

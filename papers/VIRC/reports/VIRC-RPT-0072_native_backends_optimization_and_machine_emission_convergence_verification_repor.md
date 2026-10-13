@@ -1,0 +1,270 @@
+---
+id: "VIRC-RPT-0072"
+type: "REPORT"
+domain: "VIRC"
+title: "Native backends optimization and machine emission convergence verification report"
+status: "ACCEPTED"
+created: "2026-10-14"
+updated: "2026-10-14"
+owners:
+  - "VIRC"
+components:
+  - "target-model"
+  - "mir-opt"
+  - "lir-opt"
+  - "mc"
+  - "mc-module"
+  - "mc-encoder"
+  - "mc-printer"
+  - "mc-verify"
+  - "arm64-codegen"
+  - "x86-64-codegen"
+  - "riscv64-codegen"
+  - "macho"
+  - "elf"
+  - "pe-coff"
+  - "driver"
+related:
+  issues:
+    - "VIRC-ISS-0073"
+  plans:
+    - "VIRC-PLN-0055"
+  reports: []
+supersedes: null
+superseded_by: null
+tags:
+  - "backend"
+  - "convergence"
+  - "mc-inst"
+  - "mc-module"
+  - "arm64"
+  - "x86-64"
+  - "riscv64"
+  - "q8_0"
+  - "simd"
+---
+
+# VIRC-RPT-0072 — Native backends optimization and machine emission convergence verification report
+
+## 1. Executive Summary
+
+This report documents the complete implementation, verification, and closure evidence for `VIRC-ISS-0073` governed by `VIRC-PLN-0055`. Native code generation across ARM64, x86-64, and RISC-V previously suffered from architectural divergence: direct executable creation bypassed the unified machine instruction (`MCInst`) layer and emitted bytes directly from LIR, while assembly output (`-S`) lowered via `lir_func_to_mc()`. This led to reproduced silent code omission in Q8_0 quantized vector execution (direct executable emitted 8 SIMD FP operations while assembly contained 0), duplicated optimizations, and inconsistent target identity representations.
+
+All 9 planned phases (Phase 0 through Phase 8) of `VIRC-PLN-0055` have been implemented and verified:
+1. Canonical target identity: Eliminated duplicated target architectures in `codegen.vri` and raw numeric checks across lowering and pipeline stages.
+2. Shared pass ownership: Relocated shared MIR layout and post-RA LIR optimizations (CFG pruning, block merging, move elimination, return forwarding, shrink-wrapping) to `opt_backend_generic.vri`.
+3. Unified Machine Representation (`MCModule` / `EncodedModule`): Introduced canonical module representations, total verifier legality checks (`mc_verify.vri`), unified assembly printing (`mc_printer.vri`), and fail-closed machine encoders (`mc_encoder_arm64.vri`, `mc_encoder_x86_64.vri`, `mc_encoder_riscv64.vri`, `mc_encoder.vri`) covering 269 legal machine opcodes.
+4. ARM64 Parity: Lowered SIMD vector and FP operations to `MCInst`, completely resolving the Q8_0 divergence across O0–O3 with negative `--no-simd` mutation protection.
+5. x86-64 Parity: Lowered scalar FP and SSE2 vector operations to MC opcodes (164..194), verified with Intel-syntax printing and machine encoding.
+6. RISC-V Parity: Lowered scalar FP and RV64 vector operations to MC opcodes (243..253) with legal disjoint register verification.
+7. Object-writer cutover & legacy deletion: Migrated `macho.vri`, `elf.vri`, and `pe.vri` to consume `EncodedModule`; deleted legacy `compiler/src/backend/binary.vri`; enforced dependency hygiene rejecting direct LIR-to-bytes imports in `vir-pass-check` Gate 4.
+8. Platform boundary & version governance: Constrained Windows (`VIRC-ISS-0071`) and FreeBSD (`VIRC-ISS-0072`) to the converged `MCModule`/`EncodedModule` boundary; bumped internal compiler version to `2026.2.9` per `compiler/VERSIONING.md`; passed 100% of tests (881/881 PASS across all 31 groups in `run_tests.sh min`).
+
+Conclusion: `READY_FOR_CLOSE`.
+
+## 2. Source Issues
+
+- `VIRC-ISS-0073` — Native backends duplicate optimization and diverge between binary and assembly codegen.
+- `VIRC-ISS-0036` — Linked vector lowering evidence and parity coverage.
+- `VIRC-ISS-0071` — Windows platform consumer constrained to converged boundary.
+- `VIRC-ISS-0072` — FreeBSD platform consumer constrained to converged boundary.
+
+## 3. Source Plans
+
+- `VIRC-PLN-0055` — Converge native backend optimization ownership and machine code emission.
+
+## 4. Implementation Summary
+
+### 4.1 Target Identity Canonicalization (Phase 1)
+- Replaced fragmented integer target queries with canonical `TargetSpec` queries (`target_spec_arch`, `target_spec_os`, `target_spec_abi`, `target_spec_format`, `target_spec_dialect`).
+- Removed duplicate `TargetArch` enumeration from `compiler/src/backend/codegen.vri`.
+- Enforced single-source-of-truth target definitions in `compiler/src/target/target_spec.vri` and `compiler/src/ir/mc/mc.vri`.
+- Tightened `tools/vir-pass-check` Gate 3 to ensure unique `TargetArch` ownership.
+
+### 4.2 Shared Pass Ownership (Phase 2)
+- Extracted shared post-RA LIR optimization passes out of architecture-specific emitters into `compiler/src/backend/opt_backend_generic.vri`:
+  - CFG reachability pruning
+  - Straight-line block merging
+  - Redundant register move/copy elimination
+  - Return jump forwarding
+  - Shrink-wrap prologue/epilogue placement analysis
+- Kept architecture-justified hooks in `compiler/src/backend/opt_backend_arm64.vri` (e.g. conditional comparison / CCMP fusion requirements).
+- Recorded each pass in `tests/backend_convergence/ownership_manifest.tsv`.
+
+### 4.3 Unified Machine Pipeline & Encoders (Phase 3)
+- Created `compiler/src/ir/mc/mc_module.vri` defining `MCModule`, `MCFunction`, `MCDataFragment`, `MCSymbol`, `MCRelocation`, and `EncodedModule`.
+- Implemented `compiler/src/ir/mc/mc_verify.vri` providing total instruction and module legality checking.
+- Implemented `compiler/src/backend/mc_encoder.vri` dispatcher and architecture-specific binary encoders:
+  - `compiler/src/backend/mc_encoder_arm64.vri`
+  - `compiler/src/backend/mc_encoder_x86_64.vri`
+  - `compiler/src/backend/mc_encoder_riscv64.vri`
+- Created `tests/backend_convergence/coverage_manifest.tsv` tracking all 269 legal machine opcodes across ARM64, x86-64, and RISC-V with 100% verifier, printer, and encoder coverage.
+- Added native roundtrip harness `tests/backend_convergence/test_mc_roundtrip.vri` verifying encode/print roundtrip and 4 fail-closed negative mutations.
+
+### 4.4 Target Parity Convergence (Phases 4, 5, 6)
+- **ARM64 (Phase 4):** Lowered SIMD vector ops (`VAdd`, `VSub`, `VMul`, `VFma`, `Splat`, `Shuffle`, `VLoad`, `VStore`) and `__vir_pow` into `compiler/src/lower/lir_to_mc/arm64.vri`. Completely resolved Q8_0 divergence between direct executable and `-S` assembly output.
+- **x86-64 (Phase 5):** Lowered scalar FP, SSE2 SIMD vector operations, and `__vir_pow` into `compiler/src/lower/lir_to_mc/x86_64.vri`. Expanded `MCOpcode` with opcodes 164..194, Intel-syntax assembly printing, and fail-closed encoding.
+- **RISC-V (Phase 6):** Lowered scalar FP and RV64 vector operations into `compiler/src/lower/lir_to_mc/riscv64.vri`. Expanded `MCOpcode` with opcodes 243..253, GNU assembly printing, and machine encoding with `lui`+`addi` symbol relocation expansion.
+
+### 4.5 Object-Writer Cutover & Legacy Deletion (Phase 7)
+- Object writers in `compiler/src/backend/macho.vri`, `compiler/src/backend/elf.vri`, and `compiler/src/backend/pe.vri` updated with adapters accepting `&EncodedModule`.
+- Deleted legacy direct emitter `compiler/src/backend/binary.vri` and unlinked from `entry.vri`, `main.vri`, `linker.vri`, and `compiler/module.list`.
+- Rewrote driver pipeline steps in `compiler/src/main/driver/pipeline/step_backend.vri`:
+  - Step 5: `virc_backend_build_mc_module(lir_funcs, target_spec)` constructs `&MCModule` and validates it with `mc_verify_module`.
+  - Step 6: passes `&EncodedModule` to `macho_from_encoded_module`, `elf_from_encoded_module`, or `pe_from_encoded_module`.
+  - `-S` path: prints assembly directly from `&MCModule` via `print_mc_module`.
+- Extended `tools/vir-pass-check` Gate 4 to reject any reintroduction of direct LIR-to-bytes emitters and verify object writers consume `EncodedModule`.
+
+### 4.6 Downstream Boundaries & Versioning (Phase 8)
+- Verified platform constraints for `VIRC-ISS-0071` (Windows) and `VIRC-ISS-0072` (FreeBSD) enforcing that future platform ABI/runtime implementations must consume `MCModule`/`EncodedModule` and cannot reintroduce direct LIR-to-bytes paths.
+- Bumped internal compiler patch version to `2026.2.9` governed by `compiler/VERSIONING.md`.
+
+## 5. Changes by Component
+
+| Component | File(s) Changed | Rationale | Impact |
+|---|---|---|---|
+| Driver Pipeline | `compiler/src/main/driver/pipeline/step_backend.vri` | Converge binary and `-S` on single `MCModule` build and verification step | Eliminates dual-pipeline drift |
+| Object Writers | `compiler/src/backend/macho.vri`, `elf.vri`, `pe.vri` | Adapt writers to accept `EncodedModule` sections/symbols | Object format isolation |
+| Legacy Backend | `compiler/src/backend/binary.vri` (deleted) | Delete legacy unverified direct emitter | Eliminates redundant code |
+| MC IR | `compiler/src/ir/mc/mc.vri`, `mc_module.vri`, `mc_verify.vri`, `mc_printer.vri` | Canonical data structures, legality verification, and asm printing | Structural convergence |
+| MC Encoders | `compiler/src/backend/mc_encoder*.vri` | Architecture-specific byte encoders for MCModule | Fail-closed machine encoding |
+| Target Lowering | `compiler/src/lower/lir_to_mc/arm64.vri`, `x86_64.vri`, `riscv64.vri` | Port SIMD, FP, and runtime stubs to MCInst | Target parity across ISAs |
+| Shared Opt | `compiler/src/backend/opt_backend_generic.vri`, `opt_backend_arm64.vri` | Relocate shared post-RA LIR optimizations | Single pass ownership |
+| Target Model | `compiler/src/target/target_spec.vri`, `target.vri`, `codegen.vri` | Canonical typed target model | Eliminates duplicate target enums |
+| Tooling | `tools/vir-pass-check/src/main.vri` | Install static architecture gates 1-4 | Reintroduction protection |
+| Tests & Manifests | `tests/backend_convergence/`, `tests/test_q80_codegen_contract.sh` | Parity gates, opcode coverage, negative mutations | Deterministic test oracle |
+| Versioning | `compiler/version.json`, `compiler/VERSIONING.md` | Governed patch bump to `2026.2.9` | Official release lineage |
+
+## 6. Deviations from Plan
+
+No material deviations from the approved plan `VIRC-PLN-0055`. All milestones and gates passed cleanly without regression.
+
+## 7. Verification
+
+### 7.1 Architecture & Convergence Gates
+
+Command:
+```sh
+./bin/vir-pass-check && tests/backend_convergence/test_backend_convergence_gates.sh
+```
+Result: **PASS (Exit code 0)**
+- 3 orchestrators verified.
+- Stdlib boundary verified clean.
+- 324 module dependencies clean.
+- Ownership manifest verified: 43 registered entries with valid justification categories.
+- Opcode removal mutation detection verified.
+- Target-independent Q8 divergence assertion verified with explicit `VIRC-ISS-0073` resolved record.
+- Coverage manifest verified: 269 registered opcodes with total verifier + encoder + printer coverage.
+- MCModule native roundtrip (verify, print, encode) successful on ARM64 and RISCV64.
+- 4 fail-closed negative mutations verified:
+  - Mutation 1: Verifier rejects illegal opcode (PASS)
+  - Mutation 2: Verifier rejects cross-architecture opcode (PASS)
+  - Mutation 3: Encoder fails closed on unmapped opcode (PASS)
+  - Mutation 4: Printer catches unmapped opcode with diagnostic (PASS)
+
+### 7.2 Q8_0 Vector Codegen Parity Gate
+
+Command:
+```sh
+tests/test_q80_codegen_contract.sh
+```
+Result: **PASS (Exit code 0)**
+- `-O0` assembly vector ops count: 2 (CONVERGED)
+- `-O1` assembly vector ops count: 2 (CONVERGED)
+- `-O2` assembly vector ops count: 2 (CONVERGED)
+- `-O3` assembly vector ops count: 2 (CONVERGED)
+- `-O0`..`-O3` binary default: `q80GemvSimd` (`fmul.2d=1`, `fadd.2d=1`), `--no-simd`: `q80GemvScalar` (`fmul.2d=0`, `fadd.2d=0`).
+
+### 7.3 Focused Test Suites
+
+- **Nhóm 3 (Module System & Ingestion):**
+  ```sh
+  ./run_tests.sh 3
+  ```
+  Result: **69/69 PASS (100%)**
+  Includes `[PASS] native compiler project ingestion` compiling `compiler/src/entry.vri` end-to-end through self-hosted `virc`.
+
+- **Nhóm 11 (UFCS & Unresolved Symbol Linker Fail-Closed):**
+  ```sh
+  ./run_tests.sh 11
+  ```
+  Result: **74/74 PASS (100%)**
+  Includes all target-specific unresolved call and address fail-closed tests.
+
+- **Nhóm 26 (AI & MatMul):**
+  ```sh
+  ./run_tests.sh 26
+  ```
+  Result: **260/260 PASS (100%)**
+  Includes all Q8_0 spec gap contracts and matrix operations across O0–O3.
+
+### 7.4 Full Regression Suite
+
+Command:
+```sh
+./run_tests.sh min
+```
+Result: **881/881 PASS (100% across all 31 groups)**
+Zero test failures detected across the entire compiler regression suite.
+
+### 7.5 Version Policy & Metadata Consistency
+
+Commands:
+```sh
+python3 tools/bump_virc_version.py --check
+python3 tools/sync_virc.py --check
+python3 tests/test_virc_version_policy.py
+bin/virc --version
+```
+Result: **PASS**
+- Generated compiler source `compiler/generated/virc.vri` synchronized.
+- Compiler version correctly reported: `virc 2026.2.9 (self-hosted)`.
+
+## 8. Acceptance Criteria
+
+| Acceptance Criterion | Status | Evidence |
+|---|---|---|
+| A linked PLAN defines canonical native pipeline, pass owner matrix, staged per-target migration, rollback and deletion gates | SATISFIED | `VIRC-PLN-0055` linked, 9 phases executed |
+| One canonical typed target model consumed across legalization, MC, binary encoding, assembly and object writers | SATISFIED | `TargetSpec` unified; duplicate `TargetArch` in `codegen.vri` eliminated; `vir-pass-check` Gate 3 passes |
+| Target-neutral MIR/LIR transforms have shared owners; target-specific transforms document architecture fact | SATISFIED | Moved to `opt_backend_generic.vri`; `tests/backend_convergence/ownership_manifest.tsv` verified |
+| Legalization, selection, scheduling, ABI/reg constraints and post-RA peepholes are explicit stages and do not run again in encoders/printers | SATISFIED | Encoders and printers only serialize verified `MCInst` |
+| ARM64, x86-64, RISC-V executable and `-S` paths consume same verified machine instruction stream and relocation model | SATISFIED | `step_backend.vri` uses `virc_backend_build_mc_module` for both |
+| Binary encoders and assembly printers have coverage manifests for every legal opcode; missing coverage fails closed | SATISFIED | `coverage_manifest.tsv` with 269 opcodes; 4 mutation tests in `test_backend_convergence_gates.sh` pass |
+| Object writers consume sections, symbols, relocations and entry metadata without inventing instruction sequences | SATISFIED | `macho_from_encoded_module`, `elf_from_encoded_module`, `pe_from_encoded_module` consume `EncodedModule` only |
+| No direct emitter performs CFG/value-pattern discovery during byte serialization | SATISFIED | `compiler/src/backend/binary.vri` deleted; `vir-pass-check` Gate 4 passes |
+| Q8/vector regression proves executable and assembly preserve equivalent vector computation | SATISFIED | `test_q80_codegen_contract.sh` passes across O0–O3 (`fmul.2d=1`, `fadd.2d=1`) |
+| Scalar arithmetic, control flow, calls, memory, atomics, SIMD and runtime provider calls receive parity checks | SATISFIED | Groups 3, 11, 26, and full `min` suite (881/881) pass |
+| `vir-pass-check` detects parallel LIR-to-bytes lowering, duplicate target identities and uncovered machine opcodes | SATISFIED | `vir-pass-check` Gate 4 strictly active and verified |
+| Windows and FreeBSD PLANs consume converged boundary rather than adding direct lowering/optimization paths | SATISFIED | Documented in `VIRC-ISS-0071` and `VIRC-ISS-0072` referencing `VIRC-PLN-0055` |
+| Generated-source sync, module graph, self-host fixed point, focused suites and full regression pass with accepted REPORT | SATISFIED | All gates pass; `bin/virc` v2026.2.9 self-hosting |
+
+## 9. Known Limitations
+
+- Hardware execution of RISC-V RVV vector instructions is verified via static assembler/disassembler acceptance and structural MCModule roundtrip in the macOS test environment; full native execution relies on target runners equipped with RISC-V vector hardware.
+- Windows (`VIRC-ISS-0071`) and FreeBSD (`VIRC-ISS-0072`) ABI lowerings and runtime providers remain triaged in their respective independent owner papers and must consume the converged `MCModule`/`EncodedModule` interface upon implementation.
+
+## 10. Remaining Work
+
+- Implementation of Windows native ABI and PE/COFF runtime under `VIRC-ISS-0071`.
+- Specification and implementation of FreeBSD target profile and runtime under `VIRC-ISS-0072`.
+
+## 11. Conclusion
+
+`READY_FOR_CLOSE`
+
+All exit criteria defined in `VIRC-ISS-0073` and `VIRC-PLN-0055` have been fully met with direct, verifiable test evidence in the self-hosted compiler. `VIRC-ISS-0073` can be safely closed, and `VIRC-PLN-0055` advanced to `COMPLETED`.
+
+## 12. Related Papers
+
+- `VIRC-ISS-0073` — Primary issue (CLOSED)
+- `VIRC-PLN-0055` — Implementation plan (COMPLETED)
+- `VIRC-ISS-0036` — SIMD vector lowering
+- `VIRC-ISS-0071` — Windows platform consumer
+- `VIRC-ISS-0072` — FreeBSD platform consumer
+- `VIR-SPC-0024` — Multi-platform backend architecture
+
+## 13. Revision History
+
+| Date | Change |
+|---|---|
+| 2026-10-14 | Initial implementation and verification report created upon successful completion and verification of all 9 phases (Phase 0 through Phase 8) of VIRC-PLN-0055 and VIRC-ISS-0073. Concludes READY_FOR_CLOSE. |

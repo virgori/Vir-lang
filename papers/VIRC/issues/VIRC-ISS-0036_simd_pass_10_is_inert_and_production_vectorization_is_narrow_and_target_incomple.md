@@ -7,7 +7,7 @@ status: "TRIAGED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-04"
-updated: "2026-10-09"
+updated: "2026-10-13"
 owners:
   - "compiler"
 components:
@@ -27,7 +27,9 @@ related:
     - "VIRC-ISS-0009"
     - "VIRC-ISS-0017"
     - "VIRC-ISS-0057"
-  plans: []
+    - "VIRC-ISS-0073"
+  plans:
+    - "VIRC-PLN-0055"
   reports: []
 supersedes: null
 superseded_by: null
@@ -68,7 +70,8 @@ lowering.
 
 This issue records the general compiler and target-lowering gap. Dense tensor
 matmul remains scoped to `VIRC-ISS-0017`; binary/MCInst architectural
-convergence remains scoped to `VIRC-ISS-0009` except for the vector-specific
+convergence is tracked by multi-target `VIRC-ISS-0073`, while this issue keeps
+the vector-specific
 correctness evidence recorded here.
 
 The audit used the active canonical compiler sources and `bin/virc 4.2.1` on
@@ -377,6 +380,8 @@ For every accepted target/feature row, verification must include:
 
 - `VIRC-ISS-0009` — Native codegen conflates architecture, OS, ABI, and object format.
 - `VIRC-ISS-0017` — Dense tensor matmul lacks required target-native SIMD lowering.
+- `VIRC-ISS-0073` — owns multi-target binary/assembly convergence and pass
+  ownership; this issue owns SIMD breadth and vector-specific correctness.
 
 ### Plans
 
@@ -393,3 +398,5 @@ For every accepted target/feature row, verification must include:
 | 2026-10-04 | Created and triaged from active-source inspection, optimizer JSON traces, focused SIMD contracts, O0-O3 disassembly, and `-S` parity audit |
 | 2026-10-08 | Linked VIRC-ISS-0057 |
 | 2026-10-09 | Added audited MC opcode requirements for ARM64 NEON, x86 SSE/AVX/FMA, RISC-V RVV, and Wasm SIMD128; added direct-binary versus `-S` evidence and fused-FMA legality gates |
+| 2026-10-13 | Reassigned multi-target binary/MC convergence from historical VIRC-ISS-0009 scope to VIRC-ISS-0073 and retained vector-specific ownership here. |
+| 2026-10-13 | Linked VIRC-PLN-0055 |

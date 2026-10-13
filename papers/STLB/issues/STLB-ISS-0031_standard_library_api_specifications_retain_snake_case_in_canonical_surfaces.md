@@ -17,7 +17,8 @@ components:
   - "documentation"
   - "validation"
 related:
-  issues: []
+  issues:
+    - "STLB-ISS-0034"
   plans: []
   reports: []
 supersedes: null
@@ -192,7 +193,8 @@ automatic gate preventing additional naming drift.
 
 ### Issues
 
-- None yet.
+- `STLB-ISS-0034` tracks the concrete `rand` / `crypto.rng` naming,
+  compatibility, ownership, and entropy-boundary migration.
 
 ### Plans
 
@@ -206,5 +208,6 @@ automatic gate preventing additional naming drift.
 
 | Date | Change |
 |---|---|
+| 2026-10-13 | Linked the dedicated rand and crypto.rng naming issue STLB-ISS-0034 |
 | 2026-10-09 | Linked the active `VIR-SPC-0020` naming contract and corrected the `net.socketAddress` canonical target |
 | 2026-10-09 | Opened from a field-aware audit of canonical API registry naming |

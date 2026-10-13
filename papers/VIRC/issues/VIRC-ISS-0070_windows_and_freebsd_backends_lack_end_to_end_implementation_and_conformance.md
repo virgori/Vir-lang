@@ -3,11 +3,11 @@ id: "VIRC-ISS-0070"
 type: "ISSUE"
 domain: "VIRC"
 title: "Windows and FreeBSD backends lack end-to-end implementation and conformance"
-status: "OPEN"
+status: "REJECTED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-12"
-updated: "2026-10-12"
+updated: "2026-10-13"
 owners:
   - "VIRC"
 components:
@@ -23,10 +23,12 @@ components:
 related:
   issues:
     - "VIRC-ISS-0014"
+    - "VIRC-ISS-0071"
+    - "VIRC-ISS-0072"
   plans: []
   reports: []
 supersedes: null
-superseded_by: null
+superseded_by: "VIRC-ISS-0072"
 tags:
   - "windows"
   - "freebsd"
@@ -58,6 +60,13 @@ coi là tên canonical đã phê duyệt.
 Issue này là issue điều phối cho việc đưa cả hai họ backend lên trạng thái có thể
 compile, link, kiểm tra độc lập và chạy native. Nó không thay thế
 `VIRC-ISS-0014`; toàn bộ tiêu chí Windows chuyên biệt vẫn do issue đó quản lý.
+
+Issue được đưa về trạng thái terminal `REJECTED` ngày 2026-10-13 vì scope ghép
+hai platform tạo dependency và closure gate không độc lập. Windows nay do
+`VIRC-ISS-0071` quản lý; phần FreeBSD độc lập được supersede bởi
+`VIRC-ISS-0072`. Metadata `superseded_by` trỏ tới successor của phần công việc
+mới mà issue này đã mở, còn quan hệ với Windows successor được giữ trong
+`related.issues` và lịch sử này.
 
 ## 2. Context
 
@@ -286,6 +295,8 @@ tiếp theo nhưng không cho phép bỏ qua SPEC/runtime/native-runner gates.
   runtime provider và PE import/unwind support.
 - `VIRC-ISS-0009` — đã tách architecture, OS, ABI và object format, đồng thời
   thiết lập fail-closed behavior cho target chưa hoàn chỉnh.
+- `VIRC-ISS-0071` — issue độc lập cho Windows x64 và Windows ARM64.
+- `VIRC-ISS-0072` — FreeBSD-only successor của issue phối hợp này.
 
 ### Plans
 
@@ -309,3 +320,4 @@ tiếp theo nhưng không cho phép bỏ qua SPEC/runtime/native-runner gates.
 | 2026-10-12 | Opened coordinated Windows and FreeBSD backend implementation issue from current target/runtime source audit and direct compiler probes |
 | 2026-10-12 | Advanced to OPEN and linked the existing Windows-specific source issue VIRC-ISS-0014 |
 | 2026-10-12 | Linked VIRC-ISS-0014 |
+| 2026-10-13 | Rejected mixed-platform scope; split Windows into VIRC-ISS-0071 and superseded FreeBSD ownership with VIRC-ISS-0072. |
