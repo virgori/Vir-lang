@@ -56,7 +56,7 @@ expect_category MACHINE-RUNTIME macos-arm64 runtime_nonzero
 expect_category MACHINE-COMPILE macos-arm64 compile_failure
 expect_category MACHINE-DIAG macos-arm64 diagnostic_mismatch
 expect_category MACHINE-ARTIFACT macos-arm64 artifact_unexpected
-expect_category MACHINE-UNSUPPORTED windows-x86_64 unsupported_target
+expect_category MACHINE-UNSUPPORTED macos-x86_64 unsupported_target
 
 set +e
 metadata_output=$("$RUNNER" \

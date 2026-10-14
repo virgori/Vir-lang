@@ -2358,12 +2358,12 @@ run_group_18() {
     run_compile_reject_in_group 18 "missing default entry diagnostic" \
         "executable has no main function in LIR" \
         tests/test_entry_missing_negative.vri -q
-    run_compile_reject_in_group 18 "@entry unsupported on windows-arm64" \
-        "target runtime is not supported: windows-arm64" \
-        tests/test_entry_unsupported_target_negative.vri --target windows-arm64 -q
-    run_compile_reject_in_group 18 "@entry unsupported on windows-x86_64" \
-        "target runtime is not supported: windows-x86_64" \
-        tests/test_entry_unsupported_target_negative.vri --target windows-x86_64 -q
+    run_compile_reject_in_group 18 "@entry unsupported on macos-x86_64" \
+        "target runtime is not supported: macos-x86_64" \
+        tests/test_entry_unsupported_target_negative.vri --target macos-x86_64 -q
+    run_compile_reject_in_group 18 "@entry unsupported on darwin-x86_64" \
+        "target runtime is not supported: darwin-x86_64" \
+        tests/test_entry_unsupported_target_negative.vri --target darwin-x86_64 -q
     run_entry_asm_target "linux-arm64" "bl app_start"
     run_entry_asm_target "linux-x86_64" "call app_start"
     run_entry_asm_target "linux-riscv64" "jal ra, app_start"

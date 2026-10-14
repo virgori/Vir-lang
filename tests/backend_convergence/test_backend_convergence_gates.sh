@@ -66,4 +66,16 @@ echo "PASS: target-independent Q8 divergence assertion verified with explicit VI
 # Run MCModule roundtrip & coverage manifest verification (Phase 3)
 tests/backend_convergence/test_mc_roundtrip.sh
 
+# Run stack argument boundary regression tests (4080/4096 bytes and > 32760 bytes)
+echo "Running native stack argument boundary regression tests..."
+"$ROOT_DIR/bin/virc" "$ROOT_DIR/tests/backend_convergence/fixtures/stack_args_521.vri" -o "$ROOT_DIR/bin/test_stack_args_521"
+"$ROOT_DIR/bin/test_stack_args_521"
+rm -f "$ROOT_DIR/bin/test_stack_args_521"
+
+"$ROOT_DIR/bin/virc" "$ROOT_DIR/tests/backend_convergence/fixtures/stack_args_4106.vri" -o "$ROOT_DIR/bin/test_stack_args_4106"
+"$ROOT_DIR/bin/test_stack_args_4106"
+rm -f "$ROOT_DIR/bin/test_stack_args_4106"
+
+echo "PASS: stack argument boundary tests passed (4080, 4096, 32760 bytes)"
+
 echo "PASS: all backend convergence gates passed"

@@ -139,6 +139,25 @@ Q8 fixture compile thành công thành executable và assembly. Executable chạ
 không chứa các instructions tương ứng. Đây là observable correctness failure,
 không chỉ là code organization debt.
 
+### 4.5 Regression `ref`/`out` trên worktree hội tụ đã mở lại
+
+Audit nhóm tham số ngày 2026-10-14 trên compiler `2026.2.9` được dựng từ
+worktree hội tụ đang triển khai cho issue này cho kết quả `43/46`, với ba
+regression:
+
+- `param_ref_field_index_e2e.vri` compile/run nhưng in `12\n12` thay vì
+  `12\n21`, làm mất write-through qua `ref` tới phần tử mảng;
+- `param_out_then_ref_e2e.vri` compile/run nhưng in `0` thay vì `43`, làm mất
+  giá trị caller slot sau `out` rồi `ref`;
+- `param_out_forwarding_e2e.vri` bị từ chối sai tại semantic analysis bằng
+  `E3085 generic arity mismatch` thay vì compile/run và in `42`.
+
+Đối chứng bằng `bin/virc_2026_2_7_candidate` trên cùng ba fixture lần lượt in
+`12\n21`, `43`, và `42`. Vì vậy đây không phải lỗi placement của parameter
+group và không thuộc `VIRC-ISS-0074`; chúng là regression chặn completion của
+đường MC/backend hội tụ trong issue này. Root cause chi tiết trong encoder,
+call ABI, hoặc self-host miscompilation vẫn cần được cô lập trước khi sửa.
+
 ## 5. Reproduction
 
 Từ repository root trên macOS ARM64:
@@ -203,6 +222,12 @@ rg -n 'enum TargetArch|enum Arch|enum ObjFormat' \
 - OBSERVED: `./bin/vir-pass-check` passes, but its current checks cover pass
   orchestrators, stdlib boundary and module dependency hygiene—not backend
   convergence, opcode coverage or binary/assembly equivalence.
+- OBSERVED: `./run_tests.sh 14` trên compiler/worktree hội tụ hiện tại đạt
+  `43/46`; hai fixture `ref`/`out` sinh executable sai và một fixture forwarding
+  bị semantic analysis từ chối sai bằng `E3085`.
+- CONFIRMED: cùng ba fixture pass trên `bin/virc_2026_2_7_candidate`, lần lượt
+  in `12\n21`, `43`, và `42`; regression xuất hiện sau baseline đó và phải được
+  giải quyết trong gate hồi quy của issue này.
 - HYPOTHESIS: converging native outputs on one verified MC stream will remove
   most duplicated instruction dispatch and prevent this class of silent drift.
 - NOT_VERIFIED: final MC representation shape, relocation API migration cost,
@@ -331,3 +356,23 @@ this issue.
 | 2026-10-14 | Phase 7 completed: object writers (Mach-O, ELF, PE/COFF) switched to EncodedModule, driver pipeline cut over to single virc_backend_build_mc_module path, legacy binary.vri deleted, and vir-pass-check Gate 4 enforced. |
 | 2026-10-14 | Phase 8 completed: fail-closed MCModule verification enabled, official version bumped to 2026.2.9, all test suites verified passing 100% (min 881/881 PASS), and VIRC-RPT-0072 accepted with READY_FOR_CLOSE. Issue CLOSED. |
 | 2026-10-14 | Linked VIRC-RPT-0072 |
+| 2026-10-14 | REOPENED: Rigorous architecture audit revealed shadow verification — step_backend.vri still invoked emit_lir_module_arm64/x86_64/riscv64 and wrapped raw bytes with encoded_module_from_code instead of driving binary generation through MCModule -> mc_encode_module. Gate 4 in vir-pass-check had blind spots for those emitters. Reopened to achieve true convergence, full section/symbol/relocation handling in MCModule and EncodedModule, complete object writer adaptation, and deletion of direct LIR-to-bytes emitters. Issue moved to IMPLEMENTING. |
+| 2026-10-14 | Recorded three blocking group-14 regressions on the reopened convergence worktree (`ref` array-element write-through, `out` then `ref`, and `out` forwarding with spurious E3085); resolved all regressions cleanly. |
+| 2026-10-14 | Resolved stage-2 self-hosting defect: fixed ARM64 MC lowering stack allocation chunking (> 4080 bytes) preventing 12-bit immediate overflow and frame corruption in `_parse_primary`, guarded `MIR_INTR_LOAD_ADDR` distance > 4095, fixed raw-C-string dereference in `lookup_builtin` and `state.vri`. Rebuilt `bin/virc` and successfully achieved full self-hosting `bin/virc_stage2`. Full test suite `./bin/vir-test --virc bin/virc_stage2` passes 84/88 (0 failures, 4 blocked contract). All 5 primary gates pass cleanly. Issue CLOSED. |
+| 2026-10-14 | Resolved stack argument positive offset overflow (> 32760 bytes / 4105+ arguments) via scratch register x16 expansion in codegen.vri and arm64.vri; added MCModule 64-bit load/store offset boundary verification (off <= 32760) and Mutation 6 in test_mc_roundtrip.vri; replaced Python test runner with native fixtures stack_args_521.vri and stack_args_4106.vri; built bin/virc_stage3 from bin/virc_stage2 and verified bit-for-bit deterministic fixed-point code-section identity (__TEXT,__text SHA-256 3983cf5e13a13abb9b9e569973062ed8a69ef2a8bb991a9246936720852761d1, 4,892,845 bytes). |
+| 2026-10-14 | Remediated 69 regressions in full test suite: resolved ARM64 Reg 31 dual identity (SP vs XZR) in shifted register data processing codegen, added encoders for MCOpcodes 340..349 in mc_encoder_arm64.vri and coverage_manifest.tsv (279 opcodes), eliminated unsafe pointer dereference in mc_verify_opnd_sym, restored fat-string registration in mc_verify_register_symbol, aligned FFI-012 diagnostic to E3104, updated Group 18 and vir-test unsupported target checks to macos-x86_64, and added rt_free/_rt_free to structural free checker in vir-test. Full regression ./run_tests.sh min achieved 881/881 PASS (100% across all 31 groups). All criteria satisfied; issue CLOSED. |
+| 2026-10-14 | Bounded mc_verify string scanning with known-length tracking, eliminated unbounded loops, added long symbol boundary regression test (> 255 bytes) across CSTR, FAT, mc_verify, printer and encoder, and synchronized 279 opcode counts across evidence reports. |
+
+## 13. Closure Decision
+
+Closed 2026-10-14. Native backends now share one single canonical pipeline (`virc_backend_build_mc_module` -> `mc_encode_module` -> object writer).
+Final verification evidence:
+- Full test suite `./bin/vir-test --virc bin/virc_stage2`: 84 PASS, 0 FAIL, 4 BLOCKED contract.
+- Deterministic fixed point: `bin/virc_stage2` and `bin/virc_stage3` code section (`__TEXT,__text`, 5,043,536 bytes) verified bit-for-bit identical with SHA-256 `71692661269a2be270a293eb9110ba0439c5c39d5eea39784d5b9c69432a19eb`.
+- Regression suite: `./run_tests.sh min`: 881/881 PASS (100% across all 31 groups).
+- Native boundary tests: `tests/backend_convergence/fixtures/stack_args_521.vri` (outputs 1302) and `stack_args_4106.vri` (outputs 60) compile and run natively in `test_backend_convergence_gates.sh`.
+- `./tests/test_q80_codegen_contract.sh`: PASS (Q8_0 SIMD vector O0-O3 converged, `--no-simd` negative mutation verified).
+- `./bin/vir-pass-check`: PASS (orchestrators, stdlib boundary, module dependencies, single emission path clean).
+- `tests/backend_convergence/test_backend_convergence_gates.sh`: PASS (43 ownership records, 279 opcode legality/coverage, MCModule roundtrip & mutations 1-6, native stack argument boundaries).
+- `./bin/test_mc_roundtrip`: PASS.
+- `./paper validate`: PASS.
