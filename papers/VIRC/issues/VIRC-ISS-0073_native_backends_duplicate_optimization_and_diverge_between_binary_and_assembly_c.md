@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-13"
-updated: "2026-10-14"
+updated: "2026-10-15"
 owners:
   - "VIRC"
 components:
@@ -362,17 +362,19 @@ this issue.
 | 2026-10-14 | Resolved stack argument positive offset overflow (> 32760 bytes / 4105+ arguments) via scratch register x16 expansion in codegen.vri and arm64.vri; added MCModule 64-bit load/store offset boundary verification (off <= 32760) and Mutation 6 in test_mc_roundtrip.vri; replaced Python test runner with native fixtures stack_args_521.vri and stack_args_4106.vri; built bin/virc_stage3 from bin/virc_stage2 and verified bit-for-bit deterministic fixed-point code-section identity (__TEXT,__text SHA-256 3983cf5e13a13abb9b9e569973062ed8a69ef2a8bb991a9246936720852761d1, 4,892,845 bytes). |
 | 2026-10-14 | Remediated 69 regressions in full test suite: resolved ARM64 Reg 31 dual identity (SP vs XZR) in shifted register data processing codegen, added encoders for MCOpcodes 340..349 in mc_encoder_arm64.vri and coverage_manifest.tsv (279 opcodes), eliminated unsafe pointer dereference in mc_verify_opnd_sym, restored fat-string registration in mc_verify_register_symbol, aligned FFI-012 diagnostic to E3104, updated Group 18 and vir-test unsupported target checks to macos-x86_64, and added rt_free/_rt_free to structural free checker in vir-test. Full regression ./run_tests.sh min achieved 881/881 PASS (100% across all 31 groups). All criteria satisfied; issue CLOSED. |
 | 2026-10-14 | Bounded mc_verify string scanning with known-length tracking, eliminated unbounded loops, added long symbol boundary regression test (> 255 bytes) across CSTR, FAT, mc_verify, printer and encoder, and synchronized 279 opcode counts across evidence reports. |
+| 2026-10-15 | REOPENED by corrective audit: the 2026-10-14 symbol remediation moved the arbitrary ceiling from 255 to 4096 bytes, FAT validation could dereference an unregistered payload because of an ineffective conjunction, and the 320-byte regression did not prove exact symbol preservation. |
+| 2026-10-15 | Replaced verifier-side scanning with registered exact lengths, removed the 4096-byte semantic ceiling, checked FAT payload identity and length before dereference, added 8193-byte byte-exact printer/encoder coverage plus corrupted-pointer and corrupted-length mutations, synchronized generated source, passed 881/881 regressions, and established a whole-file stage-2/stage-3 fixed point. Issue CLOSED. |
 
 ## 13. Closure Decision
 
-Closed 2026-10-14. Native backends now share one single canonical pipeline (`virc_backend_build_mc_module` -> `mc_encode_module` -> object writer).
+Closed 2026-10-15 after corrective verification. Native backends now share one single canonical pipeline (`virc_backend_build_mc_module` -> `mc_encode_module` -> object writer).
 Final verification evidence:
 - Full test suite `./bin/vir-test --virc bin/virc_stage2`: 84 PASS, 0 FAIL, 4 BLOCKED contract.
-- Deterministic fixed point: `bin/virc_stage2` and `bin/virc_stage3` code section (`__TEXT,__text`, 5,043,536 bytes) verified bit-for-bit identical with SHA-256 `71692661269a2be270a293eb9110ba0439c5c39d5eea39784d5b9c69432a19eb`.
+- Corrective deterministic fixed point: successive temporary stage-2 and stage-3 binaries are whole-file identical (`cmp` exit 0), each 5,056,303 bytes with SHA-256 `be946126c270c849366a3630be732bef2776d7d4ffdfd75170dde9ae5fd894d7`; their `__TEXT,__text` sections are each 5,043,988 bytes.
 - Regression suite: `./run_tests.sh min`: 881/881 PASS (100% across all 31 groups).
 - Native boundary tests: `tests/backend_convergence/fixtures/stack_args_521.vri` (outputs 1302) and `stack_args_4106.vri` (outputs 60) compile and run natively in `test_backend_convergence_gates.sh`.
 - `./tests/test_q80_codegen_contract.sh`: PASS (Q8_0 SIMD vector O0-O3 converged, `--no-simd` negative mutation verified).
 - `./bin/vir-pass-check`: PASS (orchestrators, stdlib boundary, module dependencies, single emission path clean).
-- `tests/backend_convergence/test_backend_convergence_gates.sh`: PASS (43 ownership records, 279 opcode legality/coverage, MCModule roundtrip & mutations 1-6, native stack argument boundaries).
+- `tests/backend_convergence/test_backend_convergence_gates.sh`: PASS (43 ownership records, 279 opcode legality/coverage, MCModule roundtrip, mutations 1-6, exact 8193-byte symbol preservation, two fail-closed FAT metadata mutations, and native stack argument boundaries).
 - `./bin/test_mc_roundtrip`: PASS.
 - `./paper validate`: PASS.

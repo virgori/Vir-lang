@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Native backends optimization and machine emission convergence verification report"
 status: "ACCEPTED"
 created: "2026-10-14"
-updated: "2026-10-14"
+updated: "2026-10-15"
 owners:
   - "VIRC"
 components:
@@ -137,7 +137,11 @@ Conclusion: `READY_FOR_CLOSE`.
 
 ## 6. Deviations from Plan
 
-No material deviations from the approved plan `VIRC-PLN-0055`. All milestones and gates passed cleanly without regression.
+The initial 2026-10-14 remediation retained an undocumented 4096-byte symbol
+ceiling and did not validate FAT payload identity and length before dereference.
+The 2026-10-15 corrective audit reopened the closure evidence, replaced scanning
+with exact-length registration, strengthened the native regression, and reran
+the focused, full-suite, generated-source, and fixed-point gates before acceptance.
 
 ## 7. Verification
 
@@ -155,12 +159,17 @@ Result: **PASS (Exit code 0)**
 - Opcode removal mutation detection verified.
 - Target-independent Q8 divergence assertion verified with explicit `VIRC-ISS-0073` resolved record.
 - Coverage manifest verified: 279 registered opcodes with total verifier + encoder + printer coverage.
-- MCModule native roundtrip (verify, print, encode) successful on ARM64 and RISCV64.
-- 4 fail-closed negative mutations verified:
+- MCModule native roundtrip (verify, print, encode) successful on ARM64, x86-64, and RISC-V.
+- 6 numbered fail-closed opcode/range mutations verified:
   - Mutation 1: Verifier rejects illegal opcode (PASS)
   - Mutation 2: Verifier rejects cross-architecture opcode (PASS)
   - Mutation 3: Encoder fails closed on unmapped opcode (PASS)
   - Mutation 4: Printer catches unmapped opcode with diagnostic (PASS)
+  - Mutation 5: ARM64 12-bit immediate range is enforced (PASS)
+  - Mutation 6: ARM64 64-bit load/store offset range is enforced (PASS)
+- The symbol boundary regression preserves an 8193-byte symbol byte-for-byte in
+  both assembly and `EncodedModule`, and rejects corrupted FAT payload pointers
+  and lengths before payload dereference.
 
 ### 7.2 Q8_0 Vector Codegen Parity Gate
 
@@ -220,6 +229,29 @@ Result: **PASS**
 - Generated compiler source `compiler/generated/virc.vri` synchronized.
 - Compiler version correctly reported: `virc 2026.2.9 (self-hosted)`.
 
+### 7.6 Corrective Symbol-Safety and Fixed-Point Verification
+
+Commands:
+```sh
+tests/backend_convergence/test_backend_convergence_gates.sh
+./run_tests.sh min
+./bin/virc compiler/src/entry.vri -o /private/tmp/virc_0073_stage2
+/private/tmp/virc_0073_stage2 --sysroot "$PWD" compiler/src/entry.vri \
+  -o /private/tmp/virc_0073_stage3
+cmp /private/tmp/virc_0073_stage2 /private/tmp/virc_0073_stage3
+```
+Result: **PASS**
+- No `255`- or `4096`-byte verifier ceiling remains; trusted C-string operands
+  and registered verifier pointers carry exact lengths.
+- FAT validation checks the registered payload pointer and exact registered
+  length before reading the terminating byte or payload bytes.
+- The native regression uses an 8193-byte symbol, proves exact bytes in printer
+  and encoded symbol/entry data, and exercises corrupted FAT pointer and length.
+- `./run_tests.sh min`: 881/881 PASS.
+- Stage 2 and stage 3 are whole-file identical: 5,056,303 bytes, SHA-256
+  `be946126c270c849366a3630be732bef2776d7d4ffdfd75170dde9ae5fd894d7`;
+  `__TEXT,__text` is 5,043,988 bytes in each binary.
+
 ## 8. Acceptance Criteria
 
 | Acceptance Criterion | Status | Evidence |
@@ -229,14 +261,14 @@ Result: **PASS**
 | Target-neutral MIR/LIR transforms have shared owners; target-specific transforms document architecture fact | SATISFIED | Moved to `opt_backend_generic.vri`; `tests/backend_convergence/ownership_manifest.tsv` verified |
 | Legalization, selection, scheduling, ABI/reg constraints and post-RA peepholes are explicit stages and do not run again in encoders/printers | SATISFIED | Encoders and printers only serialize verified `MCInst` |
 | ARM64, x86-64, RISC-V executable and `-S` paths consume same verified machine instruction stream and relocation model | SATISFIED | `step_backend.vri` uses `virc_backend_build_mc_module` for both |
-| Binary encoders and assembly printers have coverage manifests for every legal opcode; missing coverage fails closed | SATISFIED | `coverage_manifest.tsv` with 279 opcodes; 6 mutation tests in `test_backend_convergence_gates.sh` pass |
+| Binary encoders and assembly printers have coverage manifests for every legal opcode; missing coverage fails closed | SATISFIED | `coverage_manifest.tsv` with 279 opcodes; mutations 1-6 plus two corrupted-FAT metadata mutations pass |
 | Object writers consume sections, symbols, relocations and entry metadata without inventing instruction sequences | SATISFIED | `macho_from_encoded_module`, `elf_from_encoded_module`, `pe_from_encoded_module` consume `EncodedModule` only |
 | No direct emitter performs CFG/value-pattern discovery during byte serialization | SATISFIED | `compiler/src/backend/binary.vri` deleted; `vir-pass-check` Gate 4 passes |
 | Q8/vector regression proves executable and assembly preserve equivalent vector computation | SATISFIED | `test_q80_codegen_contract.sh` passes across O0–O3 (`fmul.2d=1`, `fadd.2d=1`) |
 | Scalar arithmetic, control flow, calls, memory, atomics, SIMD and runtime provider calls receive parity checks | SATISFIED | Groups 3, 11, 26, and full `min` suite (881/881 PASS, 100% across all 31 groups) pass |
 | `vir-pass-check` detects parallel LIR-to-bytes lowering, duplicate target identities and uncovered machine opcodes | SATISFIED | `vir-pass-check` Gate 4 strictly active and verified |
 | Windows and FreeBSD PLANs consume converged boundary rather than adding direct lowering/optimization paths | SATISFIED | Documented in `VIRC-ISS-0071` and `VIRC-ISS-0072` referencing `VIRC-PLN-0055` |
-| Generated-source sync, module graph, self-host fixed point, focused suites and full regression pass with accepted REPORT | SATISFIED | All gates pass; `bin/virc` v2026.2.9 self-hosting; stage2 == stage3 `__TEXT,__text` identical (5,043,536 bytes, SHA-256 `71692661269a2be270a293eb9110ba0439c5c39d5eea39784d5b9c69432a19eb`) |
+| Generated-source sync, module graph, self-host fixed point, focused suites and full regression pass with accepted REPORT | SATISFIED | All gates pass; `bin/virc` v2026.2.9 self-hosting; corrective stage2 == stage3 whole-file identity is 5,056,303 bytes with SHA-256 `be946126c270c849366a3630be732bef2776d7d4ffdfd75170dde9ae5fd894d7` |
 
 ## 9. Known Limitations
 
@@ -272,6 +304,8 @@ All exit criteria defined in `VIRC-ISS-0073` and `VIRC-PLN-0055` have been fully
 | 2026-10-14 | Resolved stack argument positive offset overflow (> 32760 bytes / 4105+ arguments) via scratch register x16 expansion in codegen.vri and arm64.vri; added MCModule 64-bit load/store offset boundary verification (off <= 32760) and Mutation 6 in test_mc_roundtrip.vri; removed Python test harness in compliance with vir-native-verification policy, checking in native fixtures stack_args_521.vri and stack_args_4106.vri; built bin/virc_stage3 from bin/virc_stage2 and verified bit-for-bit deterministic code-section identity (__TEXT,__text SHA-256 3983cf5e13a13abb9b9e569973062ed8a69ef2a8bb991a9246936720852761d1). All regression and convergence gates pass. Reconfirmed: READY_FOR_CLOSE. |
 | 2026-10-14 | Remediated 69 regressions in full test suite: fixed ARM64 Reg 31 dual identity (SP vs XZR) in shifted register codegen (arm64_add_rrr/arm64_sub_rrr), added encoders for MCOpcodes 340..349 (scalar FP conversions/loads/stores) in mc_encoder_arm64.vri and coverage_manifest.tsv (279 opcodes), eliminated unsafe pointer dereference in mc_verify_opnd_sym, restored fat-string registration in mc_verify_register_symbol, aligned FFI-012 oracle diagnostic to E3104, updated Group 18 and vir-test unsupported target checks to macos-x86_64, and added rt_free/_rt_free to structural free checker in vir-test. Full regression ./run_tests.sh min achieved 881/881 PASS (100% across all 31 groups). Reconfirmed: READY_FOR_CLOSE. |
 | 2026-10-14 | Bounded mc_verify string scanning with known-length tracking, eliminated unbounded loops, guarded fat symbol dereferences, added long symbol boundary regression test (> 255 bytes) across CSTR, FAT, mc_verify, printer and encoder, and synchronized 279 opcode counts across evidence reports. Reconfirmed: READY_FOR_CLOSE. |
+| 2026-10-15 | Corrective audit invalidated the prior bounded-scan evidence because it retained an arbitrary 4096-byte ceiling, the FAT payload guard could not reject an unknown payload, and the 320-byte test did not prove exact preservation. Closure evidence was reopened. |
+| 2026-10-15 | Replaced scanning with exact-length registration, validated FAT pointer and length before dereference, added 8193-byte exact printer/encoder assertions and corrupted FAT mutations, synchronized generated source, passed 881/881, and proved whole-file stage-2/stage-3 identity. Reconfirmed: READY_FOR_CLOSE. |
 
 ## 14. Final Verification & Closure Addendum (2026-10-14)
 

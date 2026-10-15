@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Converge native backend optimization ownership and machine code emission"
 status: "COMPLETED"
 created: "2026-10-13"
-updated: "2026-10-14"
+updated: "2026-10-15"
 owners:
   - "VIRC"
 components:
@@ -808,3 +808,4 @@ suite counts.
 | 2026-10-14 | Reactivated to ACTIVE following architectural audit uncovering shadow verification. Execution continues on Phase 7 and Phase 8: replacing emit_lir_module_* calls in step_backend.vri with mc_encode_module, adding data fragments/symbols/relocations to MCModule, completing object writer section mapping, adding x86-64 to test_mc_roundtrip, and deleting legacy direct LIR-to-bytes emitters under strict Gate 4. |
 | 2026-10-14 | Phase 7 and Phase 8 re-execution completed with true single-path pipeline (`virc_backend_build_mc_module` -> `mc_encode_module` -> object writer). Resolved stage-2 self-host segfault: fixed ARM64 MC lowering stack allocation chunking (> 4080 bytes) preventing 12-bit immediate overflow and frame corruption in `_parse_primary`, guarded `MIR_INTR_LOAD_ADDR` distance > 4095, fixed raw-C-string dereference in `lookup_builtin` and `state.vri`. Rebuilt `bin/virc` and verified full self-hosting `bin/virc_stage2`. Full test suite `./bin/vir-test --virc bin/virc_stage2` passes 84/88 (0 failures, 4 blocked contract). All 5 primary gates pass cleanly. Plan COMPLETED. |
 | 2026-10-14 | Resolved stack argument positive offset overflow (> 32760 bytes / 4105+ arguments), bounded symbol length tracking in mc_verify.vri, guarded fat symbol dereferences, and long-symbol (> 255 bytes) roundtrip verification; remediated full regression suite to 881/881 PASS (100%); built bin/virc_stage3 from bin/virc_stage2 and verified bit-for-bit deterministic fixed-point code-section identity (__TEXT,__text SHA-256 71692661269a2be270a293eb9110ba0439c5c39d5eea39784d5b9c69432a19eb, 5,043,536 bytes). Plan COMPLETED. |
+| 2026-10-15 | Reactivated for corrective audit after the symbol verifier was found to retain an arbitrary 4096-byte ceiling and an unsafe FAT payload guard. Replaced scanning with exact-length registration, added 8193-byte byte-exact and corrupted-FAT regressions, passed focused and 881/881 full suites, and proved whole-file stage-2/stage-3 identity (SHA-256 `be946126c270c849366a3630be732bef2776d7d4ffdfd75170dde9ae5fd894d7`). Plan COMPLETED. |
