@@ -121,116 +121,142 @@ func max_vreg_lir(func_obj: &LirFunc):
     out max_v
 end.
 
-# ── Bitset Utilities ──
+# ── Sparse Per-VReg Backward Worklist CFG Liveness (VIRC-ISS-0144) ──
 
-func bitset_new(n_words: i64):
-    out avec_new_zeroed_rt(n_words)
+var g_lir_liveness_last_work: i64 = 0
+var g_lir_liveness_last_scratch_bytes: i64 = 0
+
+func lirLivenessLastWork() -> i64:
+    out g_lir_liveness_last_work
 end.
 
-func bitset_clone(src: i64, n_words: i64):
-    var dst = avec_new_cap_rt(n_words)
-    var i = 0
-    when i < n_words loop
-        dst = vec_push_rt(dst, vec_get_rt(src, i))
-        i = i + 1
+func lirLivenessLastScratchBytes() -> i64:
+    out g_lir_liveness_last_scratch_bytes
+end.
+
+func lirLivenessExtendStart(interval: &LiveInterval, pos: i64):
+    let start = interval.start_pos
+    if start < 0 || pos < start do
+        interval.start_pos = pos
     end
-    out dst
 end.
 
-func bitset_get(bs: i64, bit: i64):
-    w = bit / 64
-    b = bit and 63
-    val = vec_get_rt(bs, w)
-    out (val shr b) and 1
-end.
-
-func bitset_set(bs: i64, bit: i64):
-    w = bit / 64
-    b = bit and 63
-    old_val = vec_get_rt(bs, w)
-    vec_set_rt(bs, w, old_val or (1 shl b))
-    out 0
-end.
-
-func bitset_clear(bs: i64, bit: i64):
-    w = bit / 64
-    b = bit and 63
-    mask = 0 - 1 - (1 shl b)
-    old_val = vec_get_rt(bs, w)
-    vec_set_rt(bs, w, old_val and mask)
-    out 0
-end.
-
-func bitset_union(dst: i64, src: i64, n_words: i64):
-    var i = 0
-    when i < n_words loop
-        vec_set_rt(dst, i, vec_get_rt(dst, i) or vec_get_rt(src, i))
-        i = i + 1
+func lirLivenessExtendEnd(interval: &LiveInterval, pos: i64):
+    if pos > interval.end_pos do
+        interval.end_pos = pos
     end
-    out 0
 end.
-
-func bitset_diff(dst: i64, sub: i64, n_words: i64):
-    var i = 0
-    when i < n_words loop
-        mask = 0 - 1 - vec_get_rt(sub, i)
-        vec_set_rt(dst, i, vec_get_rt(dst, i) and mask)
-        i = i + 1
-    end
-    out 0
-end.
-
-func bitset_equals(bs1: i64, bs2: i64, n_words: i64):
-    var i = 0
-    when i < n_words loop
-        if vec_get_rt(bs1, i) != vec_get_rt(bs2, i) do out 0 end
-        i = i + 1
-    end
-    out 1
-end.
-
-# ── Exact Loop Back-Edge Liveness & Call Crossing Analysis ──
 
 # SSA destruction can place a join before its incoming definitions in layout.
-# Extend intervals through CFG live-in/live-out, independently of block order.
+# Extend intervals through exact CFG live-in/live-out using sparse per-vreg
+# backward epoch-marked worklist propagation (O(B + E + V + I + sum|live(v)|)).
 func lirExtendCfgIntervals(funcObj: &LirFunc, intervals: int, blockStarts: int):
+    let
+        blocks = funcObj.blocks
+        blockCount = vec_len_rt(blocks)
+        nodeCount = vec_len_rt(intervals)
+    if blockCount <= 0 || nodeCount <= 0 do
+        g_lir_liveness_last_work = 0
+        g_lir_liveness_last_scratch_bytes = 0
+        out
+    end
     arena:
         let
-            blocks = funcObj.blocks
-            blockCount = vec_len_rt(blocks)
-            nodeCount = vec_len_rt(intervals)
-            wordCount = (nodeCount + 63) / 64
-        var uses = avec_new_rt(); defs = avec_new_rt(); liveIns = avec_new_rt(); liveOuts = avec_new_rt(); successors = avec_new_rt()
-        var bi = 0
+            defSeen = avec_new_zeroed_rt(nodeCount)
+            useSeen = avec_new_zeroed_rt(nodeCount)
+            useHead = avec_new_zeroed_rt(nodeCount)
+            defHead = avec_new_zeroed_rt(nodeCount)
+            predHead = avec_new_zeroed_rt(blockCount)
+            blockEnds = avec_new_zeroed_rt(blockCount)
+            inMark = avec_new_zeroed_rt(blockCount)
+            outMark = avec_new_zeroed_rt(blockCount)
+            defMark = avec_new_zeroed_rt(blockCount)
+            workStack = avec_new_zeroed_rt(blockCount)
+        var
+            useBlocks = avec_new_rt()
+            useNext = avec_new_rt()
+            defBlocks = avec_new_rt()
+            defNext = avec_new_rt()
+            predFrom = avec_new_rt()
+            predNext = avec_new_rt()
+            work: i64 = 0
+            bi = 0
+
+        # Phase 1: Single O(B + I + E) pass over blocks to collect upward-exposed
+        # per-vreg uses, per-vreg defs, and deduplicated CFG predecessor edges.
         when bi < blockCount loop
-            let useSet = avec_new_zeroed_rt(wordCount)
-            let defSet = avec_new_zeroed_rt(wordCount)
-            var targets = avec_new_rt()
-            let instructions = (vec_get_rt(blocks, bi) as LirBlock).instrs
-            var terminated = 0
-            var ii = 0
-            when ii < vec_len_rt(instructions) loop
-                let instruction = vec_get_rt(instructions, ii) as LirInstr
-                let source1 = instruction.src1 as i64
-                let source2 = instruction.src2 as i64
-                let destination = instruction.dst as i64
-                let operation = instruction.op as int
+            let
+                blockMark = bi + 1
+                instructions = (vec_get_rt(blocks, bi) as LirBlock).instrs
+                nInstrs = vec_len_rt(instructions)
+            vec_set_rt(blockEnds, bi, vec_get_rt(blockStarts, bi) + nInstrs)
+            var
+                terminated = 0
+                ii = 0
+            when ii < nInstrs loop
+                let
+                    instruction = vec_get_rt(instructions, ii) as LirInstr
+                    source1 = instruction.src1 as i64
+                    source2 = instruction.src2 as i64
+                    destination = instruction.dst as i64
+                    operation = instruction.op as int
+
                 if lir_opnd_is_vreg(source1) do
                     let id = lir_opnd_vreg_id(source1)
-                    if bitset_get(defSet, id) == 0 do bitset_set(useSet, id) end
+                    if id >= 0 & id < nodeCount do
+                        if vec_get_rt(defSeen, id) != blockMark & vec_get_rt(useSeen, id) != blockMark do
+                            vec_set_rt(useSeen, id, blockMark)
+                            let entry = vec_len_rt(useBlocks)
+                            useBlocks = vec_push_rt(useBlocks, bi)
+                            useNext = vec_push_rt(useNext, vec_get_rt(useHead, id))
+                            vec_set_rt(useHead, id, entry + 1)
+                            work = work + 1
+                        end
+                    end
                 end
                 if lir_opnd_is_vreg(source2) do
                     let id = lir_opnd_vreg_id(source2)
-                    if bitset_get(defSet, id) == 0 do bitset_set(useSet, id) end
+                    if id >= 0 & id < nodeCount do
+                        if vec_get_rt(defSeen, id) != blockMark & vec_get_rt(useSeen, id) != blockMark do
+                            vec_set_rt(useSeen, id, blockMark)
+                            let entry = vec_len_rt(useBlocks)
+                            useBlocks = vec_push_rt(useBlocks, bi)
+                            useNext = vec_push_rt(useNext, vec_get_rt(useHead, id))
+                            vec_set_rt(useHead, id, entry + 1)
+                            work = work + 1
+                        end
+                    end
                 end
                 if operation == (LirOp.Select as int) do
                     let condition = lirSelectCondition(instruction)
                     if lir_opnd_is_vreg(condition) do
                         let id = lir_opnd_vreg_id(condition)
-                        if bitset_get(defSet, id) == 0 do bitset_set(useSet, id) end
+                        if id >= 0 & id < nodeCount do
+                            if vec_get_rt(defSeen, id) != blockMark & vec_get_rt(useSeen, id) != blockMark do
+                                vec_set_rt(useSeen, id, blockMark)
+                                let entry = vec_len_rt(useBlocks)
+                                useBlocks = vec_push_rt(useBlocks, bi)
+                                useNext = vec_push_rt(useNext, vec_get_rt(useHead, id))
+                                vec_set_rt(useHead, id, entry + 1)
+                                work = work + 1
+                            end
+                        end
                     end
                 end
-                if lir_opnd_is_vreg(destination) do bitset_set(defSet, lir_opnd_vreg_id(destination)) end
+                if lir_opnd_is_vreg(destination) do
+                    let id = lir_opnd_vreg_id(destination)
+                    if id >= 0 & id < nodeCount do
+                        if vec_get_rt(defSeen, id) != blockMark do
+                            vec_set_rt(defSeen, id, blockMark)
+                            let entry = vec_len_rt(defBlocks)
+                            defBlocks = vec_push_rt(defBlocks, bi)
+                            defNext = vec_push_rt(defNext, vec_get_rt(defHead, id))
+                            vec_set_rt(defHead, id, entry + 1)
+                            work = work + 1
+                        end
+                    end
+                end
+
                 var isBranch = 0
                 if operation == (LirOp.Jmp as int) do isBranch = 1 end
                 if operation == (LirOp.JmpCond as int) do isBranch = 1 end
@@ -239,13 +265,21 @@ func lirExtendCfgIntervals(funcObj: &LirFunc, intervals: int, blockStarts: int):
                     if operation == (LirOp.JmpCond as int) do targetOperand = source2 end
                     var target = 0 - 1
                     if targetOperand != 0 do
-                        let top = targetOperand as LirOperand
-                        let kind = top.op_type as int
+                        let
+                            top = targetOperand as LirOperand
+                            kind = top.op_type as int
                         if kind == (LirOperandType.Label as int) do target = top.label_id end
                         if kind == (LirOperandType.Imm as int) do target = top.imm end
                     end
-                    if target >= 0 do
-                        if target < blockCount do targets = vec_push_rt(targets, target) end
+                    if target >= 0 & target < blockCount do
+                        if vec_get_rt(inMark, target) != blockMark do
+                            vec_set_rt(inMark, target, blockMark)
+                            let edge = vec_len_rt(predFrom)
+                            predFrom = vec_push_rt(predFrom, bi)
+                            predNext = vec_push_rt(predNext, vec_get_rt(predHead, target))
+                            vec_set_rt(predHead, target, edge + 1)
+                            work = work + 1
+                        end
                     end
                 end
                 if operation == (LirOp.Jmp as int) do terminated = 1 end
@@ -255,98 +289,126 @@ func lirExtendCfgIntervals(funcObj: &LirFunc, intervals: int, blockStarts: int):
                     let jt = instruction.quant_meta
                     if jt != 0 do
                         let def_b = lir_jt_default_block(jt)
-                        if def_b >= 0 & def_b < blockCount do targets = vec_push_rt(targets, def_b) end
-                        let jt_tgts = lir_jt_targets(jt)
-                        let jt_span = lir_jt_span(jt)
+                        if def_b >= 0 & def_b < blockCount do
+                            if vec_get_rt(inMark, def_b) != blockMark do
+                                vec_set_rt(inMark, def_b, blockMark)
+                                let edge = vec_len_rt(predFrom)
+                                predFrom = vec_push_rt(predFrom, bi)
+                                predNext = vec_push_rt(predNext, vec_get_rt(predHead, def_b))
+                                vec_set_rt(predHead, def_b, edge + 1)
+                                work = work + 1
+                            end
+                        end
+                        let
+                            jt_tgts = lir_jt_targets(jt)
+                            jt_span = lir_jt_span(jt)
                         var jti = 0
                         when jti < jt_span loop
                             let tb = vec_get_rt(jt_tgts, jti)
-                            if tb >= 0 & tb < blockCount do targets = vec_push_rt(targets, tb) end
+                            if tb >= 0 & tb < blockCount do
+                                if vec_get_rt(inMark, tb) != blockMark do
+                                    vec_set_rt(inMark, tb, blockMark)
+                                    let edge = vec_len_rt(predFrom)
+                                    predFrom = vec_push_rt(predFrom, bi)
+                                    predNext = vec_push_rt(predNext, vec_get_rt(predHead, tb))
+                                    vec_set_rt(predHead, tb, edge + 1)
+                                    work = work + 1
+                                end
+                            end
                             jti = jti + 1
                         end
                     end
                 end
                 if operation == (LirOp.TailCall as int) do
                     terminated = 1
-                    if 0 < blockCount do targets = vec_push_rt(targets, 0) end
+                    if 0 < blockCount do
+                        if vec_get_rt(inMark, 0) != blockMark do
+                            vec_set_rt(inMark, 0, blockMark)
+                            let edge = vec_len_rt(predFrom)
+                            predFrom = vec_push_rt(predFrom, bi)
+                            predNext = vec_push_rt(predNext, vec_get_rt(predHead, 0))
+                            vec_set_rt(predHead, 0, edge + 1)
+                            work = work + 1
+                        end
+                    end
                 end
                 ii = ii + 1
             end
-            if terminated == 0 do
-                if bi + 1 < blockCount do targets = vec_push_rt(targets, bi + 1) end
+            if terminated == 0 & bi + 1 < blockCount do
+                let fall = bi + 1
+                if vec_get_rt(inMark, fall) != blockMark do
+                    vec_set_rt(inMark, fall, blockMark)
+                    let edge = vec_len_rt(predFrom)
+                    predFrom = vec_push_rt(predFrom, bi)
+                    predNext = vec_push_rt(predNext, vec_get_rt(predHead, fall))
+                    vec_set_rt(predHead, fall, edge + 1)
+                    work = work + 1
+                end
             end
-            uses = vec_push_rt(uses, useSet)
-            defs = vec_push_rt(defs, defSet)
-            liveIns = vec_push_rt(liveIns, avec_new_zeroed_rt(wordCount))
-            liveOuts = vec_push_rt(liveOuts, avec_new_zeroed_rt(wordCount))
-            successors = vec_push_rt(successors, targets)
             bi = bi + 1
         end
-        var changed = 1
-        when changed == 1 loop
-            changed = 0
-            bi = blockCount - 1
-            when bi >= 0 loop
-                let useSet = vec_get_rt(uses, bi)
-                let defSet = vec_get_rt(defs, bi)
-                let liveIn = vec_get_rt(liveIns, bi)
-                let liveOut = vec_get_rt(liveOuts, bi)
-                let targets = vec_get_rt(successors, bi)
-                var wi = 0
-                when wi < wordCount loop
-                    var outWord = 0
-                    var ti = 0
-                    when ti < vec_len_rt(targets) loop
-                        let targetIn = vec_get_rt(liveIns, vec_get_rt(targets, ti))
-                        outWord = outWord or vec_get_rt(targetIn, wi)
-                        ti = ti + 1
-                    end
-                    let inWord = vec_get_rt(useSet, wi) or (outWord and (0 - 1 - vec_get_rt(defSet, wi)))
-                    if inWord != vec_get_rt(liveIn, wi) do
-                        vec_set_rt(liveIn, wi, inWord)
-                        changed = 1
-                    end
-                    vec_set_rt(liveOut, wi, outWord)
-                    wi = wi + 1
+
+        # Phase 2: Exact per-vreg backward worklist propagation.
+        # Epochs start at blockCount + 1 so inMark never collides with Phase 1 marks.
+        var vi = 0
+        when vi < nodeCount loop
+            var uCursor = vec_get_rt(useHead, vi)
+            work = work + 1
+            if uCursor != 0 do
+                let
+                    epoch = blockCount + 1 + vi
+                    interval = vec_get_rt(intervals, vi) as LiveInterval
+                var dCursor = vec_get_rt(defHead, vi)
+                when dCursor != 0 loop
+                    let idx = dCursor - 1
+                    vec_set_rt(defMark, vec_get_rt(defBlocks, idx), epoch)
+                    dCursor = vec_get_rt(defNext, idx)
+                    work = work + 1
                 end
-                bi = bi - 1
-            end
-        end
-        bi = 0
-        when bi < blockCount loop
-            let liveIn = vec_get_rt(liveIns, bi)
-            let liveOut = vec_get_rt(liveOuts, bi)
-            let firstPosition = vec_get_rt(blockStarts, bi)
-            let instructions = (vec_get_rt(blocks, bi) as LirBlock).instrs
-            let endPosition = firstPosition + vec_len_rt(instructions)
-            var wi = 0
-            when wi < wordCount loop
-                let inWord = vec_get_rt(liveIn, wi)
-                let outWord = vec_get_rt(liveOut, wi)
-                if (inWord or outWord) != 0 do
-                    var bit = 0
-                    var bitCount = nodeCount - wi * 64
-                    if bitCount > 64 do bitCount = 64 end
-                    when bit < bitCount loop
-                        let interval = vec_get_rt(intervals, wi * 64 + bit) as LiveInterval
-                        if ((inWord shr bit) and 1) == 1 do
-                            let start = interval.start_pos
-                            if start < 0 do
-                                interval.start_pos = firstPosition
-                            eif firstPosition < start do
-                                interval.start_pos = firstPosition
+
+                var sp = 0
+                when uCursor != 0 loop
+                    let
+                        idx = uCursor - 1
+                        uBlock = vec_get_rt(useBlocks, idx)
+                    if vec_get_rt(inMark, uBlock) != epoch do
+                        vec_set_rt(inMark, uBlock, epoch)
+                        lirLivenessExtendStart(interval, vec_get_rt(blockStarts, uBlock))
+                        vec_set_rt(workStack, sp, uBlock)
+                        sp = sp + 1
+                    end
+                    uCursor = vec_get_rt(useNext, idx)
+                    work = work + 1
+                end
+
+                when sp > 0 loop
+                    sp = sp - 1
+                    let cur = vec_get_rt(workStack, sp)
+                    var pCursor = vec_get_rt(predHead, cur)
+                    when pCursor != 0 loop
+                        let
+                            eIdx = pCursor - 1
+                            pred = vec_get_rt(predFrom, eIdx)
+                        work = work + 1
+                        if vec_get_rt(outMark, pred) != epoch do
+                            vec_set_rt(outMark, pred, epoch)
+                            lirLivenessExtendEnd(interval, vec_get_rt(blockEnds, pred))
+                            if vec_get_rt(defMark, pred) != epoch & vec_get_rt(inMark, pred) != epoch do
+                                vec_set_rt(inMark, pred, epoch)
+                                lirLivenessExtendStart(interval, vec_get_rt(blockStarts, pred))
+                                vec_set_rt(workStack, sp, pred)
+                                sp = sp + 1
                             end
                         end
-                        if ((outWord shr bit) and 1) == 1 do
-                            if endPosition > interval.end_pos do interval.end_pos = endPosition end
-                        end
-                        bit = bit + 1
+                        pCursor = vec_get_rt(predNext, eIdx)
                     end
                 end
-                wi = wi + 1
             end
-            bi = bi + 1
+            vi = vi + 1
         end
+
+        g_lir_liveness_last_work = work
+        g_lir_liveness_last_scratch_bytes = (4 * nodeCount + 6 * blockCount + 2 * vec_len_rt(predFrom) + 2 * vec_len_rt(useBlocks) + 2 * vec_len_rt(defBlocks)) * 8
     end
 end.
 
@@ -475,5 +537,6 @@ func lir_compute_liveness(func_obj: &LirFunc):
 end.
 
 export LiveInterval, lir_compute_liveness, lir_free_intervals
+export lirExtendCfgIntervals, lirLivenessLastWork, lirLivenessLastScratchBytes
 export lir_opnd_is_vreg, lir_opnd_vreg_id
 export live_start, live_end, live_crosses_call

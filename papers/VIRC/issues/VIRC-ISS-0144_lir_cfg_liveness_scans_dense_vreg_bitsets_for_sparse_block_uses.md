@@ -3,20 +3,23 @@ id: "VIRC-ISS-0144"
 type: "ISSUE"
 domain: "VIRC"
 title: "LIR CFG liveness scans dense vreg bitsets for sparse block uses"
-status: "OPEN"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-11"
-updated: "2026-12-11"
-owners: []
+updated: "2026-12-15"
+owners:
+  - "compiler"
 components:
   - "lir"
   - "liveness"
 related:
   issues:
     - "VIRC-ISS-0145"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0134"
+  reports:
+    - "VIRC-RPT-0161"
 supersedes: null
 superseded_by: null
 tags: []
@@ -106,14 +109,14 @@ at 2,400 groups. This issue establishes a shared O0/O1 contributor.
 
 ## 10. Acceptance Criteria
 
-- [ ] Register a deterministic work and scratch-storage gate at
+- [x] Register a deterministic work and scratch-storage gate at
   600, 1,200 and 2,400 groups for the sparse-use and reuse controls.
   The sparse-use case must avoid work proportional to the whole
   block-by-register matrix.
-- [ ] Preserve interval endpoints and call-crossing facts against
+- [x] Preserve interval endpoints and call-crossing facts against
   .64 on sparse and dense live sets, joins, loops, back edges and
   non-layout CFG order.
-- [ ] Verify stdout and exact native machine code against .64 on the
+- [x] Verify stdout and exact native machine code against .64 on the
   scoped O0/O1 cases. Record isolated and end-to-end time, CPU and
   peak RSS with serial three-size measurements.
 
@@ -126,11 +129,12 @@ at 2,400 groups. This issue establishes a shared O0/O1 contributor.
 
 ### Plans
 
-Pending design review.
+- `VIRC-PLN-0134`
 
 ### Reports
 
-VIRC-RPT-0150 qualifies the .64 baseline.
+- `VIRC-RPT-0150` qualifies the .64 baseline.
+- `VIRC-RPT-0161` verifies the `virc 2026.2.75` closure (`READY_FOR_CLOSE`).
 
 ## 12. Revision History
 
@@ -138,3 +142,7 @@ VIRC-RPT-0150 qualifies the .64 baseline.
 |---|---|
 | 2026-12-11 | Opened after the clean .64 replay and native liveness probe isolated dense bitset scaling. |
 | 2026-12-11 | Linked VIRC-ISS-0145 |
+| 2026-12-15 | Linked VIRC-PLN-0134 |
+| 2026-12-15 | Approved `VIRC-PLN-0134` and moved to `IMPLEMENTING`. |
+| 2026-12-15 | Closed as `virc 2026.2.75` with accepted closure report `VIRC-RPT-0161`. |
+| 2026-12-15 | Linked VIRC-RPT-0161 |
