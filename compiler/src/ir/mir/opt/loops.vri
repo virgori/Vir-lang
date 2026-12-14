@@ -12,6 +12,134 @@ include mir_builder
 include mir_opt_context
 include mir_opt_rewrite
 
+# VIRC-ISS-0145: deterministic block-lookup work counter and O(1) block-ID index map.
+var g_mir_loop_last_lookup_work: i64 = 0
+
+func mirLoopLastLookupWork() -> i64:
+    out g_mir_loop_last_lookup_work
+end.
+
+func mirLoopHashBlockId(blockId: i64, mask: i64) -> i64:
+    var h = blockId xor (blockId shr 16)
+    h = h * 2654435761
+    h = h xor (h shr 13)
+    out h and mask
+end.
+
+func mirLoopBuildBlockMap(blocks: i64) -> i64:
+    let n_blocks = vec_len_rt(blocks)
+    var meta = avec_new_zeroed_rt(4)
+    if n_blocks <= 0 do out meta end
+
+    var
+        min_id = mir_block_id(vec_get_rt(blocks, 0))
+        max_id = min_id
+        bi = 1
+    when bi < n_blocks loop
+        let bid = mir_block_id(vec_get_rt(blocks, bi))
+        if bid < min_id do min_id = bid end
+        if bid > max_id do max_id = bid end
+        bi = bi + 1
+    end
+
+    if min_id >= 0 & max_id < n_blocks * 4 + 64 do
+        let dense = avec_new_zeroed_rt(max_id + 1)
+        bi = 0
+        when bi < n_blocks loop
+            let bid = mir_block_id(vec_get_rt(blocks, bi))
+            if vec_get_rt(dense, bid) == 0 do
+                vec_set_rt(dense, bid, bi + 1)
+            end
+            g_mir_loop_last_lookup_work = g_mir_loop_last_lookup_work + 1
+            bi = bi + 1
+        end
+        vec_set_rt(meta, 0, 1)
+        vec_set_rt(meta, 1, max_id)
+        vec_set_rt(meta, 2, dense)
+        out meta
+    end
+
+    var cap = 16
+    when cap < n_blocks * 2 loop
+        cap = cap * 2
+    end
+    let
+        mask = cap - 1
+        keys = avec_new_zeroed_rt(cap)
+        vals = avec_new_zeroed_rt(cap)
+    bi = 0
+    when bi < n_blocks loop
+        let bid = mir_block_id(vec_get_rt(blocks, bi))
+        var
+            slot = mirLoopHashBlockId(bid, mask)
+            placed = 0
+        when placed == 0 loop
+            g_mir_loop_last_lookup_work = g_mir_loop_last_lookup_work + 1
+            let existing = vec_get_rt(vals, slot)
+            if existing == 0 do
+                vec_set_rt(keys, slot, bid)
+                vec_set_rt(vals, slot, bi + 1)
+                placed = 1
+            eif vec_get_rt(keys, slot) == bid do
+                placed = 1
+            else
+                slot = (slot + 1) and mask
+            end
+        end
+        bi = bi + 1
+    end
+    vec_set_rt(meta, 0, 2)
+    vec_set_rt(meta, 1, mask)
+    vec_set_rt(meta, 2, keys)
+    vec_set_rt(meta, 3, vals)
+    out meta
+end.
+
+func mirLoopLookupBlockIndex(blockMap: i64, blockId: i64) -> i64:
+    let mode = vec_get_rt(blockMap, 0)
+    if mode == 0 do out 0 - 1 end
+    if mode == 1 do
+        g_mir_loop_last_lookup_work = g_mir_loop_last_lookup_work + 1
+        let max_id = vec_get_rt(blockMap, 1)
+        if blockId < 0 || blockId > max_id do out 0 - 1 end
+        let entry = vec_get_rt(vec_get_rt(blockMap, 2), blockId)
+        if entry <= 0 do out 0 - 1 end
+        out entry - 1
+    end
+    let
+        mask = vec_get_rt(blockMap, 1)
+        keys = vec_get_rt(blockMap, 2)
+        vals = vec_get_rt(blockMap, 3)
+    var
+        slot = mirLoopHashBlockId(blockId, mask)
+        probes = 0
+    when probes <= mask loop
+        g_mir_loop_last_lookup_work = g_mir_loop_last_lookup_work + 1
+        let entry = vec_get_rt(vals, slot)
+        if entry == 0 do out 0 - 1 end
+        if vec_get_rt(keys, slot) == blockId do out entry - 1 end
+        slot = (slot + 1) and mask
+        probes = probes + 1
+    end
+    out 0 - 1
+end.
+
+func mirLoopFindPreheader(blocks: i64, blockMap: i64, hdr_idx: i64, back_edge_body_id: i64) -> i64:
+    let
+        hdr = vec_get_rt(blocks, hdr_idx)
+        preds = mir_block_preds(hdr)
+    if preds < 0 do out 0 - 1 end
+    var pi = 0
+    when pi < vec_len_rt(preds) loop
+        let pred_id = vec_get_rt(preds, pi)
+        if pred_id != back_edge_body_id do
+            out mirLoopLookupBlockIndex(blockMap, pred_id)
+        end
+        pi = pi + 1
+    end
+    out 0 - 1
+end.
+
 func mir_find_loop_preheader(blocks: i64, hdr_idx: i64, back_edge_body_id: i64):
     hdr = vec_get_rt(blocks, hdr_idx)
     preds = mir_block_preds(hdr)
@@ -119,75 +247,84 @@ end.
  * natural loops (hdr <-> body) into a dedicated dominating preheader.
  ##
 func mir_opt_licm(blocks: i64):
-    def_counts = mir_build_vreg_def_counts(blocks)
-    n_blocks = vec_len_rt(blocks)
-    var hdr_idx = 0
+    g_mir_loop_last_lookup_work = 0
+    let
+        n_blocks = vec_len_rt(blocks)
+        block_map = mirLoopBuildBlockMap(blocks)
+    var
+        def_counts: i64 = 0 - 1
+        hdr_idx = 0
     when hdr_idx < n_blocks loop
         let hdr = vec_get_rt(blocks, hdr_idx)
         let hdr_id = mir_block_id(hdr)
         let hdr_preds = mir_block_preds(hdr)
         let succs = mir_block_successors(hdr)
         if hdr_preds > 0 & vec_len_rt(hdr_preds) == 2 & succs > 0 do
-            let ns = vec_len_rt(succs)
+            let
+                hp0 = vec_get_rt(hdr_preds, 0)
+                hp1 = vec_get_rt(hdr_preds, 1)
+                ns = vec_len_rt(succs)
             var si = 0
             when si < ns loop
                 let body_id = vec_get_rt(succs, si)
-                let body_idx = mir_find_block_index(blocks, body_id)
-                if body_idx >= 0 & body_idx != hdr_idx do
-                    let body = vec_get_rt(blocks, body_idx)
-                    let b_preds = mir_block_preds(body)
-                    let b_succs = mir_block_successors(body)
-                    let b_phis = mir_block_phis(body)
-                    var is_nat_body = 0
-                    if b_preds > 0 & vec_len_rt(b_preds) == 1 & vec_get_rt(b_preds, 0) == hdr_id &
-                       b_succs > 0 & vec_len_rt(b_succs) == 1 & vec_get_rt(b_succs, 0) == hdr_id &
-                       (b_phis <= 0 || vec_len_rt(b_phis) == 0) do
-                        # Confirm hdr actually has body_id as a back-edge predecessor
-                        if vec_get_rt(hdr_preds, 0) == body_id || vec_get_rt(hdr_preds, 1) == body_id do
+                if hp0 == body_id || hp1 == body_id do
+                    let body_idx = mirLoopLookupBlockIndex(block_map, body_id)
+                    if body_idx >= 0 & body_idx != hdr_idx do
+                        let body = vec_get_rt(blocks, body_idx)
+                        let b_preds = mir_block_preds(body)
+                        let b_succs = mir_block_successors(body)
+                        let b_phis = mir_block_phis(body)
+                        var is_nat_body = 0
+                        if b_preds > 0 & vec_len_rt(b_preds) == 1 & vec_get_rt(b_preds, 0) == hdr_id &
+                           b_succs > 0 & vec_len_rt(b_succs) == 1 & vec_get_rt(b_succs, 0) == hdr_id &
+                           (b_phis <= 0 || vec_len_rt(b_phis) == 0) do
                             is_nat_body = 1
                         end
-                    end
-                    if is_nat_body == 1 do
-                        let pre_idx = mir_find_loop_preheader(blocks, hdr_idx, body_id)
-                        if pre_idx >= 0 & pre_idx != hdr_idx & pre_idx != body_idx do
-                            let pre_b = vec_get_rt(blocks, pre_idx)
-                            let pre_succs = mir_block_successors(pre_b)
-                            if pre_succs > 0 & vec_len_rt(pre_succs) == 1 & vec_get_rt(pre_succs, 0) == hdr_id do
-                                let instrs = mir_block_head(body)
-                                var hoist_instrs = mir_block_head(pre_b)
-                                if instrs > 0 & hoist_instrs > 0 do
-                                    let n_ins = vec_len_rt(instrs)
-                                    var hoisted_any = 0
-                                    var ii = 0
-                                    when ii < n_ins loop
-                                        let ins = vec_get_rt(instrs, ii)
-                                        let op = mir_instr_op(ins)
-                                        if mir_opt_licm_hoistable(op) do
-                                            let dst = mir_instr_dst(ins)
-                                            if mir_opnd_type(dst) == MirOperandType.VReg do
-                                                let dv = mir_opnd_vreg_id(dst)
-                                                if mir_vreg_def_count(def_counts, dv) == 1 do
-                                                    let s1_ok = mir_licm_opnd_dominates_preheader(blocks, pre_idx, hdr_idx, body_idx, mir_instr_src1(ins), def_counts)
-                                                    var s2_ok = true
-                                                    if op != MirOp.Not do
-                                                        s2_ok = mir_licm_opnd_dominates_preheader(blocks, pre_idx, hdr_idx, body_idx, mir_instr_src2(ins), def_counts)
-                                                    end
-                                                    if s1_ok & s2_ok do
-                                                        let hoisted = mir_instr_new(op, dst, mir_instr_src1(ins), mir_instr_src2(ins))
-                                                        mir_copy_instr_metadata(ins, hoisted)
-                                                        hoist_instrs = mir_block_insert_before_terminator(hoist_instrs, hoisted)
-                                                        vec_set_rt(instrs, ii, mir_instr_new(MirOp.Nop, mir_opnd_none(), mir_opnd_none(), mir_opnd_none()))
-                                                        vec_set_rt(blocks, pre_idx, mir_block_replace_head(vec_get_rt(blocks, pre_idx), hoist_instrs))
-                                                        hoisted_any = 1
-                                                        mir_opt_note_change()
+                        if is_nat_body == 1 do
+                            let pre_idx = mirLoopFindPreheader(blocks, block_map, hdr_idx, body_id)
+                            if pre_idx >= 0 & pre_idx != hdr_idx & pre_idx != body_idx do
+                                let pre_b = vec_get_rt(blocks, pre_idx)
+                                let pre_succs = mir_block_successors(pre_b)
+                                if pre_succs > 0 & vec_len_rt(pre_succs) == 1 & vec_get_rt(pre_succs, 0) == hdr_id do
+                                    if def_counts < 0 do
+                                        def_counts = mir_build_vreg_def_counts(blocks)
+                                    end
+                                    let instrs = mir_block_head(body)
+                                    var hoist_instrs = mir_block_head(pre_b)
+                                    if instrs > 0 & hoist_instrs > 0 do
+                                        let n_ins = vec_len_rt(instrs)
+                                        var hoisted_any = 0
+                                        var ii = 0
+                                        when ii < n_ins loop
+                                            let ins = vec_get_rt(instrs, ii)
+                                            let op = mir_instr_op(ins)
+                                            if mir_opt_licm_hoistable(op) do
+                                                let dst = mir_instr_dst(ins)
+                                                if mir_opnd_type(dst) == MirOperandType.VReg do
+                                                    let dv = mir_opnd_vreg_id(dst)
+                                                    if mir_vreg_def_count(def_counts, dv) == 1 do
+                                                        let s1_ok = mir_licm_opnd_dominates_preheader(blocks, pre_idx, hdr_idx, body_idx, mir_instr_src1(ins), def_counts)
+                                                        var s2_ok = true
+                                                        if op != MirOp.Not do
+                                                            s2_ok = mir_licm_opnd_dominates_preheader(blocks, pre_idx, hdr_idx, body_idx, mir_instr_src2(ins), def_counts)
+                                                        end
+                                                        if s1_ok & s2_ok do
+                                                            let hoisted = mir_instr_new(op, dst, mir_instr_src1(ins), mir_instr_src2(ins))
+                                                            mir_copy_instr_metadata(ins, hoisted)
+                                                            hoist_instrs = mir_block_insert_before_terminator(hoist_instrs, hoisted)
+                                                            vec_set_rt(instrs, ii, mir_instr_new(MirOp.Nop, mir_opnd_none(), mir_opnd_none(), mir_opnd_none()))
+                                                            vec_set_rt(blocks, pre_idx, mir_block_replace_head(vec_get_rt(blocks, pre_idx), hoist_instrs))
+                                                            hoisted_any = 1
+                                                            mir_opt_note_change()
+                                                        end
                                                     end
                                                 end
                                             end
+                                            ii = ii + 1
                                         end
-                                        ii = ii + 1
-                                    end
-                                    if hoisted_any == 1 do
-                                        vec_set_rt(blocks, body_idx, mir_block_replace_head(body, instrs))
+                                        if hoisted_any == 1 do
+                                            vec_set_rt(blocks, body_idx, mir_block_replace_head(body, instrs))
+                                        end
                                     end
                                 end
                             end
@@ -256,7 +393,10 @@ func mir_vreg_is_induction_step(blocks: i64, body_idx: i64, v: i64):
 end.
 
 func mir_opt_ivsr(blocks: i64):
-    n_blocks = vec_len_rt(blocks)
+    g_mir_loop_last_lookup_work = 0
+    let
+        n_blocks = vec_len_rt(blocks)
+        block_map = mirLoopBuildBlockMap(blocks)
     var hdr_idx = 0
     when hdr_idx < n_blocks loop
         hdr = vec_get_rt(blocks, hdr_idx)
@@ -266,7 +406,7 @@ func mir_opt_ivsr(blocks: i64):
             var si = 0
             when si < vec_len_rt(succs) loop
                 body_id = vec_get_rt(succs, si)
-                body_idx = mir_find_block_index(blocks, body_id)
+                body_idx = mirLoopLookupBlockIndex(block_map, body_id)
                 if body_idx >= 0 do
                     preds = mir_block_preds(vec_get_rt(blocks, body_idx))
                     var back = 0
@@ -529,6 +669,7 @@ func mir_opt_bce(blocks: i64):
     out blocks
 end.
 
-export mir_find_loop_preheader, mir_vreg_defined_in_body, mir_opt_licm_hoistable,
+export mirLoopLastLookupWork, mirLoopBuildBlockMap, mirLoopLookupBlockIndex,
+       mir_find_loop_preheader, mir_vreg_defined_in_body, mir_opt_licm_hoistable,
        mir_opt_licm_operands_invariant, mir_opt_licm, mir_opt_operand_loop_invariant,
        mir_vreg_is_induction_step, mir_opt_ivsr, mir_opt_bce

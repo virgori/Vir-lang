@@ -1,0 +1,304 @@
+# VIRC-ISS-0145: deterministic O(B + E) work and loop/no-loop parity probe
+# for mir_opt_licm and mir_opt_ivsr on diamond, chain, and non-dense unsorted graphs.
+include mir_cfg
+include mir_ssa
+include mir_opt_snapshot
+include mir_opt_loops
+
+extern from "/usr/lib/libSystem.B.dylib" func clock_gettime(id: i32, value: ptr) -> i32
+
+func probeClock(buffer: int) -> int:
+    if clock_gettime(6, buffer as ptr) != 0 do out 0 end
+    out native_read_i64(buffer, 0) * 1000000000 + native_read_i64(buffer, 8)
+end.
+
+func probePushMir(block: int, instruction: int):
+    mir_block_replace_head(block, vec_push_rt(mir_block_head(block), instruction))
+end.
+
+func probeBlockId(pos: int, total: int, sparseUnsorted: bool) -> int:
+    if !sparseUnsorted do out pos end
+    # Descending non-dense IDs break both direct-slot and ascending binary probes.
+    out (total - 1 - pos) * 100003 + 17
+end.
+
+func buildAcyclicMir(groups: int, diamonds: bool, sparseUnsorted: bool) -> int:
+    let
+        total = 2 * groups + 1
+        blocks = vec_new_cap_rt(total)
+        blank = mir_opnd_none()
+        one = mir_opnd_imm(1)
+    var group = 0
+    when group < groups loop
+        let
+            headPos = 2 * group
+            armPos = headPos + 1
+            nextPos = headPos + 2
+            headId = probeBlockId(headPos, total, sparseUnsorted)
+            armId = probeBlockId(armPos, total, sparseUnsorted)
+            nextId = probeBlockId(nextPos, total, sparseUnsorted)
+            head = mir_create_block(headId)
+            arm = mir_create_block(armId)
+        probePushMir(head, mir_instr_new(MirOp.Move, mir_opnd_vreg(headPos), one, blank))
+        if diamonds do
+            probePushMir(head, mir_instr_new(MirOp.JumpIfNot, blank, one, mir_opnd_imm(nextId)))
+        else
+            probePushMir(head, mir_instr_new(MirOp.Nop, blank, blank, blank))
+        end
+        probePushMir(head, mir_instr_new(MirOp.Jump, blank, mir_opnd_imm(armId), blank))
+        probePushMir(arm, mir_instr_new(MirOp.Move, mir_opnd_vreg(armPos), one, blank))
+        probePushMir(arm, mir_instr_new(MirOp.Jump, blank, mir_opnd_imm(nextId), blank))
+        vec_push_rt(blocks, head)
+        vec_push_rt(blocks, arm)
+        group = group + 1
+    end
+    let final = mir_create_block(probeBlockId(2 * groups, total, sparseUnsorted))
+    probePushMir(final, mir_instr_new(MirOp.Return, blank, one, blank))
+    vec_push_rt(blocks, final)
+    if !sparseUnsorted do
+        if !mir_rebuild_successors(blocks) do out 0 end
+        mir_build_cfg(blocks)
+        out blocks
+    end
+    # Populate explicit non-dense block-ID successors and predecessors directly so
+    # both LICM and IVSR resolve non-dense unsorted block IDs through the hash map.
+    group = 0
+    when group < groups loop
+        let
+            headPos = 2 * group
+            armPos = headPos + 1
+            nextPos = headPos + 2
+            headId = probeBlockId(headPos, total, true)
+            armId = probeBlockId(armPos, total, true)
+            nextId = probeBlockId(nextPos, total, true)
+            head = vec_get_rt(blocks, headPos)
+            arm = vec_get_rt(blocks, armPos)
+            nextB = vec_get_rt(blocks, nextPos)
+        var hs = vec_new_cap_rt(2)
+        if diamonds do
+            hs = vec_push_rt(hs, nextId)
+        end
+        hs = vec_push_rt(hs, armId)
+        mir_block_replace_successors(head, hs)
+        var asucc = vec_new_cap_rt(1)
+        asucc = vec_push_rt(asucc, nextId)
+        mir_block_replace_successors(arm, asucc)
+        mir_block_replace_preds(arm, vec_push_rt(mir_block_preds(arm), headId))
+        if diamonds do
+            mir_block_replace_preds(nextB, vec_push_rt(mir_block_preds(nextB), headId))
+        end
+        mir_block_replace_preds(nextB, vec_push_rt(mir_block_preds(nextB), armId))
+        group = group + 1
+    end
+    out blocks
+end.
+
+func measureAcyclicPair(groups: int, diamonds: bool, sparseUnsorted: bool, kind: int) -> (int, int):
+    let blocks = buildAcyclicMir(groups, diamonds, sparseUnsorted)
+    if blocks == 0 do out (0, 0) end
+    let
+        count = vec_len_rt(blocks)
+        clock = alloc(16)
+    mir_opt_reset_counters()
+    let t0 = probeClock(clock)
+    mir_opt_licm(blocks)
+    let
+        licmNs = probeClock(clock) - t0
+        licmWork = mirLoopLastLookupWork()
+        t1 = probeClock(clock)
+    mir_opt_ivsr(blocks)
+    let
+        ivsrNs = probeClock(clock) - t1
+        ivsrWork = mirLoopLastLookupWork()
+    if mir_opt_get_total_changes() != 0 do out (0, 0) end
+    if licmWork <= 0 || ivsrWork <= 0 do out (0, 0) end
+    if kind == 0 do
+        print "work diamonds-dense $groups $count $licmWork $ivsrWork $licmNs $ivsrNs"
+    eif kind == 1 do
+        print "work chain-dense $groups $count $licmWork $ivsrWork $licmNs $ivsrNs"
+    else
+        print "work diamonds-sparse $groups $count $licmWork $ivsrWork $licmNs $ivsrNs"
+    end
+    out (licmWork, ivsrWork)
+end.
+
+func verifyLinearScaling(diamonds: bool, sparseUnsorted: bool, kind: int) -> bool:
+    let (lSmall, iSmall) = measureAcyclicPair(600, diamonds, sparseUnsorted, kind)
+    let (lMid, iMid) = measureAcyclicPair(1200, diamonds, sparseUnsorted, kind)
+    let (lLarge, iLarge) = measureAcyclicPair(2400, diamonds, sparseUnsorted, kind)
+    if lSmall <= 0 || lMid <= 0 || lLarge <= 0 do out false end
+    if iSmall <= 0 || iMid <= 0 || iLarge <= 0 do out false end
+    let
+        licmLinear = 2 * lMid <= 5 * lSmall & 2 * lLarge <= 5 * lMid
+        ivsrLinear = 2 * iMid <= 5 * iSmall & 2 * iLarge <= 5 * iMid
+    out licmLinear & ivsrLinear
+end.
+
+func verifyLicmLoop(sparseUnsorted: bool) -> bool:
+    let blank = mir_opnd_none()
+    var
+        preId = 0
+        hdrId = 1
+        bodyId = 2
+        exitId = 3
+    if sparseUnsorted do
+        preId = 9001
+        hdrId = 4007
+        bodyId = 77777
+        exitId = 123
+    end
+    let
+        pre = mir_create_block(preId)
+        hdr = mir_create_block(hdrId)
+        body = mir_create_block(bodyId)
+        ex = mir_create_block(exitId)
+    probePushMir(pre, mir_instr_new(MirOp.Move, mir_opnd_vreg(1), mir_opnd_imm(10), blank))
+    probePushMir(pre, mir_instr_new(MirOp.Move, mir_opnd_vreg(2), mir_opnd_imm(20), blank))
+    probePushMir(pre, mir_instr_new(MirOp.Move, mir_opnd_vreg(4), mir_opnd_imm(1), blank))
+    probePushMir(pre, mir_instr_new(MirOp.Jump, blank, mir_opnd_imm(hdrId), blank))
+
+    probePushMir(hdr, mir_instr_new(MirOp.JumpIfNot, blank, mir_opnd_vreg(4), mir_opnd_imm(exitId)))
+    probePushMir(hdr, mir_instr_new(MirOp.Jump, blank, mir_opnd_imm(bodyId), blank))
+
+    probePushMir(body, mir_instr_new(MirOp.Add, mir_opnd_vreg(3), mir_opnd_vreg(1), mir_opnd_vreg(2)))
+    probePushMir(body, mir_instr_new(MirOp.Jump, blank, mir_opnd_imm(hdrId), blank))
+
+    probePushMir(ex, mir_instr_new(MirOp.Return, blank, mir_opnd_vreg(3), blank))
+
+    var blocks = vec_new_cap_rt(4)
+    blocks = vec_push_rt(blocks, pre)
+    blocks = vec_push_rt(blocks, hdr)
+    blocks = vec_push_rt(blocks, body)
+    blocks = vec_push_rt(blocks, ex)
+    if !sparseUnsorted do
+        if !mir_rebuild_successors(blocks) do out false end
+        mir_build_cfg(blocks)
+        mir_compute_dominators(blocks, 0)
+    else
+        mir_block_replace_successors(pre, vec_push_rt(vec_new_cap_rt(1), hdrId))
+        var hs = vec_new_cap_rt(2)
+        hs = vec_push_rt(hs, exitId)
+        hs = vec_push_rt(hs, bodyId)
+        mir_block_replace_successors(hdr, hs)
+        mir_block_replace_successors(body, vec_push_rt(vec_new_cap_rt(1), hdrId))
+        var hp = vec_new_cap_rt(2)
+        hp = vec_push_rt(hp, preId)
+        hp = vec_push_rt(hp, bodyId)
+        mir_block_replace_preds(hdr, hp)
+        mir_block_replace_preds(body, vec_push_rt(vec_new_cap_rt(1), hdrId))
+        mir_block_replace_preds(ex, vec_push_rt(vec_new_cap_rt(1), hdrId))
+        mir_block_replace_idom(pre, 0)
+        mir_block_replace_idom(hdr, 0)
+        mir_block_replace_idom(body, 1)
+        mir_block_replace_idom(ex, 1)
+    end
+
+    mir_opt_reset_counters()
+    mir_opt_licm(blocks)
+    if mir_opt_get_total_changes() != 1 do out false end
+
+    # Verify Add v3 = v1 + v2 was hoisted into preheader right before Jump(hdrId).
+    let preInstrs = mir_block_head(vec_get_rt(blocks, 0))
+    if vec_len_rt(preInstrs) != 5 do out false end
+    let
+        hoisted = vec_get_rt(preInstrs, 3)
+        term = vec_get_rt(preInstrs, 4)
+    if mir_instr_op(hoisted) != MirOp.Add || mir_opnd_vreg_id(mir_instr_dst(hoisted)) != 3 do out false end
+    if mir_instr_op(term) != MirOp.Jump do out false end
+
+    let bodyInstrs = mir_block_head(vec_get_rt(blocks, 2))
+    if mir_instr_op(vec_get_rt(bodyInstrs, 0)) != MirOp.Nop do out false end
+    if !sparseUnsorted do
+        if !mirVerifyCfgSsa(blocks) do out false end
+    end
+    out true
+end.
+
+func verifyIvsrLoop(sparseUnsorted: bool) -> bool:
+    let blank = mir_opnd_none()
+    var
+        hdrId = 0
+        bodyId = 1
+        exitId = 2
+    if sparseUnsorted do
+        hdrId = 50001
+        bodyId = 10007
+        exitId = 88888
+    end
+    let
+        hdr = mir_create_block(hdrId)
+        body = mir_create_block(bodyId)
+        ex = mir_create_block(exitId)
+    probePushMir(hdr, mir_instr_new(MirOp.Move, mir_opnd_vreg(1), mir_opnd_imm(0), blank))
+    probePushMir(hdr, mir_instr_new(MirOp.Move, mir_opnd_vreg(2), mir_opnd_imm(4096), blank))
+    probePushMir(hdr, mir_instr_new(MirOp.JumpIfNot, blank, mir_opnd_vreg(1), mir_opnd_imm(exitId)))
+    probePushMir(hdr, mir_instr_new(MirOp.Jump, blank, mir_opnd_imm(bodyId), blank))
+
+    probePushMir(body, mir_instr_new(MirOp.Mul, mir_opnd_vreg(3), mir_opnd_vreg(1), mir_opnd_imm(8)))
+    probePushMir(body, mir_instr_new(MirOp.Load, mir_opnd_vreg(4), mir_opnd_vreg(2), mir_opnd_vreg(3)))
+    probePushMir(body, mir_instr_new(MirOp.Nop, blank, blank, blank))
+    probePushMir(body, mir_instr_new(MirOp.Add, mir_opnd_vreg(1), mir_opnd_vreg(1), mir_opnd_imm(1)))
+    probePushMir(body, mir_instr_new(MirOp.Jump, blank, mir_opnd_imm(hdrId), blank))
+
+    probePushMir(ex, mir_instr_new(MirOp.Return, blank, mir_opnd_vreg(1), blank))
+
+    var blocks = vec_new_cap_rt(3)
+    blocks = vec_push_rt(blocks, hdr)
+    blocks = vec_push_rt(blocks, body)
+    blocks = vec_push_rt(blocks, ex)
+    if !sparseUnsorted do
+        if !mir_rebuild_successors(blocks) do out false end
+        mir_build_cfg(blocks)
+    else
+        var hs = vec_new_cap_rt(2)
+        hs = vec_push_rt(hs, exitId)
+        hs = vec_push_rt(hs, bodyId)
+        mir_block_replace_successors(hdr, hs)
+        mir_block_replace_successors(body, vec_push_rt(vec_new_cap_rt(1), hdrId))
+        mir_block_replace_preds(body, vec_push_rt(vec_new_cap_rt(1), hdrId))
+        mir_block_replace_preds(ex, vec_push_rt(vec_new_cap_rt(1), hdrId))
+    end
+
+    mir_opt_reset_counters()
+    mir_opt_ivsr(blocks)
+    if mir_opt_get_total_changes() != 1 do out false end
+
+    let
+        bodyInstrs = mir_block_head(vec_get_rt(blocks, 1))
+        loadIns = vec_get_rt(bodyInstrs, 1)
+        stepIns = vec_get_rt(bodyInstrs, 2)
+    if mir_instr_op(loadIns) != MirOp.Load || mir_opnd_vreg_id(mir_instr_src1(loadIns)) != 3 do out false end
+    if mir_instr_op(stepIns) != MirOp.Add || mir_opnd_imm_val(mir_instr_src2(stepIns)) != 8 do out false end
+    out true
+end.
+
+func verifyBlockMapEdgeCases() -> bool:
+    var blocks = vec_new_cap_rt(4)
+    blocks = vec_push_rt(blocks, mir_create_block(0 - 42))
+    blocks = vec_push_rt(blocks, mir_create_block(9999991))
+    blocks = vec_push_rt(blocks, mir_create_block(17))
+    blocks = vec_push_rt(blocks, mir_create_block(17))
+    let bmap = mirLoopBuildBlockMap(blocks)
+    if mirLoopLookupBlockIndex(bmap, 0 - 42) != 0 do out false end
+    if mirLoopLookupBlockIndex(bmap, 9999991) != 1 do out false end
+    if mirLoopLookupBlockIndex(bmap, 17) != 2 do out false end
+    if mirLoopLookupBlockIndex(bmap, 12345) != 0 - 1 do out false end
+    out true
+end.
+
+func main:
+    if !verifyBlockMapEdgeCases() do out end
+    if !verifyLicmLoop(false) do out end
+    if !verifyLicmLoop(true) do out end
+    if !verifyIvsrLoop(false) do out end
+    if !verifyIvsrLoop(true) do out end
+    print "MIR_LOOP_LOOKUP_PARITY_OK"
+
+    let
+        diamondsOk = verifyLinearScaling(true, false, 0)
+        chainOk = verifyLinearScaling(false, false, 1)
+        sparseOk = verifyLinearScaling(true, true, 2)
+    if diamondsOk & chainOk & sparseOk do
+        print "MIR_LOOP_LOOKUP_WORK_OK"
+    end
+end.

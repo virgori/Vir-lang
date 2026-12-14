@@ -3,20 +3,23 @@ id: "VIRC-ISS-0145"
 type: "ISSUE"
 domain: "VIRC"
 title: "MIR LICM and IVSR linearly search blocks for successor lookup"
-status: "OPEN"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-11"
-updated: "2026-12-11"
-owners: []
+updated: "2026-12-15"
+owners:
+  - "compiler"
 components:
   - "mir"
   - "loop-optimization"
 related:
   issues:
     - "VIRC-ISS-0144"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0133"
+  reports:
+    - "VIRC-RPT-0160"
 supersedes: null
 superseded_by: null
 tags: []
@@ -106,13 +109,13 @@ the distinct LIR liveness investigation in VIRC-ISS-0144.
 
 ## 10. Acceptance Criteria
 
-- [ ] Register deterministic three-size work gates for both passes
+- [x] Register deterministic three-size work gates for both passes
   on the acyclic diamond and chain inputs. Eliminate superlinear
   repeated block-vector lookup on these inputs.
-- [ ] Verify loop and no-loop behavior against .64 with ordered
+- [x] Verify loop and no-loop behavior against .64 with ordered
   successor handling, non-dense block IDs, and unchanged
   optimization decisions and SSA.
-- [ ] Re-run the O1 branch-heavy performance and native code
+- [x] Re-run the O1 branch-heavy performance and native code
   comparison serially at all three sizes. Record pass and total
   compile time, CPU, peak RSS and exact stdout and machine text.
 
@@ -125,11 +128,12 @@ the distinct LIR liveness investigation in VIRC-ISS-0144.
 
 ### Plans
 
-Pending design review.
+- `VIRC-PLN-0133`
 
 ### Reports
 
-VIRC-RPT-0150 qualifies the .64 baseline.
+- `VIRC-RPT-0150` qualifies the .64 baseline.
+- `VIRC-RPT-0160` verifies the `virc 2026.2.74` closure (`READY_FOR_CLOSE`).
 
 ## 12. Revision History
 
@@ -137,3 +141,7 @@ VIRC-RPT-0150 qualifies the .64 baseline.
 |---|---|
 | 2026-12-11 | Opened after .64 native probes reproduced quadratic block lookup in LICM and IVSR. |
 | 2026-12-11 | Linked VIRC-ISS-0144 |
+| 2026-12-15 | Linked VIRC-PLN-0133 |
+| 2026-12-15 | Approved `VIRC-PLN-0133` and moved to `IMPLEMENTING`. |
+| 2026-12-15 | Closed as `virc 2026.2.74` with accepted closure report `VIRC-RPT-0160`. |
+| 2026-12-15 | Linked VIRC-RPT-0160 |

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Bounded native regressions for VIRC-ISS-0138, VIRC-ISS-0139,
-# VIRC-ISS-0140, VIRC-ISS-0141 and VIRC-ISS-0041.
+# VIRC-ISS-0140, VIRC-ISS-0141, VIRC-ISS-0142, VIRC-ISS-0143,
+# VIRC-ISS-0145 and VIRC-ISS-0041.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -39,6 +40,17 @@ awk '/^work / || /^MIR_DOMINATOR_/ { print }' "$work/dominator.log"
 grep -qx 'MIR_DOMINATOR_PARITY_OK' "$work/dominator.log"
 grep -qx 'MIR_DOMINATOR_WORK_OK' "$work/dominator.log"
 printf '%s\n' 'PASS VIRC-ISS-0142 MIR dominator and SSA parity with bounded solver work'
+
+perl -e 'alarm 8; exec @ARGV' "$compiler" --sysroot "$root" -O0 \
+    compiler/tests/mirLoopLookupProbe.vri -o "$work/loop-lookup-probe" > "$work/compile.log" 2>&1 || {
+    cat "$work/compile.log"
+    exit 1
+}
+perl -e 'alarm 3; exec @ARGV' "$work/loop-lookup-probe" > "$work/loop-lookup.log"
+awk '/^work / || /^MIR_LOOP_LOOKUP_/ { print }' "$work/loop-lookup.log"
+grep -qx 'MIR_LOOP_LOOKUP_PARITY_OK' "$work/loop-lookup.log"
+grep -qx 'MIR_LOOP_LOOKUP_WORK_OK' "$work/loop-lookup.log"
+printf '%s\n' 'PASS VIRC-ISS-0145 MIR LICM and IVSR O(1) block lookup parity and linear work'
 
 perl -e 'alarm 8; exec @ARGV' "$compiler" --sysroot "$root" -O0 \
     compiler/tests/semanticCfaNameProbe.vri -o "$work/cfa-probe" > "$work/compile.log" 2>&1 || {
