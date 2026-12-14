@@ -1,243 +1,138 @@
-##
- * vir/str/collation.vri — Unicode Collation (UCA)
- * ==================================================
- * Inspired by: Unicode Collation Algorithm (UTS #10)
- *
- * DUCET-style sort key generation, collation levels
- * (primary/secondary/tertiary), locale-aware sort.
- ##
-
+# Unicode 17.0.0 DUCET, non-ignorable tertiary ordering; no locale tailoring.
 include types
-include vec
-import Vec, vec_new, vec_push, vec_len, vec_get from vec
-include str
-import StringBuilder, sb_new, sb_append_byte, sb_build, sb_free from str
-include map
-import Map, map_new, map_insert, map_get from map
-include option
-import Option, Some, None from option
+import Buffer, buffer_new, buffer_push, buffer_push_u32, buffer_write_u32_at, buffer_free from buffer
+import Slice from slice
+import str_byte_len from string.legacy
+import normalizeBytes from str.normalize
+import utf8_width, utf8_scalar from str.unicode
+import ucdCombining from str.ucd
+import ucaMaxElements, ucaFind, ucaCount, ucaWeight, ucaImplicit, ucaTrail from str.uca
 
-# ═══════════════════════════════════════════════════════
-# Collation levels
-# ═══════════════════════════════════════════════════════
-
-const COLLATION_PRIMARY    = 1;   # base character
-const COLLATION_SECONDARY  = 2;   # accents/diacritics
-const COLLATION_TERTIARY   = 3;   # case
-
-const COLLATION_LEVEL_SEP  = 0;   # separator between levels in sort key
-
-# ═══════════════════════════════════════════════════════
-# Collation element
-# ═══════════════════════════════════════════════════════
-
-entity CollationElement:
-    primary:   int,
-        secondary: int,
-        tertiary:  int
-end.
-entity CollationTable:
-    elements: Map;  # Map of (int, CollationElement) codepoint → weights
+func _collationScalar(data: int, index: int):
+    let offset = index * 4
+    out native_read_u8(data, offset) + native_read_u8(data, offset + 1) * 256 +
+        native_read_u8(data, offset + 2) * 65536 + native_read_u8(data, offset + 3) * 16777216
 end.
 
-# ═══════════════════════════════════════════════════════
-# Default table (basic Latin subset of DUCET)
-# ═══════════════════════════════════════════════════════
+func _collationElement:
+    ref elements: Buffer
+    in primary: int; secondary: int; tertiary: int
+    buffer_push_u32(elements, primary)
+    buffer_push_u32(elements, secondary)
+    buffer_push_u32(elements, tertiary)
+end.
 
-func collation_default_table():
-    t = CollationTable ( elements: map_new() )
-
-    # Space/punct → low primary
-    _ct_add(t, 32, 100, 20, 2);    # space
-    _ct_add(t, 45, 110, 20, 2);    # -
-    _ct_add(t, 46, 111, 20, 2);    # .
-
-    # Digits 0-9 → primary 200+
-    i = 0
-    when i < 10 loop
-        _ct_add(t, 48 + i, 200 + i, 20, 2)
-        i = i + 1
+func collationKeyBytes(source: Slice) -> Buffer:
+    var normalized = normalizeBytes(source, false)
+    if normalized.len > 9223372036854775807 / (ucaMaxElements * 12) do panic("collation key size overflow") end
+    var scalars = buffer_new(normalized.len * 4); offset = 0
+    when offset < normalized.len loop
+        let width = utf8_width(normalized.data, normalized.len, offset)
+        buffer_push_u32(scalars, utf8_scalar(normalized.data, offset, width))
+        offset = offset + width
     end
-
-    # Uppercase A-Z → primary 300+, tertiary=8 (upper)
-    i = 0
-    when i < 26 loop
-        _ct_add(t, 65 + i, 300 + i, 20, 8)
-        i = i + 1
-    end
-
-    # Lowercase a-z → same primary, tertiary=2 (lower)
-    i = 0
-    when i < 26 loop
-        _ct_add(t, 97 + i, 300 + i, 20, 2)
-        i = i + 1
-    end
-
-    # Common accented chars (secondary weight differs)
-    _ct_add(t, 224, 300, 32, 2);  # à
-    _ct_add(t, 225, 300, 34, 2);  # á
-    _ct_add(t, 226, 300, 36, 2);  # â
-    _ct_add(t, 228, 300, 40, 2);  # ä
-    _ct_add(t, 233, 304, 34, 2);  # é
-    _ct_add(t, 234, 304, 36, 2);  # ê
-    _ct_add(t, 241, 313, 38, 2);  # ñ
-    _ct_add(t, 246, 314, 40, 2);  # ö
-    _ct_add(t, 252, 320, 40, 2);  # ü
-
-    out t
-end.
-func _ct_add:
-    in  t: CollationTable
-        cp: int
-        p: int
-        s: int
-        ter: int
-    elem = CollationElement ( primary: p, secondary: s, tertiary: ter )
-    map_insert(t.elements, cp, elem)
-end.
-# ═══════════════════════════════════════════════════════
-# Generate sort key from string
-# ═══════════════════════════════════════════════════════
-
-func collation_sort_key(table: CollationTable, s: string):
-    key = vec_new()
-    n = str_len(s)
-
-    # Collect primaries
-    i = 0
-    when i < n loop
-        cp = str_byte_at(s, i)
-        elem = map_get(table.elements, cp)
-        if is_some(elem) do
-            e = unwrap(elem)
-            if e.primary > 0 do
-                vec_push(key, e.primary)
+    var elements = buffer_new(normalized.len * ucaMaxElements * 12)
+    let count = scalars.len / 4
+    var index = 0
+    when index < count loop
+        let first = _collationScalar(scalars.data as int, index)
+        if first == 0xFFFFFFFF do index = index + 1; skip end
+        var second = -1; third = -1; matched = 1
+        var recordIndex = ucaFind(first, -1, -1)
+        if index + 1 < count do
+            let candidate = _collationScalar(scalars.data as int, index + 1)
+            var pairIndex = -1
+            if candidate <= 0x10FFFF do pairIndex = ucaFind(first, candidate, -1) end
+            if pairIndex >= 0 do second = candidate; recordIndex = pairIndex; matched = 2 end
+            if index + 2 < count do
+                let last = _collationScalar(scalars.data as int, index + 2)
+                var tripleIndex = -1
+                if candidate <= 0x10FFFF & last <= 0x10FFFF do tripleIndex = ucaFind(first, candidate, last) end
+                if tripleIndex >= 0 do
+                    second = candidate; third = last; recordIndex = tripleIndex; matched = 3
+                end
+            end
+        end
+        var consumed = 1
+        when consumed < matched loop
+            buffer_write_u32_at(scalars, (index + consumed) * 4, 0xFFFFFFFF)
+            consumed = consumed + 1
+        end
+        # S2.1: extend the longest contiguous match with unblocked non-starters.
+        var lookahead = index + matched; blockedClass = 0
+        when recordIndex >= 0 & matched < 3 & lookahead < count loop
+            let cp = _collationScalar(scalars.data as int, lookahead)
+                combining = ucdCombining(cp)
+            if combining == 0 do break end
+            var extended = -1
+            if combining > blockedClass do
+                if matched == 1 do extended = ucaFind(first, cp, -1)
+                else extended = ucaFind(first, second, cp) end
+            end
+            if extended >= 0 do
+                if matched == 1 do second = cp else third = cp end
+                recordIndex = extended
+                matched = matched + 1
+                buffer_write_u32_at(scalars, lookahead * 4, 0xFFFFFFFF)
+            else blockedClass = combining end
+            lookahead = lookahead + 1
+        end
+        if recordIndex >= 0 do
+            var elementIndex = 0
+            when elementIndex < ucaCount(recordIndex) loop
+                _collationElement(elements, ucaWeight(recordIndex, elementIndex, 0),
+                    ucaWeight(recordIndex, elementIndex, 1), ucaWeight(recordIndex, elementIndex, 2))
+                elementIndex = elementIndex + 1
             end
         else
-            # Unknown char → use codepoint as primary
-            vec_push(key, 0x8000 + cp)
+            _collationElement(elements, ucaImplicit(first), 32, 2)
+            _collationElement(elements, ucaTrail(first), 0, 0)
         end
-        i = i + 1
+        index = index + 1
     end
-
-    # Level separator
-    vec_push(key, COLLATION_LEVEL_SEP)
-
-    # Collect secondaries
-    i = 0
-    when i < n loop
-        cp = str_byte_at(s, i)
-        elem = map_get(table.elements, cp)
-        if is_some(elem) do
-            e = unwrap(elem)
-            if e.secondary > 0 do
-                vec_push(key, e.secondary)
-            end
+    # Big-endian weights make binary comparison match integer-weight ordering.
+    var key = buffer_new(elements.len / 2 + 6); level = 0
+    when level < 3 loop
+        var elementIndex = 0
+        when elementIndex < elements.len / 12 loop
+            let weight = _collationScalar(elements.data as int, elementIndex * 3 + level)
+            if weight != 0 do buffer_push(key, weight / 256); buffer_push(key, weight mod 256) end
+            elementIndex = elementIndex + 1
         end
-        i = i + 1
+        buffer_push(key, 0); buffer_push(key, 0)
+        level = level + 1
     end
-
-    # Level separator
-    vec_push(key, COLLATION_LEVEL_SEP)
-
-    # Collect tertiaries
-    i = 0
-    when i < n loop
-        cp = str_byte_at(s, i)
-        elem = map_get(table.elements, cp)
-        if is_some(elem) do
-            e = unwrap(elem)
-            vec_push(key, e.tertiary)
-        end
-        i = i + 1
-    end
-
+    buffer_free(elements); buffer_free(scalars); buffer_free(normalized)
     out key
 end.
-# ═══════════════════════════════════════════════════════
-# Compare two sort keys
-# ═══════════════════════════════════════════════════════
 
-func collation_compare_keys(a: Vec, b: Vec):
-    la = vec_len(a)
-    lb = vec_len(b)
-    min_len = la
-    if lb < min_len do
-        min_len = lb
+func collationCompareKeys:
+    in firstData: int; firstLength: int; secondData: int; secondLength: int
+    var index = 0
+    when index < firstLength & index < secondLength loop
+        let first = native_read_u8(firstData, index); second = native_read_u8(secondData, index)
+        if first < second do out -1 end
+        if first > second do out 1 end
+        index = index + 1
     end
-    i = 0
-    when i < min_len loop
-        va = vec_get(a, i)
-        vb = vec_get(b, i)
-        if va < vb do
-            out -1
-        end
-        if va > vb do
-            out 1
-        end
-        i = i + 1
-    end
-    if la < lb do
-        out -1
-    end
-    if la > lb do
-        out 1
-    end
+    if firstLength < secondLength do out -1 end
+    if firstLength > secondLength do out 1 end
     out 0
 end.
-# ═══════════════════════════════════════════════════════
-# High-level compare
-# ═══════════════════════════════════════════════════════
 
-func collation_compare:
-    in  table: CollationTable
-        a: string
-        b: string
-    ka = collation_sort_key(table, a)
-    kb = collation_sort_key(table, b)
-    out collation_compare_keys(ka, kb)
+entity CollationNamespace:
+    method key(s: string) -> Buffer:
+        let address = (s as ptr) as int
+        out collationKeyBytes(Slice(data: address as ptr, len: str_byte_len(address as string)))
+    end
+    method compare(first: string, second: string) -> int:
+        let firstAddress = (first as ptr) as int; secondAddress = (second as ptr) as int
+        var firstKey = collationKeyBytes(Slice(data: firstAddress as ptr, len: str_byte_len(firstAddress as string)))
+        var secondKey = collationKeyBytes(Slice(data: secondAddress as ptr, len: str_byte_len(secondAddress as string)))
+        let order = collationCompareKeys(firstKey.data as int, firstKey.len, secondKey.data as int, secondKey.len)
+        buffer_free(firstKey); buffer_free(secondKey)
+        out order
+    end
 end.
-# ═══════════════════════════════════════════════════════
-# Case-insensitive compare (primary level only)
-# ═══════════════════════════════════════════════════════
-
-func collation_compare_ci:
-    in  table: CollationTable
-        a: string
-        b: string
-    na = str_len(a)
-    nb = str_len(b)
-    min_len = na
-    if nb < min_len do
-        min_len = nb
-    end
-    i = 0
-    when i < min_len loop
-        cpa = str_byte_at(a, i)
-        cpb = str_byte_at(b, i)
-        ea = map_get(table.elements, cpa)
-        eb = map_get(table.elements, cpb)
-        pa = cpa
-        pb = cpb
-        if is_some(ea) do
-            pa = unwrap(ea).primary
-        end
-        if is_some(eb) do
-            pb = unwrap(eb).primary
-        end
-        if pa < pb do
-            out -1
-        end
-        if pa > pb do
-            out 1
-        end
-        i = i + 1
-    end
-    if na < nb do
-        out -1
-    end
-    if na > nb do
-        out 1
-    end
-    out 0
-end.
+var collation: CollationNamespace
+export CollationNamespace, collation, collationKeyBytes, collationCompareKeys

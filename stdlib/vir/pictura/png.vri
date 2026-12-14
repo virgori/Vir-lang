@@ -1,0 +1,580 @@
+##
+ * stdlib/vir/pictura/png.vri — Arena-Native Pure-Vir PNG Encoder & Decoder
+ * =========================================================================
+ * STLB-PLN-0059: Self-contained arena-native PNG codec (zero mem/alloc or
+ * BitReader collisions with Muxera). Encodes standard RGBA8 PNG with RFC 1950
+ * zlib stored blocks (Adler32 + ISO 3309 CRC32) and decodes Gray8/RGB8/RGBA8
+ * PNG (stored/fixed/dynamic DEFLATE + all 5 scanline filters).
+ ##
+module vir.pictura.png
+
+include pictura.model
+
+func pngCrc32Bytes(data: int, length: int) -> int:
+    var crc = 0xFFFFFFFF
+    var i = 0
+    when i < length loop
+        let b = native_read_u8(data, i)
+        crc = crc bit_xor b
+        var bit = 0
+        when bit < 8 loop
+            if (crc bit_and 1) != 0 do
+                crc = (crc shr 1) bit_xor 0xEDB88320
+            else
+                crc = crc shr 1
+            end
+            bit = bit + 1
+        end
+        i = i + 1
+    end
+    out (crc bit_xor 0xFFFFFFFF) bit_and 0xFFFFFFFF
+end.
+
+func pngAdler32(data: int, length: int) -> int:
+    var s1 = 1
+    var s2 = 0
+    var i = 0
+    when i < length loop
+        s1 = (s1 + native_read_u8(data, i)) mod 65521
+        s2 = (s2 + s1) mod 65521
+        i = i + 1
+    end
+    out ((s2 shl 16) bit_or s1) bit_and 0xFFFFFFFF
+end.
+
+func pngWriteU32Be(base: int, offset: int, value: int):
+    native_write_u8(base, offset, (value shr 24) bit_and 255)
+    native_write_u8(base, offset + 1, (value shr 16) bit_and 255)
+    native_write_u8(base, offset + 2, (value shr 8) bit_and 255)
+    native_write_u8(base, offset + 3, value bit_and 255)
+end.
+
+func pngReadU32Be(base: int, offset: int) -> int:
+    let b0 = native_read_u8(base, offset)
+    let b1 = native_read_u8(base, offset + 1)
+    let b2 = native_read_u8(base, offset + 2)
+    let b3 = native_read_u8(base, offset + 3)
+    out (b0 shl 24) bit_or (b1 shl 16) bit_or (b2 shl 8) bit_or b3
+end.
+
+func pngWriteChunk(outBase: int, pos: int, tag: string, payload: int, payloadLen: int) -> int:
+    pngWriteU32Be(outBase, pos, payloadLen)
+    let tagAddr = tag as int
+    native_write_u8(outBase, pos + 4, native_read_u8(tagAddr, 0))
+    native_write_u8(outBase, pos + 5, native_read_u8(tagAddr, 1))
+    native_write_u8(outBase, pos + 6, native_read_u8(tagAddr, 2))
+    native_write_u8(outBase, pos + 7, native_read_u8(tagAddr, 3))
+    var i = 0
+    when i < payloadLen loop
+        native_write_u8(outBase, pos + 8 + i, native_read_u8(payload, i))
+        i = i + 1
+    end
+    let crc = pngCrc32Bytes(outBase + pos + 4, 4 + payloadLen)
+    pngWriteU32Be(outBase, pos + 8 + payloadLen, crc)
+    out pos + 12 + payloadLen
+end.
+
+func encodePngSurface(surface: &Surface) -> ByteBlock:
+    if !surfaceIsOk(surface) do out ByteBlock(data: null, length: 0) end
+    let w = surface.width
+    let h = surface.height
+    let rowBytes = w * 4
+    let rawLen = h * (rowBytes + 1)
+    let rawScan = alloc(rawLen) as int
+    let pixBase = surface.pixels as int
+    var y = 0
+    when y < h loop
+        let dstRow = y * (rowBytes + 1)
+        let srcRow = y * surface.stride
+        native_write_u8(rawScan, dstRow, 0) # filter type 0 (None)
+        var x = 0
+        when x < rowBytes loop
+            native_write_u8(rawScan, dstRow + 1 + x, native_read_u8(pixBase, srcRow + x))
+            x = x + 1
+        end
+        y = y + 1
+    end
+
+    # Wrap raw scanlines in RFC 1950 zlib stream with 65535-byte stored DEFLATE blocks
+    let maxBlock = 65535
+    let numBlocks = (rawLen + maxBlock - 1) / maxBlock
+    let zlibLen = 2 + rawLen + numBlocks * 5 + 4
+    let zlibBuf = alloc(zlibLen) as int
+    native_write_u8(zlibBuf, 0, 0x78)
+    native_write_u8(zlibBuf, 1, 0x01)
+    var zPos = 2
+    var rem = rawLen
+    var srcOff = 0
+    when rem > 0 loop
+        var blkLen = rem
+        if blkLen > maxBlock do blkLen = maxBlock end
+        var bFinal = 0
+        if blkLen == rem do bFinal = 1 end
+        native_write_u8(zlibBuf, zPos, bFinal)
+        native_write_u8(zlibBuf, zPos + 1, blkLen bit_and 255)
+        native_write_u8(zlibBuf, zPos + 2, (blkLen shr 8) bit_and 255)
+        let nLen = (blkLen bit_xor 0xFFFF) bit_and 0xFFFF
+        native_write_u8(zlibBuf, zPos + 3, nLen bit_and 255)
+        native_write_u8(zlibBuf, zPos + 4, (nLen shr 8) bit_and 255)
+        zPos = zPos + 5
+        var k = 0
+        when k < blkLen loop
+            native_write_u8(zlibBuf, zPos + k, native_read_u8(rawScan, srcOff + k))
+            k = k + 1
+        end
+        zPos = zPos + blkLen
+        srcOff = srcOff + blkLen
+        rem = rem - blkLen
+    end
+    let adler = pngAdler32(rawScan, rawLen)
+    pngWriteU32Be(zlibBuf, zPos, adler)
+    zPos = zPos + 4
+
+    # IHDR payload (13 bytes)
+    let ihdr = alloc(13) as int
+    pngWriteU32Be(ihdr, 0, w)
+    pngWriteU32Be(ihdr, 4, h)
+    native_write_u8(ihdr, 8, 8)   # bit depth
+    native_write_u8(ihdr, 9, 6)   # RGBA
+    native_write_u8(ihdr, 10, 0)  # compression
+    native_write_u8(ihdr, 11, 0)  # filter
+    native_write_u8(ihdr, 12, 0)  # interlace
+
+    let totalLen = 8 + (12 + 13) + (12 + zPos) + 12
+    let outPtr = alloc(totalLen)
+    let outBase = outPtr as int
+    # PNG 8-byte signature
+    native_write_u8(outBase, 0, 137)
+    native_write_u8(outBase, 1, 80)
+    native_write_u8(outBase, 2, 78)
+    native_write_u8(outBase, 3, 71)
+    native_write_u8(outBase, 4, 13)
+    native_write_u8(outBase, 5, 10)
+    native_write_u8(outBase, 6, 26)
+    native_write_u8(outBase, 7, 10)
+
+    var p = 8
+    p = pngWriteChunk(outBase, p, "IHDR", ihdr, 13)
+    p = pngWriteChunk(outBase, p, "IDAT", zlibBuf, zPos)
+    p = pngWriteChunk(outBase, p, "IEND", 0, 0)
+    out ByteBlock(data: outPtr, length: p)
+end.
+
+func savePngSurface(path: &string, surface: &Surface) -> bool:
+    var ok = false
+    arena:
+        let encoded = encodePngSurface(surface)
+        if encoded.data != null & encoded.length > 0 do
+            ok = writeBinaryFile(path, encoded.data, encoded.length)
+        end
+    end
+    out ok
+end.
+
+# Minimal RFC 1951 DEFLATE decompressor (stored, fixed, dynamic Huffman)
+entity PicturaInflateStream:
+    data: int,
+    length: int,
+    pos: int,
+    bitBuf: int,
+    bitCount: int
+end.
+
+func pInfBits(ref s: PicturaInflateStream, count: int) -> int:
+    when s.bitCount < count loop
+        var b = 0
+        if s.pos < s.length do
+            b = native_read_u8(s.data, s.pos)
+            s.pos = s.pos + 1
+        end
+        s.bitBuf = s.bitBuf bit_or (b shl s.bitCount)
+        s.bitCount = s.bitCount + 8
+    end
+    let val = s.bitBuf bit_and ((1 shl count) - 1)
+    s.bitBuf = s.bitBuf shr count
+    s.bitCount = s.bitCount - count
+    out val
+end.
+
+func pInfAlignByte(ref s: PicturaInflateStream):
+    let drop = s.bitCount bit_and 7
+    if drop > 0 do
+        s.bitBuf = s.bitBuf shr drop
+        s.bitCount = s.bitCount - drop
+    end
+end.
+
+func pInfAllocI64(count: int) -> int:
+    let raw = alloc(count * 8) as int
+    var i = 0
+    when i < count loop
+        native_write_i64(raw, i * 8, 0)
+        i = i + 1
+    end
+    out raw
+end.
+
+# Canonical Huffman decoder table: counts[16], symbols[maxSyms]
+entity PicturaHuffTable:
+    counts: int,
+    symbols: int
+end.
+
+func pInfBuildHuff(lengths: int, numSyms: int) -> PicturaHuffTable:
+    let counts = pInfAllocI64(16)
+    let offsets = pInfAllocI64(16)
+    let symbols = pInfAllocI64(numSyms + 1)
+    var i = 0
+    when i < numSyms loop
+        let bl = native_read_i64(lengths, i * 8)
+        if bl > 0 & bl <= 15 do
+            native_write_i64(counts, bl * 8, native_read_i64(counts, bl * 8) + 1)
+        end
+        i = i + 1
+    end
+    var sum = 0
+    var b = 1
+    when b <= 15 loop
+        native_write_i64(offsets, b * 8, sum)
+        sum = sum + native_read_i64(counts, b * 8)
+        b = b + 1
+    end
+    i = 0
+    when i < numSyms loop
+        let bl = native_read_i64(lengths, i * 8)
+        if bl > 0 & bl <= 15 do
+            let idx = native_read_i64(offsets, bl * 8)
+            native_write_i64(symbols, idx * 8, i)
+            native_write_i64(offsets, bl * 8, idx + 1)
+        end
+        i = i + 1
+    end
+    out PicturaHuffTable(counts: counts, symbols: symbols)
+end.
+
+func pInfDecodeSym(ref s: PicturaInflateStream, tbl: &PicturaHuffTable) -> int:
+    var code = 0
+    var first = 0
+    var index = 0
+    var b = 1
+    when b <= 15 loop
+        code = (code shl 1) bit_or pInfBits(s, 1)
+        let count = native_read_i64(tbl.counts, b * 8)
+        if code - count < first do
+            out native_read_i64(tbl.symbols, (index + (code - first)) * 8)
+        end
+        index = index + count
+        first = (first + count) shl 1
+        b = b + 1
+    end
+    out -1
+end.
+
+func pInfLenBase(sym: int) -> int:
+    let k = sym - 257
+    if k == 0 do out 3 end; if k == 1 do out 4 end; if k == 2 do out 5 end; if k == 3 do out 6 end
+    if k == 4 do out 7 end; if k == 5 do out 8 end; if k == 6 do out 9 end; if k == 7 do out 10 end
+    if k == 8 do out 11 end; if k == 9 do out 13 end; if k == 10 do out 15 end; if k == 11 do out 17 end
+    if k == 12 do out 19 end; if k == 13 do out 23 end; if k == 14 do out 27 end; if k == 15 do out 31 end
+    if k == 16 do out 35 end; if k == 17 do out 43 end; if k == 18 do out 51 end; if k == 19 do out 59 end
+    if k == 20 do out 67 end; if k == 21 do out 83 end; if k == 22 do out 99 end; if k == 23 do out 115 end
+    if k == 24 do out 131 end; if k == 25 do out 163 end; if k == 26 do out 195 end; if k == 27 do out 227 end
+    out 258
+end.
+
+func pInfLenExtra(sym: int) -> int:
+    let k = sym - 257
+    if k < 8 || k == 28 do out 0 end
+    out (k - 4) / 4
+end.
+
+func pInfDistBase(sym: int) -> int:
+    if sym == 0 do out 1 end; if sym == 1 do out 2 end; if sym == 2 do out 3 end; if sym == 3 do out 4 end
+    if sym == 4 do out 5 end; if sym == 5 do out 7 end; if sym == 6 do out 9 end; if sym == 7 do out 13 end
+    if sym == 8 do out 17 end; if sym == 9 do out 25 end; if sym == 10 do out 33 end; if sym == 11 do out 49 end
+    if sym == 12 do out 65 end; if sym == 13 do out 97 end; if sym == 14 do out 129 end; if sym == 15 do out 193 end
+    if sym == 16 do out 257 end; if sym == 17 do out 385 end; if sym == 18 do out 513 end; if sym == 19 do out 769 end
+    if sym == 20 do out 1025 end; if sym == 21 do out 1537 end; if sym == 22 do out 2049 end; if sym == 23 do out 3073 end
+    if sym == 24 do out 4097 end; if sym == 25 do out 6145 end; if sym == 26 do out 8193 end; if sym == 27 do out 12289 end
+    if sym == 28 do out 16385 end
+    out 24577
+end.
+
+func pInfDistExtra(sym: int) -> int:
+    if sym < 4 do out 0 end
+    out (sym - 2) / 2
+end.
+
+func pInfClOrder(i: int) -> int:
+    if i == 0 do out 16 end; if i == 1 do out 17 end; if i == 2 do out 18 end; if i == 3 do out 0 end
+    if i == 4 do out 8 end; if i == 5 do out 7 end; if i == 6 do out 9 end; if i == 7 do out 6 end
+    if i == 8 do out 10 end; if i == 9 do out 5 end; if i == 10 do out 11 end; if i == 11 do out 4 end
+    if i == 12 do out 12 end; if i == 13 do out 3 end; if i == 14 do out 13 end; if i == 15 do out 2 end
+    if i == 16 do out 14 end; if i == 17 do out 1 end; if i == 18 do out 15 end
+    out 0
+end.
+
+func pngInflateZlib(srcBase: int, srcLen: int, outBase: int, expectedLen: int) -> bool:
+    if srcLen < 6 do out false end
+    var s = PicturaInflateStream(data: srcBase, length: srcLen, pos: 2, bitBuf: 0, bitCount: 0)
+    var outPos = 0
+    var done = false
+    when !done loop
+        let bFinal = pInfBits(s, 1)
+        let bType = pInfBits(s, 2)
+        if bType == 0 do
+            pInfAlignByte(s)
+            let bLen = pInfBits(s, 16)
+            let nLen = pInfBits(s, 16)
+            if ((bLen bit_xor nLen) bit_and 0xFFFF) != 0xFFFF do out false end
+            var k = 0
+            when k < bLen loop
+                if outPos >= expectedLen || s.pos >= s.length do out false end
+                native_write_u8(outBase, outPos, native_read_u8(s.data, s.pos))
+                outPos = outPos + 1
+                s.pos = s.pos + 1
+                k = k + 1
+            end
+        eif bType == 1 || bType == 2 do
+            var litLengths = pInfAllocI64(288)
+            var distLengths = pInfAllocI64(32)
+            var numLit = 288
+            var numDist = 32
+            if bType == 1 do
+                var i = 0
+                when i < 144 loop native_write_i64(litLengths, i * 8, 8); i = i + 1 end
+                when i < 256 loop native_write_i64(litLengths, i * 8, 9); i = i + 1 end
+                when i < 280 loop native_write_i64(litLengths, i * 8, 7); i = i + 1 end
+                when i < 288 loop native_write_i64(litLengths, i * 8, 8); i = i + 1 end
+                i = 0
+                when i < 32 loop native_write_i64(distLengths, i * 8, 5); i = i + 1 end
+            else
+                numLit = pInfBits(s, 5) + 257
+                numDist = pInfBits(s, 5) + 1
+                let numCl = pInfBits(s, 4) + 4
+                let clLens = pInfAllocI64(19)
+                var ci = 0
+                when ci < numCl loop
+                    native_write_i64(clLens, pInfClOrder(ci) * 8, pInfBits(s, 3))
+                    ci = ci + 1
+                end
+                let clTbl = pInfBuildHuff(clLens, 19)
+                let totalCodes = numLit + numDist
+                let allLens = pInfAllocI64(totalCodes)
+                var idx = 0
+                when idx < totalCodes loop
+                    let sym = pInfDecodeSym(s, clTbl)
+                    if sym < 0 do out false end
+                    if sym < 16 do
+                        native_write_i64(allLens, idx * 8, sym)
+                        idx = idx + 1
+                    eif sym == 16 do
+                        if idx == 0 do out false end
+                        let rep = pInfBits(s, 2) + 3
+                        let prev = native_read_i64(allLens, (idx - 1) * 8)
+                        var r = 0
+                        when r < rep & idx < totalCodes loop
+                            native_write_i64(allLens, idx * 8, prev)
+                            idx = idx + 1; r = r + 1
+                        end
+                    eif sym == 17 do
+                        let rep = pInfBits(s, 3) + 3
+                        idx = idx + rep
+                    else
+                        let rep = pInfBits(s, 7) + 11
+                        idx = idx + rep
+                    end
+                end
+                var k = 0
+                when k < numLit loop
+                    native_write_i64(litLengths, k * 8, native_read_i64(allLens, k * 8))
+                    k = k + 1
+                end
+                k = 0
+                when k < numDist loop
+                    native_write_i64(distLengths, k * 8, native_read_i64(allLens, (numLit + k) * 8))
+                    k = k + 1
+                end
+            end
+            let litTbl = pInfBuildHuff(litLengths, numLit)
+            let distTbl = pInfBuildHuff(distLengths, numDist)
+            var blkDone = false
+            when !blkDone loop
+                let sym = pInfDecodeSym(s, litTbl)
+                if sym < 0 do out false end
+                if sym < 256 do
+                    if outPos >= expectedLen do out false end
+                    native_write_u8(outBase, outPos, sym)
+                    outPos = outPos + 1
+                eif sym == 256 do
+                    blkDone = true
+                else
+                    let length = pInfLenBase(sym) + pInfBits(s, pInfLenExtra(sym))
+                    let dSym = pInfDecodeSym(s, distTbl)
+                    if dSym < 0 || dSym >= 30 do out false end
+                    let dist = pInfDistBase(dSym) + pInfBits(s, pInfDistExtra(dSym))
+                    if dist <= 0 || dist > outPos do out false end
+                    var k = 0
+                    when k < length loop
+                        if outPos >= expectedLen do out false end
+                        native_write_u8(outBase, outPos, native_read_u8(outBase, outPos - dist))
+                        outPos = outPos + 1
+                        k = k + 1
+                    end
+                end
+            end
+        else
+            out false
+        end
+        if bFinal != 0 do done = true end
+    end
+    out outPos == expectedLen
+end.
+
+func paethPredictor(a: int, b: int, c: int) -> int:
+    let p = a + b - c
+    var pa = p - a; if pa < 0 do pa = 0 - pa end
+    var pb = p - b; if pb < 0 do pb = 0 - pb end
+    var pc = p - c; if pc < 0 do pc = 0 - pc end
+    if pa <= pb & pa <= pc do out a end
+    if pb <= pc do out b end
+    out c
+end.
+
+func decodePngSurface(data: ptr, byteCount: int) -> Surface:
+    if data == null || byteCount < 33 do out surfaceError(PicturaError.TruncatedData) end
+    let base = data as int
+    if native_read_u8(base, 0) != 137 || native_read_u8(base, 1) != 80 ||
+       native_read_u8(base, 2) != 78 || native_read_u8(base, 3) != 71 do
+        out surfaceError(PicturaError.MalformedHeader)
+    end
+    var width = 0
+    var height = 0
+    var bitDepth = 0
+    var colorType = 0
+    var totalIdat = 0
+
+    # Pass 1: parse IHDR and sum IDAT sizes
+    var pos = 8
+    when pos + 12 <= byteCount loop
+        let chunkLen = pngReadU32Be(base, pos)
+        let chunkType = pngReadU32Be(base, pos + 4)
+        if pos + 12 + chunkLen > byteCount do out surfaceError(PicturaError.TruncatedData) end
+        if chunkType == 0x49484452 do # IHDR
+            width = pngReadU32Be(base, pos + 8)
+            height = pngReadU32Be(base, pos + 12)
+            bitDepth = native_read_u8(base, pos + 16)
+            colorType = native_read_u8(base, pos + 17)
+        eif chunkType == 0x49444154 do # IDAT
+            totalIdat = totalIdat + chunkLen
+        eif chunkType == 0x49454E44 do # IEND
+            pos = byteCount
+        end
+        pos = pos + 12 + chunkLen
+    end
+
+    if width <= 0 || height <= 0 || bitDepth != 8 || totalIdat <= 0 do
+        out surfaceError(PicturaError.UnsupportedFormat)
+    end
+    var bpp = 0
+    if colorType == 0 do bpp = 1 end
+    if colorType == 2 do bpp = 3 end
+    if colorType == 6 do bpp = 4 end
+    if bpp == 0 do out surfaceError(PicturaError.UnsupportedFormat) end
+
+    # Pass 2: concatenate IDAT chunks
+    let idatBuf = alloc(totalIdat) as int
+    var idatPos = 0
+    pos = 8
+    when pos + 12 <= byteCount loop
+        let chunkLen = pngReadU32Be(base, pos)
+        let chunkType = pngReadU32Be(base, pos + 4)
+        if chunkType == 0x49444154 do
+            var k = 0
+            when k < chunkLen loop
+                native_write_u8(idatBuf, idatPos + k, native_read_u8(base, pos + 8 + k))
+                k = k + 1
+            end
+            idatPos = idatPos + chunkLen
+        eif chunkType == 0x49454E44 do
+            pos = byteCount
+        end
+        pos = pos + 12 + chunkLen
+    end
+
+    let scanRowBytes = width * bpp
+    let rawLen = height * (scanRowBytes + 1)
+    let rawBuf = alloc(rawLen) as int
+    if !pngInflateZlib(idatBuf, totalIdat, rawBuf, rawLen) do
+        out surfaceError(PicturaError.DecodeFailed)
+    end
+
+    # Unfilter scanlines and expand to RGBA8 Surface
+    let unfilt = alloc(height * scanRowBytes) as int
+    var y = 0
+    when y < height loop
+        let fType = native_read_u8(rawBuf, y * (scanRowBytes + 1))
+        let srcOff = y * (scanRowBytes + 1) + 1
+        let dstOff = y * scanRowBytes
+        var x = 0
+        when x < scanRowBytes loop
+            let rawByte = native_read_u8(rawBuf, srcOff + x)
+            var a = 0
+            var b = 0
+            var c = 0
+            if x >= bpp do a = native_read_u8(unfilt, dstOff + x - bpp) end
+            if y > 0 do b = native_read_u8(unfilt, (y - 1) * scanRowBytes + x) end
+            if x >= bpp & y > 0 do c = native_read_u8(unfilt, (y - 1) * scanRowBytes + x - bpp) end
+            var recon = rawByte
+            if fType == 1 do recon = (rawByte + a) bit_and 255 end
+            if fType == 2 do recon = (rawByte + b) bit_and 255 end
+            if fType == 3 do recon = (rawByte + ((a + b) shr 1)) bit_and 255 end
+            if fType == 4 do recon = (rawByte + paethPredictor(a, b, c)) bit_and 255 end
+            native_write_u8(unfilt, dstOff + x, recon)
+            x = x + 1
+        end
+        y = y + 1
+    end
+
+    let surface = surfaceCreate(width, height)
+    if !surfaceIsOk(surface) do out surface end
+    let outBase = surface.pixels as int
+    y = 0
+    when y < height loop
+        var x = 0
+        when x < width loop
+            let sOff = y * scanRowBytes + x * bpp
+            let dOff = y * surface.stride + x * 4
+            if bpp == 4 do
+                native_write_u8(outBase, dOff, native_read_u8(unfilt, sOff))
+                native_write_u8(outBase, dOff + 1, native_read_u8(unfilt, sOff + 1))
+                native_write_u8(outBase, dOff + 2, native_read_u8(unfilt, sOff + 2))
+                native_write_u8(outBase, dOff + 3, native_read_u8(unfilt, sOff + 3))
+            eif bpp == 3 do
+                native_write_u8(outBase, dOff, native_read_u8(unfilt, sOff))
+                native_write_u8(outBase, dOff + 1, native_read_u8(unfilt, sOff + 1))
+                native_write_u8(outBase, dOff + 2, native_read_u8(unfilt, sOff + 2))
+                native_write_u8(outBase, dOff + 3, 255)
+            else
+                let g = native_read_u8(unfilt, sOff)
+                native_write_u8(outBase, dOff, g)
+                native_write_u8(outBase, dOff + 1, g)
+                native_write_u8(outBase, dOff + 2, g)
+                native_write_u8(outBase, dOff + 3, 255)
+            end
+            x = x + 1
+        end
+        y = y + 1
+    end
+    out surface
+end.
+
+func loadPngSurface(path: &string) -> Surface:
+    let raw = readBinaryFile(path)
+    if raw.data == null || raw.length < 33 do
+        out surfaceError(PicturaError.IoError)
+    end
+    out decodePngSurface(raw.data, raw.length)
+end.
+
+export encodePngSurface, savePngSurface, decodePngSurface, loadPngSurface

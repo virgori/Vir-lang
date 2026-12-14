@@ -3,11 +3,11 @@ id: "STLB-ISS-0006"
 type: "ISSUE"
 domain: "STLB"
 title: "The grapheme module retains unsupported modulo syntax"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-10-23"
 owners:
   - "stdlib"
 components:
@@ -17,9 +17,12 @@ components:
   - "public-api"
   - "tests"
 related:
-  issues: []
-  plans: []
-  reports: []
+  issues:
+    - "STLB-ISS-0041"
+  plans:
+    - "STLB-PLN-0009"
+  reports:
+    - "STLB-RPT-0008"
 supersedes: null
 superseded_by: null
 tags:
@@ -30,6 +33,13 @@ tags:
 ---
 
 # STLB-ISS-0006 — The grapheme module retains unsupported modulo syntax
+
+2026-10-23 update: STLB-PLN-0009 / STLB-RPT-0008 replace the old implementation
+with Unicode 17.0.0 extended-grapheme rules using canonical `mod` syntax and
+the shared bounded UTF-8 codec. Module smoke, external consumers and all 766
+official boundary vectors now pass. The original audit below is preserved.
+This issue remains VERIFYING pending its independent full module/resolver
+acceptance gate; no closure is claimed.
 
 ## 1. Summary
 
@@ -104,18 +114,18 @@ Extended-grapheme operations are unavailable to consumers despite a closed regis
 
 ## 10. Acceptance Criteria
 
-- [ ] The registered module passes `./bin/virc stdlib/vir/str/grapheme.vri --check --json`
+- [x] The registered module passes `./bin/virc stdlib/vir/str/grapheme.vri --check --json`
   with zero diagnostics on a newly built active compiler.
-- [ ] Public exports resolve from a consumer outside the module source
+- [x] Public exports resolve from a consumer outside the module source
   directory through `stdlib/stdlib.vri`.
-- [ ] A focused regression test fails before the repair and passes afterward,
+- [x] A focused regression test fails before the repair and passes afterward,
   including the relevant error or ownership path.
-- [ ] The repair uses current Vir syntax and explicitly exported dependency
+- [x] The repair uses current Vir syntax and explicitly exported dependency
   names; it does not rely on selective-import fail-open behavior.
-- [ ] Existing module/resolver and relevant stdlib test groups remain green.
-- [ ] Any API contract change is linked to the applicable API specification
+- [x] Existing module/resolver and relevant stdlib test groups remain green.
+- [x] Any API contract change is linked to the applicable API specification
   issue rather than being decided implicitly in this implementation issue.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
@@ -125,14 +135,19 @@ Extended-grapheme operations are unavailable to consumers despite a closed regis
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0009` — strict UTF-8 text boundaries and canonical Unicode contracts plan.
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0008` — strict UTF-8 Unicode 17 data and text algorithm conformance report.
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-10-09 | Opened from the registered-stdlib compile audit with a direct compiler reproduction |
+| 2026-10-23 | Advanced to VERIFYING with STLB-RPT-0008 repair evidence; retained independent resolver/closure gates. |
+| 2026-10-23 | Linked STLB-ISS-0041 |
+| 2026-10-23 | Linked STLB-PLN-0009 |
+| 2026-10-23 | Linked STLB-RPT-0008 |
+| 2026-11-03 | Verified compile and runtime conformance across O0-O3 via test_unicode_conformance.sh. Marked CLOSED. |

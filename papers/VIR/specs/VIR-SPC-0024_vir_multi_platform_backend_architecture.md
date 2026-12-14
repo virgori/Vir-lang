@@ -60,6 +60,8 @@ ghi vào paper này như một capability matrix theo thời điểm.
 - WebAssembly 32-bit với WASI Preview 1;
 - Windows x86-64;
 - Windows ARM64;
+- FreeBSD x86-64;
+- FreeBSD ARM64;
 - assembly text sinh ra từ các backend tương ứng.
 
 ### 1.1. Quan hệ với các SPEC hiện có
@@ -125,9 +127,9 @@ Windows AMD64 thay vì Windows ARM64.
 | Chiều | Giá trị chuẩn trong phạm vi paper |
 |---|---|
 | Architecture | `ARM64`, `X86_64`, `RISCV64`, `Wasm32` |
-| OS / environment | `Darwin`, `Linux`, `Windows`, `WASI_P1` |
+| OS / environment | `Darwin`, `Linux`, `Windows`, `WASI_P1`, `FreeBSD` |
 | Calling ABI | `AAPCS64`, `SysV_AMD64`, `RV64D`, `WasmMVP`, `Windows_AMD64`, `Windows_ARM64` |
-| Runtime provider | `DarwinRawSyscall`, `DarwinLibSystem`, `LinuxSyscall`, `WindowsKernel32`, `WASIP1` |
+| Runtime provider | `DarwinRawSyscall`, `DarwinLibSystem`, `LinuxSyscall`, `WindowsKernel32`, `WASIP1`, `FreeBSDSyscall` |
 | Object/module format | `MachO`, `ELF`, `PE_COFF`, `Wasm` |
 | Assembly dialect | Darwin assembly, GNU ELF, Intel x86, GNU RISC-V, WAT hoặc dialect được toolchain Windows tương ứng chấp nhận |
 | Emit kind | executable, relocatable object, assembly text; Wasm binary và WAT là các sản phẩm tương ứng của pipeline Wasm |
@@ -159,6 +161,8 @@ Các tên sau là canonical trong phạm vi đặc tả:
 | `wasm32-wasi-p1` | Wasm32 | WASI Preview 1 | Wasm MVP | WASI Preview 1 imports | Wasm |
 | `windows-arm64` | ARM64 | Windows | Windows ARM64 | Win32/Kernel32 provider | PE/COFF |
 | `windows-x86_64` | x86-64 | Windows | Windows AMD64 | Win32/Kernel32 provider | PE/COFF |
+| `freebsd-x86_64` | x86-64 | FreeBSD | System V AMD64 | FreeBSD syscall | ELF |
+| `freebsd-arm64` | ARM64 | FreeBSD | AAPCS64 | FreeBSD syscall | ELF |
 
 Tên rút gọn hoặc alias MAY tồn tại ở CLI nhưng MUST resolve về đúng một profile
 canonical trước khi lowering bắt đầu. `libsys` chỉ là cách gọi tắt trong trao

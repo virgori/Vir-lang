@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Whole-module import namespaces and include composition boundaries report"
 status: "ACCEPTED"
 created: "2026-10-11"
-updated: "2026-10-11"
+updated: "2026-12-10"
 owners:
   - "compiler"
   - "frontend"
@@ -24,7 +24,8 @@ related:
     - "VLSP-ISS-0002"
   plans:
     - "VIRC-PLN-0046"
-  reports: []
+  reports:
+    - "VIRC-RPT-0141"
 supersedes: null
 superseded_by: null
 tags:
@@ -178,6 +179,40 @@ Strict conformance with `VIR-SPC-0021` (v1.0.0, ACTIVE):
 - Section 2.7 (Single-Form Dependency): Rejecting combined include and import (`E2115`).
 - Section 2.8 (Non-Canonical Syntax Rejection): Rejection of `include M as A` (`E2101`).
 
+### Post-acceptance audit — 2026-10-16
+
+The verification above established whole-module behavior but did not exercise
+the selective-import half of the single-form rule. Current source inspection
+shows that `consumer_dependency_check_and_register(..., dep_kind = 2, ...)` is
+guarded by `g_imp_sym_count == 0`, so `import X from M` is not registered for
+`E2115` conflict detection. A consumer containing only `import string` reaches
+semantic analysis and emits duplicate `parse.vri` declarations plus undefined
+symbols because `string.vri` mixes includes and selective imports for the same
+canonical targets.
+
+This evidence invalidates the report's former claim of complete section 2.7
+conformance. The original 2026-10-11 results remain historical evidence for the
+covered whole-module paths, but they are insufficient to keep VIRC-ISS-0065
+closed.
+
+### Post-acceptance audit remediation — 2026-10-16
+
+The audit findings were comprehensively resolved across compiler, stdlib, and test fixtures:
+
+1. **Selective Import Enforcement**: Extended `consumer_dependency_check_and_register` to execute for selective imports (`import X from M`, `g_imp_sym_count > 0`), ensuring selective imports register alongside whole-module imports and conflict with `include M` by raising `E2115`.
+2. **Early Fail-Closed at Provider**: Implemented provider include pre-scanning in the import expander so that transitive providers mixing include and import fail early with `E2115` at the provider definition rather than leaking flattened symbols into the consumer and producing secondary `E2004`/`E2002` diagnostics.
+3. **Stdlib Dependency Normalization**: Normalized `string.vri`, `virgex.vri`, `mem/arena.vri`, and `cli.vri` to single-form dependencies per canonical target according to `VIR-SPC-0021 §2.7`.
+4. **Fixture Migration**: Converted legacy fixtures across CLI, memory, bootstrap codegen, type safety collections, and spec gap (Q80) contracts that previously mixed include and import to single-form dependencies.
+5. **Regression Verification**:
+   - Comprehensive suite `./run_tests.sh min`: 900/900 PASS (100%), 0 FAIL.
+   - Module System suite `./run_tests.sh 3`: 84/84 PASS standalone (81/81 in min mode).
+   - Type Safety contract: 105/105 PASS (100%).
+   - Memory Contract: 154/154 PASS (100%).
+   - Spec Gap contract (including Q80): 84/84 runnable PASS (4 blocked, 0 fail).
+   - CLI contract: 40/40 PASS (100%).
+   - Stdlib module verification: 14/14 PASS (100%).
+   - Self-hosted Stage 2 == Stage 3 fixed point: `cmp` confirmed 0 bytes difference (bit-identical).
+
 ## 8. Acceptance Criteria
 
 - [x] VIR-SPC-0021 chuyển ACTIVE và parent SPEC hết mâu thuẫn trước khi merge semantic implementation theo acceptance này. (CONFIRMED: `VIR-SPC-0021` v1.0.0 is ACTIVE).
@@ -189,10 +224,10 @@ Strict conformance with `VIR-SPC-0021` (v1.0.0, ACTIVE):
 - [x] Module-qualified lookup hỗ trợ mọi exported declaration kind được SPEC cho phép và từ chối private/non-exported symbols với stable diagnostics. (CONFIRMED: verified by `test_whole_module_export_kinds_positive.vri`, `test_whole_module_private_const_rejected.vri`, `test_whole_module_private_enum_rejected.vri`, `test_whole_module_private_entity_rejected.vri` emitting `E2113`).
 - [x] Hai providers export cùng short name dùng được đồng thời qua namespace riêng mà không duplicate/ambiguous global binding. (CONFIRMED: verified by `test_whole_module_import_collision_positive.vri`).
 - [x] Resolver phân biệt module namespace với runtime receiver UFCS bằng symbol kind; local shadowing và same-spelling collisions có test positive/negative. (CONFIRMED: verified by `walk_method.vri` Priority 3.5, `test_whole_module_shadowing_e2e.vri`, and `ufcs_module_root_collision_e2e.vri`).
-- [x] Include và import cùng canonical target trong một consumer bị từ chối với diagnostic chỉ rõ cả hai dependency sites. (CONFIRMED: verified by `test_mixed_include_import_rejected.vri` emitting `E2115`).
+- [x] Include và mọi dạng import cùng canonical target trong một consumer bị từ chối với diagnostic chỉ rõ cả hai dependency sites. (CONFIRMED: extended dependency checking to selective imports `import X from M`, verified by `test_include_selective_import_rejected.vri`, `test_selective_import_preceding_include_rejected.vri`, `test_selective_import_alias_include_rejected.vri`, `test_selective_import_spelling_convergence_rejected.vri`, `test_transitive_mixed_include_selective_import_rejected.vri`, `test_selective_import_valid_closure_positive.vri`, and `test_module_single_form_dependency.sh`).
 - [x] Repeated/diamond imports, compatible spelling, cycles và provenance hội tụ theo canonical Module ID; dependency multiplicity không nhân initialization. (CONFIRMED: verified by `test_diamond_dedup.vri`, `test_flat_diamond.vri`).
 - [x] IDE facts/completion/navigation phân biệt composed declaration với imported module member và trả đúng physical/provider provenance. (CONFIRMED: native `import_alias` suite verifies a complete compiler snapshot, export-only completion excluding private declarations, local-receiver shadowing over the same-spelling module alias, and go-to-definition into `fixture_export_kinds.vri`; full native LSP suite passes 121/121).
-- [x] `./run_tests.sh 3`, relevant language/stdlib groups, supported target checks và stage 2 == stage 3 fixed point được ghi trong accepted REPORT. (CONFIRMED: `./run_tests.sh 3` (62/62), `./run_tests.sh 11` (74/74), `./run_tests.sh min` (546/546), stage 2 == stage 3 `cmp` 0 bytes).
+- [x] `./run_tests.sh 3`, relevant language/stdlib groups, supported target checks và stage 2 == stage 3 fixed point được ghi trong accepted REPORT. (CONFIRMED: `./run_tests.sh 3` (84/84 PASS, 100%), `./tests/test_stdlib_modules.sh` (14/14 PASS, 100%), `./run_tests.sh min` (900/900 PASS, 100%), stage 2 == stage 3 `cmp` bit-identical 0 bytes).
 
 ## 9. Known Limitations
 
@@ -200,7 +235,7 @@ Strict conformance with `VIR-SPC-0021` (v1.0.0, ACTIVE):
 
 ## 10. Remaining Work
 
-None for `VIRC-ISS-0065`. All planned items are complete and audited.
+- None. All audit findings remediated and verified.
 
 ## 11. Conclusion
 
@@ -224,3 +259,6 @@ READY_FOR_CLOSE
 | 2026-10-11 | Audit remediation completed: implemented fail-closed export validation across constants, enums, and entities in walk_field.vri and walk_entity.vri; fixed unary.vri entity literal parser; added positive/negative whole-module regression fixtures and shadowing E2E; verified 62/62 Group 3 tests and bit-identical Stage 2 == Stage 3 bootstrap; marked ACCEPTED |
 | 2026-10-11 | Corrected the unsupported IDE evidence claim with executable compiler-fact, export-only completion, local-shadow precedence, provider-definition, and 121/121 native LSP verification under VLSP-ISS-0002 |
 | 2026-10-11 | Linked VLSP-ISS-0002 |
+| 2026-10-16 | Post-acceptance audit found selective imports bypass E2115 and transitive imported providers can fail with secondary E2004/E2002 diagnostics; preserved the original whole-module evidence, flagged for follow-up audit, and reopened VIRC-ISS-0065 |
+| 2026-10-16 | Reaudit remediation completed: extended single-form dependency enforcement to selective imports (`import X from M`); implemented provider include pre-scanning in import expander to fail early with `E2115` at the provider without secondary diagnostics; normalized `string.vri` and stdlib modules to single-form dependencies; added 6 regression fixtures in `tests/modules/` and `test_module_single_form_dependency.sh` contract; confirmed 900/900 PASS in `./run_tests.sh min` (100%); confirmed bit-identical stage2 == stage3 bootstrap; bumped compiler version to 2026.2.13; 84/84 Group 3 tests passing; marked ACCEPTED |
+| 2026-12-10 | Linked VIRC-RPT-0141 |

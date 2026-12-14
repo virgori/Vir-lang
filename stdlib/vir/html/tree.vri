@@ -1,0 +1,439 @@
+# Strict structural HTML parser. No implied nodes or browser error recovery.
+include types
+import Buffer, buffer_new, buffer_push_u64, buffer_free from buffer
+import Result from result
+import Option from option
+import ErrorKind, error_new from error
+import alloc, free from alloc
+import str_byte_len, str_from_bytes, str_free from string.legacy
+import utf8_is_valid from str.unicode
+import htmlAppend, htmlTake, htmlSpace, htmlAlpha, htmlLower, htmlEscape, htmlDecode from html.codec
+
+enum HtmlKind:
+    Document = 0
+    Element = 1
+    Text = 2
+    Comment = 3
+    Doctype = 4
+end.
+
+# Node slots: kind, span start/end, name start/length, parent, first child,
+# last child, next sibling, attributes start, subtree end index. Indices are
+# stable across growable backing-buffer relocation; no borrowed node pointers.
+const HTML_NODE_BYTES = 88
+entity HtmlTree:
+    source: string
+    nodes: Buffer
+    owners: ptr
+end.
+
+func htmlSlot:
+    in data: int; node: int; slot: int
+    out native_read_i64(data, node * HTML_NODE_BYTES + slot * 8)
+end.
+
+func htmlPut:
+    in data: int; node: int; slot: int; value: int
+    native_write_i64(data, node * HTML_NODE_BYTES + slot * 8, value)
+end.
+
+func htmlNodeCount(ref document: HtmlTree) -> int:
+    out document.nodes.len / HTML_NODE_BYTES
+end.
+
+func htmlCheckNode(ref document: HtmlTree, node: int):
+    if node < 0 || node >= htmlNodeCount(document) do panic("html: node index out of bounds") end
+end.
+
+func htmlNodeSlot:
+    ref document: HtmlTree
+    in node: int; slot: int
+    htmlCheckNode(document, node)
+    out htmlSlot(document.nodes.data as int, node, slot)
+end.
+
+func htmlAddNode:
+    ref document: HtmlTree
+    in kind: int; start: int; finish: int; nameStart: int; nameLength: int; parent: int; attributes: int
+    let node = htmlNodeCount(document)
+    buffer_push_u64(document.nodes, kind)
+    buffer_push_u64(document.nodes, start)
+    buffer_push_u64(document.nodes, finish)
+    buffer_push_u64(document.nodes, nameStart)
+    buffer_push_u64(document.nodes, nameLength)
+    buffer_push_u64(document.nodes, parent)
+    buffer_push_u64(document.nodes, -1)
+    buffer_push_u64(document.nodes, -1)
+    buffer_push_u64(document.nodes, -1)
+    buffer_push_u64(document.nodes, attributes)
+    buffer_push_u64(document.nodes, node + 1)
+    if parent >= 0 do
+        let data = document.nodes.data as int; last = htmlSlot(data, parent, 7)
+        if last < 0 do htmlPut(data, parent, 6, node)
+        else htmlPut(data, last, 8, node) end
+        htmlPut(data, parent, 7, node)
+    end
+    out node
+end.
+
+func htmlSpan(source: int, start: int, count: int) -> string:
+    out str_from_bytes((source + start) as ptr, count)
+end.
+
+func htmlNameEquals:
+    in source: int; start: int; count: int; name: string
+    let compareData = (name as ptr) as int
+    if count != str_byte_len(compareData as string) do out false end
+    var index = 0
+    when index < count loop
+        if htmlLower(native_read_u8(source, start + index)) != htmlLower(native_read_u8(compareData, index)) do out false end
+        index = index + 1
+    end
+    out true
+end.
+
+func htmlTagName(ref document: HtmlTree, node: int) -> string:
+    htmlCheckNode(document, node)
+    let data = document.nodes.data as int
+        start = htmlSlot(data, node, 3); count = htmlSlot(data, node, 4)
+        source = (document.source as ptr) as int
+    var target = buffer_new(count); index = 0
+    when index < count loop
+        # ASCII case folding only; HTML tag/attribute names are ASCII-insensitive.
+        let byte = htmlLower(native_read_u8(source, start + index))
+        native_write_u8(target.data, index, byte)
+        index = index + 1
+    end
+    target.len = count
+    out htmlTake(target)
+end.
+
+func htmlVoidName(name: &string) -> bool:
+    # Compare content through length and bytes; no dependency on compiler ==.
+    let data = (name as ptr) as int; count = str_byte_len(name)
+    out htmlNameEquals(data, 0, count, "area") || htmlNameEquals(data, 0, count, "base") ||
+        htmlNameEquals(data, 0, count, "br") || htmlNameEquals(data, 0, count, "col") ||
+        htmlNameEquals(data, 0, count, "embed") || htmlNameEquals(data, 0, count, "hr") ||
+        htmlNameEquals(data, 0, count, "img") || htmlNameEquals(data, 0, count, "input") ||
+        htmlNameEquals(data, 0, count, "link") || htmlNameEquals(data, 0, count, "meta") ||
+        htmlNameEquals(data, 0, count, "param") || htmlNameEquals(data, 0, count, "source") ||
+        htmlNameEquals(data, 0, count, "track") || htmlNameEquals(data, 0, count, "wbr")
+end.
+
+func htmlTextMode(ref document: HtmlTree, node: int) -> int:
+    if node <= 0 do out 0 end
+    let data = document.nodes.data as int; source = (document.source as ptr) as int
+        start = htmlSlot(data, node, 3); count = htmlSlot(data, node, 4)
+    if htmlNameEquals(source, start, count, "script") || htmlNameEquals(source, start, count, "style") ||
+        htmlNameEquals(source, start, count, "xmp") || htmlNameEquals(source, start, count, "iframe") ||
+        htmlNameEquals(source, start, count, "noembed") || htmlNameEquals(source, start, count, "noframes") do out 1 end
+    if htmlNameEquals(source, start, count, "title") || htmlNameEquals(source, start, count, "textarea") do out 2 end
+    out 0
+end.
+
+# Parse one attribute span. Caller owns the original input and returned strings.
+entity HtmlAttributeSpan:
+    nameStart: int
+    nameLength: int
+    valueStart: int
+    valueLength: int
+    finish: int
+    valid: bool
+end.
+
+func htmlReadAttribute(source: int, position: int, finish: int) -> HtmlAttributeSpan:
+    var cursor = position
+    when cursor < finish & htmlSpace(native_read_u8(source, cursor)) loop cursor = cursor + 1 end
+    let nameStart = cursor
+    when cursor < finish loop
+        let byte = native_read_u8(source, cursor)
+        if htmlSpace(byte) || byte == 61 || byte == 62 || byte == 47 do break end
+        if byte == 34 || byte == 39 || byte == 60 || byte == 0 do
+            out HtmlAttributeSpan(nameStart: cursor, nameLength: 0, valueStart: cursor, valueLength: 0, finish: cursor, valid: false)
+        end
+        cursor = cursor + 1
+    end
+    let nameLength = cursor - nameStart
+    when cursor < finish & htmlSpace(native_read_u8(source, cursor)) loop cursor = cursor + 1 end
+    var valueStart = cursor; valueLength = 0
+    if cursor < finish & native_read_u8(source, cursor) == 61 do
+        cursor = cursor + 1
+        when cursor < finish & htmlSpace(native_read_u8(source, cursor)) loop cursor = cursor + 1 end
+        if cursor >= finish do out HtmlAttributeSpan(nameStart: nameStart, nameLength: nameLength, valueStart: cursor, valueLength: 0, finish: cursor, valid: false) end
+        let quote = native_read_u8(source, cursor)
+        if quote == 34 || quote == 39 do
+            cursor = cursor + 1
+            valueStart = cursor
+            when cursor < finish & native_read_u8(source, cursor) != quote loop cursor = cursor + 1 end
+            if cursor == finish do out HtmlAttributeSpan(nameStart: nameStart, nameLength: nameLength, valueStart: valueStart, valueLength: 0, finish: cursor, valid: false) end
+            valueLength = cursor - valueStart
+            cursor = cursor + 1
+            if cursor < finish & !htmlSpace(native_read_u8(source, cursor)) & native_read_u8(source, cursor) != 62 & native_read_u8(source, cursor) != 47 do
+                out HtmlAttributeSpan(nameStart: nameStart, nameLength: nameLength, valueStart: valueStart, valueLength: valueLength, finish: cursor, valid: false)
+            end
+        else
+            valueStart = cursor
+            when cursor < finish loop
+                let byte = native_read_u8(source, cursor)
+                if htmlSpace(byte) || byte == 62 do break end
+                if byte == 34 || byte == 39 || byte == 60 || byte == 61 || byte == 96 || byte == 0 do
+                    out HtmlAttributeSpan(nameStart: nameStart, nameLength: nameLength, valueStart: valueStart, valueLength: 0, finish: cursor, valid: false)
+                end
+                cursor = cursor + 1
+            end
+            valueLength = cursor - valueStart
+        end
+    end
+    out HtmlAttributeSpan(nameStart: nameStart, nameLength: nameLength, valueStart: valueStart, valueLength: valueLength, finish: cursor, valid: nameLength > 0)
+end.
+
+func htmlFreeDocument(ref document: HtmlTree):
+    if (document.owners as int) == 0 do out end
+    let ownerAddress = document.owners as int
+        sourceAddress = (document.source as ptr) as int
+        count = native_read_i64(ownerAddress, 0)
+    if count == 1 do
+        str_free(sourceAddress as string)
+        buffer_free(document.nodes)
+        free(ownerAddress as ptr)
+    else
+        native_write_i64(ownerAddress, 0, count - 1)
+        document.nodes = Buffer(data: 0 as ptr, len: 0, cap: 0)
+    end
+    document.source = ""
+    document.owners = 0 as ptr
+end.
+
+func htmlParseFailure:
+    ref document: HtmlTree
+    in offset: int; reason: string
+    htmlFreeDocument(document)
+    # Existing Error payload plus byte offset in the message.
+    out Result.Failure(error_new(ErrorKind.InvalidData, "HTML byte $offset: $reason"))
+end.
+
+func htmlParse(text: string) -> Result of (HtmlTree):
+    let source = (text as ptr) as int; size = str_byte_len(text)
+    if !utf8_is_valid(source as ptr, size) do out Result.Failure(error_new(ErrorKind.InvalidData, "HTML: invalid UTF-8")) end
+    let owners = alloc(8) as ptr
+    if (owners as int) == 0 do panic("html: owner allocation failed") end
+    native_write_i64(owners, 0, 1)
+    var document = HtmlTree(source: str_from_bytes(source as ptr, size), nodes: buffer_new(704), owners: owners)
+    htmlAddNode(document, 0, 0, size, 0, 0, -1, 0)
+    var position = 0; parent = 0
+    when position < size loop
+        let textStart = position; mode = htmlTextMode(document, parent)
+        if mode > 0 do
+            let nodes = document.nodes.data as int
+                nameStart = htmlSlot(nodes, parent, 3); nameLength = htmlSlot(nodes, parent, 4)
+            when position < size loop
+                if position + nameLength + 2 < size & native_read_u8(source, position) == 60 & native_read_u8(source, position + 1) == 47 do
+                    var matches = true; index = 0
+                    when index < nameLength loop
+                        if htmlLower(native_read_u8(source, position + 2 + index)) != htmlLower(native_read_u8(source, nameStart + index)) do matches = false; break end
+                        index = index + 1
+                    end
+                    let following = native_read_u8(source, position + 2 + nameLength)
+                    if matches & (htmlSpace(following) || following == 62) do break end
+                end
+                position = position + 1
+            end
+        else
+            when position < size & native_read_u8(source, position) != 60 loop position = position + 1 end
+        end
+        if position > textStart do htmlAddNode(document, 2, textStart, position, 0, 0, parent, 0) end
+        if position >= size do break end
+        let markupStart = position
+        if position + 3 < size & native_read_u8(source, position + 1) == 33 & native_read_u8(source, position + 2) == 45 & native_read_u8(source, position + 3) == 45 do
+            position = position + 4
+            let contentStart = position
+            when position + 2 < size loop
+                if native_read_u8(source, position) == 45 & native_read_u8(source, position + 1) == 45 & native_read_u8(source, position + 2) == 62 do break end
+                position = position + 1
+            end
+            if position + 2 >= size do out htmlParseFailure(document, markupStart, "unterminated comment") end
+            htmlAddNode(document, 3, contentStart, position, 0, 0, parent, 0)
+            position = position + 3
+            skip
+        end
+        if position + 9 < size & htmlNameEquals(source, position, 9, "<!doctype") & htmlSpace(native_read_u8(source, position + 9)) do
+            if parent != 0 do out htmlParseFailure(document, position, "doctype inside element") end
+            position = position + 9
+            let contentStart = position
+            when position < size & native_read_u8(source, position) != 62 loop position = position + 1 end
+            if position == size do out htmlParseFailure(document, markupStart, "unterminated doctype") end
+            htmlAddNode(document, 4, contentStart, position, 0, 0, parent, 0)
+            position = position + 1
+            skip
+        end
+        position = position + 1
+        var closing = false
+        if position < size & native_read_u8(source, position) == 47 do closing = true; position = position + 1 end
+        if position >= size || !htmlAlpha(native_read_u8(source, position)) do
+            if closing do out htmlParseFailure(document, markupStart, "invalid closing tag") end
+            htmlAddNode(document, 2, markupStart, markupStart + 1, 0, 0, parent, 0)
+            position = markupStart + 1
+            skip
+        end
+        let nameStart = position
+        when position < size loop
+            let byte = native_read_u8(source, position)
+            if htmlSpace(byte) || byte == 47 || byte == 62 do break end
+            if byte == 60 || byte == 34 || byte == 39 || byte == 61 || byte == 0 do out htmlParseFailure(document, position, "invalid tag name") end
+            position = position + 1
+        end
+        let nameLength = position - nameStart; attributes = position
+        if closing do
+            when position < size & htmlSpace(native_read_u8(source, position)) loop position = position + 1 end
+            if position == size || native_read_u8(source, position) != 62 do out htmlParseFailure(document, position, "invalid closing tag") end
+            if parent == 0 do out htmlParseFailure(document, markupStart, "unexpected closing tag") end
+            let nodes = document.nodes.data as int
+                openStart = htmlSlot(nodes, parent, 3); openLength = htmlSlot(nodes, parent, 4)
+            if nameLength != openLength do out htmlParseFailure(document, markupStart, "mismatched closing tag") end
+            var index = 0
+            when index < nameLength loop
+                if htmlLower(native_read_u8(source, nameStart + index)) != htmlLower(native_read_u8(source, openStart + index)) do out htmlParseFailure(document, markupStart, "mismatched closing tag") end
+                index = index + 1
+            end
+            htmlPut(nodes, parent, 10, htmlNodeCount(document))
+            parent = htmlSlot(nodes, parent, 5)
+            position = position + 1
+            skip
+        end
+        var selfClosing = false
+        loop
+            when position < size & htmlSpace(native_read_u8(source, position)) loop position = position + 1 end
+            if position == size do out htmlParseFailure(document, markupStart, "unterminated start tag") end
+            if native_read_u8(source, position) == 62 do break end
+            if native_read_u8(source, position) == 47 & position + 1 < size & native_read_u8(source, position + 1) == 62 do selfClosing = true; position = position + 1; break end
+            let attribute = htmlReadAttribute(source, position, size)
+            if !attribute.valid || attribute.finish <= position do out htmlParseFailure(document, position, "invalid attribute") end
+            position = attribute.finish
+        end
+        let name = htmlSpan(source, nameStart, nameLength); isVoid = htmlVoidName(name)
+        str_free(name)
+        if selfClosing & !isVoid do out htmlParseFailure(document, markupStart, "self-closing non-void HTML element") end
+        let node = htmlAddNode(document, 1, markupStart, position + 1, nameStart, nameLength, parent, attributes)
+        if !isVoid do parent = node end
+        position = position + 1
+    end
+    if parent != 0 do out htmlParseFailure(document, size, "unclosed element; explicit end tags required") end
+    htmlPut(document.nodes.data as int, 0, 10, htmlNodeCount(document))
+    out Result.Success(document)
+end.
+
+func htmlAttribute(ref document: HtmlTree, node: int, key: string) -> Option of (string):
+    htmlCheckNode(document, node)
+    let keyAddress = (key as ptr) as int
+    let data = document.nodes.data as int; source = (document.source as ptr) as int
+    if htmlSlot(data, node, 0) != 1 do out Option.None end
+    var position = htmlSlot(data, node, 9)
+    let finish = htmlSlot(data, node, 2) - 1
+    when position < finish loop
+        when position < finish & htmlSpace(native_read_u8(source, position)) loop position = position + 1 end
+        if position >= finish || native_read_u8(source, position) == 47 do break end
+        let attribute = htmlReadAttribute(source, position, finish)
+        if !attribute.valid do break end
+        if htmlNameEquals(source, attribute.nameStart, attribute.nameLength, keyAddress as string) do
+            let raw = htmlSpan(source, attribute.valueStart, attribute.valueLength)
+                decoded = htmlDecode(raw, true)
+            str_free(raw)
+            out Option.Some(decoded)
+        end
+        position = attribute.finish
+    end
+    out Option.None
+end.
+
+func htmlFind(ref document: HtmlTree, value: string, byId: bool) -> Option of (int):
+    let valueAddress = (value as ptr) as int
+    let count = htmlNodeCount(document)
+    var node = 1
+    when node < count loop
+        if htmlNodeSlot(document, node, 0) == 1 do
+            if byId do
+                case htmlAttribute(document, node, "id")
+                    Option.Some(attributeValue):
+                        let data = (attributeValue as ptr) as int
+                            other = valueAddress; size = str_byte_len(valueAddress as string)
+                        var same = str_byte_len(attributeValue) == size; index = 0
+                        when same & index < size loop
+                            if native_read_u8(data, index) != native_read_u8(other, index) do same = false end
+                            index = index + 1
+                        end
+                        str_free(attributeValue)
+                        if same do out Option.Some(node) end
+                    Option.None: ()
+                end
+            else
+                let data = document.nodes.data as int
+                if htmlNameEquals((document.source as ptr) as int, htmlSlot(data, node, 3), htmlSlot(data, node, 4), valueAddress as string) do out Option.Some(node) end
+            end
+        end
+        node = node + 1
+    end
+    out Option.None
+end.
+
+func htmlTextContent(ref document: HtmlTree, node: int) -> string:
+    htmlCheckNode(document, node)
+    let data = document.nodes.data as int; source = (document.source as ptr) as int
+        finish = htmlSlot(data, node, 10)
+    var target = buffer_new(64); index = node
+    when index < finish loop
+        if htmlSlot(data, index, 0) == 2 do
+            let start = htmlSlot(data, index, 1)
+                raw = htmlSpan(source, start, htmlSlot(data, index, 2) - start)
+                parent = htmlSlot(data, index, 5)
+            if htmlTextMode(document, parent) == 1 do htmlAppend(target, raw)
+            else
+                let decoded = htmlDecode(raw, false)
+                htmlAppend(target, decoded)
+                str_free(decoded)
+            end
+            str_free(raw)
+        end
+        index = index + 1
+    end
+    out htmlTake(target)
+end.
+
+# Iterative traversal avoids a call-stack ceiling for deeply nested documents.
+func htmlSerialize(ref document: HtmlTree, root: int) -> string:
+    htmlCheckNode(document, root)
+    let data = document.nodes.data as int; source = (document.source as ptr) as int
+        finish = htmlSlot(data, root, 10)
+    var target = buffer_new(256); node = root
+    when node < finish loop
+        let kind = htmlSlot(data, node, 0); start = htmlSlot(data, node, 1)
+            raw = htmlSpan(source, start, htmlSlot(data, node, 2) - start)
+        if kind == 1 do
+            htmlAppend(target, raw)
+        eif kind == 2 do
+            if htmlTextMode(document, htmlSlot(data, node, 5)) == 1 do htmlAppend(target, raw)
+            else
+                let decoded = htmlDecode(raw, false); escaped = htmlEscape(decoded, false)
+                htmlAppend(target, escaped)
+                str_free(decoded); str_free(escaped)
+            end
+        eif kind == 3 do htmlAppend(target, "<!--"); htmlAppend(target, raw); htmlAppend(target, "-->")
+        eif kind == 4 do htmlAppend(target, "<!DOCTYPE"); htmlAppend(target, raw); htmlAppend(target, ">") end
+        str_free(raw)
+        var closing = node
+        when closing > 0 loop
+            if htmlSlot(data, closing, 10) != node + 1 do break end
+            if htmlSlot(data, closing, 0) == 1 do
+                let name = htmlTagName(document, closing)
+                if !htmlVoidName(name) do htmlAppend(target, "</"); htmlAppend(target, name); htmlAppend(target, ">") end
+                str_free(name)
+            end
+            if closing == root do break end
+            closing = htmlSlot(data, closing, 5)
+        end
+        node = node + 1
+    end
+    out htmlTake(target)
+end.
+
+export HtmlKind, HtmlTree, htmlParse, htmlFreeDocument, htmlNodeCount, htmlNodeSlot
+export htmlTagName, htmlAttribute, htmlFind, htmlTextContent, htmlSerialize

@@ -1,0 +1,217 @@
+##
+ * stdlib/vir/audio/resample.vri — Shared Polyphase Kaiser-Sinc Resampler & Helpers
+ * ===================================================================================
+ * Shared checked output-length arithmetic, cubic Hermite interpolation, and high-speed
+ * 256-phase Polyphase Kaiser-Bessel windowed-sinc FIR resampler (built inside `arena:`)
+ * used by both Muxera sample-rate conversion and Flexion pitch-ratio resampling.
+ ##
+module vir.audio.resample
+
+include audio.math
+include audio.model
+
+func resampledFrameCount:
+    in  inputFrames: int
+        sourceRate: int
+        targetRate: int
+    if inputFrames <= 0 || sourceRate <= 0 || targetRate <= 0 do out 0 end
+    let exact = ((inputFrames as float) * (targetRate as float)) / (sourceRate as float)
+    let rounded = mathCeil(exact) as int
+    if rounded <= 0 do out 1 end
+    out rounded
+end.
+
+func resampledFrameCountByRatio(inputFrames: int, ratio: float) -> int:
+    if inputFrames <= 0 || ratio <= 0.0 do out 0 end
+    let count = mathRound((inputFrames as float) * ratio) as int
+    if count <= 0 do out 1 end
+    out count
+end.
+
+func kaiserSincWeight:
+    in  offset: float
+        cutoff: float
+        halfTaps: int
+        beta: float
+    let radius = halfTaps as float
+    if mathAbs(offset) >= radius do out 0.0 end
+    let norm = offset / radius
+    var rad = 1.0 - norm * norm
+    if rad < 0.0 do rad = 0.0 end
+    let win = mathBesselI0(beta * mathSqrt(rad)) / mathBesselI0(beta)
+    out cutoff * mathSinc(cutoff * offset) * win
+end.
+
+func cubicHermiteSampleAt:
+    in  samples: ptr
+        offset: int
+        length: int
+        position: float
+    if length <= 0 do out 0.0 end
+    if position <= 0.0 do
+        let v0: float = samples[offset]
+        out v0
+    end
+    let maxPos = (length - 1) as float
+    if position >= maxPos do
+        let vEnd: float = samples[offset + length - 1]
+        out vEnd
+    end
+    let i1 = mathFloor(position) as int
+    let frac = position - (i1 as float)
+    var i0 = i1 - 1
+    if i0 < 0 do i0 = 0 end
+    var i2 = i1 + 1
+    if i2 >= length do i2 = length - 1 end
+    var i3 = i1 + 2
+    if i3 >= length do i3 = length - 1 end
+    let y0: float = samples[offset + i0]
+    let y1: float = samples[offset + i1]
+    let y2: float = samples[offset + i2]
+    let y3: float = samples[offset + i3]
+    let c0 = y1
+    let c1 = 0.5 * (y2 - y0)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    out ((c3 * frac + c2) * frac + c1) * frac + c0
+end.
+
+func cubicHermiteSample:
+    in  samples: ptr
+        length: int
+        position: float
+    out cubicHermiteSampleAt(samples, 0, length, position)
+end.
+
+func polyphaseResampleBuffer:
+    in  src: &AudioBuffer
+        targetFrames: int
+        targetSampleRate: int
+        halfTaps: int
+        kaiserBeta: float
+        cutoffRatio: float
+    if !audioBufferIsValid(src) || targetFrames <= 0 || targetSampleRate <= 0 || src.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if src.frameCount == targetFrames & src.sampleRate == targetSampleRate do
+        out audioBufferClone(src)
+    end
+
+    let dst = audioBufferCreate(src.channels, targetFrames, targetSampleRate)
+    let ratio = (targetFrames as float) / (src.frameCount as float)
+    let invRatio = (src.frameCount as float) / (targetFrames as float)
+    var cutoff = cutoffRatio
+    if ratio < 1.0 do cutoff = ratio * cutoffRatio end
+    if cutoff < 0.05 do cutoff = 0.05 end
+    if cutoff > 1.0 do cutoff = 1.0 end
+
+    var half = halfTaps
+    if half < 4 do half = 4 end
+    let support = (half as float) / cutoff
+    let supportInt = (mathCeil(support) as int) + 1
+    let taps = 2 * supportInt + 2
+    let numPhases = 256
+    let phasesF = numPhases as float
+    let invI0 = 1.0 / mathBesselI0(kaiserBeta)
+
+    arena:
+        # Precompute (numPhases + 1) x taps polyphase Kaiser-sinc filter bank once!
+        let lut = allocFloatArray((numPhases + 1) * taps)
+        var p = 0
+        when p <= numPhases loop
+            let frac = (p as float) / phasesF
+            let rowBase = p * taps
+            var wSum = 0.0
+            var t = 0
+            when t < taps loop
+                let dist = frac - ((t - supportInt) as float)
+                let norm = dist / support
+                var w = 0.0
+                if mathAbs(norm) < 1.0 do
+                    let arg = kaiserBeta * mathSqrt(1.0 - norm * norm)
+                    let win = mathBesselI0(arg) * invI0
+                    w = cutoff * mathSinc(dist * cutoff) * win
+                end
+                writeSample(lut, rowBase + t, w)
+                wSum = wSum + w
+                t = t + 1
+            end
+            if mathAbs(wSum) > 1.0e-12 do
+                let invSum = 1.0 / wSum
+                var t2 = 0
+                when t2 < taps loop
+                    writeSample(lut, rowBase + t2, readSample(lut, rowBase + t2) * invSum)
+                    t2 = t2 + 1
+                end
+            end
+            p = p + 1
+        end
+
+        let srcSamples = src.samples
+        let dstSamples = dst.samples
+        let srcFrames = src.frameCount
+        let srcStride = src.frameStride
+        let dstStride = dst.frameStride
+
+        var ch = 0
+        when ch < src.channels loop
+            let srcChBase = ch * srcStride
+            let dstChBase = ch * dstStride
+            var outIdx = 0
+            when outIdx < targetFrames loop
+                let srcPos = (outIdx as float) * invRatio
+                let center = mathFloor(srcPos) as int
+                let frac = srcPos - (center as float)
+                let phaseScaled = frac * phasesF
+                var p0 = mathFloor(phaseScaled) as int
+                if p0 < 0 do p0 = 0 end
+                if p0 >= numPhases do p0 = numPhases - 1 end
+                let alpha = phaseScaled - (p0 as float)
+                let base0 = p0 * taps
+                let base1 = (p0 + 1) * taps
+                let startK = center - supportInt
+
+                if startK >= 0 & startK + taps <= srcFrames do
+                    # Hot interior path: direct indexed MAC with linear phase interpolation
+                    let sOff = srcChBase + startK
+                    var acc = 0.0
+                    var t = 0
+                    when t < taps loop
+                        let w0: float = lut[base0 + t]
+                        let w1: float = lut[base1 + t]
+                        let sv: float = srcSamples[sOff + t]
+                        acc = acc + sv * (w0 + alpha * (w1 - w0))
+                        t = t + 1
+                    end
+                    dstSamples[dstChBase + outIdx] = acc
+                else
+                    # Boundary path: bounds-checked with edge renormalization
+                    var acc = 0.0
+                    var wSum = 0.0
+                    var t = 0
+                    when t < taps loop
+                        let k = startK + t
+                        if k >= 0 & k < srcFrames do
+                            let w0 = readSample(lut, base0 + t)
+                            let w1 = readSample(lut, base1 + t)
+                            let w = w0 + alpha * (w1 - w0)
+                            acc = acc + readSample(srcSamples, srcChBase + k) * w
+                            wSum = wSum + w
+                        end
+                        t = t + 1
+                    end
+                    if mathAbs(wSum) > 1.0e-12 do
+                        writeSample(dstSamples, dstChBase + outIdx, acc / wSum)
+                    else
+                        writeSample(dstSamples, dstChBase + outIdx, 0.0)
+                    end
+                end
+                outIdx = outIdx + 1
+            end
+            ch = ch + 1
+        end
+    end
+    out dst
+end.
+
+export resampledFrameCount, resampledFrameCountByRatio, kaiserSincWeight, cubicHermiteSampleAt, cubicHermiteSample, polyphaseResampleBuffer

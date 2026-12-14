@@ -1,50 +1,40 @@
 ##
  * vir/jit/bridge.vri — JIT Bridge (Vir-native)
  * ===============================================
- * Self-hosted JIT bridge that replaces the C implementation in core/src/jit_bridge.c
- * and the Python implementation in src/runtime/jit/jit_engine.py.
+ * Self-hosted JIT bridge that manages anonymous executable memory,
+ * machine code emission, trampoline branch patching, and callback dispatch.
  *
- * Architecture
+ * Architecture:
  *   1. mmap an anonymous region with RW permissions (via vir/os/mmap)
- *   2. Emit machine code into a Buffer (via vir/mem/buffer)
- *   3. Flip the region to RX (PROT_READ|PROT_EXEC) via mmap_protect
+ *   2. Emit machine code into the region or a buffer
+ *   3. Flip the region to RX (PROT_READ | PROT_EXEC) via mmap_protect
  *   4. Maintain a callback table for indirect calls from JIT code
- *   5. Patch / rollback individual code blocks
+ *   5. Linearized atomic patch / rollback for individual code blocks
  *
  * Supported architectures: x86_64, ARM64 (AArch64).
  ##
 
 include types
-include string
-import String, str_new, str_eq from string
-include result
-import Result, Success, Failure from result
-include alloc
+import String, str_new, str_eq from string.legacy
+import Result, Success, Failure, isFailure, unwrap from result
 import alloc, alloc_zeroed, free from alloc
-include copy
 import mem_copy, mem_set, mem_zero from copy
-include vec
 import Vec, vec_new, vec_push, vec_len, vec_get, vec_set from vec
-include mem.buffer
 import Buffer, buffer_new, buffer_push, buffer_push_u32, buffer_push_u64,
        buffer_write_bytes from mem.buffer
-include os.mmap
-import Mmap, mmap_anonymous, mmap_protect, mmap_close,
-       PROT_READ, PROT_WRITE, PROT_EXEC from os.mmap
-include hw.cpu
+import Mmap, mmap_anonymous, mmap_protect, mmap_close from os.mmap
+import sys_platform, Platform, PROT_READ, PROT_WRITE, PROT_EXEC from syscall
 import cpu_arch, ARCH_X86_64, ARCH_AARCH64 from hw.cpu
-include rt.string_rt
 import native_read_i64, native_write_i64, native_read_u8, native_write_u8 from rt.string_rt
-
+import native_mutex_create, native_mutex_destroy, native_mutex_lock, native_mutex_unlock from thread
 
 # ═══════════════════════════════════════════════════════
 # Constants
 # ═══════════════════════════════════════════════════════
 
-const JIT_MAX_CALLBACKS: 64
-const JIT_MAX_BLOCKS:    256
+const JIT_MAX_CALLBACKS:  64
+const JIT_MAX_BLOCKS:     256
 const JIT_DEFAULT_REGION: 1048576;     # 1 MB
-
 
 # ═══════════════════════════════════════════════════════
 # JIT Callback Entry
@@ -52,105 +42,161 @@ const JIT_DEFAULT_REGION: 1048576;     # 1 MB
 
 entity JitCallback:
     name:       String,
-        addr:       ptr,
-        arg_count:  int
+    addr:       int,
+    arg_count:  int
 end.
 
-
 # ═══════════════════════════════════════════════════════
-# JIT Code Block  (one per function/patch-point)
+# JIT Code Block (one per function/patch-point)
 # ═══════════════════════════════════════════════════════
 
 entity JitBlock:
     id:              int,
-        offset:          int;        # byte offset inside region (trampoline entry)
+    offset:          int,        # byte offset inside region (trampoline entry)
     size:            int,
-        jmp_offset:      int,        # byte offset of jump trampoline
-        safe_offset:     int,
-        safe_size:       int,
-        fast_offset:     int,
-        fast_size:       int,
-        is_fast:         bool;       # currently running fast variant?
+    jmp_offset:      int,        # byte offset of jump trampoline
+    safe_offset:     int,
+    safe_size:       int,
+    fast_offset:     int,
+    fast_size:       int,
+    is_fast:         bool,       # currently running fast variant?
     exec_count:      int,
-        rollback_count:  int,
-        permanent_safe:  bool;       # blacklisted
+    rollback_count:  int,
+    permanent_safe:  bool        # blacklisted
 end.
-
 
 # ═══════════════════════════════════════════════════════
 # JIT Bridge
 # ═══════════════════════════════════════════════════════
 
 entity JitBridge:
-    arch:           int;         # ARCH_X86_64 or ARCH_AARCH64
-    region:         Mmap;        # executable memory region
-    region_used:    int,
-        is_executable:  bool;        # current protection state
-
-    callbacks:      Vec of (JitCallback),
-        callback_table: ptr;         # contiguous void*[JIT_MAX_CALLBACKS]
-
-    blocks:         Vec of (JitBlock),
-        blacklist_threshold: int;    # rollback limit → permanent safe
+    arch:                int,         # ARCH_X86_64 or ARCH_AARCH64
+    region:              Mmap,        # executable memory region
+    region_used:         int,
+    is_executable:       bool,        # current protection state
+    callbacks:           Vec,         # pointers to heap-allocated JitCallback
+    callback_table:      int,         # contiguous void*[JIT_MAX_CALLBACKS]
+    patch_table:         int,         # contiguous void*[JIT_MAX_BLOCKS] (atomic 64-bit jump targets)
+    blocks:              Vec,         # pointers to heap-allocated JitBlock
+    blacklist_threshold: int,         # rollback limit -> permanent safe
+    lease_mutex:         int,         # mutex protecting worker reference count
+    workers_ptr:         int          # pointer to 64-bit active worker count
 end.
 
+# ═══════════════════════════════════════════════════════
+# Hardware Coherence & Cache Invalidation
+# ═══════════════════════════════════════════════════════
+
+extern func sys_icache_invalidate(start: ptr, len: int)
+
+func jit_clear_icache(start: int, len: int):
+    let plat = sys_platform()
+    if plat == Platform.MacOS_ARM64 || plat == Platform.MacOS_x86_64 do
+        sys_icache_invalidate(start as ptr, len)
+    end
+end.
 
 # ═══════════════════════════════════════════════════════
 # Lifecycle
 # ═══════════════════════════════════════════════════════
 
 func jit_bridge_new(region_size: int):
-    arch = cpu_arch()
-    sz = if region_size > 0 do region_size; else JIT_DEFAULT_REGION; end
+    let arch_id = cpu_arch()
+    var sz: int = JIT_DEFAULT_REGION
+    if region_size > 0 do
+        sz = region_size
+    end
 
     # Map an anonymous RW region
-    res = mmap_anonymous(sz, PROT_READ or PROT_WRITE)
-    if res.is_err do
+    let res = mmap_anonymous(sz, PROT_READ bit_or PROT_WRITE)
+    if isFailure(res) do
         panic("jit_bridge_new: cannot mmap executable region")
     end
-    region = res.value
+    let region = unwrap(res)
 
-    # Callback table: 64 × 8 bytes = 512 bytes
-    cb_table = alloc_zeroed(JIT_MAX_CALLBACKS * 8)
+    # Callback table: 64 * 8 bytes = 512 bytes
+    let cb_table = alloc_zeroed(JIT_MAX_CALLBACKS * 8)
+    # Patch table: 256 * 8 bytes = 2048 bytes
+    let patch_table = alloc_zeroed(JIT_MAX_BLOCKS * 8)
+    # Lease mutex and worker counter for thread-safe active reference tracking
+    let lease_mtx = native_mutex_create()
+    let w_ptr = alloc_zeroed(8)
 
     out JitBridge (
-        arch:           arch,
-        region:         region,
-        region_used:    0,
-        is_executable:  false,
-        callbacks:      vec_new of (JitCallback)(),
-        callback_table: cb_table,
-        blocks:         vec_new of (JitBlock)(),
-        blacklist_threshold: 5
+        arch:                arch_id,
+        region:              region,
+        region_used:         0,
+        is_executable:       false,
+        callbacks:           vec_new(),
+        callback_table:      cb_table,
+        patch_table:         patch_table,
+        blocks:              vec_new(),
+        blacklist_threshold: 5,
+        lease_mutex:         lease_mtx,
+        workers_ptr:         w_ptr
     )
 end.
-func jit_bridge_free(jb: JitBridge):
+
+func jit_bridge_free(ref jb: JitBridge):
+    native_mutex_lock(jb.lease_mutex)
+    let w = native_read_i64(jb.workers_ptr, 0)
+    if w > 0 do
+        native_mutex_unlock(jb.lease_mutex)
+        out Failure(str_new("cannot free JIT bridge: active workers referencing executable memory"))
+    end
+    native_mutex_unlock(jb.lease_mutex)
+    native_mutex_destroy(jb.lease_mutex)
+    free(jb.workers_ptr)
+
+    var i = 0
+    let nb = vec_len(jb.blocks)
+    when i < nb loop
+        let p = vec_get(jb.blocks, i)
+        if p != 0 do
+            free(p)
+        end
+        i = i + 1
+    end
+    var j = 0
+    let nc = vec_len(jb.callbacks)
+    when j < nc loop
+        let cp = vec_get(jb.callbacks, j)
+        if cp != 0 do
+            free(cp)
+        end
+        j = j + 1
+    end
     mmap_close(jb.region)
     free(jb.callback_table)
+    free(jb.patch_table)
+    out Success(())
 end.
+
 # ═══════════════════════════════════════════════════════
 # Callback Registration
 # ═══════════════════════════════════════════════════════
 
-func jit_register_callback:
-    in  jb: JitBridge
-        name: String
-        addr: ptr
-        arg_count: int
-    slot = vec_len(jb.callbacks)
+func jit_register_callback(ref jb: JitBridge, name: String, addr: int, arg_count: int):
+    let slot = vec_len(jb.callbacks)
     if slot >= JIT_MAX_CALLBACKS do
         out Failure(str_new("callback table full"))
     end
-    vec_push(jb.callbacks, JitCallback ( name: name, addr: addr, arg_count: arg_count ))
+    let cb_ptr = alloc_zeroed(24)
+    let cb = cb_ptr as JitCallback
+    cb.name = name
+    cb.addr = addr
+    cb.arg_count = arg_count
+    vec_push(jb.callbacks, cb_ptr)
     # Write absolute address into contiguous table
-    native_store of (ptr)(jb.callback_table; slot; addr)
+    native_store of (int)(jb.callback_table, slot, addr)
     out Success(slot)
 end.
-func jit_lookup_callback(jb: JitBridge, name: String):
-    i = 0
-    n = vec_len(jb.callbacks)
+
+func jit_lookup_callback(ref jb: JitBridge, name: String):
+    var i = 0
+    let n = vec_len(jb.callbacks)
     when i < n loop
-        cb = vec_get(jb.callbacks, i)
+        let cb = vec_get(jb.callbacks, i) as JitCallback
         if str_eq(cb.name, name) do
             out Success(cb.addr)
         end
@@ -158,16 +204,13 @@ func jit_lookup_callback(jb: JitBridge, name: String):
     end
     out Failure(str_new("callback not found"))
 end.
+
 # ═══════════════════════════════════════════════════════
 # Code Emission
 # ═══════════════════════════════════════════════════════
 
-## Copy raw machine code bytes into the JIT region.  Returns block index.
-func jit_emit_code:
-    in  jb: JitBridge
-        block_id: int
-        code: ptr
-        code_len: int
+# Copy raw machine code bytes into the JIT region. Returns block index.
+func jit_emit_code(ref jb: JitBridge, block_id: int, code: int, code_len: int):
     if jb.is_executable do
         out Failure(str_new("region is RX — call jit_begin_patch first"))
     end
@@ -175,255 +218,242 @@ func jit_emit_code:
         out Failure(str_new("region exhausted"))
     end
 
-    dst = ptr_add(jb.region.addr, jb.region_used)
+    let dst = jb.region.addr + jb.region_used
     mem_copy(dst, code, code_len)
 
-    blk = JitBlock (
-        id:             block_id,
-        offset:         jb.region_used,
-        size:           code_len,
-        jmp_offset:     jb.region_used,
-        safe_offset:    jb.region_used,
-        safe_size:      code_len,
-        fast_offset:    0,
-        fast_size:      0,
-        is_fast:        false,
-        exec_count:     0,
-        rollback_count: 0,
-        permanent_safe: false
-    )
-    vec_push(jb.blocks, blk)
+    let blk_ptr = alloc_zeroed(96)
+    let blk = blk_ptr as JitBlock
+    blk.id = block_id
+    blk.offset = jb.region_used
+    blk.size = code_len
+    blk.jmp_offset = jb.region_used
+    blk.safe_offset = jb.region_used
+    blk.safe_size = code_len
+    blk.fast_offset = 0
+    blk.fast_size = 0
+    blk.is_fast = false
+    blk.exec_count = 0
+    blk.rollback_count = 0
+    blk.permanent_safe = false
+
+    vec_push(jb.blocks, blk_ptr)
     jb.region_used = jb.region_used + ((code_len + 7) & bnot(7));   # align 8
     out Success(vec_len(jb.blocks) - 1)
 end.
 
-## Emit both Safe (Bản A) and Fast (Bản B) variants with a stable Jump Trampoline.
-func jit_emit_dual:
-    in  jb: JitBridge
-        block_id: int
-        safe_code: ptr
-        safe_len: int
-        fast_code: ptr
-        fast_len: int
+# Emit both Safe (Ban A) and Fast (Ban B) variants with a stable Jump Trampoline.
+func jit_emit_dual(ref jb: JitBridge, block_id: int, safe_code: int, safe_len: int, fast_code: int, fast_len: int):
     if jb.is_executable do
         out Failure(str_new("region is RX — call jit_begin_patch first"))
     end
 
-    # 1. Align & Reserve Trampoline (16 bytes)
-    jmp_off = (jb.region_used + 15) & bnot(15)
-    safe_off = (jmp_off + 16 + 15) & bnot(15)
-    fast_off = (safe_off + safe_len + 15) & bnot(15)
-    total_needed = fast_off + fast_len
+    # 1. Align & Reserve Trampoline (32 bytes)
+    let jmp_off = (jb.region_used + 15) & bnot(15)
+    let safe_off = (jmp_off + 32 + 15) & bnot(15)
+    let fast_off = (safe_off + safe_len + 15) & bnot(15)
+    let total_needed = fast_off + fast_len
 
     if total_needed > jb.region.length do
         out Failure(str_new("region exhausted for dual variants"))
     end
 
-    # 2. Write JMP trampoline pointing to safe_code initially
-    jmp_dst_addr = ptr_to_int(ptr_add(jb.region.addr, jmp_off))
-    if jb.arch == ARCH_AARCH64 do
-        disp = safe_off - jmp_off
-        imm26 = ((disp  shr  2) & 0x03FFFFFF)
-        ins = 0x14000000 or imm26
-        native_write_u8(jmp_dst_addr, 0, ins & 0xFF)
-        native_write_u8(jmp_dst_addr, 1, (ins  shr  8) & 0xFF)
-        native_write_u8(jmp_dst_addr, 2, (ins  shr  16) & 0xFF)
-        native_write_u8(jmp_dst_addr, 3, (ins  shr  24) & 0xFF)
-    eif jb.arch == ARCH_X86_64 do
-        rel = safe_off - (jmp_off + 5)
-        native_write_u8(jmp_dst_addr, 0, 0xE9)
-        native_write_u8(jmp_dst_addr, 1, rel & 0xFF)
-        native_write_u8(jmp_dst_addr, 2, (rel  shr  8) & 0xFF)
-        native_write_u8(jmp_dst_addr, 3, (rel  shr  16) & 0xFF)
-        native_write_u8(jmp_dst_addr, 4, (rel  shr  24) & 0xFF)
+    let blk_idx = vec_len(jb.blocks)
+    if blk_idx >= JIT_MAX_BLOCKS do
+        out Failure(str_new("max JIT blocks exceeded"))
     end
 
-    # 3. Write Safe Code
-    safe_dst = ptr_add(jb.region.addr, safe_off)
+    # 2. Write Safe Code
+    let safe_dst = jb.region.addr + safe_off
     mem_copy(safe_dst, safe_code, safe_len)
 
-    # 4. Write Fast Code
-    fast_dst = ptr_add(jb.region.addr, fast_off)
+    # 3. Write Fast Code
+    let fast_dst = jb.region.addr + fast_off
     mem_copy(fast_dst, fast_code, fast_len)
 
-    blk = JitBlock (
-        id:             block_id,
-        offset:         jmp_off,     # Stable entry point = Trampoline
-        size:           safe_len,
-        jmp_offset:     jmp_off,
-        safe_offset:    safe_off,
-        safe_size:      safe_len,
-        fast_offset:    fast_off,
-        fast_size:      fast_len,
-        is_fast:        false,
-        exec_count:     0,
-        rollback_count: 0,
-        permanent_safe: false
-    )
-    vec_push(jb.blocks, blk)
+    # 4. Initialize patch table slot pointing to Safe code
+    let slot_addr = jb.patch_table + blk_idx * 8
+    native_write_i64(jb.patch_table, blk_idx * 8, safe_dst)
+
+    # 5. Emit indirect jump trampoline pointing to slot_addr
+    let jmp_dst_addr = jb.region.addr + jmp_off
+    if jb.arch == ARCH_AARCH64 do
+        let ins0 = 0xD2800000 bit_or (((slot_addr & 0xFFFF) shl 5) & 0x1FFFE0) bit_or 17
+        let ins1 = 0xF2A00000 bit_or ((((slot_addr shr 16) & 0xFFFF) shl 5) & 0x1FFFE0) bit_or 17
+        let ins2 = 0xF2C00000 bit_or ((((slot_addr shr 32) & 0xFFFF) shl 5) & 0x1FFFE0) bit_or 17
+        let ins3 = 0xF2E00000 bit_or ((((slot_addr shr 48) & 0xFFFF) shl 5) & 0x1FFFE0) bit_or 17
+        let ins4 = 0xF9400230; # LDR X16, [X17]
+        let ins5 = 0xD61F0200; # BR X16
+        native_store of (u32)(jmp_dst_addr, 0, ins0)
+        native_store of (u32)(jmp_dst_addr, 1, ins1)
+        native_store of (u32)(jmp_dst_addr, 2, ins2)
+        native_store of (u32)(jmp_dst_addr, 3, ins3)
+        native_store of (u32)(jmp_dst_addr, 4, ins4)
+        native_store of (u32)(jmp_dst_addr, 5, ins5)
+    eif jb.arch == ARCH_X86_64 do
+        # MOV RAX, slot_addr (10 bytes); JMP [RAX] (2 bytes)
+        native_write_u8(jmp_dst_addr, 0, 0x48)
+        native_write_u8(jmp_dst_addr, 1, 0xB8)
+        native_write_i64(jmp_dst_addr, 2, slot_addr)
+        native_write_u8(jmp_dst_addr, 10, 0xFF)
+        native_write_u8(jmp_dst_addr, 11, 0x20)
+    end
+
+    let blk_ptr = alloc_zeroed(96)
+    let blk = blk_ptr as JitBlock
+    blk.id = block_id
+    blk.offset = jmp_off     # Stable entry point = Trampoline
+    blk.size = safe_len
+    blk.jmp_offset = jmp_off
+    blk.safe_offset = safe_off
+    blk.safe_size = safe_len
+    blk.fast_offset = fast_off
+    blk.fast_size = fast_len
+    blk.is_fast = false
+    blk.exec_count = 0
+    blk.rollback_count = 0
+    blk.permanent_safe = false
+
+    vec_push(jb.blocks, blk_ptr)
     jb.region_used = (total_needed + 7) & bnot(7)
-    out Success(vec_len(jb.blocks) - 1)
+    out Success(blk_idx)
 end.
+
 # ═══════════════════════════════════════════════════════
 # Memory Protection Toggle
 # ═══════════════════════════════════════════════════════
 
-## Finalise: switch region from RW → RX (after emitting all code).
-func jit_finalise(jb: JitBridge):
-    res = mmap_protect(jb.region, PROT_READ or PROT_EXEC)
-    if res.is_err do
+# Finalise: switch region from RW -> RX (after emitting all code).
+func jit_finalise(ref jb: JitBridge):
+    let res = mmap_protect(jb.region, PROT_READ bit_or PROT_EXEC)
+    if isFailure(res) do
         out Failure(str_new("mprotect RX failed"))
     end
     jb.is_executable = true
+    jit_clear_icache(jb.region.addr, jb.region_used)
     out Success(())
 end.
-## Begin patch: switch region from RX → RW.
-func jit_begin_patch(jb: JitBridge):
-    res = mmap_protect(jb.region, PROT_READ or PROT_WRITE)
-    if res.is_err do
+
+# Begin patch: switch region from RX -> RW.
+func jit_begin_patch(ref jb: JitBridge):
+    let res = mmap_protect(jb.region, PROT_READ bit_or PROT_WRITE)
+    if isFailure(res) do
         out Failure(str_new("mprotect RW failed"))
     end
     jb.is_executable = false
     out Success(())
 end.
-## End patch: switch region back to RX.
-func jit_end_patch(jb: JitBridge):
+
+# End patch: switch region back to RX.
+func jit_end_patch(ref jb: JitBridge):
     out jit_finalise(jb)
 end.
+
 # ═══════════════════════════════════════════════════════
-# Code Block Patching (Safe → Fast / Fast → Safe)
+# Code Block Patching (Safe -> Fast / Fast -> Safe)
 # ═══════════════════════════════════════════════════════
 
-func jit_emit_fast_variant:
-    in  jb: JitBridge
-        block_idx: int
-        fast_code: ptr
-        fast_len: int
+func jit_emit_fast_variant(ref jb: JitBridge, block_idx: int, fast_code: int, fast_len: int):
     if block_idx >= vec_len(jb.blocks) do
         out Failure(str_new("invalid block index"))
     end
-    blk = vec_get(jb.blocks, block_idx)
+    let blk = vec_get(jb.blocks, block_idx) as JitBlock
     if blk.permanent_safe do
         out Failure(str_new("block is permanently safe-locked"))
     end
     # Emit fast variant at end of region
-    off = jb.region_used
+    let off = jb.region_used
     if off + fast_len > jb.region.length do
         out Failure(str_new("region exhausted for fast variant"))
     end
-    dst = ptr_add(jb.region.addr, off)
+    let dst = jb.region.addr + off
     mem_copy(dst, fast_code, fast_len)
     blk.fast_offset = off
     blk.fast_size = fast_len
-    vec_set(jb.blocks, block_idx, blk)
     jb.region_used = jb.region_used + ((fast_len + 7) & bnot(7))
     out Success(())
 end.
-func jit_patch_to_fast(jb: JitBridge, block_idx: int):
+
+func jit_patch_to_fast(ref jb: JitBridge, block_idx: int):
     if block_idx >= vec_len(jb.blocks) do
         out Failure(str_new("invalid block index"))
     end
-    blk = vec_get(jb.blocks, block_idx)
-    if blk.permanent_safe or blk.fast_size == 0 do
+    let blk = vec_get(jb.blocks, block_idx) as JitBlock
+    if blk.permanent_safe || blk.fast_size == 0 do
         out Failure(str_new("cannot patch to fast"))
     end
     if blk.is_fast do
         out Success(())
     end
 
-    was_exec = jb.is_executable
-    if was_exec do
-        jit_begin_patch(jb)
-    end
-
-    # In-place patch branch instruction at jmp_offset -> fast_offset
-    jmp_dst_addr = ptr_to_int(ptr_add(jb.region.addr, blk.jmp_offset))
-    if jb.arch == ARCH_AARCH64 do
-        disp = blk.fast_offset - blk.jmp_offset
-        imm26 = ((disp  shr  2) & 0x03FFFFFF)
-        ins = 0x14000000 or imm26
-        native_write_u8(jmp_dst_addr, 0, ins & 0xFF)
-        native_write_u8(jmp_dst_addr, 1, (ins  shr  8) & 0xFF)
-        native_write_u8(jmp_dst_addr, 2, (ins  shr  16) & 0xFF)
-        native_write_u8(jmp_dst_addr, 3, (ins  shr  24) & 0xFF)
-    eif jb.arch == ARCH_X86_64 do
-        rel = blk.fast_offset - (blk.jmp_offset + 5)
-        native_write_u8(jmp_dst_addr, 0, 0xE9)
-        native_write_u8(jmp_dst_addr, 1, rel & 0xFF)
-        native_write_u8(jmp_dst_addr, 2, (rel  shr  8) & 0xFF)
-        native_write_u8(jmp_dst_addr, 3, (rel  shr  16) & 0xFF)
-        native_write_u8(jmp_dst_addr, 4, (rel  shr  24) & 0xFF)
-    end
+    # Atomic 64-bit store in RW patch table — zero W^X risk, lock-free, zero stalls!
+    let fast_addr = jb.region.addr + blk.fast_offset
+    native_write_i64(jb.patch_table, block_idx * 8, fast_addr)
 
     blk.is_fast = true
-    vec_set(jb.blocks, block_idx, blk)
-
-    if was_exec do
-        jit_end_patch(jb)
-    end
     out Success(())
 end.
-func jit_patch_to_safe(jb: JitBridge, block_idx: int):
+
+func jit_patch_to_safe(ref jb: JitBridge, block_idx: int):
     if block_idx >= vec_len(jb.blocks) do
         out Failure(str_new("invalid block index"))
     end
-    blk = vec_get(jb.blocks, block_idx)
+    let blk = vec_get(jb.blocks, block_idx) as JitBlock
     if not blk.is_fast do
         out Success(())
     end
 
-    was_exec = jb.is_executable
-    if was_exec do
-        jit_begin_patch(jb)
-    end
-
-    # In-place patch branch instruction at jmp_offset -> safe_offset
-    jmp_dst_addr = ptr_to_int(ptr_add(jb.region.addr, blk.jmp_offset))
-    if jb.arch == ARCH_AARCH64 do
-        disp = blk.safe_offset - blk.jmp_offset
-        imm26 = ((disp  shr  2) & 0x03FFFFFF)
-        ins = 0x14000000 or imm26
-        native_write_u8(jmp_dst_addr, 0, ins & 0xFF)
-        native_write_u8(jmp_dst_addr, 1, (ins  shr  8) & 0xFF)
-        native_write_u8(jmp_dst_addr, 2, (ins  shr  16) & 0xFF)
-        native_write_u8(jmp_dst_addr, 3, (ins  shr  24) & 0xFF)
-    eif jb.arch == ARCH_X86_64 do
-        rel = blk.safe_offset - (blk.jmp_offset + 5)
-        native_write_u8(jmp_dst_addr, 0, 0xE9)
-        native_write_u8(jmp_dst_addr, 1, rel & 0xFF)
-        native_write_u8(jmp_dst_addr, 2, (rel  shr  8) & 0xFF)
-        native_write_u8(jmp_dst_addr, 3, (rel  shr  16) & 0xFF)
-        native_write_u8(jmp_dst_addr, 4, (rel  shr  24) & 0xFF)
-    end
+    # Atomic 64-bit rollback in RW patch table
+    let safe_addr = jb.region.addr + blk.safe_offset
+    native_write_i64(jb.patch_table, block_idx * 8, safe_addr)
 
     blk.is_fast = false
     blk.rollback_count = blk.rollback_count + 1
-    if jb.blacklist_threshold > 0 and blk.rollback_count >= jb.blacklist_threshold do
+    if jb.blacklist_threshold > 0 & blk.rollback_count >= jb.blacklist_threshold do
         blk.permanent_safe = true
     end
-    vec_set(jb.blocks, block_idx, blk)
 
-    if was_exec do
-        jit_end_patch(jb)
-    end
     out Success(())
 end.
+
+# ═══════════════════════════════════════════════════════
+# Multithread Worker Reference Tracking
+# ═══════════════════════════════════════════════════════
+
+func jit_worker_enter(ref jb: JitBridge):
+    native_mutex_lock(jb.lease_mutex)
+    let w = native_read_i64(jb.workers_ptr, 0)
+    native_write_i64(jb.workers_ptr, 0, w + 1)
+    native_mutex_unlock(jb.lease_mutex)
+end.
+
+func jit_worker_leave(ref jb: JitBridge):
+    native_mutex_lock(jb.lease_mutex)
+    let w = native_read_i64(jb.workers_ptr, 0)
+    if w > 0 do
+        native_write_i64(jb.workers_ptr, 0, w - 1)
+    end
+    native_mutex_unlock(jb.lease_mutex)
+end.
+
+func jit_active_workers(ref jb: JitBridge) -> int:
+    native_mutex_lock(jb.lease_mutex)
+    let w = native_read_i64(jb.workers_ptr, 0)
+    native_mutex_unlock(jb.lease_mutex)
+    out w
+end.
+
 # ═══════════════════════════════════════════════════════
 # Call Thunk Emission
 # ═══════════════════════════════════════════════════════
 
-## Emit a machine-code thunk into `buf` that calls callback[slot].
-## x86_64: MOV RAX, imm64; CALL RAX     (12 bytes)
-## ARM64:  MOVZ/MOVK X16; BLR X16       (20 bytes max)
-func jit_emit_call_thunk:
-    in  jb: JitBridge
-        buf: Buffer
-        callback_slot: int
+# Emit a machine-code thunk into buf that calls callback[slot].
+# x86_64: MOV RAX, imm64; CALL RAX     (12 bytes)
+# ARM64:  MOVZ/MOVK X16; BLR X16       (20 bytes max)
+func jit_emit_call_thunk(ref jb: JitBridge, buf: Buffer, callback_slot: int):
     if callback_slot >= vec_len(jb.callbacks) do
         out Failure(str_new("invalid callback slot"))
     end
-    addr_ptr = native_load of (ptr)(jb.callback_table; callback_slot)
-    addr = ptr_to_int(addr_ptr)
+    let addr = native_load of (int)(jb.callback_table, callback_slot)
 
     if jb.arch == ARCH_X86_64 do
         # REX.W MOV RAX, imm64
@@ -436,18 +466,18 @@ func jit_emit_call_thunk:
     end
 
     if jb.arch == ARCH_AARCH64 do
-        rd = 16;    # X16 = scratch
+        let rd = 16;    # X16 = scratch
         # MOVZ X16, #low16
-        ins0 = 0xD2800000 or (((addr & 0xFFFF)  shl  5) & 0x1FFFE0) or (rd & 0x1F)
+        let ins0 = 0xD2800000 bit_or (((addr & 0xFFFF) shl 5) & 0x1FFFE0) bit_or (rd & 0x1F)
         buffer_push_u32(buf, ins0)
         # MOVK X16, #[31:16], LSL #16
-        ins1 = 0xF2A00000 or ((((addr  shr  16) & 0xFFFF)  shl  5) & 0x1FFFE0) or (rd & 0x1F)
+        let ins1 = 0xF2A00000 bit_or ((((addr shr 16) & 0xFFFF) shl 5) & 0x1FFFE0) bit_or (rd & 0x1F)
         buffer_push_u32(buf, ins1)
         # MOVK X16, #[47:32], LSL #32
-        ins2 = 0xF2C00000 or ((((addr  shr  32) & 0xFFFF)  shl  5) & 0x1FFFE0) or (rd & 0x1F)
+        let ins2 = 0xF2C00000 bit_or ((((addr shr 32) & 0xFFFF) shl 5) & 0x1FFFE0) bit_or (rd & 0x1F)
         buffer_push_u32(buf, ins2)
         # MOVK X16, #[63:48], LSL #48
-        ins3 = 0xF2E00000 or ((((addr  shr  48) & 0xFFFF)  shl  5) & 0x1FFFE0) or (rd & 0x1F)
+        let ins3 = 0xF2E00000 bit_or ((((addr shr 48) & 0xFFFF) shl 5) & 0x1FFFE0) bit_or (rd & 0x1F)
         buffer_push_u32(buf, ins3)
         # BLR X16
         buffer_push_u32(buf, 0xD63F0200)
@@ -455,26 +485,31 @@ func jit_emit_call_thunk:
 
     out Success(())
 end.
+
 # ═══════════════════════════════════════════════════════
 # Query Helpers
 # ═══════════════════════════════════════════════════════
 
-func jit_block_count(jb: JitBridge):
+func jit_block_count(ref jb: JitBridge):
     out vec_len(jb.blocks)
 end.
-func jit_callback_count(jb: JitBridge):
+
+func jit_callback_count(ref jb: JitBridge):
     out vec_len(jb.callbacks)
 end.
-func jit_region_used(jb: JitBridge):
+
+func jit_region_used(ref jb: JitBridge):
     out jb.region_used
 end.
-func jit_get_entry(jb: JitBridge, block_idx: int):
+
+func jit_get_entry(ref jb: JitBridge, block_idx: int):
     if block_idx >= vec_len(jb.blocks) do
         out Failure(str_new("invalid block index"))
     end
-    blk = vec_get(jb.blocks, block_idx)
-    out Success(ptr_add(jb.region.addr, blk.offset))
+    let blk = vec_get(jb.blocks, block_idx) as JitBlock
+    out Success(jb.region.addr + blk.offset)
 end.
+
 # ═══════════════════════════════════════════════════════
 # Exports
 # ═══════════════════════════════════════════════════════
@@ -485,5 +520,6 @@ export jit_register_callback, jit_lookup_callback
 export jit_emit_code, jit_emit_dual, jit_emit_fast_variant
 export jit_finalise, jit_begin_patch, jit_end_patch
 export jit_patch_to_fast, jit_patch_to_safe
-export jit_emit_call_thunk
+export jit_emit_call_thunk, jit_clear_icache
+export jit_worker_enter, jit_worker_leave, jit_active_workers
 export jit_block_count, jit_callback_count, jit_region_used, jit_get_entry

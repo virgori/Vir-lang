@@ -1,0 +1,211 @@
+##
+ * test_ai_train_workflow_contract.vri — End-to-end training contract for ai.train
+ * Verifies STLB-ISS-0064 & STLB-ISS-0065:
+ *   - Public imports from ai.train, math.grad, math.optim
+ *   - Learning rate schedules, gradient clipping, MSE and cross-entropy losses
+ *   - Tape growth past initial capacity + analytic scalar AD check
+ *   - Explicit phase ownership (accumulateLinearMseBatch, zeroGradientBuffer,
+ *     stepLinearOptimizer, trainLinearMseStep)
+ *   - Single-step analytic gradient and Adam parameter update oracle
+ *   - Multi-step deterministic convergence (y = 3x + 2)
+ ##
+
+import alloc, free from alloc
+import Tape, Scalar, createTape, freeTape, leafScalar, scalarAdd, scalarMultiply,
+       scalarValue, scalarGradient, backward from math.grad
+import TrainConfig, TrainState, LinearModel, LinearTrainer,
+       scheduleConstant, scheduleStep, scheduleCosine, scheduleWarmup,
+       createTrainConfig, createTrainState, scheduledLearningRate,
+       zeroGradientBuffer, clipGradientNorm, clipGradientValue,
+       meanSquaredErrorLoss, crossEntropyLoss,
+       createLinearModel, freeLinearModel,
+       createLinearTrainer, freeLinearTrainer,
+       accumulateLinearMseBatch, stepLinearOptimizer, trainLinearMseStep from ai.train
+
+func readFloat(buffer: ptr, index: int) -> float:
+    out native_load of (float)(buffer, index)
+end.
+
+func roundScaled(value: float, scale: float) -> int:
+    let scaled = value * scale
+    if scaled >= 0.0 do
+        out (scaled + 0.5) as int
+    end
+    out (scaled - 0.5) as int
+end.
+
+func main() -> int:
+    # 1. Tape AD analytic oracle: z = (x + y) * x at x=3, y=4 -> z=21, dz/dx=10, dz/dy=3
+    var tape = createTape(64)
+    let
+        x = leafScalar(tape, 3.0)
+        y = leafScalar(tape, 4.0)
+        s = scalarAdd(tape, x, y)
+        z = scalarMultiply(tape, s, x)
+    backward(tape, z)
+    print roundScaled(scalarValue(&tape, z), 10.0)
+    print roundScaled(scalarGradient(&tape, x), 10.0)
+    print roundScaled(scalarGradient(&tape, y), 10.0)
+
+    # Verify tape grows dynamically past initial capacity (64)
+    var acc = leafScalar(tape, 1.0)
+    let one = leafScalar(tape, 1.0)
+    var k = 0
+    when k < 80 loop
+        acc = scalarAdd(tape, acc, one)
+        k = k + 1
+    end
+    print tape.capacity > 64
+    freeTape(tape)
+
+    # 2. LR schedules
+    var cfg = createTrainConfig(10, 0.1, 2)
+    cfg.schedule = scheduleConstant
+    print roundScaled(scheduledLearningRate(&cfg, 3, 9), 1000.0)
+    cfg.schedule = scheduleStep
+    print roundScaled(scheduledLearningRate(&cfg, 3, 9), 1000.0)
+    cfg.schedule = scheduleCosine
+    print roundScaled(scheduledLearningRate(&cfg, 0, 10), 1000.0)
+    print roundScaled(scheduledLearningRate(&cfg, 5, 10), 1000.0)
+    cfg.schedule = scheduleWarmup
+    cfg.warmupSteps = 4
+    print roundScaled(scheduledLearningRate(&cfg, 1, 10), 1000.0)
+
+    # 3. Gradient clipping & standalone losses
+    let gbuf = alloc(24)
+    native_store of (float)(gbuf, 0, 3.0)
+    native_store of (float)(gbuf, 1, 4.0)
+    let normBefore = clipGradientNorm(gbuf, 2, 2.5)
+    print roundScaled(normBefore, 10.0)
+    print roundScaled(readFloat(gbuf, 0), 10.0)
+    print roundScaled(readFloat(gbuf, 1), 10.0)
+
+    native_store of (float)(gbuf, 0, 0.0 - 5.0)
+    native_store of (float)(gbuf, 1, 0.5)
+    native_store of (float)(gbuf, 2, 7.0)
+    clipGradientValue(gbuf, 3, 2.0)
+    print roundScaled(readFloat(gbuf, 0), 10.0)
+    print roundScaled(readFloat(gbuf, 2), 10.0)
+
+    let
+        predBuf = alloc(16)
+        targBuf = alloc(16)
+    native_store of (float)(predBuf, 0, 1.0)
+    native_store of (float)(predBuf, 1, 3.0)
+    native_store of (float)(targBuf, 0, 2.0)
+    native_store of (float)(targBuf, 1, 1.0)
+    print roundScaled(meanSquaredErrorLoss(predBuf, targBuf, 2), 10.0)
+
+    let
+        logitsBuf = alloc(16)
+        classBuf = alloc(8)
+    native_store of (float)(logitsBuf, 0, 0.0)
+    native_store of (float)(logitsBuf, 1, 0.0)
+    native_write_i64(classBuf as int, 0, 1)
+    # -log(0.5) = ln(2) ~= 0.693147 -> 693
+    print roundScaled(crossEntropyLoss(logitsBuf, classBuf, 1, 2), 1000.0)
+
+    # 4. End-to-end linear regression workflow: y = 3x + 2 on {(1, 5), (3, 11)}
+    let
+        xs = alloc(16)
+        ys = alloc(16)
+    native_store of (float)(xs, 0, 1.0)
+    native_store of (float)(xs, 1, 3.0)
+    native_store of (float)(ys, 0, 5.0)
+    native_store of (float)(ys, 1, 11.0)
+
+    var model = createLinearModel(1, 1)
+    var trainCfg = createTrainConfig(400, 0.1, 2)
+    var trainer = createLinearTrainer(model.parameterCount, &trainCfg, 400)
+
+    # 4a. Analytic gradient oracle at (w=0, b=0):
+    #     L = 0.5 * ((0-5)^2 + (0-11)^2) = 73.0
+    #     dL/dw = -38.0, dL/db = -16.0
+    let loss0 = accumulateLinearMseBatch(trainer, model, xs, ys, 2)
+    print roundScaled(loss0, 10.0)
+    print roundScaled(readFloat(model.gradients, 0), 10.0)
+    print roundScaled(readFloat(model.gradients, 1), 10.0)
+
+    # 4b. Gradient accumulation across micro-batches + explicit reset
+    let lossDup = accumulateLinearMseBatch(trainer, model, xs, ys, 2)
+    print roundScaled(readFloat(model.gradients, 0), 10.0)
+    print roundScaled(readFloat(model.gradients, 1), 10.0)
+    print trainer.accumulatedSamples
+    zeroGradientBuffer(model.gradients, model.parameterCount)
+    trainer.accumulatedSamples = 0
+    print roundScaled(readFloat(model.gradients, 0), 10.0)
+
+    # 4c. Single-step analytic Adam update (step 1: w=0.1, b=0.1, grads reset to 0)
+    let firstLoss = trainLinearMseStep(trainer, model, xs, ys, 2)
+    print roundScaled(firstLoss, 10.0)
+    print roundScaled(readFloat(model.parameters, 0), 1000.0)
+    print roundScaled(readFloat(model.parameters, 1), 1000.0)
+    print trainer.state.step
+    print trainer.state.samplesSeen
+    print roundScaled(readFloat(model.gradients, 0), 1000.0)
+
+    # 4d. Multi-step deterministic convergence (399 additional steps -> 400 total)
+    var
+        stepIdx = 1
+        lastLoss = firstLoss
+    when stepIdx < 400 loop
+        lastLoss = trainLinearMseStep(trainer, model, xs, ys, 2)
+        stepIdx = stepIdx + 1
+    end
+    let
+        wFinal = readFloat(model.parameters, 0)
+        bFinal = readFloat(model.parameters, 1)
+    print lastLoss < 0.001
+    print wFinal > 2.95 & wFinal < 3.05
+    print bFinal > 1.95 & bFinal < 2.05
+    print trainer.state.step
+    print trainer.state.bestLoss <= lastLoss + 1e-9
+
+    freeLinearTrainer(trainer)
+    freeLinearModel(model)
+    free(ys)
+    free(xs)
+    free(classBuf)
+    free(logitsBuf)
+    free(targBuf)
+    free(predBuf)
+    free(gbuf)
+    out 0
+end.
+
+# EXPECT_START
+# 210
+# 100
+# 30
+# true
+# 100
+# 10
+# 100
+# 50
+# 50
+# 50
+# 15
+# 20
+# -20
+# 20
+# 25
+# 693
+# 730
+# -380
+# -160
+# -760
+# -320
+# 4
+# 0
+# 730
+# 100
+# 100
+# 1
+# 2
+# 0
+# true
+# true
+# true
+# 400
+# true
+# EXPECT_END

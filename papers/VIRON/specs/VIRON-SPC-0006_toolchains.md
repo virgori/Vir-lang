@@ -3,12 +3,12 @@ id: "VIRON-SPC-0006"
 type: "SPEC"
 domain: "VIRON"
 title: "Viron v2.0 Architecture — Toolchains & Sysroot Management"
-status: "DRAFT"
-version: "1.0.0"
+status: "ACTIVE"
+version: "1.1.0"
 language: "vi"
 spec_class: "SPECIFICATION"
 created: "2026-10-02"
-updated: "2026-10-02"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components: []
@@ -203,8 +203,14 @@ viron doctor --repair
 ```
 Tự động quét và khôi phục các chỉ mục metadata bị hỏng từ dữ liệu tệp tin thực tế mà không xóa dữ liệu người dùng.
 
+## Đối Soát Triển Khai Hiện Hành (Viron 2.1.0)
+
+- `viron setup`, `viron toolchain <list|install|default|verify|repair|rollback>`, `viron std <list|install|update|verify|repair|rollback>`, và `viron doctor [--repair]` hoạt động tách biệt trên cấu trúc `VIR_HOME` (`toolchains/`, `sysroot/stdlib/`, `cache/`, `packages/`).
+- Quy tắc tách biệt vòng đời được giữ nghiêm ngặt: cập nhật `std` không chạm `toolchain` hay phụ thuộc dự án; `toolchain verify` và `std verify` phát hiện binary/sysroot bị hỏng bằng mã `VIR4101` (`VIRON-LC-006..008`).
+
 ## 99. Revision History
 
 | Date | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1.0.0 | Migrated from `docs/viron/toolchains.md` and assigned stable ID `VIRON-SPC-0006` |
+| 2026-12-08 | 1.1.0 | Reconciled `VIR_HOME`, `toolchain`, `std`, and `doctor` lifecycle verification (`VIRON-RPT-0004`) and promoted `DRAFT` → `ACTIVE`. |

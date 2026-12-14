@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-03"
-updated: "2026-10-08"
+updated: "2026-11-17"
 owners:
   - "compiler"
   - "runtime"
@@ -25,6 +25,7 @@ related:
     - "VIR-ISS-0014"
     - "VIRC-ISS-0057"
     - "VIRC-ISS-0059"
+    - "VIRC-ISS-0108"
   plans:
     - "VIRC-PLN-0033"
   reports:
@@ -196,3 +197,4 @@ language semantics and is S1/P0.
 | 2026-10-08 | Linked VIR-ISS-0014 |
 | 2026-10-08 | Replaced obsolete passing claim with current packed-f32 backward failure evidence and linked VIRC-ISS-0059 |
 | 2026-10-08 | Linked VIRC-ISS-0059 |
+| 2026-11-17 | Linked VIRC-ISS-0108 |

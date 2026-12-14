@@ -1,0 +1,156 @@
+# EXPECT_START
+# PASS pure SQLite prepared CRUD constraints ownership and transactions
+# EXPECT_END
+import sqlite, SqliteDatabase, SqliteStatement, SqliteRows, SqliteRunResult, SqliteError from sqlite
+import sql
+import Result from result
+import str_free, str_eq, str_from_bytes from string.legacy
+import buffer_new, buffer_push, buffer_free from buffer
+import Slice from slice
+
+func requireRun(result: Result of (SqliteRunResult, SqliteError)) -> SqliteRunResult:
+    case result
+        Result.Success(value): out value as SqliteRunResult
+        Result.Failure(problem):
+            let error = problem as SqliteError
+            print(error.message); print(error.offset); panic("SQLite run")
+    end
+    out SqliteRunResult(changes: 0, lastInsertRowid: 0)
+end.
+
+func requireBool(result: Result of (bool, SqliteError)):
+    case result
+        Result.Success(_): ()
+        Result.Failure(problem):
+            let error = problem as SqliteError
+            print(error.message); panic("SQLite operation")
+    end
+end.
+
+func prepared(ref database: SqliteDatabase, text: string) -> SqliteStatement:
+    case database.prepare(text)
+        Result.Success(value): out value as SqliteStatement
+        Result.Failure(problem):
+            let error = problem as SqliteError
+            print(error.message); panic("SQLite prepare")
+    end
+    out 0 as SqliteStatement
+end.
+
+func allRows(ref statement: SqliteStatement) -> SqliteRows:
+    case statement.all()
+        Result.Success(value): out value as SqliteRows
+        Result.Failure(problem):
+            let error = problem as SqliteError
+            print(error.message); print(error.offset); panic("SQLite all")
+    end
+    out 0 as SqliteRows
+end.
+
+func expectFailure(result: Result of (SqliteRunResult, SqliteError), code: int):
+    case result
+        Result.Success(_): panic("SQLite accepted invalid operation")
+        Result.Failure(problem):
+            let error = problem as SqliteError
+            if error.code != code do print(error.message); print(error.code); panic("SQLite unexpected error") end
+    end
+end.
+
+func exercise(ref database: SqliteDatabase):
+    requireRun(database.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, data BLOB)"))
+    var insert = prepared(database, "INSERT INTO users (name, score, data) VALUES (?1, ?2, ?3)")
+    requireBool(insert.bind(1, sql.text("x'); DROP TABLE users; --")))
+    requireBool(insert.bind(2, sql.real(-1.125)))
+    var binary = buffer_new(3)
+    buffer_push(binary, 0); buffer_push(binary, 255); buffer_push(binary, 65)
+    requireBool(insert.bind(3, sql.blob(Slice(data: binary.data, len: binary.len))))
+    buffer_free(binary)
+    let inserted = requireRun(insert.run())
+    if inserted.changes != 1 || inserted.lastInsertRowid != 1 do panic("SQLite insert metadata") end
+    requireBool(insert.bind(1, sql.text("second")))
+    requireBool(insert.bind(2, sql.integer(7)))
+    let second = requireRun(insert.run())
+    if second.lastInsertRowid != 2 do panic("SQLite rowid allocation") end
+    var selection = prepared(database, "SELECT id, name AS label, score, data FROM users WHERE id = ?1 AND name != ?2")
+    requireBool(selection.bind(1, sql.integer(1)))
+    requireBool(selection.bind(2, sql.text("second")))
+    var rows = allRows(selection)
+    if rows.length() != 1 || rows.columnCount() != 4 do panic("SQLite selected shape") end
+    var id = rows.value(0, 0); name = rows.value(0, 1); score = rows.value(0, 2)
+    let text = (name.asText() as ptr) as int
+    if id.asInt() != 1 || score.asReal() != -1.125 do panic("SQLite selected typed values") end
+    if !str_eq(text as string, "x'); DROP TABLE users; --") do panic("SQL injection crossed binding boundary") end
+    var blob = rows.value(0, 3); blobBytes = blob.asBytes()
+    if blobBytes.len != 3 || native_read_u8(blobBytes.data, 0) != 0 || native_read_u8(blobBytes.data, 1) != 255 do panic("SQLite bound binary bytes") end
+    buffer_free(blobBytes); blob.free()
+    str_free(text as string); id.free(); name.free(); score.free()
+    rows.free()
+    var update = prepared(database, "UPDATE users SET name = ?1 WHERE id = ?2")
+    requireBool(update.bind(1, sql.text("updated"))); requireBool(update.bind(2, sql.integer(1)))
+    requireBool(database.begin())
+    requireRun(update.run())
+    requireBool(database.rollback())
+    rows = allRows(selection)
+    name = rows.value(0, 1)
+    let restored = (name.asText() as ptr) as int
+    if !str_eq(restored as string, "x'); DROP TABLE users; --") do panic("SQLite rollback") end
+    str_free(restored as string); name.free(); rows.free()
+    requireBool(database.begin()); requireRun(update.run()); requireBool(database.commit())
+    expectFailure(database.exec("INSERT INTO users (id, name) VALUES (3, 'third'), (1, 'duplicate')"), 19)
+    expectFailure(database.exec("UPDATE users SET name = NULL WHERE id = 2"), 19)
+    expectFailure(database.exec("CREATE TABLE indexed (id INTEGER PRIMARY KEY, name TEXT UNIQUE)"), 1000)
+    expectFailure(database.exec("CREATE TABLE main.qualified (id INTEGER PRIMARY KEY)"), 1000)
+    var distinctSelection = prepared(database, "SELECT DISTINCT id FROM users ORDER BY id")
+    rows = allRows(distinctSelection)
+    if rows.length() != 2 do panic("SQLite DISTINCT row count") end
+    rows.free(); distinctSelection.free()
+    var third = prepared(database, "SELECT * FROM users WHERE id = 3")
+    rows = allRows(third)
+    if rows.length() != 0 do panic("SQLite failed statement changed database") end
+    rows.free(); third.free()
+    requireRun(database.exec("DELETE FROM users WHERE id = 2"))
+    var remaining = prepared(database, "SELECT * FROM users")
+    rows = allRows(remaining)
+    if rows.length() != 1 do panic("SQLite delete") end
+    case database.close()
+        Result.Success(_): panic("SQLite closed with live statements")
+        Result.Failure(problem):
+            let error = problem as SqliteError
+            if error.code != 5 do panic("SQLite live statement close error") end
+    end
+    remaining.free(); insert.free(); selection.free(); update.free()
+    requireBool(database.close())
+    # Independent row snapshots survive statement and database release.
+    name = rows.value(0, 1)
+    let finalName = (name.asText() as ptr) as int
+    if !str_eq(finalName as string, "updated") do panic("SQLite row snapshot lifetime") end
+    str_free(finalName as string); name.free(); rows.free()
+end.
+
+func main:
+    let rawPath = 0
+    if rawPath != 0 do
+        var size = 0
+        when native_read_u8(rawPath, size) != 0 loop size = size + 1 end
+        let path = (str_from_bytes(rawPath as ptr, size) as ptr) as int
+        var options = sqlite.options()
+        options.pageSize = 512
+        case sqlite.openWith(path as string, options)
+            Result.Success(value):
+                var database: SqliteDatabase = value as SqliteDatabase
+                exercise(database)
+            Result.Failure(problem):
+                let error = problem as SqliteError
+                print(error.message); panic("SQLite persistent open")
+        end
+        str_free(path as string)
+    else
+        case sqlite.memory()
+        Result.Success(value):
+            var database: SqliteDatabase = value as SqliteDatabase
+            exercise(database)
+        Result.Failure(_): panic("SQLite memory open")
+        end
+    end
+    print("PASS pure SQLite prepared CRUD constraints ownership and transactions")
+end.

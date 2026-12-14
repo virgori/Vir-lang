@@ -1,0 +1,474 @@
+##
+ * compiler/src/main/import_expander/rewrite.vri — Chunk attribute analysis, alias renaming, and import statement parsing
+ * Extracted verbatim from compiler/src/main/import_expander.vri.
+ ##
+
+func text_slice_matches_kw(buf: int, pos: int, limit: int, kw: int, kw_len: int) -> int:
+    if pos + kw_len > limit do
+        out 0
+    end
+    var i = 0
+    when i < kw_len loop
+        if native_read_u8(buf, pos + i) != native_read_u8(kw, i) do
+            out 0
+        end
+        i = i + 1
+    end
+    if pos + kw_len < limit do
+        let nxt = native_read_u8(buf, pos + kw_len)
+        if nxt != 32 & nxt != 9 & nxt != 10 & nxt != 13 do
+            out 0
+        end
+    end
+    out 1
+end.
+
+func text_append_range(sb: StringBuilder, buf: int, start: int, end_pos: int):
+    var out_sb = sb
+    var i = start
+    when i < end_pos loop
+        out_sb = sb_append_char(out_sb, native_read_u8(buf, i))
+        i = i + 1
+    end
+    out out_sb
+end.
+
+func text_slice_matches_cstr(buf: int, limit: int, pos: int, pat: int, plen: int) -> int:
+    if pos + plen > limit do out 0 end
+    var i = 0
+    when i < plen loop
+        if native_read_u8(buf, pos + i) != native_read_u8(pat, i) do
+            out 0
+        end
+        i = i + 1
+    end
+    out 1
+end.
+
+func text_attr_is_foreign_bind(cd: int, start: int, end_pos: int) -> int:
+    # Detect @bind(c) or @bind(wasm) attribute lines (bodyless FFI targets).
+    if start + 5 > end_pos || native_read_u8(cd, start) != 64 do
+        out 0
+    end
+    var p = start + 1
+    if text_slice_matches_cstr(cd, end_pos, p, "bind" as int, 4) == 0 do
+        out 0
+    end
+    p = p + 4
+    when p < end_pos & (native_read_u8(cd, p) == 32 || native_read_u8(cd, p) == 9) loop
+        p = p + 1
+    end
+    if p >= end_pos || native_read_u8(cd, p) != 40 do out 0 end
+    p = p + 1
+    when p < end_pos & (native_read_u8(cd, p) == 32 || native_read_u8(cd, p) == 9) loop
+        p = p + 1
+    end
+    var target_len = 0
+    if text_slice_matches_cstr(cd, end_pos, p, "c" as int, 1) == 1 & (p + 1 >= end_pos || text_is_ident_char(native_read_u8(cd, p + 1)) == 0) do
+        target_len = 1
+    eif text_slice_matches_cstr(cd, end_pos, p, "wasm" as int, 4) == 1 & (p + 4 >= end_pos || text_is_ident_char(native_read_u8(cd, p + 4)) == 0) do
+        target_len = 4
+    end
+    if target_len == 0 do out 0 end
+    p = p + target_len
+    when p < end_pos & (native_read_u8(cd, p) == 32 || native_read_u8(cd, p) == 9) loop
+        p = p + 1
+    end
+    if p < end_pos & native_read_u8(cd, p) == 41 do out 1 end
+    out 0
+end.
+
+func text_skip_chunk_trivia(cd: int, cl: int, start_pos: int) -> int:
+    var pos = start_pos
+    when pos < cl loop
+        when pos < cl & (native_read_u8(cd, pos) == 32 || native_read_u8(cd, pos) == 9 || native_read_u8(cd, pos) == 10 || native_read_u8(cd, pos) == 13) loop
+            pos = pos + 1
+        end
+        if pos >= cl || native_read_u8(cd, pos) != 35 do break end
+        if text_slice_matches_cstr(cd, cl, pos, "#*#" as int, 3) == 1 do
+            pos = pos + 3
+            when pos + 2 < cl loop
+                if text_slice_matches_cstr(cd, cl, pos, "#*#" as int, 3) == 1 do
+                    pos = pos + 3
+                    break
+                end
+                pos = pos + 1
+            end
+        eif text_slice_matches_cstr(cd, cl, pos, "##" as int, 2) == 1 do
+            pos = pos + 2
+            when pos + 1 < cl loop
+                if text_slice_matches_cstr(cd, cl, pos, "##" as int, 2) == 1 do
+                    pos = pos + 2
+                    break
+                end
+                pos = pos + 1
+            end
+        else
+            when pos < cl & native_read_u8(cd, pos) != 10 loop
+                pos = pos + 1
+            end
+        end
+    end
+    out pos
+end.
+
+func text_scan_chunk_attrs(cd: int, cl: int):
+    var pos = 0
+    var is_foreign_bind = 0
+    when pos < cl loop
+        pos = text_skip_chunk_trivia(cd, cl, pos)
+        if pos >= cl || native_read_u8(cd, pos) != 64 do break end
+        var le = pos
+        when le < cl & native_read_u8(cd, le) != 10 loop
+            le = le + 1
+        end
+        if text_attr_is_foreign_bind(cd, pos, le) == 1 do
+            is_foreign_bind = 1
+        end
+        pos = le + 1
+    end
+    out (pos, is_foreign_bind)
+end.
+
+func text_rename_func_chunk_ex(chunk: int, old_name: int, new_name: int, include_extern: int):
+    # Rename `<old>` -> `<new>` inside an extracted declaration chunk,
+    # preserving any leading attributes (`@bind`, `@expose`, etc.) and
+    # recording `# @vir_ffi_link <new> <old>` for foreign FFI declarations
+    # without polluting consumer scope with `<old>`.
+    let cd = fat_str_data(chunk)
+    let cl = fat_str_raw_len(chunk)
+    let ol = fat_str_raw_len(old_name)
+    let nl = fat_str_raw_len(new_name)
+
+    let (decl_pos, is_foreign_bind) = text_scan_chunk_attrs(cd, cl)
+    var name_search = 0 - 1
+    var is_foreign = 0
+
+    let ext_after = text_match_extern_func_header(cd, cl, decl_pos)
+    if ext_after >= 0 do
+        name_search = ext_after
+        is_foreign = 1
+    eif text_slice_matches_kw(cd, decl_pos, cl, "func" as int, 4) == 1 do
+        name_search = decl_pos + 4
+        is_foreign = is_foreign_bind
+    else
+        out chunk
+    end
+
+    var j = name_search
+    when j < cl & (native_read_u8(cd, j) == 32 || native_read_u8(cd, j) == 9) loop
+        j = j + 1
+    end
+    if j + ol > cl || text_eq_ident(cd, j, ol, old_name) == 0 do
+        out chunk
+    end
+    let after_name = j + ol
+    if after_name < cl & text_is_ident_char(native_read_u8(cd, after_name)) == 1 do
+        out chunk
+    end
+
+    var rsb = sb_new()
+    if is_foreign == 1 do
+        rsb = sb_append(rsb, "# @vir_ffi_link ")
+        rsb = text_append_range(rsb, fat_str_data(new_name), 0, nl)
+        rsb = sb_append_char(rsb, 32)
+        rsb = text_append_range(rsb, fat_str_data(old_name), 0, ol)
+        rsb = sb_append_char(rsb, 10)
+    end
+    rsb = text_append_range(rsb, cd, 0, j)
+    rsb = text_append_range(rsb, fat_str_data(new_name), 0, nl)
+    rsb = text_append_range(rsb, cd, after_name, cl)
+    let out_fat = str_from_cstr(sb_to_string(rsb))
+    out out_fat
+end.
+
+func text_rename_func_chunk(chunk: int, old_name: int, new_name: int):
+    out text_rename_func_chunk_ex(chunk, old_name, new_name, 1)
+end.
+
+func text_format_export_error_extra(sym: int, mod_id: int):
+    var target_sym = g_imp_failed_sym
+    if target_sym == 0 do
+        target_sym = sym
+    end
+    if target_sym == 0 do
+        target_sym = g_imp_syms
+    end
+    var target_mod = g_imp_mod
+    if target_mod == 0 do
+        target_mod = mod_id
+    end
+
+    var sym_data = 0
+    var sym_len = 0
+    if target_sym != 0 do
+        sym_data = fat_str_data(target_sym as i64)
+        sym_len = fat_str_raw_len(target_sym as i64)
+        var i = 0
+        when i < sym_len loop
+            if native_read_u8(sym_data, i) == 10 do
+                sym_len = i
+                break
+            end
+            i = i + 1
+        end
+    end
+
+    var mod_data = 0
+    var mod_len = 0
+    if target_mod != 0 do
+        mod_data = fat_str_data(target_mod as i64)
+        mod_len = fat_str_raw_len(target_mod as i64)
+    end
+
+    var sb = sb_new()
+    sb = sb_append_char(sb, 39)
+    if sym_len > 0 & sym_data != 0 do
+        sb = inc_sb_append_range(sb, sym_data, sym_len)
+    end
+    sb = sb_append(sb, "' from module '")
+    if mod_len > 0 & mod_data != 0 do
+        sb = inc_sb_append_range(sb, mod_data, mod_len)
+    end
+    sb = sb_append_char(sb, 39)
+    out str_from_cstr(sb_to_string(sb))
+end.
+
+func text_parse_import_at(source: int, at: int):
+    data = fat_str_data(source)
+    n = fat_str_raw_len(source)
+    i = at
+    g_imp_alias = 0
+    g_imp_syms = 0
+    g_imp_aliases = 0
+    g_imp_sym_count = 0
+    g_imp_mod = 0
+    g_imp_end = 0
+    g_imp_failed_sym = 0
+
+    # Check if starting with "from " (102, 114, 111, 109, 32)
+    if i + 5 <= n & native_read_u8(data, i) == 102 & native_read_u8(data, i + 1) == 114 & native_read_u8(data, i + 2) == 111 & native_read_u8(data, i + 3) == 109 & native_read_u8(data, i + 4) == 32 do
+        i = i + 5
+        i = text_skip_hspace(data, n, i)
+        # Read module name
+        if i < n & native_read_u8(data, i) == 34 do
+            i = i + 1
+            ms = i
+            when i < n & native_read_u8(data, i) != 34 loop
+                i = i + 1
+            end
+            if i <= ms do out 0 end
+            g_imp_mod = text_fat_from_range(data, ms, i - ms)
+            if i < n & native_read_u8(data, i) == 34 do i = i + 1 end
+        else
+            ms = i
+            when i < n & (text_is_ident_char(native_read_u8(data, i)) == 1 || native_read_u8(data, i) == 46 || native_read_u8(data, i) == 47) loop
+                i = i + 1
+            end
+            if i <= ms do out 0 end
+            g_imp_mod = text_fat_from_range(data, ms, i - ms)
+        end
+        i = text_skip_import_ws(data, n, i)
+        # Require "import" (6 letters: 105, 109, 112, 111, 114, 116)
+        if i + 6 > n || native_read_u8(data, i) != 105 || native_read_u8(data, i + 1) != 109 || native_read_u8(data, i + 2) != 112 || native_read_u8(data, i + 3) != 111 || native_read_u8(data, i + 4) != 114 || native_read_u8(data, i + 5) != 116 do
+            out 0
+        end
+        i = i + 6
+        i = text_skip_import_ws(data, n, i)
+        # Collect symbols: sym [as alias], sym2 [as alias2]
+        var looping = 1
+        when looping == 1 loop
+            ss = i
+            when i < n & text_is_ident_char(native_read_u8(data, i)) == 1 loop
+                i = i + 1
+            end
+            if i <= ss do out 0 end
+            sym = text_fat_from_range(data, ss, i - ss)
+            i = text_skip_import_ws(data, n, i)
+            # Check for "as <alias>"
+            var alias = sym
+            if i + 3 <= n & native_read_u8(data, i) == 97 & native_read_u8(data, i + 1) == 115 & (native_read_u8(data, i + 2) == 32 || native_read_u8(data, i + 2) == 9) do
+                i = i + 2
+                i = text_skip_hspace(data, n, i)
+                as0 = i
+                when i < n & text_is_ident_char(native_read_u8(data, i)) == 1 loop
+                    i = i + 1
+                end
+                if i > as0 do
+                    alias = text_fat_from_range(data, as0, i - as0)
+                end
+                i = text_skip_import_ws(data, n, i)
+            end
+            if g_imp_sym_count == 0 do
+                g_imp_syms = sym
+                g_imp_aliases = alias
+            else
+                g_imp_syms = text_fat_append_nl_sym(g_imp_syms, sym)
+                g_imp_aliases = text_fat_append_nl_sym(g_imp_aliases, alias)
+            end
+            g_imp_sym_count = g_imp_sym_count + 1
+            if i < n & native_read_u8(data, i) == 44 do
+                i = i + 1
+                i = text_skip_import_ws(data, n, i)
+            else
+                looping = 0
+            end
+        end
+        g_imp_end = text_import_stmt_end(data, n, i)
+        out 1
+    end
+
+    # Otherwise expect "import " (105, 109, 112, 111, 114, 116, 32)
+    i = at + 7
+    i = text_skip_hspace(data, n, i)
+    if i < n & native_read_u8(data, i) == 42 do
+        i = i + 1
+        i = text_skip_hspace(data, n, i)
+        if i + 5 <= n & native_read_u8(data, i) == 102 & native_read_u8(data, i + 1) == 114 & native_read_u8(data, i + 2) == 111 & native_read_u8(data, i + 3) == 109 & native_read_u8(data, i + 4) == 32 do
+            i = i + 5
+            i = text_skip_hspace(data, n, i)
+            let ms = i
+            when i < n & (text_is_ident_char(native_read_u8(data, i)) == 1 || native_read_u8(data, i) == 46 || native_read_u8(data, i) == 47) loop
+                i = i + 1
+            end
+            if i <= ms do out 0 end
+            g_imp_mod = text_fat_from_range(data, ms, i - ms)
+            g_imp_sym_count = 0
+            g_imp_syms = 0
+            g_imp_aliases = 0
+            g_imp_end = text_import_stmt_end(data, n, i)
+            out 1
+        end
+        out 0
+    end
+    # First ident / path
+    start = i
+    when i < n & (text_is_ident_char(native_read_u8(data, i)) == 1 || native_read_u8(data, i) == 46 || native_read_u8(data, i) == 47) loop
+        i = i + 1
+    end
+    if i <= start do out 0 end
+    first = text_fat_from_range(data, start, i - start)
+    i = text_skip_hspace(data, n, i)
+    # Check if first has optional "as alias" before "from" or at end
+    var first_alias = first
+    if i + 3 <= n & native_read_u8(data, i) == 97 & native_read_u8(data, i + 1) == 115 & (native_read_u8(data, i + 2) == 32 || native_read_u8(data, i + 2) == 9) do
+        i = i + 2
+        i = text_skip_hspace(data, n, i)
+        as0 = i
+        when i < n & text_is_ident_char(native_read_u8(data, i)) == 1 loop
+            i = i + 1
+        end
+        if i > as0 do
+            first_alias = text_fat_from_range(data, as0, i - as0)
+        end
+        i = text_skip_hspace(data, n, i)
+    end
+
+    # Check if this is selective: "from ..." or comma
+    is_sel = 0
+    if i + 4 <= n & native_read_u8(data, i) == 102 & native_read_u8(data, i + 1) == 114 & native_read_u8(data, i + 2) == 111 & native_read_u8(data, i + 3) == 109 do
+        is_sel = 1
+    end
+    if i < n & native_read_u8(data, i) == 44 do
+        is_sel = 1
+    end
+    if is_sel == 0 do
+        # import mod [as alias]
+        g_imp_mod = first
+        if fat_str_eq(first_alias, first) == 0 do
+            g_imp_alias = first_alias
+        end
+        g_imp_end = text_import_stmt_end(data, n, i)
+        out 2
+    end
+
+    # Collect symbols starting with first
+    g_imp_syms = first
+    g_imp_aliases = first_alias
+    g_imp_sym_count = 1
+    when i < n & native_read_u8(data, i) == 44 loop
+        i = i + 1
+        i = text_skip_import_ws(data, n, i)
+        ss = i
+        when i < n & text_is_ident_char(native_read_u8(data, i)) == 1 loop
+            i = i + 1
+        end
+        if i <= ss do out 0 end
+        sym = text_fat_from_range(data, ss, i - ss)
+        i = text_skip_import_ws(data, n, i)
+        var sym_alias = sym
+        if i + 3 <= n & native_read_u8(data, i) == 97 & native_read_u8(data, i + 1) == 115 & (native_read_u8(data, i + 2) == 32 || native_read_u8(data, i + 2) == 9) do
+            i = i + 2
+            i = text_skip_hspace(data, n, i)
+            as0 = i
+            when i < n & text_is_ident_char(native_read_u8(data, i)) == 1 loop
+                i = i + 1
+            end
+            if i > as0 do
+                sym_alias = text_fat_from_range(data, as0, i - as0)
+            end
+            i = text_skip_import_ws(data, n, i)
+        end
+        g_imp_syms = text_fat_append_nl_sym(g_imp_syms, sym)
+        g_imp_aliases = text_fat_append_nl_sym(g_imp_aliases, sym_alias)
+        g_imp_sym_count = g_imp_sym_count + 1
+    end
+
+    # Require "from"
+    if i + 4 > n || native_read_u8(data, i) != 102 || native_read_u8(data, i + 1) != 114 || native_read_u8(data, i + 2) != 111 || native_read_u8(data, i + 3) != 109 do
+        out 0
+    end
+    i = i + 4
+    i = text_skip_import_ws(data, n, i)
+    # Module: bare ident or "quoted/path.vri"
+    if i < n & native_read_u8(data, i) == 34 do
+        i = i + 1
+        ms = i
+        when i < n & native_read_u8(data, i) != 34 loop
+            i = i + 1
+        end
+        if i <= ms do out 0 end
+        g_imp_mod = text_fat_from_range(data, ms, i - ms)
+        if i < n & native_read_u8(data, i) == 34 do i = i + 1 end
+    else
+        ms = i
+        when i < n & (text_is_ident_char(native_read_u8(data, i)) == 1 || native_read_u8(data, i) == 46 || native_read_u8(data, i) == 47) loop
+            i = i + 1
+        end
+        if i <= ms do out 0 end
+        g_imp_mod = text_fat_from_range(data, ms, i - ms)
+    end
+    # Optional trailing "as <alias>" (Vir form: import <sym> from <mod> as <alias>).
+    i = text_skip_hspace(data, n, i)
+    if g_imp_sym_count == 1 & i + 3 <= n & native_read_u8(data, i) == 97 & native_read_u8(data, i + 1) == 115 & (native_read_u8(data, i + 2) == 32 || native_read_u8(data, i + 2) == 9) do
+        i = i + 2
+        i = text_skip_hspace(data, n, i)
+        as0 = i
+        when i < n & text_is_ident_char(native_read_u8(data, i)) == 1 loop
+            i = i + 1
+        end
+        if i > as0 do
+            g_imp_aliases = text_fat_from_range(data, as0, i - as0)
+        end
+    end
+    g_imp_end = text_import_stmt_end(data, n, i)
+    out 1
+end.
+
+func text_skip_import_stmt(source: int, at: int):
+    if g_imp_end > at do
+        out g_imp_end
+    end
+    data = fat_str_data(source)
+    n = fat_str_raw_len(source)
+    i = at
+    when i < n loop
+        c = native_read_u8(data, i)
+        i = i + 1
+        if c == 59 || c == 10 do
+            out i
+        end
+    end
+    out n
+end.
+

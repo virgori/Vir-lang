@@ -3,13 +3,12 @@ module: grapheme
 title: Grapheme
 summary: Extended grapheme clusters (UAX #29) — namespace grapheme.*.
 source:
-  - name: grapheme
+  - name: str.grapheme
     path: vir/str/grapheme.vri
-status: closed
+status: draft
 notes: >-
-  Thin surface: count/at/clusters/reverse. Full UAX #29 conformance promised;
-  simplified impl = debt. Index unit = grapheme. Decode via unicode SSOT.
-  Shared Unicode version pin (pre-UCD; see unicode.md). No .vri until map applied.
+  Thin surface: count/at/clusters/reverse. Generated Unicode 17.0.0 properties,
+  UAX 29 extended clusters. Index unit = grapheme. Decode via unicode SSOT.
 ---
 
 # Grapheme
@@ -29,9 +28,10 @@ let g = grapheme.at(s, 0)       # Option · grapheme index
 let rev = grapheme.reverse(s)
 ```
 
-**Not** “simplified UAX #29” as the public contract. Target is conforming
-grapheme segmentation for the **stdlib Unicode data version**. Current
-simplified tables/rules = **non-conforming implementation debt**.
+The implementation uses Unicode 17.0.0 extended-cluster rules, including
+Indic conjuncts, emoji ZWJ sequences and regional-indicator parity. Native
+verification checks all 766 official GraphemeBreakTest boundary vectors.
+Public string inputs still inherit the compiler storage limitation VIRC-ISS-0089.
 
 ## Boundary
 
@@ -64,8 +64,8 @@ GraphemeCluster
 `grapheme.at(s, idx) -> Option of (GraphemeCluster)`.
 
 Registry does not invent a different collection type. Field meanings follow
-implementation; any byte-vs-codepoint bugs in today’s `clusters` builder are
-**debt** to fix under the UAX #29 + UTF-8 SSOT work.
+implementation: `start` and `length` are byte offsets/counts; the index passed
+to `at` is a grapheme index. Boundary storage is sized from the scalar count.
 
 ## Indexing (closed)
 

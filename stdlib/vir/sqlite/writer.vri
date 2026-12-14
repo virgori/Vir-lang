@@ -1,0 +1,191 @@
+# Bulk table B-tree builder. Rebuilds pages; does not impose a row/cell ceiling.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import mem_copy from copy
+import SqContext, sqFail, sqZeros, sqWriteBE, sqPutVarint, sqAppendBE, sqVarintSize from sqlite.codec
+import SqRecord, sqRecordNew, sqRecordsFree, sqLocalPayload from sqlite.btree
+
+func sqAllocatePage(ref image: Buffer, pageSize: int) -> int:
+    let page = image.len / pageSize + 1
+    if page > 4294967294 do panic("sqlite: SQLite format page limit exceeded") end
+    sqZeros(image, pageSize)
+    out page
+end.
+
+func sqImageNew(pageSize: int) -> Buffer:
+    var image = buffer_new(pageSize)
+    sqZeros(image, pageSize)
+    out image
+end.
+
+func sqHeader:
+    ref image: Buffer
+    in pageSize: int; change: int; schemaCookie: int; userVersion: int; applicationId: int
+    let data = image.data as int; magic = ("SQLite format 3" as ptr) as int
+    var index = 0
+    when index < 15 loop native_write_u8(data, index, native_read_u8(magic, index)); index = index + 1 end
+    native_write_u8(data, 15, 0)
+    var encodedSize = pageSize
+    if pageSize == 65536 do encodedSize = 1 end
+    sqWriteBE(data, 16, 2, encodedSize)
+    native_write_u8(data, 18, 1); native_write_u8(data, 19, 1); native_write_u8(data, 20, 0)
+    native_write_u8(data, 21, 64); native_write_u8(data, 22, 32); native_write_u8(data, 23, 32)
+    sqWriteBE(data, 24, 4, change and 4294967295)
+    sqWriteBE(data, 28, 4, image.len / pageSize)
+    sqWriteBE(data, 32, 4, 0); sqWriteBE(data, 36, 4, 0)
+    sqWriteBE(data, 40, 4, schemaCookie and 4294967295)
+    sqWriteBE(data, 44, 4, 4); sqWriteBE(data, 48, 4, 0); sqWriteBE(data, 52, 4, 0)
+    sqWriteBE(data, 56, 4, 1); sqWriteBE(data, 60, 4, userVersion)
+    sqWriteBE(data, 64, 4, 0); sqWriteBE(data, 68, 4, applicationId)
+    index = 72
+    when index < 92 loop native_write_u8(data, index, 0); index = index + 1 end
+    sqWriteBE(data, 92, 4, change and 4294967295)
+    # Non-SQLite implementations do not claim an upstream library version.
+    sqWriteBE(data, 96, 4, 0)
+end.
+
+func sqCellEncode -> Buffer:
+    ref context: SqContext; image: Buffer; entry: SqRecord
+    in pageSize: int
+    var cell = buffer_new(pageSize)
+    let size = entry.payload.len; local = sqLocalPayload(size, pageSize)
+    sqPutVarint(cell, size); sqPutVarint(cell, entry.rowid)
+    buffer_write_bytes(cell, entry.payload.data, local)
+    if local < size do
+        var position = local; previous = 0; first = 0
+        when position < size loop
+            let page = sqAllocatePage(image, pageSize)
+            if first == 0 do first = page end
+            if previous != 0 do sqWriteBE(image.data as int, (previous - 1) * pageSize, 4, page) end
+            var count = size - position
+            if count > pageSize - 4 do count = pageSize - 4 end
+            mem_copy(image.data + (page - 1) * pageSize + 4, entry.payload.data + position, count)
+            position = position + count
+            previous = page
+        end
+        sqAppendBE(cell, 4, first)
+    end
+    when cell.len < 4 loop buffer_push(cell, 0) end
+    out cell
+end.
+
+func sqWriteLeaf:
+    ref image: Buffer; cells: Buffer
+    in pageSize: int; page: int; first: int; count: int
+    let base = (page - 1) * pageSize
+    var header = 0; content = pageSize; index = 0
+    if page == 1 do header = 100 end
+    native_write_u8(image.data, base + header, 13)
+    sqWriteBE(image.data as int, base + header + 1, 2, 0)
+    sqWriteBE(image.data as int, base + header + 3, 2, count)
+    native_write_u8(image.data, base + header + 7, 0)
+    when index < count loop
+        let cell = native_read_i64(cells.data, (first + index) * 8) as SqRecord
+        content = content - cell.payload.len
+        mem_copy(image.data + base + content, cell.payload.data, cell.payload.len)
+        sqWriteBE(image.data as int, base + header + 8 + index * 2, 2, content)
+        index = index + 1
+    end
+    sqWriteBE(image.data as int, base + header + 5, 2, content and 65535)
+end.
+
+func sqInteriorBytes -> int:
+    ref children: Buffer
+    in first: int; count: int
+    var size = 12; index = 0
+    when index + 1 < count loop
+        size = size + 6 + sqVarintSize(native_read_i64(children.data, (first + index) * 16 + 8))
+        index = index + 1
+    end
+    out size
+end.
+
+func sqWriteInterior:
+    ref image: Buffer; children: Buffer
+    in pageSize: int; page: int; first: int; count: int
+    let base = (page - 1) * pageSize
+    var header = 0; content = pageSize; index = 0
+    if page == 1 do header = 100 end
+    native_write_u8(image.data, base + header, 5)
+    sqWriteBE(image.data as int, base + header + 1, 2, 0)
+    sqWriteBE(image.data as int, base + header + 3, 2, count - 1)
+    native_write_u8(image.data, base + header + 7, 0)
+    sqWriteBE(image.data as int, base + header + 8, 4, native_read_i64(children.data, (first + count - 1) * 16))
+    when index + 1 < count loop
+        let child = native_read_i64(children.data, (first + index) * 16)
+            key = native_read_i64(children.data, (first + index) * 16 + 8)
+        var cell = buffer_new(16)
+        sqAppendBE(cell, 4, child); sqPutVarint(cell, key)
+        content = content - cell.len
+        mem_copy(image.data + base + content, cell.data, cell.len)
+        sqWriteBE(image.data as int, base + header + 12 + index * 2, 2, content)
+        buffer_free(cell)
+        index = index + 1
+    end
+    sqWriteBE(image.data as int, base + header + 5, 2, content and 65535)
+end.
+
+func sqBuildTable:
+    ref context: SqContext; image: Buffer; records: Buffer
+    in pageSize: int; root: int
+    var cells = buffer_new(records.len); index = 0; leafBytes = 8
+    when index < records.len & context.code == 0 loop
+        var entry = native_read_i64(records.data, index) as SqRecord
+        if index > 0 do
+            let previous = native_read_i64(records.data, index - 8) as SqRecord
+            if entry.rowid <= previous.rowid do sqFail(context, 11, index, "B-tree writer requires strictly sorted rowids"); break end
+        end
+        var encoded = sqCellEncode(context, image, entry, pageSize)
+        leafBytes = leafBytes + 2 + encoded.len
+        buffer_push_u64(cells, sqRecordNew(entry.rowid, encoded))
+        index = index + 8
+    end
+    var rootHeader = 0
+    if root == 1 do rootHeader = 100 end
+    if context.code != 0 do sqRecordsFree(cells); out end
+    if leafBytes + rootHeader <= pageSize do
+        sqWriteLeaf(image, cells, pageSize, root, 0, cells.len / 8)
+        sqRecordsFree(cells)
+        out
+    end
+    var children = buffer_new(128); first = 0
+    when first < cells.len / 8 loop
+        var count = 0; bytes = 8
+        when first + count < cells.len / 8 loop
+            let cell = native_read_i64(cells.data, (first + count) * 8) as SqRecord
+            if bytes + 2 + cell.payload.len > pageSize do break end
+            bytes = bytes + 2 + cell.payload.len
+            count = count + 1
+        end
+        if count == 0 do sqFail(context, 11, first, "table cell cannot fit a SQLite page"); break end
+        let page = sqAllocatePage(image, pageSize)
+        sqWriteLeaf(image, cells, pageSize, page, first, count)
+        let last = native_read_i64(cells.data, (first + count - 1) * 8) as SqRecord
+        buffer_push_u64(children, page); buffer_push_u64(children, last.rowid)
+        first = first + count
+    end
+    # Each interior cell: 4-byte child + <=9-byte varint + 2-byte pointer.
+    # This fanout follows the actual page/encoding bound, not a collection cap.
+    let fanout = (pageSize - 12) / 15 + 1
+    when context.code == 0 loop
+        let count = children.len / 16
+        if sqInteriorBytes(children, 0, count) + rootHeader <= pageSize do sqWriteInterior(image, children, pageSize, root, 0, count); break end
+        let groups = (count + fanout - 1) / fanout; perGroup = count / groups; extra = count mod groups
+        var parents = buffer_new(groups * 16); group = 0; start = 0
+        when group < groups loop
+            var take = perGroup
+            if group < extra do take = take + 1 end
+            let page = sqAllocatePage(image, pageSize)
+            sqWriteInterior(image, children, pageSize, page, start, take)
+            buffer_push_u64(parents, page)
+            buffer_push_u64(parents, native_read_i64(children.data, (start + take - 1) * 16 + 8))
+            start = start + take; group = group + 1
+        end
+        buffer_free(children)
+        children = parents
+    end
+    buffer_free(children); sqRecordsFree(cells)
+end.
+
+export sqAllocatePage, sqImageNew, sqHeader, sqCellEncode, sqWriteLeaf
+export sqInteriorBytes, sqWriteInterior, sqBuildTable

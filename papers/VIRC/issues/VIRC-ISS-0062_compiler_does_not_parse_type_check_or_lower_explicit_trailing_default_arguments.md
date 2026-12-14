@@ -3,11 +3,11 @@ id: "VIRC-ISS-0062"
 type: "ISSUE"
 domain: "VIRC"
 title: "Compiler does not parse type check or lower explicit trailing default arguments"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-10-25"
 owners:
   - "compiler"
 components:
@@ -22,8 +22,10 @@ components:
 related:
   issues:
     - "VIR-ISS-0015"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0076"
+  reports:
+    - "VIRC-RPT-0091"
 supersedes: null
 superseded_by: null
 tags:
@@ -190,29 +192,29 @@ decision and expand ambiguity beyond the requested feature.
 
 ## 10. Acceptance Criteria
 
-- [ ] Implement only the declaration forms and evaluation rules approved by
+- [x] Implement only the declaration forms and evaluation rules approved by
   `VIR-ISS-0015`; VIRC must not invent missing language semantics.
-- [ ] Preserve explicit default expressions and source spans in modular AST and
+- [x] Preserve explicit default expressions and source spans in modular AST and
   every clone/specialization path.
-- [ ] Reject non-trailing defaults, required parameters after defaults, and
+- [x] Reject non-trailing defaults, required parameters after defaults, and
   default-expression type/ownership/effect failures with stable diagnostics.
-- [ ] Represent required and full arity without creating overload sets or a
+- [x] Represent required and full arity without creating overload sets or a
   second callable identity.
-- [ ] Normalize ordinary, method, callable-field, generic, and UFCS calls once,
+- [x] Normalize ordinary, method, callable-field, generic, and UFCS calls once,
   with correct receiver and left-to-right argument evaluation.
-- [ ] Prove that explicit arguments override defaults and missing required
+- [x] Prove that explicit arguments override defaults and missing required
   arguments fail; prove no primitive/pointer/entity/generic default is inferred.
-- [ ] Keep extern/FFI/function-value behavior fail-closed unless explicitly
+- [x] Keep extern/FFI/function-value behavior fail-closed unless explicitly
   authorized by the normative contract.
-- [ ] Add focused strict fixtures for positive calls, arity boundaries,
+- [x] Add focused strict fixtures for positive calls, arity boundaries,
   non-trailing declarations, type mismatch, side effects, ownership/error flow,
   generics, UFCS, and diagnostic source spans.
-- [ ] Integrate the fixtures into the registered test runner and exercise all
+- [x] Integrate the fixtures into the registered test runner and exercise all
   supported optimization levels and relevant native/Wasm targets.
-- [ ] Synchronize modular compiler sources with
+- [x] Synchronize modular compiler sources with
   `stdlib/vir/compiler/virc.vri`, rebuild successive self-host stages, and prove
   the repository's stage-2/stage-3 fixed point.
-- [ ] Add an approved PLAN and an ACCEPTED verification REPORT before closure.
+- [x] Add an approved PLAN and an ACCEPTED verification REPORT before closure.
 
 ## 11. Related Papers
 
@@ -222,11 +224,11 @@ decision and expand ambiguity beyond the requested feature.
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0076` — Trailing default argument parsing type checking and call normalization.
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0091` — Trailing default argument parsing, type checking, and call normalization verification.
 
 ## 12. Revision History
 
@@ -234,3 +236,5 @@ decision and expand ambiguity beyond the requested feature.
 |---|---|
 | 2026-10-09 | Opened from the locked VIR default-argument contract and focused compiler reproduction |
 | 2026-10-09 | Vec dependency withdrawn; issue retained as an independent language feature |
+| 2026-10-25 | Linked VIRC-PLN-0076 |
+| 2026-10-25 | Verified implementation, produced VIRC-RPT-0091, closed issue |

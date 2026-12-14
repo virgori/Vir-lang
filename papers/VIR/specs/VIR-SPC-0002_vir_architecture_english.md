@@ -2,13 +2,13 @@
 id: "VIR-SPC-0002"
 type: "SPEC"
 domain: "VIR"
-title: "Vir – Architecture Specification (Vir v2.2)"
+title: "Vir – Architecture Specification (Vir v2.3)"
 status: "ACTIVE"
-version: "2.2.0"
+version: "2.3.0"
 language: "en"
 spec_class: "ARCHITECTURE"
 created: "2026-09-09"
-updated: "2026-10-10"
+updated: "2026-12-03"
 owners:
   - "VIR"
   - "VIRC"
@@ -19,23 +19,28 @@ related:
   issues:
     - "VIR-ISS-0014"
     - "VIR-ISS-0018"
+    - "VIR-ISS-0023"
+    - "VIR-ISS-0024"
+    - "VIR-ISS-0025"
   plans:
     - "VIR-PLN-0001"
+    - "VIR-PLN-0017"
   reports:
     - "VIR-RPT-0001"
+    - "VIR-RPT-0018"
 supersedes: null
 superseded_by: null
 tags:
   - "migrated-from-docs"
 ---
 
-# VIR-SPC-0002 — Vir – Architecture Specification (Vir v2.2)
+# VIR-SPC-0002 — Vir – Architecture Specification (Vir v2.3)
 
-> **Version:** 2.2.0 (Self-Hosted / Production)
-> **Updated:** 2026-10-10
-> **Language Standard:** Vir Language Specification v2.0 (§1.2, §26, §29, §30)  
+> **Version:** 2.3.0 (Self-Hosted / Production)
+> **Updated:** 2026-12-03
+> **Language Standard:** VIR-SPC-0017/0018 v3.10.0 (§1.2, §26, §29, §30)
 > **Status:** Sovereign Systems Language — Zero Python, Zero C runtime shims, Zero libc, Zero External Linker.  
-> **Canonical Pipeline:** `Source (.vri) → Lexer / Parser → AST → Semantic Analysis (10 Passes) → HIR/MIR (CFG + SSA) → MIR Opts → LIR → RegAlloc (Chaitin-Briggs + George-Appel IRC) → Direct Codegen → Mach-O / ELF / WASM`  
+> **Canonical Pipeline:** `Source (.vri) → Lexer / Parser → AST → Semantic Analysis (10 Passes) → Typed HIR → MIR (CFG + SSA) → MIR Opts → LIR → RegAlloc (Chaitin-Briggs + George-Appel IRC) → Direct Codegen → Mach-O / ELF / WASM`
 > **Vietnamese Version (Bản tiếng Việt):** [ARCHITECTURE_vi.md](VIR-SPC-0003_vir_architecture_vietnamese.md)
 
 ---
@@ -66,7 +71,9 @@ Vir is a sovereign, high-performance systems and AI-native programming language 
  │   • Constant Folding  • Diagnostics Engine                                  │
  └─────────────────────────────────────────────────────────────────────────────┘
                                        │
-    Semantically Validated AST         │ [ast_to_mir.vri / ast_to_hir.vri]
+    Validated AST + semantic facts     │ [ast_to_hir.vri]
+                                       ▼
+    Normalized Typed HIR               │ [hir_to_mir.vri]
                                        ▼
  ┌─────────────────────────────────────────────────────────────────────────────┐
  │ TIER 3: MID-LEVEL IR — MIR / SSA (compiler/mir*.vri)                        │
@@ -244,18 +251,45 @@ Orchestrated by `semantic_run` in `stdlib/vir/compiler/semantic.vri`, the semant
 
 ## 3. Intermediate Representation: HIR & MIR (SSA & CFG)
 
-Per Vir Language Specification v2.0 §1.2, the compiler lowers the AST through a canonical IR chain: **AST → HIR → MIR → LIR**.
+VIR-SPC-0017/0018 §1.2 fixes the mandatory canonical chain: **AST → HIR → MIR → LIR**.
 
 ### 3.1. High-Level Intermediate Representation (HIR)
-- Modules: `stdlib/vir/compiler/hir.vri`, `ast_to_hir.vri`, and `hir_to_mir.vri`.
-- Retains high-level structured semantics, such as entity methods, typed pattern matching, structured `arena:` scopes, and high-level tensor blocks (`infer:` / `train:`).
+
+The canonical chain is mandatory for every function: **AST → HIR → MIR → LIR**.
+Semantic analysis MUST produce resolved structural TypeId facts keyed by NodeId
+and BindingId. A normalized Typed HIR MUST consume those facts before MIR;
+raw AST relabeling and direct AST-to-MIR lowering are not conforming substitutes.
+
+Typed HIR MUST represent resolved declarations/bindings and operations, calls
+and callable types, explicit conversions, instantiated generic identities,
+source provenance and structured control/ownership/arena/cleanup obligations.
+Normalization resolves source conveniences into their validated semantic
+operations without changing evaluation order, defaults, effects or ownership.
+Required facts MUST NOT be reconstructed from strings or identifier spelling.
+Missing, stale, unresolved or poison facts MUST fail closed before affected
+MIR is accepted or an executable artifact is published.
+
+HIR is materialized and validated per function, then streamed into MIR.
+Dependencies and semantic barriers MUST be satisfied first; mutually dependent
+declarations cannot be validated using incomplete snapshots. A physical fused
+driver MAY implement adjacent stages, but MUST still construct and validate
+the normalized HIR representation and preserve each stage's invariants.
+Whole-program HIR retention is not required. Facts and metadata still needed
+by optimization, diagnostics, debug or final JIT root/frame maps MUST transfer
+to an owner with sufficient lifetime before function HIR/scratch is reclaimed.
+
+Canonical source locations are `compiler/src/ir/hir/hir.vri`,
+`compiler/src/lower/ast_to_hir.vri` and
+`compiler/src/lower/hir_to_mir.vri`. Their presence, or a legacy filename such
+as `ast_to_mir.vri`, does not establish current implementation conformance;
+VIRC-ISS-0121 owns that qualification.
 
 ### 3.2. Mid-Level Intermediate Representation (MIR)
-- Module: `stdlib/vir/compiler/mir.vri`.
+- Canonical source: `compiler/src/ir/mir/mir.vri`.
 - **Architectural Characteristics:**
   - **Control Flow Graph (CFG):** Organized into `MirBlock` structures with explicit predecessor (`preds`) and successor (`successors`) edge lists.
   - **Static Single Assignment (SSA):** Every virtual register is assigned exactly once.
-  - Lowered directly from AST via `ast_to_mir.vri` or through the canonical HIR pipeline.
+  - Lowered from validated normalized Typed HIR, preserving semantic TypeId/binding/provenance and ownership facts; AST→MIR bypass is not permitted.
 
 - **Core MIR Instruction Set (`MirOp`):**
 
@@ -441,9 +475,18 @@ Vir bypasses `libc.so` and `libSystem.dylib` entirely, issuing direct software i
 ### 6.2. Memory Subsystem (`alloc.vri`)
 - **Page Allocation:** Maps virtual memory pages directly via `sys_mmap` (`PROT_READ | PROT_WRITE`, `MAP_ANONYMOUS | MAP_PRIVATE`).
 - **Arena Scopes (`arena:` blocks):**
-  Ultra-fast bump-pointer allocation for temporary objects within a scope. When execution exits the `end` of an `arena:` block, all memory is reclaimed instantly by resetting the arena pointer.
+  Ordinary lexical scopes also have implicit arena lifetimes. On every exit,
+  reclaim non-escaping storage after required cleanup; preserve the complete
+  escaping owned graph under VIR-SPC-0005. Watermark reset has O(1) bookkeeping,
+  not zero elapsed time or automatic external-resource cleanup.
 - **Heap Allocator (`vir_alloc`, `vir_free`, `vir_realloc`):**
-  Thread-safe free-list allocator managing heap memory for long-lived objects.
+  Provider-qualified heap storage for independently released objects. The native
+  stdlib TLSF provider is single-threaded under STLB-SPC-0002; no blanket
+  thread-safety guarantee applies. Concurrent use requires a qualified provider
+  with synchronization or exclusive ownership covering allocation, release and
+  metadata access. Worker-private scratch alone does not protect a shared heap.
+  Arena exits preserve escaping owned graphs and required cleanup under
+  VIR-SPC-0005; reset is not automatic external-resource cleanup.
 
 ### 6.3. Vector & String Runtime (`vec_rt.vri`, `string_rt.vri`)
 - **`bvec` (Byte Vector):** Dynamically resizable byte buffer with low-level little-endian encoders (`bvec_push_u32_le`, `bvec_push_u64_le`). Serves as the binary backend for `CodeBuf`.
@@ -516,56 +559,139 @@ ightarrow [M, N]$).
 
 ---
 
-## 8. Dynamic JIT & Runtime Self-Patching
+## 8. Dynamic JIT, Generations and Safepoint Hotpatch
 
-Located in `stdlib/vir/jit/` and `core/src/jit_bridge.c`. Vir provides a JIT execution mode with hardware-adaptive dynamic self-patching.
+This section defines opt-in JIT capabilities, not a claim of current target
+qualification. The library/host owns JIT sessions and policy; the compiler
+provides validated code and required metadata. Existing sources under
+`stdlib/vir/jit/` require separate VIRC-ISS-0132 qualification against this
+contract. Optional JIT support MUST NOT impose a scheduler, GC/ARC, object
+headers or JIT service on programs that do not use it.
 
-```
-                   Source / IR
-                        │
-                        ▼
-          ┌───────────────────────────┐
-          │ Dual-Emit Code Generator  │
-          └─────────────┬─────────────┘
-                        │
-         ┌──────────────┴──────────────┐
-         ▼                             ▼
-  ┌─────────────┐               ┌─────────────┐
-  │ Variant A:  │               │ Variant B:  │
-  │ Safe (Stack)│               │ Fast (Reg)  │
-  └──────┬──────┘               └──────┬──────┘
-         │                             │
-         └──────────────┬──────────────┘
-                        ▼
-           ┌─────────────────────────┐
-           │  Jump Table Indirection │ ── JMP targets Variant A initially
-           └────────────┬────────────┘
-                        │
-  Runtime Loop          │ (Execute & monitor CPU pressure)
-  Evolution Loop        ▼
-           ┌─────────────────────────┐
-           │ Monitor: CPU Load < 80% │
-           └────────────┬────────────┘
-                        │
-           ┌────────────┴────────────┐
-           ▼                         ▼
-    [Sufficient Regs]         [Fault / Spill Detected]
-           │                         │
-           ▼                         ▼
-  Overwrite JMP offset      Invoke Automatic Rollback
-  switch to Fast Variant!   revert to Safe Variant
-```
+### 8.1. Immutable generations, owners and leases
 
-1. **Dual-Emit Architecture:**
-   The code generator concurrently emits two machine code variants for dynamic hot-spots:
-   - **Variant A (Safe):** Stack-based execution with zero register pressure risk.
-   - **Variant B (Fast):** Register-direct execution with maximum throughput.
-2. **Jump Table Patching:**
-   Execution is routed through an indirect jump table. When CPU pressure monitoring detects available register headroom ($N_{free} > 	ext{threshold}$), the patcher overwrites the 4-byte relative offset in the `JMP` table, atomically redirecting execution to Variant B without process interruption.
-3. **Rollback & Blacklisting:**
-   If Variant B triggers a fault or register spilling, the engine invokes `jit_bridge_rollback()` to restore the jump table to Variant A. If a block faults repeatedly (default: 3 rollbacks), it is marked `PERMANENT_SAFE`.
-4. **Memory Protection:**
-   On macOS ARM64, JIT pages toggle between write and execute permissions using `pthread_jit_write_protect_np(0)` and `pthread_jit_write_protect_np(1)` combined with `sys_icache_invalidate()`. On Linux, `mprotect()` is used.
+A published executable generation is immutable. It associates code with its
+exact callable/type/layout facts, dependencies, provenance and final code/
+root/frame maps. Stale facts from another generation MUST NOT be accepted.
+Mutable dispatch data MAY select already-finalized code; this does not permit
+rewriting executing instructions or prescribe a 4-byte relative JMP encoding.
+
+Each compilation artifact owns the storage needed beyond worker scratch and
+transfers ownership to the session/JIT before scratch reset. Code, metadata,
+callbacks and dependencies remain live while queued/running batches, calls,
+frames or callback registrations can use them. A batch/call pins its admitted
+version consistently; new admission and retirement MUST be coordinated so a
+retiring generation cannot gain an unaccounted user. Reclaim only after the
+last relevant lease/reference ends. A failed/cancelled job MUST release its
+own temporary state without freeing another live user's storage.
+
+When compilation and JIT compilation are embedded in one process, their
+approved design shares a budgeted work-stealing compiler-host service, with
+priority queues and isolated contexts. Application execution threads remain
+distinct. Workers use immutable snapshots/local caches; the session coordinator
+publishes canonical metadata in deterministic order without a pipeline-wide
+lock. A standalone compiler process owns its own service, not a cross-process
+pool. Provider details and algorithm/priority thresholds remain VIRC design.
+
+### 8.2. Capability modes and transition scope
+
+- **Fixed ABI/layout publication.** Replacement code preserves the callable
+  signature, calling convention and relevant data layouts. Queued/in-flight
+  calls or batches retain their admitted version through their leases;
+  publication and rollback affect subsequent admission. Safe/Fast variants
+  MAY be a library policy within this mode, not a promise of zero register
+  pressure, universal speedup or arbitrary fault recovery.
+- **ABI/layout evolution.** Build and validate the complete affected function/
+  dependency group as one generation, including callers/callees, generic
+  instantiations, callable values/closures/callbacks and live layout users.
+  The transition MUST account for all affected roots and observers. Existing
+  values keep their validated type/full-arity ABI until an explicit verified
+  migration or compatibility mapping accounts for them. No new ABI may be
+  applied to an unconverted old caller/function value/callback. Unresolved or
+  untracked affected users defer/reject the transaction; retaining incompatible
+  affected ABI islands is not the selected default transition model.
+- **OSR (on-stack replacement).** A running call may continue in the new
+  generation only at a supported compiler-prepared safepoint with complete
+  final locals/register/stack-slot, type/ownership/arena and continuation maps.
+  All optimization/inlining states must be accounted for. Unsupported FFI or
+  frames defer/reject; arbitrary-PC/native-FFI frame rewriting is not allowed.
+
+A fixed-ABI publication pass does not qualify ABI/layout migration or OSR.
+No mode silently changes source type safety, borrows, defaults or cleanup.
+
+### 8.3. Cooperative migration and transactional activation
+
+For ABI/layout evolution or OSR, the session's participating Vir execution
+threads rendezvous cooperatively at prepared safepoints and pause for the
+transition, then resume only on a consistent old or new state. The transition
+MUST account for suspended tasks, pending payloads/results, callbacks and foreign
+references, not just runnable threads. Thread/operation admission must not
+introduce an unaccounted observer while the transaction is paused. Failure to
+establish a safe rendezvous or complete maps requires defer/reject; neither
+forced FFI interruption nor an unbounded no-pause promise follows from hotpatch.
+
+Stage and validate the affected code, metadata, data and supported frames
+before commit. Automatic migration is allowed only with a proof of
+compatibility; new fields/types require an explicit initializer or migration.
+A type-derived zero/null value is not an implicit initializer. Migration must
+preserve the complete owned graph, valid alias/cycle identity, provenance,
+loans, Move/initialization state and exactly-once continuation/cleanup.
+Native pointers are preserved as the representation: use precise verified
+root/reference maps to update references at safepoints; untracked raw/FFI
+references require a legal scoped pin or defer/reject. Pinning does not extend
+lifetime. If the changed layout cannot coexist with a valid pin, do not commit.
+VIR-SPC-0005 §2.4 governs these memory and frame invariants.
+
+Commit switches the affected generation and its data/frame interpretation as
+one observable transaction. No caller/callee/layout/map mixture or partially
+migrated state may be exposed. Untouched dependencies remain valid only if
+their compatibility and lifetime are proven. Missing capability, allocation,
+validation, protection or publication failure MUST NOT report success.
+
+### 8.4. Failure, rollback and effects
+
+Before commit, failure discards staged state and resumes the valid old
+generation with its data/ownership/cleanup state intact. Migration hooks must
+satisfy that abort guarantee; if it cannot be established, the update must be
+rejected before unsafe work. Staging must not create duplicate semantic owners
+of Move values or external resources. This contract does not select an external
+compensation framework or authorise effects that invalidate abort safety.
+
+After commit, rollback is permitted only when compatibility or a reverse
+migration has been verified for the actual current code/data/frame state.
+Changing a dispatch target alone does not undo a layout change, a completed
+operation or an external side effect. Network/file/foreign effects are not
+implicitly undone; no universal transparent OS-fault recovery is guaranteed.
+Register spilling is a code-generation outcome, not proof that state can be
+rolled back. CPU-load thresholds, tiering and blacklisting are library/host
+policy and require separate design; they are not language safety guarantees.
+
+### 8.5. Callable, target and conformance boundaries
+
+Structural function values retain VIR-SPC-0017/0018 §11.4's callable contract;
+declarations retain language §14.1.1's single full-arity callable identity. Default
+arguments are elaborated at the call site under their normal typing/evaluation
+rules; they do not create a new indirect-call ABI or an implicit overload.
+A raw pointer is not implicitly callable or convertible into a typed function.
+Any explicit migration/FFI adapter needs verified signature, provenance and
+lifetime; no unchecked adapter is implied by hotpatch.
+
+Initial implementation qualification targets are macOS ARM64 and Linux x86-64,
+expanded by phase. Each provider must separately qualify executable-memory
+protection, instruction-cache synchronization, publication ordering, ABI,
+root/frame maps and failure handling. Finalization precedes executable
+publication; published code is not concurrently writable/executable under an
+unqualified assumption. This contract mandates no particular OS API spelling,
+jump width or atomic encoding across architectures.
+
+Qualification must cover queued/admitted/closing/reclaim races; deterministic
+metadata and stale-map rejection; migration abort/reverse-migration controls;
+alias/cycle/borrow/Move/cleanup and raw/FFI negatives; optimized final frame
+maps; OOM/capacity growth; and native execution on each advertised target.
+Measure compile/publication cost, pause/tail latency, throughput and retained
+memory separately. Safepoints, staging, graph migration and leases have real
+costs; neither zero-time pause nor unconditional flat RSS is guaranteed.
+Compiler/runtime implementation and evidence remain VIRC-owned.
 
 ---
 
@@ -669,3 +795,4 @@ To maintain codebase transparency, the table below delineates obsolete early pro
 | 2026-10-08 | 2.1.0 | Replaced runtime tape architecture with AOT typed-IR reverse transformation, native gradient storage, and fail-closed target capability rules |
 | 2026-10-06 | 2.0.1 | Corrected operator classification: `>>` is a cast; shifts use only `shl` and `shr` |
 | 2026-10-02 | 2.0.0 | Migrated from `docs/ARCHITECTURE_en.md` and assigned stable ID `VIR-SPC-0002` |
+| 2026-12-03 | 2.3.0 | VIR-ISS-0023/0024/0025: mandatory normalized per-function Typed HIR with semantic side-tables and streaming; provider-qualified heap safety; immutable JIT generation, ABI/layout and safepoint OSR contracts aligned with approved decisions. |

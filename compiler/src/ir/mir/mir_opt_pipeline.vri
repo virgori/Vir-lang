@@ -7,7 +7,6 @@
 
 include types_prelude
 include opt_trace
-import optTraceNote, optTransformTraceEnabled, optTransformTraceRecord from compiler.opt_trace
 import OptPassConstFold, OptPassStrengthReduce, OptPassCSE, OptPassDCE,
        OptPassLICM, OptPassIVSR, OptPassLoopUnroll, OptPassLoopCollapse, OptPassLoopTiling,
        OptPassBCE, OptPassEscapeArena, OptPassInlining, OptPassGVN, OptPassPRE, OptPassSLP,
@@ -15,6 +14,7 @@ import OptPassConstFold, OptPassStrengthReduce, OptPassCSE, OptPassDCE,
        opt_pass_min_level from opt_pass
 
 include mir_opt
+import mirOptGuardFacts, mirOptSplitGuardComparisons from mir_opt_guard_facts
 
 var g_mir_opt_level: int = 1
 
@@ -81,6 +81,13 @@ func mirOptRunTransform(kind: int, blocks: i64) -> i64:
     eif kind == 5 do
         name = "recursive_reduction"
         result = mir_opt_recursion_reduce(blocks)
+    eif kind == 6 do
+        name = "slp_vectorize"
+        if g_mir_mutate_mode == 13 do
+            mir_opt_set_skip_reason("mutation_bypassed")
+        else
+            result = mir_opt_slp(blocks)
+        end
     else
         name = "loop_interchange"
         if g_mir_mutate_mode == 9 do
@@ -101,7 +108,7 @@ func mirOptRunTransform(kind: int, blocks: i64) -> i64:
         if g_mir_opt_current_func != 0 do
             let name_obj = mir_func_name(g_mir_opt_current_func) as i64
             if name_obj != 0 do
-                funcName = native_read_i64(name_obj, 0) as int
+                funcName = fat_str_data(name_obj)
             end
         end
         var after = 0
@@ -111,7 +118,6 @@ func mirOptRunTransform(kind: int, blocks: i64) -> i64:
         optTransformTraceRecord(funcName, name as int, changed, reason, verified, before, after)
     end
     if verified == 0 do
-        extern func sys_exit(code: int)
         mirOptReportCfgSsaFailure(name)
         sys_exit(1)
     end
@@ -144,10 +150,12 @@ end.
 # Tier-1 .. Tier-6 MIR passes in spec order (IDs 1-26, skipping non-MIR stages).
 func mir_opt_run_spec_round(blocks: i64, level: int):
     if mir_verify_memory_contract(blocks) == false do
-        extern func sys_exit(code: int)
         mir_opt_report_verify_failure("spec round pre")
         sys_exit(1)
     end
+    var entryIndex = 0
+    if g_mir_opt_current_func != 0 do entryIndex = mir_func_entry_block(g_mir_opt_current_func) end
+    blocks = mirOptGuardFacts(blocks, entryIndex)
     # 1. Constant folding & propagation
     if mir_opt_should_run(OptPassConstFold, level) do
         blocks = mir_opt_constant_folding(blocks)
@@ -167,10 +175,8 @@ func mir_opt_run_spec_round(blocks: i64, level: int):
     if mir_opt_should_run(OptPassDCE, level) do
         blocks = mir_opt_dce(blocks)
     end
-    # 5. LICM (disabled — hoists without dominance checks)
-    # if mir_opt_should_run(OptPassLICM, level) do
-    #     blocks = mir_opt_licm(blocks)
-    # end
+    # 5. LICM runs after Pass 9 (loop fusion/tiling/interchange) so affine loop
+    #    index expressions remain intact for structural loop transforms.
     # 6. IVSR
     if mir_opt_should_run(OptPassIVSR, level) do
         blocks = mir_opt_ivsr(blocks)
@@ -186,6 +192,11 @@ func mir_opt_run_spec_round(blocks: i64, level: int):
         blocks = mirOptRunTransform(3, blocks)
         blocks = mirOptRunTransform(4, blocks)
     end
+    # 5 (post-structural). Dominance-verified LICM for -O1 (for -O2+, runs after
+    # structural rounds + inlining so loop tiling/interchange see intact affine IR).
+    if level == 1 & mir_opt_should_run(OptPassLICM, level) do
+        blocks = mir_opt_licm(blocks)
+    end
     # 10 SIMD — OptStageBackend (skipped)
     # 11 TCO — OptStageLIR (executed in pre-RA LIR hook)
     # 12 IRC — OptStageLIR (skipped)
@@ -200,11 +211,8 @@ func mir_opt_run_spec_round(blocks: i64, level: int):
     end
     # 15 ARC trial deletion — OptStageBackend (opt_backend_arc.vri, O2+)
     # 16 Orchestrator — outer fixed-point loop (mir_opt_run_spec_pipeline)
-    # 17. IPA inlining
-    if mir_opt_should_run(OptPassInlining, level) do
-        blocks = mir_opt_inlining(blocks)
-        blocks = mir_opt_ipo_inline_cascade(blocks)
-    end
+    # 17. IPA inlining runs in the post-round IPO cascade below so structural
+    #     PRE / loop-tiling barrier contracts remain observable during rounds.
     # 18. GVN
     if mir_opt_should_run(OptPassGVN, level) do
         blocks = mir_opt_gvn(blocks)
@@ -215,14 +223,14 @@ func mir_opt_run_spec_round(blocks: i64, level: int):
     end
     # 20. SLP (MIR packing; SIMD lowering is backend)
     if mir_opt_should_run(OptPassSLP, level) do
-        blocks = mir_opt_slp(blocks)
+        blocks = mirOptRunTransform(6, blocks)
     end
     # 21 Shrink-wrap — OptStageLIR (skipped)
     # 22. CFG simplification & jump threading
     if mir_opt_should_run(OptPassJumpThread, level) do
         blocks = mir_opt_jump_threading(blocks)
-        blocks = mir_opt_cfg_simplification(blocks)
         blocks = mir_opt_branch_folding(blocks)
+        blocks = mir_opt_cfg_simplification(blocks)
         blocks = mir_opt_phi_simplification(blocks)
         blocks = mir_opt_sweep_dead_phis(blocks)
     end
@@ -247,7 +255,6 @@ func mir_opt_run_spec_round(blocks: i64, level: int):
         blocks = mir_opt_devirtualization(blocks)
     end
     if mir_verify_memory_contract(blocks) == false do
-        extern func sys_exit(code: int)
         mir_opt_report_verify_failure("spec round post")
         sys_exit(1)
     end
@@ -264,13 +271,11 @@ func mir_opt_run_spec_pipeline(blocks: i64, opt_level: int):
 
     if level == 0 do
         if mir_verify_memory_contract(blocks) == false do
-            extern func sys_exit(code: int)
             mir_opt_report_verify_failure("O0 pre")
             sys_exit(1)
         end
         # O0 retains CFG/SSA/lowering/verifiers, not performance transforms.
         if mir_verify_memory_contract(blocks) == false do
-            extern func sys_exit(code: int)
             mir_opt_report_verify_failure("O0 post")
             sys_exit(1)
         end
@@ -293,8 +298,25 @@ func mir_opt_run_spec_pipeline(blocks: i64, opt_level: int):
         r = r + 1
     end
 
-    # IPO cascade cleanup: Inlining → SCCP → SROA → DAE → const fold (spec §4.8.6)
+    # Post-structural IPA inlining + LICM + BCE + IPO cascade cleanup (spec §4.8.6)
     if level >= 2 do
+        if mir_opt_should_run(OptPassInlining, level) do
+            blocks = mir_opt_inlining(blocks)
+            blocks = mir_opt_constant_propagation(blocks)
+            blocks = mir_opt_copy_propagation(blocks)
+            blocks = mir_opt_branch_folding(blocks)
+            blocks = mir_opt_cfg_simplification(blocks)
+            blocks = mir_opt_ipo_inline_cascade(blocks)
+        end
+        if mir_opt_should_run(OptPassLICM, level) do
+            blocks = mir_opt_licm(blocks)
+        end
+        if mir_opt_should_run(OptPassBCE, level) do
+            blocks = mir_opt_bce(blocks)
+        end
+        if mir_opt_should_run(OptPassGVN, level) do
+            blocks = mir_opt_gvn(blocks)
+        end
         if mir_opt_should_run(OptPassSCCP, level) do
             blocks = mir_opt_sccp(blocks)
         end
@@ -306,8 +328,13 @@ func mir_opt_run_spec_pipeline(blocks: i64, opt_level: int):
         end
         optTraceNote(OptPassConstFold)
         blocks = mir_opt_constant_folding(blocks)
+        blocks = mir_opt_constant_propagation(blocks)
+        blocks = mir_opt_copy_propagation(blocks)
+        blocks = mir_opt_branch_folding(blocks)
+        blocks = mir_opt_cfg_simplification(blocks)
         optTraceNote(OptPassDCE)
         blocks = mir_opt_dce(blocks)
+        blocks = mirOptSplitGuardComparisons(blocks)
     end
 
     out blocks

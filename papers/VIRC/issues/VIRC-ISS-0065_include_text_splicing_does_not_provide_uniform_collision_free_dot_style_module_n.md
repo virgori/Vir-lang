@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-11"
+updated: "2026-12-10"
 owners:
   - "compiler"
   - "frontend"
@@ -32,6 +32,7 @@ related:
     - "VIRC-PLN-0046"
   reports:
     - "VIRC-RPT-0063"
+    - "VIRC-RPT-0141"
 supersedes: "VIRC-ISS-0045"
 superseded_by: null
 tags:
@@ -62,6 +63,35 @@ whole-module import chưa có namespace/export isolation thực thi. Parser còn
 chấp nhận `include M as A` dù form này không canonical theo review contract, và
 duplicate/collision behavior của composed fragments chưa có conformance gate
 đủ mạnh.
+
+Reaudit ngày 2026-10-16 xác nhận phần single-form dependency chỉ được thực thi
+cho whole-module import. Selective import `import X from M` không đăng ký cạnh
+import vào `consumer_dependency_check_and_register`, nên một provider vừa
+`include M` vừa selective-import từ chính `M` không nhận `E2115`. Khi provider
+đó được import qua module boundary, compiler tiếp tục flatten dependency closure
+và có thể phát sinh `E2004`/`E2002` thứ cấp thay vì diagnostic boundary chuẩn.
+
+Reaudit ngày 2026-12-10 khi xây dựng ứng dụng InterVir độc lập xác nhận thêm hai
+lỗ hổng trực tiếp trong phạm vi issue này:
+1. **Transitive stdlib leakage qua ranh giới `import`**: khi consumer dùng
+   selective import (`import http_app_new from intervir.http.app`), các
+   transitive `vir.*` dependencies của provider (`env.vri` với `module vir.env`,
+   `protocol/http_status.vri` với `module vir.protocol.http_status`) vẫn bị đăng
+   ký unqualified thẳng vào global `scope 0` (`is_user_module("vir.*") == 0`),
+   làm rò `panic` và `isSuccess` nội bộ của thư viện ra scope toàn cục của
+   consumer.
+2. **Duplicate checking phụ thuộc thứ tự do `is_system_module` bypass**:
+   `pass2_register` (`compiler/src/semantic/symbols/context.vri:170-177`) âm
+   thầm bỏ qua duplicate (`out found`) khi `is_system_module(g_pass2_cur_module) == 1`,
+   trong khi các file stdlib không có `module vir.*` (`core/types.vri`,
+   `core/result.vri`) chạy dưới `g_pass2_cur_module == "root"` sau reset của
+   `import_expander.vri:1771`. Hậu quả: cùng một tập dependency, đặt
+   `include json` *trước* `import ... from intervir.http.app` thì pass `0 error`
+   (nuốt collision), nhưng đặt `include json` (qua `include hanzi_data`) *sau*
+   `import ... from intervir.http.app` thì nổ `E2004` tại `core/types.vri:202`
+   (`panic`) và `core/result.vri:25` (`isSuccess`), vi phạm trực tiếp tính
+   *order-independent* và *provider scope isolation* của `VIR-SPC-0021` §2.2,
+   §2.4, §2.5, §2.6 và §2.8.
 
 ## 2. Context
 
@@ -121,6 +151,22 @@ namespace. Multi-include list parsing thuộc `VIRC-ISS-0044`; rejected umbrella
   `UrlNamespace` facade và global `url`; đó không phải compiler module binding.
 - Order-independent duplicate diagnostics giữa composed fragments hiện
   NOT_VERIFIED.
+- `stdlib/vir/str/string.vri` hiện vừa `include` vừa selective-import từ
+  `option`, `result`, `parse`, `alloc`, `copy` và `vec`, vi phạm trực tiếp
+  `VIR-SPC-0021` section 2.7. `import string` không báo `E2115`; nó đi tiếp tới
+  semantic analysis rồi báo duplicate declarations từ `parse.vri` cùng các
+  undefined symbols `is_some` và `parse_float`.
+- Reaudit ngày 2026-12-10 (`virc 2026.2.55`): consumer chỉ gọi selective import
+  `import http_app_new from intervir.http.app`, `import HttpContext from intervir.http.context`,
+  `import httpEnvironmentInt from intervir.http.config`, sau đó `include hanzi_data`
+  (file này dùng `include json`, kéo `include types` và `include result`) bị lỗi
+  `E2004` tại `stdlib/vir/core/types.vri:202` (`panic`) và
+  `stdlib/vir/core/result.vri:25` (`isSuccess`), vì `env.vri:746` (`module vir.env`)
+  và `protocol/http_status.vri:144` (`module vir.protocol.http_status`) từ trong
+  `intervir.http.app` đã tràn vào unqualified global `scope 0`. Khi đảo
+  `include json` lên *trước* các dòng `import ... from intervir.*`, compiler trả
+  `0 error` vì `pass2_register` âm thầm nuốt duplicate dưới nhánh
+  `is_system_module(g_pass2_cur_module) == 1`.
 
 ## 5. Reproduction
 
@@ -183,6 +229,47 @@ Form này hiện thất bại E2001, trong khi selective alias
 `include a as provider` để xác nhận non-canonical form hiện được accept/load
 thay vì nhận syntax diagnostic.
 
+Selective-import single-form regression hiện tại:
+
+```vir
+import string
+
+func main:
+    print(string.len("a→b"))
+    out 0
+end.
+```
+
+```sh
+./bin/virc /private/tmp/vir_string_import_only_probe.vri \
+  -o /private/tmp/vir_string_import_only_probe --color=never
+```
+
+Với `virc 2026.2.12`, command exit `1` sau semantic pass 9 với mười diagnostic
+`E2004` trỏ vào `stdlib/vir/str/parse.vri`, sau đó `E2002` cho `is_some` và
+`parse_float`. Expected behavior là provider vi phạm single-form rule phải bị
+từ chối sớm bằng `E2115` với cả hai dependency sites.
+
+Order-dependent transitive stdlib leakage reproduction (2026-12-10):
+
+```vir
+# backend/server.vri (fails with E2004 when `include hanzi_data` follows `import ... from intervir.*`)
+import http_app_new from intervir.http.app
+import HttpContext from intervir.http.context
+import httpEnvironmentInt from intervir.http.config
+include hanzi_data # contains `include json` -> `include types`, `include result`
+```
+
+```sh
+/Users/gengyang/Vir-3.0/bin/virc backend/server.vri --check
+```
+
+Với `virc 2026.2.55`, thứ tự trên thất bại với 2 lỗi `E2004` tại
+`stdlib/vir/core/types.vri:202` (`panic`) và `stdlib/vir/core/result.vri:25`
+(`isSuccess`). Chỉ cần chèn `include json` lên dòng đầu (trước các lệnh
+`import ... from intervir.*`) thì cùng tập module biên dịch thành công
+(`error_count: 0`).
+
 ## 6. Evidence
 
 - CONFIRMED: `VIR-SPC-0021` v0.3.0 REVIEW tách include composition khỏi
@@ -208,6 +295,36 @@ thay vì nhận syntax diagnostic.
   nhưng import expander không tạo executable namespace binding, gây E2001.
 - NOT_VERIFIED: duplicate-declaration order independence, mixed-form rejection,
   private visibility isolation và repeated-import initialization behavior.
+- CONFIRMED ngày 2026-10-16: `VIR-SPC-0021` section 2.7 áp dụng single-form rule
+  cho cả whole-module import và selective import.
+- CONFIRMED ngày 2026-10-16: `compiler/src/main/import_expander.vri` chỉ gọi
+  `consumer_dependency_check_and_register(..., dep_kind = 2, ...)` bên trong
+  điều kiện `g_imp_sym_count == 0`; selective import bỏ qua enforcement này.
+- OBSERVED ngày 2026-10-16 với `virc 2026.2.12`: consumer chỉ có `import string`
+  vẫn tái hiện `E2004`/`E2002`, chứng minh lỗi không phụ thuộc consumer import
+  thêm `option`.
+- CONFIRMED ngày 2026-12-10: `compiler/src/semantic/symbols/context.vri:36-38`
+  trả `is_user_module("vir.*") == 0`, khiến `compiler/src/semantic/symbols/walk.vri:127-143`
+  đăng ký hàm của các module `vir.*` không kèm qualifier vào global `scope 0`
+  ngay cả khi chúng chỉ là transitive dependencies bên trong một provider được
+  selective-import.
+- CONFIRMED ngày 2026-12-10: `compiler/src/semantic/symbols/context.vri:42-53`
+  và `170-177` bỏ qua lỗi duplicate (`out found`) khi
+  `is_system_module(g_pass2_cur_module) == 1`. Trong khi đó `stdlib/vir/env.vri:8`
+  (`module vir.env`, export `panic` tại dòng 746/820) và
+  `stdlib/vir/protocol/http_status.vri:5` (`module vir.protocol.http_status`,
+  export `isSuccess` tại dòng 144/219) có `module vir.*`, còn
+  `stdlib/vir/core/types.vri:202` (`func panic`, không có `module` và không
+  `export`) và `stdlib/vir/core/result.vri:25` (`func isSuccess`, không có
+  `module`, export dòng 86) không có `module vir.*`.
+- CONFIRMED ngày 2026-12-10: `compiler/src/main/import_expander.vri:1771,1794`
+  phát `module root` sau khi expand import, làm `g_pass2_cur_module` quay về
+  `"root"` (`is_system_module == 0`), tạo hành vi phụ thuộc thứ tự đối với
+  `E2004` trái `VIR-SPC-0021` §2.4 và §2.8.
+- OBSERVED ngày 2026-12-10 với `/Users/gengyang/Vir-3.0/bin/virc` (`2026.2.55`):
+  `hanzi-puzzle-memory/backend/server.vri` báo 2 `E2004` khi `include hanzi_data`
+  đứng sau `import ... from intervir.http.app`, nhưng pass `0 error` khi thêm
+  `include json` lên đầu file.
 
 ## 7. Scope
 
@@ -217,6 +334,8 @@ thay vì nhận syntax diagnostic.
   declaration handling;
 - whole-module import namespace symbols, export visibility và unqualified-name
   isolation;
+- single-form enforcement cho selective imports, kể cả directives nằm trong
+  transitive imported providers;
 - canonical dependency identity, mixed-form detection, dedup/cycle/provenance;
 - module-qualified resolution/lowering và distinction với runtime UFCS;
 - IDE completion, navigation, diagnostics và source provenance.
@@ -260,6 +379,12 @@ trực tiếp vào dot-style thống nhất.
   table sẽ giữ dedup và diagnostics ổn định hơn.
 - NOT_VERIFIED: representation tối ưu cuối cùng ở AST, HIR hay semantic module
   graph; lựa chọn thuộc PLAN.
+- CONFIRMED: implementation `E2115` hiện chỉ đăng ký whole-module imports; đây
+  là khoảng trống trực tiếp so với acceptance hiện có và `VIR-SPC-0021` section
+  2.7, không phải một ISSUE độc lập.
+- CONFIRMED: source stdlib đang vi phạm spec phải được migrate về đúng một
+  dependency form; compiler vẫn phải fail closed bằng `E2115` thay vì để lỗi
+  thứ cấp che nguyên nhân.
 
 ## 10. Acceptance Criteria
 
@@ -272,17 +397,21 @@ trực tiếp vào dot-style thống nhất.
 - [x] `include M as A` bị từ chối bằng stable classic/JSON syntax diagnostic,
   không load provider hoặc silently discard alias.
 - [x] Hai fragments, hoặc fragment và consumer, khai báo cùng tên luôn báo
-  duplicate declaration độc lập include order và không last-wins.
+  duplicate declaration độc lập include order và không last-wins (hoặc
+  first-wins/silent-swallow qua `is_system_module`).
 - [x] `import M` và `import M as A` bind namespace tương ứng, không inject
   exported names unqualified; alias giữ cùng canonical identity.
 - [x] Module-qualified lookup hỗ trợ mọi exported declaration kind được SPEC
   cho phép và từ chối private/non-exported symbols với stable diagnostics.
-- [x] Hai providers export cùng short name dùng được đồng thời qua namespace
-  riêng mà không duplicate/ambiguous global binding.
+- [x] Hai providers export cùng short name (kể cả các stdlib module `vir.*` và
+  transitive dependencies bên trong selective/whole-module imported providers)
+  dùng được đồng thời qua namespace riêng mà không rò hay gây duplicate/ambiguous
+  global binding ở `scope 0`.
 - [x] Resolver phân biệt module namespace với runtime receiver UFCS bằng symbol
   kind; local shadowing và same-spelling collisions có test positive/negative.
-- [x] Include và import cùng canonical target trong một consumer bị từ chối với
-  diagnostic chỉ rõ cả hai dependency sites.
+- [x] Include và mọi dạng import (`import M [as A]` và `import X from M`) cùng
+  canonical target trong một consumer bị từ chối với `E2115`, chỉ rõ cả hai
+  dependency sites, kể cả khi consumer là transitive imported provider.
 - [x] Repeated/diamond imports, compatible spelling, cycles và provenance hội tụ
   theo canonical Module ID; dependency multiplicity không nhân initialization.
 - [x] IDE facts/completion/navigation phân biệt composed declaration với imported
@@ -312,6 +441,7 @@ trực tiếp vào dot-style thống nhất.
 ### Reports
 
 - [VIRC-RPT-0063](../reports/VIRC-RPT-0063_whole_module_import_namespaces_and_include_composition_boundaries_report.md)
+- [VIRC-RPT-0141](../reports/VIRC-RPT-0141_uniform_module_scope_isolation_duplicate_bypass_removal_and_stdlib_intervir_migr.md)
 
 ## 12. Revision History
 
@@ -334,3 +464,8 @@ trực tiếp vào dot-style thống nhất.
 | 2026-10-11 | Audit remediation completed: fail-closed export boundary enforced across all declaration kinds (functions, constants, enums, entities), qualified entity literal parsing fixed, positive/negative whole-module regression fixtures added, shadowing verified, bit-identical fixed point bootstrap confirmed, 62/62 Group 3 tests passing; closed via accepted report VIRC-RPT-0063 |
 | 2026-10-11 | Linked VLSP-ISS-0002 |
 | 2026-10-11 | Closure audit replaced source-inspection-only IDE evidence with executable native LSP proof: complete compiler snapshot, export-only namespace completion, physical provider definition, and full 120/120 protocol suite pass |
+| 2026-10-16 | Reopened after stdlib import audit: selective imports bypass E2115 registration, and `import string` exposes transitive flattening as E2004/E2002 instead of the required single-form diagnostic; no new ISSUE allocated because the defect is within this issue's existing scope |
+| 2026-10-16 | Reaudit remediation completed: extended single-form dependency enforcement to selective imports (`import X from M`); implemented provider include pre-scanning in import expander to fail early with `E2115` at the provider without secondary diagnostics; normalized `string.vri` and stdlib modules to single-form dependencies; added 6 regression fixtures in `tests/modules/` and `test_module_single_form_dependency.sh` contract; confirmed 900/900 PASS in `./run_tests.sh min` (100%); confirmed bit-identical stage2 == stage3 bootstrap; bumped compiler version to 2026.2.13; 84/84 Group 3 tests passing; closed issue via accepted report VIRC-RPT-0063 |
+| 2026-12-10 | Reopened after live InterVir app audit (`virc 2026.2.55`): transitive `vir.*` dependencies (`env.vri:746` `panic`, `protocol/http_status.vri:144` `isSuccess`) leak into consumer global `scope 0` across selective `import` boundaries (`context.vri:36-38`, `walk.vri:127-143`), and `is_system_module` duplicate suppression (`context.vri:170-177`) makes `E2004` collisions with `core/types.vri:202` and `core/result.vri:25` order-dependent, violating `VIR-SPC-0021` §§2.2, 2.4, 2.5, 2.6, and 2.8 |
+| 2026-12-10 | Reaudit remediation completed (`virc 2026.2.57`, SHA-256 bit-exact fixed point `fa3acbde...be91815`): enforced uniform module scope isolation across all modules (including `vir.*`), removed `is_system_module` duplicate bypass, blocked transitive leakage across `import` boundaries, split `include_expander.vri` & `import_expander.vri` into `< 500`-line submodules, migrated stdlib (`296/296 PASS`) & InterVir to canonical `import`, added order-permutation + runtime symbol-binding regression suite (`tests/test_module_scope_isolation.sh`, 10/10 PASS, registered at `run_tests.sh:1280`), verified `119/119 PASS` in `./run_tests.sh 3` and `125/125 PASS` in `vir-lsp-test`; closed issue via accepted report `VIRC-RPT-0141` |
+| 2026-12-10 | Linked VIRC-RPT-0141 |

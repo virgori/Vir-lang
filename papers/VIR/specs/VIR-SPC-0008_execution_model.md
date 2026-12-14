@@ -4,11 +4,11 @@ type: "SPEC"
 domain: "VIR"
 title: "VIR EXECUTION MODEL SPEC"
 status: "DRAFT"
-version: "1.0.0"
+version: "1.1.0"
 language: "vi"
 spec_class: "SPECIFICATION"
 created: "2026-08-27"
-updated: "2026-10-02"
+updated: "2026-11-20"
 owners:
   - "VIR"
   - "VIRC"
@@ -17,8 +17,10 @@ components: []
 aliases:
   - "docs/VIR_EXECUTION_MODEL.md"
 related:
-  issues: []
-  plans: []
+  issues:
+    - "VIR-ISS-0012"
+  plans:
+    - "VIR-PLN-0016"
   reports: []
 supersedes: null
 superseded_by: null
@@ -28,7 +30,7 @@ tags:
 
 # VIR-SPC-0008 — VIR EXECUTION MODEL SPEC
 
-*Phiên bản: Draft 1.0 | Ngày: 24 tháng 7, 2026 | Trạng thái: Tài liệu sống*
+*Phiên bản: Draft 1.1 | Ngày: 20 tháng 11, 2026 | Trạng thái: Tài liệu sống*
 *Liên quan: [Language Spec v2.0 §1.1](VIR-SPC-0018_language_specification_vietnamese.md#11-phân-tầng-language--compiler--library), [RUNTIME_SEPARATION.md](VIR-SPC-0007_runtime_separation.md)*
 
 ---
@@ -173,13 +175,11 @@ Library mới là nơi triển khai:
 * IPC
 * Networking
 
-Người dùng chỉ trả chi phí khi **chủ động** import thư viện.
-
-```vir
-include std.thread
-include std.async
-include std.worksteal
-```
+Người dùng chỉ trả chi phí khi dùng provider đã bind tường minh. Import chỉ
+làm provider khả dụng, không tự chọn executor. VIR-SPC-0017/0018 v3.9.0 §1.2
+và ACTIVE VIR-SPC-0028 ưu tiên hơn wording cũ trong draft này: native task/
+suspension có semantics compiler; scheduling/worker policy thuộc library;
+không bind theo import/link order. Draft này không khai báo module API cụ thể.
 
 Nếu không import:
 
@@ -519,11 +519,12 @@ Kiến trúc này bảo đảm Vir giữ đúng bản chất của một **Syste
 
 ---
 
-*VIR EXECUTION MODEL SPEC — Draft 1.0*
+*VIR EXECUTION MODEL SPEC — Draft 1.1*
 *Nguyên tắc: Semantics ∈ Language · Primitives ∈ Compiler · Policy ∈ Library*
 
 ## 99. Revision History
 
 | Date | Version | Change |
 |---|---|---|
+| 2026-11-20 | 1.1.0 | Đồng bộ ranh giới đã duyệt VIR-ISS-0012, dẫn ACTIVE concurrency contract và bỏ import-based executor selection; giữ phần execution draft còn lại ở DRAFT. |
 | 2026-10-02 | 1.0.0 | Migrated from `docs/VIR_EXECUTION_MODEL.md` and assigned stable ID `VIR-SPC-0008` |

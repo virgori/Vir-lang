@@ -1,0 +1,240 @@
+##
+ * stdlib/vir/muxera/dynamics.vri — Muxera Soft-Knee Compressor & Brickwall Limiter
+ * ====================================================================================
+ * STLB-PLN-0051 Phase 4: Feed-forward soft-knee dynamic range compressor with
+ * stereo-linked detector and lookahead true-peak brickwall limiter.
+ ##
+module vir.muxera.dynamics
+
+include audio.math
+include audio.model
+
+entity CompressorConfig:
+    thresholdDb: float,
+    ratio: float,
+    kneeDb: float,
+    attackMs: float,
+    releaseMs: float,
+    makeupGainDb: float
+end.
+
+func compressorDefaultConfig() -> CompressorConfig:
+    out CompressorConfig(
+        thresholdDb: -12.0,
+        ratio: 4.0,
+        kneeDb: 6.0,
+        attackMs: 5.0,
+        releaseMs: 80.0,
+        makeupGainDb: 0.0
+    )
+end.
+
+func compressorConfigIsValid(cfg: &CompressorConfig) -> bool:
+    let ratio: float = cfg.ratio
+    let knee: float = cfg.kneeDb
+    let att: float = cfg.attackMs
+    let rel: float = cfg.releaseMs
+    if ratio < 1.0 || knee < 0.0 || att <= 0.0 || rel <= 0.0 do out false end
+    out true
+end.
+
+func computeSoftKneeGainDb(inputDb: float, thresholdDb: float, ratio: float, kneeDb: float) -> float:
+    let invRatio = 1.0 / ratio
+    let slope = 1.0 - invRatio
+    if kneeDb <= 1.0e-6 do
+        if inputDb <= thresholdDb do out 0.0 end
+        out 0.0 - slope * (inputDb - thresholdDb)
+    end
+    let halfKnee = kneeDb * 0.5
+    let diff = inputDb - thresholdDb
+    if diff <= (0.0 - halfKnee) do
+        out 0.0
+    end
+    if diff >= halfKnee do
+        out 0.0 - slope * diff
+    end
+    let x = diff + halfKnee
+    out 0.0 - (slope * x * x) / (2.0 * kneeDb)
+end.
+
+func applyCompressor(buf: &AudioBuffer, cfg: &CompressorConfig) -> AudioBuffer:
+    if !audioBufferIsValid(buf) || !compressorConfigIsValid(cfg) || buf.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    let dst = audioBufferCreate(buf.channels, buf.frameCount, buf.sampleRate)
+    let srF = buf.sampleRate as float
+    let thresh: float = cfg.thresholdDb
+    let ratio: float = cfg.ratio
+    let knee: float = cfg.kneeDb
+    let attMs: float = cfg.attackMs
+    let relMs: float = cfg.releaseMs
+    let makeup: float = cfg.makeupGainDb
+
+    let attCoeff = mathExp(-1.0 / (0.001 * attMs * srF))
+    let relCoeff = mathExp(-1.0 / (0.001 * relMs * srF))
+    let oneMinusAtt = 1.0 - attCoeff
+    let oneMinusRel = 1.0 - relCoeff
+    let makeupLin = mathPow(10.0, makeup / 20.0)
+    let kneeFloor = thresh - (knee * 0.5)
+    let srcArr = buf.samples
+    let dstArr = dst.samples
+    let stride = buf.frameStride
+    let dstStride = dst.frameStride
+    let nFrames = buf.frameCount
+    let nCh = buf.channels
+
+    var envDb = -120.0
+    var f = 0
+    when f < nFrames loop
+        # Linked peak detector across all channels preserves stereo balance
+        var framePeak = 0.0
+        var ch0 = 0
+        when ch0 < nCh loop
+            let sv: float = srcArr[ch0 * stride + f]
+            let a = mathAbs(sv)
+            if a > framePeak do framePeak = a end
+            ch0 = ch0 + 1
+        end
+        var inDb = -120.0
+        if framePeak > 1.0e-6 do
+            inDb = 20.0 * mathLog10(framePeak)
+        end
+        if inDb > envDb do
+            envDb = attCoeff * envDb + oneMinusAtt * inDb
+        else
+            envDb = relCoeff * envDb + oneMinusRel * inDb
+        end
+
+        var gainLin = makeupLin
+        if envDb > kneeFloor do
+            let reductionDb = computeSoftKneeGainDb(envDb, thresh, ratio, knee)
+            gainLin = mathPow(10.0, reductionDb / 20.0) * makeupLin
+        end
+
+        var ch1 = 0
+        when ch1 < nCh loop
+            let x: float = srcArr[ch1 * stride + f]
+            dstArr[ch1 * dstStride + f] = x * gainLin
+            ch1 = ch1 + 1
+        end
+        f = f + 1
+    end
+    out dst
+end.
+
+func applyBrickwallLimiter:
+    in  buf: &AudioBuffer
+        ceilingDb: float
+        releaseMs: float
+        lookaheadMs: float
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 || releaseMs <= 0.0 || lookaheadMs < 0.0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    let dst = audioBufferCreate(buf.channels, buf.frameCount, buf.sampleRate)
+    let nFrames = buf.frameCount
+    let nCh = buf.channels
+    let srcArr = buf.samples
+    let dstArr = dst.samples
+    let stride = buf.frameStride
+    let dstStride = dst.frameStride
+    let srF = buf.sampleRate as float
+    let ceilingLin = mathPow(10.0, ceilingDb / 20.0)
+    let negCeil = 0.0 - ceilingLin
+    var lookFrames = mathRound(0.001 * lookaheadMs * srF) as int
+    if lookFrames < 1 do lookFrames = 1 end
+    if lookFrames > 512 do lookFrames = 512 end
+    let relCoeff = mathExp(-1.0 / (0.001 * releaseMs * srF))
+    let oneMinusRel = 1.0 - relCoeff
+
+    # O(N) exact sliding-window lookahead maximum using monotonic deque (replaces O(N*W) scan)
+    arena:
+        let framePeaks = allocFloatArray(nFrames)
+        let winMax = allocFloatArray(nFrames)
+        let dqIdx = allocIntArray(nFrames)
+
+        var i = 0
+        when i < nFrames loop
+            var pk = 0.0
+            var ch = 0
+            when ch < nCh loop
+                let sv: float = srcArr[ch * stride + i]
+                let a = mathAbs(sv)
+                if a > pk do pk = a end
+                ch = ch + 1
+            end
+            framePeaks[i] = pk
+            i = i + 1
+        end
+
+        # Backward monotonic deque computes max(framePeaks[f .. min(nFrames, f + lookFrames) - 1]) in O(N)
+        var head = 0
+        var tail = 0
+        var r = nFrames - 1
+        when r >= 0 loop
+            let curV: float = framePeaks[r]
+            when tail > head loop
+                let backIdx: int = dqIdx[tail - 1]
+                let backV: float = framePeaks[backIdx]
+                if backV <= curV do
+                    tail = tail - 1
+                else
+                    break
+                end
+            end
+            dqIdx[tail] = r
+            tail = tail + 1
+            let limitIdx = r + lookFrames
+            when head < tail loop
+                let frontIdx: int = dqIdx[head]
+                if frontIdx >= limitIdx do
+                    head = head + 1
+                else
+                    break
+                end
+            end
+            let bestIdx: int = dqIdx[head]
+            winMax[r] = framePeaks[bestIdx]
+            r = r - 1
+        end
+
+        let gainCurve = allocFloatArray(nFrames)
+        var heldGain = 1.0
+        var f = 0
+        when f < nFrames loop
+            let maxPeak: float = winMax[f]
+            var neededGain = 1.0
+            if maxPeak > ceilingLin & maxPeak > 1.0e-12 do
+                neededGain = ceilingLin / maxPeak
+            end
+            if neededGain < heldGain do
+                heldGain = neededGain
+            else
+                heldGain = relCoeff * heldGain + oneMinusRel * neededGain
+                if heldGain > neededGain do heldGain = neededGain end
+            end
+            gainCurve[f] = heldGain
+            f = f + 1
+        end
+
+        var chOut = 0
+        when chOut < nCh loop
+            let sBase = chOut * stride
+            let dBase = chOut * dstStride
+            var n = 0
+            when n < nFrames loop
+                let x: float = srcArr[sBase + n]
+                let g: float = gainCurve[n]
+                var s = x * g
+                if s > ceilingLin do s = ceilingLin end
+                if s < negCeil do s = negCeil end
+                dstArr[dBase + n] = s
+                n = n + 1
+            end
+            chOut = chOut + 1
+        end
+    end
+    out dst
+end.
+
+export CompressorConfig, compressorDefaultConfig, compressorConfigIsValid
+export computeSoftKneeGainDb, applyCompressor, applyBrickwallLimiter

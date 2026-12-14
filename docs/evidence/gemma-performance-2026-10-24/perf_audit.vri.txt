@@ -1,0 +1,186 @@
+# Focused performance diagnostic. Run from the Gemma-Vir project root.
+# Uses real mapped Q8_0 weights and initialized, nonzero activations.
+# All reported durations use CLOCK_MONOTONIC and exclude warmup.
+# Pass any argument for the quick Q-projection/comparison probe only.
+module gemma_vir.tools.perf_audit
+
+import sys_exit, write_stdout, sys_clock_gettime from syscall
+import alloc, free from alloc
+import openAndMapModel, loadGemmaModelWeights from model_loader
+import gemvQ80MatrixVectorTiled4 from neon_gemv
+import q80CreateView, q80GemvSimd, q80GemvScalar, Q80_OWNERSHIP_BORROWED from math.tensor_q8_0
+
+func printText(text: string):
+    write_stdout(text as int, str_len(text))
+end.
+
+func printNumber(value: int):
+    if value < 0 do
+        printText("-")
+        value = 0 - value
+    end
+    var divisor = 1
+    when value / divisor >= 10 loop
+        divisor = divisor * 10
+    end
+    when divisor > 0 loop
+        let digit = (value / divisor) mod 10
+        write_stdout(("0123456789" as int) + digit, 1)
+        divisor = divisor / 10
+    end
+end.
+
+func nowNs(clockBuffer: ptr) -> int:
+    if sys_clock_gettime(1, clockBuffer as int) != 0 do
+        printText("ERROR clock_gettime\n")
+        sys_exit(1)
+    end
+    out native_read_i64(clockBuffer, 0) * 1000000000 + native_read_i64(clockBuffer, 8)
+end.
+
+func metric(label: string, value: int):
+    printText(label)
+    printText("=")
+    printNumber(value)
+    printText("\n")
+end.
+
+func compareOutputs:
+    in actual: ptr
+       reference: ptr
+       length: int
+
+    var mismatches = 0
+        index = 0
+    when index < length loop
+        let
+            actualBits = native_read_i64(actual, index * 8)
+            referenceBits = native_read_i64(reference, index * 8)
+            actualValue: f64 = native_load of (f64)(actual, index)
+            referenceValue: f64 = native_load of (f64)(reference, index)
+            difference = actualValue - referenceValue
+            squaredDifference = difference * difference
+        if ((actualBits and 0x7FF0000000000000) == 0x7FF0000000000000) ||
+           ((referenceBits and 0x7FF0000000000000) == 0x7FF0000000000000) ||
+           ((squaredDifference - 0.000000000001) > 0.0) do
+            mismatches = mismatches + 1
+        end
+        index = index + 1
+    end
+    out mismatches
+end.
+
+func benchmarkMatrix:
+    in label: string
+       weights: ptr
+       columns: int
+       rows: int
+       compareSimd: bool
+
+    let activations = alloc(columns * 8) as ptr
+        output = alloc(rows * 8) as ptr
+        reference = alloc(rows * 8) as ptr
+        clockBuffer = alloc(16) as ptr
+        generationCell = alloc(8) as ptr
+        rowBytes = (columns / 32) * 40
+    native_write_i64(generationCell, 0, 1)
+    let view = q80CreateView(weights, rowBytes * rows, 0, rowBytes * rows,
+        rows, columns, rowBytes, 8, true, Q80_OWNERSHIP_BORROWED, generationCell, 1)
+    var index = 0
+    when index < columns loop
+        native_store of (f64)(activations, index, ((index mod 31 - 15) as float) * 0.001)
+        index = index + 1
+    end
+
+    printText("matrix=")
+    printText(label)
+    printText("\n")
+    infer:
+        gemvQ80MatrixVectorTiled4(output, activations, weights, columns, rows)
+    end
+    var repeat = 0
+    when repeat < 3 loop
+        let started = nowNs(clockBuffer)
+        infer:
+            gemvQ80MatrixVectorTiled4(output, activations, weights, columns, rows)
+        end
+        metric("tiled4_us", (nowNs(clockBuffer) - started) / 1000)
+        repeat = repeat + 1
+    end
+
+    var mismatchCount = 0
+    if compareSimd do
+        infer:
+            q80GemvSimd(&view, activations, columns, reference, rows)
+        end
+        repeat = 0
+        when repeat < 3 loop
+            let started = nowNs(clockBuffer)
+            infer:
+                q80GemvSimd(&view, activations, columns, reference, rows)
+            end
+            metric("stdlib_simd_us", (nowNs(clockBuffer) - started) / 1000)
+            repeat = repeat + 1
+        end
+        let mismatches = compareOutputs(output, reference, rows)
+        metric("mismatches_abs_1e-6", mismatches)
+        infer:
+            q80GemvScalar(&view, activations, columns, reference, rows)
+        end
+        let scalarMismatches = compareOutputs(output, reference, rows)
+        metric("tiled_vs_stdlib_scalar_mismatches", scalarMismatches)
+        mismatchCount = mismatches + scalarMismatches
+    end
+    free(activations as int)
+    free(output as int)
+    free(reference as int)
+    free(clockBuffer as int)
+    free(generationCell as int)
+    out mismatchCount
+end.
+
+func compareProbe:
+    let values = alloc(16) as ptr
+    native_store of (f64)(values, 0, -1.0)
+    native_store of (f64)(values, 1, -2.0)
+    let
+        left: f64 = native_load of (f64)(values, 0)
+        right: f64 = native_load of (f64)(values, 1)
+    if left > right do
+        metric("negative_float_direct_gt_expected_1", 1)
+    else
+        metric("negative_float_direct_gt_expected_1", 0)
+    end
+    if (left - right) > 0.0 do
+        metric("negative_float_difference_gt_expected_1", 1)
+    else
+        metric("negative_float_difference_gt_expected_1", 0)
+    end
+    free(values as int)
+end.
+
+func main:
+    compareProbe()
+    let container = openAndMapModel("models/gemma_2b_q8.vwm", 0)
+    if container.mmapBase == none do
+        printText("ERROR model mapping\n")
+        sys_exit(1)
+    end
+    let
+        weights = loadGemmaModelWeights(&container)
+        layer = weights.getLayer(0)
+    var mismatches = benchmarkMatrix("q_2048x2048", layer.qWeight, 2048, 2048, true)
+    if arg_count() > 1 do
+        if mismatches != 0 do sys_exit(2) end
+        sys_exit(0)
+    end
+    benchmarkMatrix("k_256x2048", layer.kWeight, 2048, 256, false)
+    benchmarkMatrix("v_256x2048", layer.vWeight, 2048, 256, false)
+    benchmarkMatrix("o_2048x2048", layer.oWeight, 2048, 2048, false)
+    mismatches = mismatches + benchmarkMatrix("gate_16384x2048", layer.gateWeight, 2048, 16384, true)
+    benchmarkMatrix("up_16384x2048", layer.upWeight, 2048, 16384, false)
+    benchmarkMatrix("down_2048x16384", layer.downWeight, 16384, 2048, false)
+    benchmarkMatrix("vocab_256000x2048", weights.vocabWeight, 2048, 256000, false)
+    if mismatches != 0 do sys_exit(2) end
+    sys_exit(0)
+end.

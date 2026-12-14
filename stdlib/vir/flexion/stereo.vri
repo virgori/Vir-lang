@@ -1,0 +1,415 @@
+##
+ * stdlib/vir/flexion/stereo.vri — Flexion Stereo Mid/Side & Phase-Locked Stretching
+ * ====================================================================================
+ * STLB-PLN-0053 Phase 5: Preserves stereo image stability, phantom-center mono
+ * coherence, and inter-channel phase differences (IPD/ITD) across R3 multi-scale
+ * time-stretching and pitch-shifting.
+ ##
+module vir.flexion.stereo
+
+include audio.math
+include audio.model
+include audio.window
+include audio.fourier
+include audio.resample
+include flexion.model
+include flexion.guide
+include flexion.phase
+include flexion.formant
+include flexion.engine
+
+enum ChannelLinkMode:
+    Independent = 1,
+    MidSide = 2,
+    PhaseLocked = 3
+end.
+
+func audioStereoToMidSide(buf: &AudioBuffer) -> AudioBuffer:
+    if !audioBufferIsValid(buf) || buf.channels != 2 || buf.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    let dst = audioBufferCreate(2, buf.frameCount, buf.sampleRate)
+    var i = 0
+    when i < buf.frameCount loop
+        let l = audioBufferGet(buf, 0, i)
+        let r = audioBufferGet(buf, 1, i)
+        audioBufferSet(dst, 0, i, (l + r) * mathInvSqrt2)
+        audioBufferSet(dst, 1, i, (l - r) * mathInvSqrt2)
+        i = i + 1
+    end
+    out dst
+end.
+
+func audioMidSideToStereo(buf: &AudioBuffer) -> AudioBuffer:
+    if !audioBufferIsValid(buf) || buf.channels != 2 || buf.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    let dst = audioBufferCreate(2, buf.frameCount, buf.sampleRate)
+    var i = 0
+    when i < buf.frameCount loop
+        let m = audioBufferGet(buf, 0, i)
+        let s = audioBufferGet(buf, 1, i)
+        audioBufferSet(dst, 0, i, (m + s) * mathInvSqrt2)
+        audioBufferSet(dst, 1, i, (m - s) * mathInvSqrt2)
+        i = i + 1
+    end
+    out dst
+end.
+
+func stretchStereoPhaseLockedWithScratch:
+    in  src: &AudioBuffer
+        stretchRatio: float
+        fftSize: int
+        scale: WindowScale
+        phaseLocking: bool
+        xover: &BandCrossover
+        outFrames: int
+        scAccumL: ptr
+        scAccumR: ptr
+        scNorm: ptr
+        accumL: ptr
+        accumR: ptr
+    let bins = (fftSize / 2) + 1
+    let synthHop = fftSize / 4
+    let analysisHop = (synthHop as float) / stretchRatio
+    let halfFft = fftSize / 2
+    let workLen = outFrames + fftSize
+    let numFrames = ((outFrames + halfFft) / synthHop) + 2
+
+    arena:
+        let win = makeWindow(fftSize, WindowKind.Hann, true, 0.0)
+        let bandWeights = allocFloatArray(bins)
+        let binStep = (src.sampleRate as float) / (fftSize as float)
+        var minActive = bins
+        var maxActive = -1
+        var bwIdx = 0
+        when bwIdx < bins loop
+            let w = scaleBandWeight((bwIdx as float) * binStep, scale, xover)
+            bandWeights[bwIdx] = w
+            if w > 1.0e-9 do
+                if bwIdx < minActive do minActive = bwIdx end
+                if bwIdx > maxActive do maxActive = bwIdx end
+            end
+            bwIdx = bwIdx + 1
+        end
+        if minActive > maxActive do out 0 end
+
+        zeroFloatArray(scAccumL, workLen)
+        zeroFloatArray(scAccumR, workLen)
+        zeroFloatArray(scNorm, workLen)
+        # Packed stereo FFT buffers: z = L + j*R computes both channels in 1 forward & 1 inverse FFT!
+        let zR = allocFloatArray(fftSize)
+        let zI = allocFloatArray(fftSize)
+        let rL = allocFloatArray(bins)
+        let iL = allocFloatArray(bins)
+        let rR = allocFloatArray(bins)
+        let iR = allocFloatArray(bins)
+        let rSum = allocFloatArray(bins)
+        let iSum = allocFloatArray(bins)
+        let sumMag = allocFloatArray(bins)
+        var pv = phaseVocoderStateCreate(fftSize)
+        let prevAPh = pv.prevAnalysisPhase
+        let prevSPh = pv.prevSynthesisPhase
+
+        let srcSamples = src.samples
+        let srcFrames = src.frameCount
+        let stride = src.frameStride
+
+        var f = 0
+        when f < numFrames loop
+            let aStart = ((f as float) * analysisHop) - (halfFft as float)
+            let iStart = mathFloor(aStart) as int
+            let frac = aStart - (iStart as float)
+            let fastInterior = iStart >= 1 & (iStart + fftSize + 2) < srcFrames
+            var n = 0
+            if fastInterior do
+                # Precompute 4 Cubic Hermite basis weights ONCE per frame (4 FMAs/sample!)
+                let f2 = frac * frac
+                let f3 = f2 * frac
+                let hw0 = -0.5 * f3 + f2 - 0.5 * frac
+                let hw1 = 1.5 * f3 - 2.5 * f2 + 1.0
+                let hw2 = -1.5 * f3 + 2.0 * f2 + 0.5 * frac
+                let hw3 = 0.5 * f3 - 0.5 * f2
+                when n < fftSize loop
+                    let w: float = win[n]
+                    let p0 = iStart + n
+                    let l0: float = srcSamples[p0 - 1]
+                    let l1: float = srcSamples[p0]
+                    let l2: float = srcSamples[p0 + 1]
+                    let l3: float = srcSamples[p0 + 2]
+                    zR[n] = (hw0 * l0 + hw1 * l1 + hw2 * l2 + hw3 * l3) * w
+
+                    let p1 = stride + p0
+                    let r0: float = srcSamples[p1 - 1]
+                    let r1: float = srcSamples[p1]
+                    let r2: float = srcSamples[p1 + 1]
+                    let r3: float = srcSamples[p1 + 2]
+                    zI[n] = (hw0 * r0 + hw1 * r1 + hw2 * r2 + hw3 * r3) * w
+                    n = n + 1
+                end
+            else
+                when n < fftSize loop
+                    let w: float = win[n]
+                    let pos = aStart + (n as float)
+                    zR[n] = sampleChannelClamped(src, 0, pos) * w
+                    zI[n] = sampleChannelClamped(src, 1, pos) * w
+                    n = n + 1
+                end
+            end
+
+            # 1 forward complex FFT yields FFT(L), FFT(R), and FFT((L+R)/2) simultaneously!
+            fftComplexInPlace(zR, zI, fftSize, false)
+
+            var ku = minActive
+            when ku <= maxActive loop
+                var lr = 0.0
+                var li = 0.0
+                var rr = 0.0
+                var ri = 0.0
+                if ku == 0 do
+                    lr = zR[0]; rr = zI[0]
+                eif ku == halfFft do
+                    lr = zR[halfFft]; rr = zI[halfFft]
+                else
+                    let mk = fftSize - ku
+                    let zrK: float = zR[ku]
+                    let ziK: float = zI[ku]
+                    let zrM: float = zR[mk]
+                    let ziM: float = zI[mk]
+                    lr = 0.5 * (zrK + zrM)
+                    li = 0.5 * (ziK - ziM)
+                    rr = 0.5 * (ziK + ziM)
+                    ri = 0.5 * (zrM - zrK)
+                end
+                rL[ku] = lr; iL[ku] = li
+                rR[ku] = rr; iR[ku] = ri
+                rSum[ku] = 0.5 * (lr + rr)
+                iSum[ku] = 0.5 * (li + ri)
+                ku = ku + 1
+            end
+
+            var transientReset = false
+            if scale == WindowScale.Short do
+                var k = minActive
+                when k <= maxActive loop
+                    let re: float = rSum[k]
+                    let im: float = iSum[k]
+                    sumMag[k] = mathSqrt(re * re + im * im)
+                    k = k + 1
+                end
+                if pv.initialized do
+                    if computeSpectralFlux(sumMag, pv.prevMagnitude, bins) > xover.transientThreshold do
+                        transientReset = true
+                    end
+                end
+            end
+
+            # Pass null, null to skip unused sum-spectrum cos/sin (cuts 50% of trig calls!)
+            advanceFramePhasesBand(
+                pv, rSum, iSum, analysisHop, synthHop as float,
+                phaseLocking, transientReset, minActive, maxActive, null, null
+            )
+
+            zeroFloatArray(zR, fftSize)
+            zeroFloatArray(zI, fftSize)
+            var kb = minActive
+            when kb <= maxActive loop
+                let wBand: float = bandWeights[kb]
+                let curSumPh: float = prevAPh[kb]
+                let synSumPh: float = prevSPh[kb]
+                let rot = synSumPh - curSumPh
+                let cosRot = mathCos(rot)
+                let sinRot = mathSin(rot)
+
+                let lr: float = rL[kb]
+                let li: float = iL[kb]
+                let nLr = (lr * cosRot - li * sinRot) * wBand
+                let nLi = (lr * sinRot + li * cosRot) * wBand
+
+                let rr: float = rR[kb]
+                let ri: float = iR[kb]
+                let nRr = (rr * cosRot - ri * sinRot) * wBand
+                let nRi = (rr * sinRot + ri * cosRot) * wBand
+
+                # Pack Y = L_hat + j * R_hat for 1 single inverse FFT!
+                if kb == 0 || kb == halfFft do
+                    zR[kb] = nLr
+                    zI[kb] = nRr
+                else
+                    let mk = fftSize - kb
+                    zR[kb] = nLr - nRi
+                    zI[kb] = nLi + nRr
+                    zR[mk] = nLr + nRi
+                    zI[mk] = nRr - nLi
+                end
+                kb = kb + 1
+            end
+
+            # 1 inverse complex FFT yields both time-domain L (zR) and R (zI)!
+            fftComplexInPlace(zR, zI, fftSize, true)
+
+            let sBase = f * synthHop
+            var m = 0
+            when m < fftSize loop
+                let pos = sBase + m
+                if pos >= 0 & pos < workLen do
+                    let w: float = win[m]
+                    let yL: float = zR[m]
+                    let yR: float = zI[m]
+                    let aL: float = scAccumL[pos]
+                    let aR: float = scAccumR[pos]
+                    let aN: float = scNorm[pos]
+                    scAccumL[pos] = aL + yL * w
+                    scAccumR[pos] = aR + yR * w
+                    scNorm[pos] = aN + w * w
+                end
+                m = m + 1
+            end
+            f = f + 1
+        end
+
+        var outIdx = 0
+        when outIdx < outFrames loop
+            let pos = outIdx + halfFft
+            let denom: float = scNorm[pos]
+            if denom > 1.0e-12 do
+                let invDen = 1.0 / denom
+                let oL: float = accumL[outIdx]
+                let oR: float = accumR[outIdx]
+                let sL: float = scAccumL[pos]
+                let sR: float = scAccumR[pos]
+                accumL[outIdx] = oL + sL * invDen
+                accumR[outIdx] = oR + sR * invDen
+            end
+            outIdx = outIdx + 1
+        end
+    end
+    out 0
+end.
+
+func stretchStereoPhaseLockedScale:
+    in  src: &AudioBuffer
+        stretchRatio: float
+        fftSize: int
+        scale: WindowScale
+        phaseLocking: bool
+        xover: &BandCrossover
+        outFrames: int
+        accumL: ptr
+        accumR: ptr
+    let workLen = outFrames + fftSize
+    arena:
+        let scAccumL = allocFloatArray(workLen)
+        let scAccumR = allocFloatArray(workLen)
+        let scNorm = allocFloatArray(workLen)
+        stretchStereoPhaseLockedWithScratch(src, stretchRatio, fftSize, scale, phaseLocking, xover, outFrames, scAccumL, scAccumR, scNorm, accumL, accumR)
+    end
+    out 0
+end.
+
+func flexionStretchLinked(buf: &AudioBuffer, cfg: &StretchConfig, linkMode: ChannelLinkMode) -> FlexionResult:
+    if !flexionConfigIsValid(cfg) do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    if buf.sampleRate != cfg.sampleRate || buf.channels != cfg.channels do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if buf.channels != 2 || linkMode == ChannelLinkMode.Independent do
+        out flexionStretch(buf, cfg)
+    end
+
+    if linkMode == ChannelLinkMode.MidSide do
+        let trMs: float = cfg.timeRatio
+        let targetMs = resampledFrameCountByRatio(buf.frameCount, trMs)
+        if targetMs <= 0 do out flexionResultError(FlexionErrorKind.InvalidRatio) end
+        var lrOut = audioBufferCreate(2, targetMs, buf.sampleRate)
+        var errMs = FlexionErrorKind.None
+        arena:
+            let msIn = audioStereoToMidSide(buf)
+            let msOut = flexionStretch(msIn, cfg)
+            if !flexionResultIsOk(msOut) do
+                errMs = msOut.errorKind
+            else
+                let tmpLr = audioMidSideToStereo(msOut.audio)
+                var chMs = 0
+                when chMs < 2 loop
+                    var fMs = 0
+                    when fMs < targetMs & fMs < tmpLr.frameCount loop
+                        audioBufferSet(lrOut, chMs, fMs, audioBufferGet(tmpLr, chMs, fMs))
+                        fMs = fMs + 1
+                    end
+                    chMs = chMs + 1
+                end
+            end
+        end
+        if errMs != FlexionErrorKind.None do out flexionResultError(errMs) end
+        out FlexionResult(audio: lrOut, errorKind: FlexionErrorKind.None)
+    end
+
+    # ChannelLinkMode.PhaseLocked: linked sum-spectrum phase rotation across 3 R3 scales
+    let timeRatio: float = cfg.timeRatio
+    let pitchScale: float = cfg.pitchScale
+    let kaiserBeta: float = cfg.kaiserBeta
+    let targetFrames = resampledFrameCountByRatio(buf.frameCount, timeRatio)
+    let effectiveRatio: float = timeRatio * pitchScale
+    let stretchedFrames = resampledFrameCountByRatio(buf.frameCount, effectiveRatio)
+    if targetFrames <= 0 || stretchedFrames <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidRatio)
+    end
+
+    if mathAbs(pitchScale - 1.0) < 1.0e-9 do
+        var stretched = audioBufferCreate(2, stretchedFrames, buf.sampleRate)
+        arena:
+            let accumL = allocFloatArray(stretchedFrames)
+            let accumR = allocFloatArray(stretchedFrames)
+            let xover = defaultBandCrossover()
+            stretchStereoPhaseLockedScale(buf, effectiveRatio, cfg.longFftSize, WindowScale.Long, cfg.phaseLocking, xover, stretchedFrames, accumL, accumR)
+            stretchStereoPhaseLockedScale(buf, effectiveRatio, cfg.standardFftSize, WindowScale.Standard, cfg.phaseLocking, xover, stretchedFrames, accumL, accumR)
+            stretchStereoPhaseLockedScale(buf, effectiveRatio, cfg.shortFftSize, WindowScale.Short, cfg.phaseLocking, xover, stretchedFrames, accumL, accumR)
+
+            var i = 0
+            when i < stretchedFrames loop
+                audioBufferSet(stretched, 0, i, readSample(accumL, i))
+                audioBufferSet(stretched, 1, i, readSample(accumR, i))
+                i = i + 1
+            end
+        end
+        out FlexionResult(audio: stretched, errorKind: FlexionErrorKind.None)
+    end
+
+    var finalStereo = audioBufferCreate(2, targetFrames, buf.sampleRate)
+    arena:
+        var stretched = audioBufferCreate(2, stretchedFrames, buf.sampleRate)
+        let accumL = allocFloatArray(stretchedFrames)
+        let accumR = allocFloatArray(stretchedFrames)
+        let xover = defaultBandCrossover()
+        stretchStereoPhaseLockedScale(buf, effectiveRatio, cfg.longFftSize, WindowScale.Long, cfg.phaseLocking, xover, stretchedFrames, accumL, accumR)
+        stretchStereoPhaseLockedScale(buf, effectiveRatio, cfg.standardFftSize, WindowScale.Standard, cfg.phaseLocking, xover, stretchedFrames, accumL, accumR)
+        stretchStereoPhaseLockedScale(buf, effectiveRatio, cfg.shortFftSize, WindowScale.Short, cfg.phaseLocking, xover, stretchedFrames, accumL, accumR)
+        var i = 0
+        when i < stretchedFrames loop
+            audioBufferSet(stretched, 0, i, readSample(accumL, i))
+            audioBufferSet(stretched, 1, i, readSample(accumR, i))
+            i = i + 1
+        end
+        var shifted = resampleToFrameCount(stretched, targetFrames, kaiserBeta)
+        if cfg.formantMode == FormantMode.Preserved do
+            shifted = preserveFormantsBuffer(buf, shifted, cfg.standardFftSize, cfg.standardFftSize / 16)
+        end
+        var cOut = 0
+        when cOut < 2 loop
+            var fOut = 0
+            when fOut < targetFrames & fOut < shifted.frameCount loop
+                audioBufferSet(finalStereo, cOut, fOut, audioBufferGet(shifted, cOut, fOut))
+                fOut = fOut + 1
+            end
+            cOut = cOut + 1
+        end
+    end
+    out FlexionResult(audio: finalStereo, errorKind: FlexionErrorKind.None)
+end.
+
+export ChannelLinkMode, audioStereoToMidSide, audioMidSideToStereo, stretchStereoPhaseLockedWithScratch, flexionStretchLinked

@@ -1,0 +1,654 @@
+##
+ * compiler/src/semantic/sem_facts.vri — Canonical Semantic TypeId Registry & NodeId/BindingId Side-Table
+ * ========================================================================================================
+ * VIRC-ISS-0121: Session-owned, growable, generation-stamped semantic fact boundary
+ * between Semantic Analysis and Normalized Per-Function Typed HIR / MIR lowering.
+ *
+ * Storage uses Structure-of-Arrays (SoA) heap vectors (`vec_new_rt`) so facts survive
+ * `semantic_run`'s phase-local arena teardown and are released cleanly on session reset.
+ ##
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include rt_alloc
+include parser_ast
+include type_table
+include binding_identity
+
+# ═══════════════════════════════════════════════════════
+# Canonical TypeId & Operator Dispatch Constants
+# ═══════════════════════════════════════════════════════
+
+const SEM_TID_POISON: i64     = -1
+const SEM_TID_UNRESOLVED: i64 = 0
+const SEM_TID_VOID: i64       = 1
+const SEM_TID_INT: i64        = 2
+const SEM_TID_I8: i64         = 3
+const SEM_TID_I16: i64        = 4
+const SEM_TID_I32: i64        = 5
+const SEM_TID_I64: i64        = 6
+const SEM_TID_U8: i64         = 7
+const SEM_TID_U16: i64        = 8
+const SEM_TID_U32: i64        = 9
+const SEM_TID_U64: i64        = 10
+const SEM_TID_F32: i64        = 11
+const SEM_TID_F64: i64        = 12
+const SEM_TID_BOOL: i64       = 13
+const SEM_TID_STRING: i64     = 14
+const SEM_TID_PTR: i64        = 15
+const SEM_TID_NONE: i64       = 16
+const SEM_TID_DICT: i64       = 17
+
+const SEM_TFLAG_SIGNED: int        = 1
+const SEM_TFLAG_F32: int           = 2
+const SEM_TFLAG_POISON: int        = 4
+const SEM_TFLAG_PACKED: int        = 8
+const SEM_TFLAG_REGISTER: int      = 16
+const SEM_TFLAG_GENERIC_PARAM: int = 32
+
+const SEM_OP_NONE: int     = 0
+const SEM_OP_INT: int      = 1
+const SEM_OP_FLOAT: int    = 2
+const SEM_OP_F32: int      = 3
+const SEM_OP_STRING: int   = 4
+const SEM_OP_FLUX: int     = 5
+const SEM_OP_TENSOR: int   = 6
+const SEM_OP_BOOL: int     = 7
+const SEM_OP_UNSIGNED: int = 8
+
+# ═══════════════════════════════════════════════════════
+# Session-Owned Canonical Type Registry (SoA, Growable)
+# ═══════════════════════════════════════════════════════
+
+var g_sem_initialized: int = 0
+    g_sem_generation: int = 0
+    g_sem_facts_verified: int = 0
+    g_sem_type_kind: i64 = 0
+    g_sem_type_bits: i64 = 0
+    g_sem_type_flags: i64 = 0
+    g_sem_type_name: i64 = 0
+    g_sem_type_elem: i64 = 0
+    g_sem_type_val: i64 = 0
+    g_sem_type_ret: i64 = 0
+    g_sem_type_params: i64 = 0
+    g_sem_type_tdesc: i64 = 0
+    g_sem_type_qmeta: i64 = 0
+    g_sem_type_decl: i64 = 0
+    g_sem_owned_ptrs: i64 = 0
+    g_sem_owned_vecs: i64 = 0
+    # String -> TypeId intern cache (open-addressing hash on canonical name)
+    g_sem_intern_cap: int = 0
+    g_sem_intern_count: int = 0
+    g_sem_intern_keys: i64 = 0
+    g_sem_intern_vals: i64 = 0
+    # NodeId (AstNode*) -> (tid, op_mode, aux_tid) growable open-addressing side-table
+    g_sem_node_cap: int = 0
+    g_sem_node_count: int = 0
+    g_sem_node_keys: i64 = 0
+    g_sem_node_tids: i64 = 0
+    g_sem_node_ops: i64 = 0
+    g_sem_node_aux: i64 = 0
+    # BindingId -> TypeId growable dense side-table
+    g_sem_bind_tids: i64 = 0
+
+func sem_str_own(s: &string) -> string:
+    if (s as i64) == 0 do out fat_str_new("") end
+    let slen = fat_str_len(s)
+    let buf = vir_alloc(slen + 1)
+    var i = 0
+    when i < slen loop
+        native_write_u8(buf, i, fat_str_byte_at(s, i))
+        i = i + 1
+    end
+    native_write_u8(buf, slen, 0)
+    let hdr = str_from_cstr(buf)
+    if g_sem_owned_ptrs != 0 do
+        g_sem_owned_ptrs = vec_push_rt(g_sem_owned_ptrs, buf)
+        g_sem_owned_ptrs = vec_push_rt(g_sem_owned_ptrs, hdr)
+    end
+    out hdr as string
+end.
+
+func sem_str_hash(s: &string) -> i64:
+    let slen = fat_str_len(s)
+    var h: i64 = 5381
+        i = 0
+    when i < slen loop
+        h = ((h shl 5) + h) + fat_str_byte_at(s, i)
+        i = i + 1
+    end
+    if h < 0 do h = 0 - h end
+    out h
+end.
+
+func sem_ptr_hash(ptr: i64, mask: i64) -> i64:
+    var x = (ptr shr 4) xor (ptr shr 13)
+    x = x * 2654435761
+    if x < 0 do x = 0 - x end
+    out x bit_and mask
+end.
+
+func sem_intern_table_init(cap: int):
+    g_sem_intern_cap = cap
+    g_sem_intern_count = 0
+    g_sem_intern_keys = vec_new_zeroed_rt(cap)
+    g_sem_intern_vals = vec_new_zeroed_rt(cap)
+end.
+
+func sem_intern_lookup(name: &string) -> i64:
+    if g_sem_intern_cap == 0 || (name as i64) == 0 || fat_str_len(name) == 0 do out 0 end
+    let mask = (g_sem_intern_cap - 1) as i64
+    var slot = sem_str_hash(name) bit_and mask
+        probes = 0
+    when probes < g_sem_intern_cap loop
+        let k = vec_get_rt(g_sem_intern_keys, slot)
+        if k == 0 do out 0 end
+        if fat_str_eq(k as string, name) == 1 do
+            out vec_get_rt(g_sem_intern_vals, slot)
+        end
+        slot = (slot + 1) bit_and mask
+        probes = probes + 1
+    end
+    out 0
+end.
+
+func sem_intern_rehash():
+    let old_cap = g_sem_intern_cap
+        old_keys = g_sem_intern_keys
+        old_vals = g_sem_intern_vals
+    sem_intern_table_init(old_cap * 2)
+    let mask = (g_sem_intern_cap - 1) as i64
+    var i = 0
+    when i < old_cap loop
+        let k = vec_get_rt(old_keys, i)
+        if k != 0 do
+            let v = vec_get_rt(old_vals, i)
+            var slot = sem_str_hash(k as string) bit_and mask
+            when vec_get_rt(g_sem_intern_keys, slot) != 0 loop
+                slot = (slot + 1) bit_and mask
+            end
+            vec_set_rt(g_sem_intern_keys, slot, k)
+            vec_set_rt(g_sem_intern_vals, slot, v)
+            g_sem_intern_count = g_sem_intern_count + 1
+        end
+        i = i + 1
+    end
+    vec_free_rt(old_keys)
+    vec_free_rt(old_vals)
+end.
+
+func sem_intern_put(owned_name: &string, tid: i64):
+    if g_sem_intern_cap == 0 do sem_intern_table_init(256) end
+    if (g_sem_intern_count + 1) * 10 >= g_sem_intern_cap * 7 do
+        sem_intern_rehash()
+    end
+    let mask = (g_sem_intern_cap - 1) as i64
+    var slot = sem_str_hash(owned_name) bit_and mask
+    when vec_get_rt(g_sem_intern_keys, slot) != 0 loop
+        if fat_str_eq(vec_get_rt(g_sem_intern_keys, slot) as string, owned_name) == 1 do
+            vec_set_rt(g_sem_intern_vals, slot, tid)
+            out
+        end
+        slot = (slot + 1) bit_and mask
+    end
+    vec_set_rt(g_sem_intern_keys, slot, owned_name as i64)
+    vec_set_rt(g_sem_intern_vals, slot, tid)
+    g_sem_intern_count = g_sem_intern_count + 1
+end.
+
+func sem_type_push(kind: TypeKind, bits: int, flags: int, name: &string,
+                   elem_tid: i64, val_tid: i64, ret_tid: i64,
+                   params_vec: i64, tdesc: i64, qmeta: i64, decl_ast: i64) -> i64:
+    let tid = vec_len_rt(g_sem_type_kind)
+    let owned = sem_str_own(name)
+    g_sem_type_kind = vec_push_rt(g_sem_type_kind, kind as i64)
+    g_sem_type_bits = vec_push_rt(g_sem_type_bits, bits as i64)
+    g_sem_type_flags = vec_push_rt(g_sem_type_flags, flags as i64)
+    g_sem_type_name = vec_push_rt(g_sem_type_name, owned as i64)
+    g_sem_type_elem = vec_push_rt(g_sem_type_elem, elem_tid)
+    g_sem_type_val = vec_push_rt(g_sem_type_val, val_tid)
+    g_sem_type_ret = vec_push_rt(g_sem_type_ret, ret_tid)
+    g_sem_type_params = vec_push_rt(g_sem_type_params, params_vec)
+    g_sem_type_tdesc = vec_push_rt(g_sem_type_tdesc, tdesc)
+    g_sem_type_qmeta = vec_push_rt(g_sem_type_qmeta, qmeta)
+    g_sem_type_decl = vec_push_rt(g_sem_type_decl, decl_ast)
+    if params_vec != 0 & g_sem_owned_vecs != 0 do
+        g_sem_owned_vecs = vec_push_rt(g_sem_owned_vecs, params_vec)
+    end
+    if qmeta != 0 & g_sem_owned_vecs != 0 do
+        g_sem_owned_vecs = vec_push_rt(g_sem_owned_vecs, qmeta)
+    end
+    if fat_str_len(owned) > 0 do
+        sem_intern_put(owned, tid)
+    end
+    out tid
+end.
+
+func sem_node_table_init(cap: int):
+    g_sem_node_cap = cap
+    g_sem_node_count = 0
+    g_sem_node_keys = vec_new_zeroed_rt(cap)
+    g_sem_node_tids = vec_new_zeroed_rt(cap)
+    g_sem_node_ops = vec_new_zeroed_rt(cap)
+    g_sem_node_aux = vec_new_zeroed_rt(cap)
+end.
+
+func sem_node_table_rehash():
+    let old_cap = g_sem_node_cap
+        old_keys = g_sem_node_keys
+        old_tids = g_sem_node_tids
+        old_ops = g_sem_node_ops
+        old_aux = g_sem_node_aux
+    sem_node_table_init(old_cap * 2)
+    let mask = (g_sem_node_cap - 1) as i64
+    var i = 0
+    when i < old_cap loop
+        let k = vec_get_rt(old_keys, i)
+        if k != 0 do
+            var slot = sem_ptr_hash(k, mask)
+            when vec_get_rt(g_sem_node_keys, slot) != 0 loop
+                slot = (slot + 1) bit_and mask
+            end
+            vec_set_rt(g_sem_node_keys, slot, k)
+            vec_set_rt(g_sem_node_tids, slot, vec_get_rt(old_tids, i))
+            vec_set_rt(g_sem_node_ops, slot, vec_get_rt(old_ops, i))
+            vec_set_rt(g_sem_node_aux, slot, vec_get_rt(old_aux, i))
+            g_sem_node_count = g_sem_node_count + 1
+        end
+        i = i + 1
+    end
+    vec_free_rt(old_keys)
+    vec_free_rt(old_tids)
+    vec_free_rt(old_ops)
+    vec_free_rt(old_aux)
+end.
+
+func sem_facts_reset():
+    if g_sem_type_kind != 0 do vec_free_rt(g_sem_type_kind); g_sem_type_kind = 0 end
+    if g_sem_type_bits != 0 do vec_free_rt(g_sem_type_bits); g_sem_type_bits = 0 end
+    if g_sem_type_flags != 0 do vec_free_rt(g_sem_type_flags); g_sem_type_flags = 0 end
+    if g_sem_type_name != 0 do vec_free_rt(g_sem_type_name); g_sem_type_name = 0 end
+    if g_sem_type_elem != 0 do vec_free_rt(g_sem_type_elem); g_sem_type_elem = 0 end
+    if g_sem_type_val != 0 do vec_free_rt(g_sem_type_val); g_sem_type_val = 0 end
+    if g_sem_type_ret != 0 do vec_free_rt(g_sem_type_ret); g_sem_type_ret = 0 end
+    if g_sem_type_params != 0 do vec_free_rt(g_sem_type_params); g_sem_type_params = 0 end
+    if g_sem_type_tdesc != 0 do vec_free_rt(g_sem_type_tdesc); g_sem_type_tdesc = 0 end
+    if g_sem_type_qmeta != 0 do vec_free_rt(g_sem_type_qmeta); g_sem_type_qmeta = 0 end
+    if g_sem_type_decl != 0 do vec_free_rt(g_sem_type_decl); g_sem_type_decl = 0 end
+    if g_sem_owned_vecs != 0 do
+        let nv = vec_len_rt(g_sem_owned_vecs)
+        var vi = 0
+        when vi < nv loop
+            let vp = vec_get_rt(g_sem_owned_vecs, vi)
+            if vp != 0 do vec_free_rt(vp) end
+            vi = vi + 1
+        end
+        vec_free_rt(g_sem_owned_vecs)
+        g_sem_owned_vecs = 0
+    end
+    if g_sem_owned_ptrs != 0 do
+        let np = vec_len_rt(g_sem_owned_ptrs)
+        var pi = 0
+        when pi < np loop
+            let p = vec_get_rt(g_sem_owned_ptrs, pi)
+            if p != 0 do vir_free(p) end
+            pi = pi + 1
+        end
+        vec_free_rt(g_sem_owned_ptrs)
+        g_sem_owned_ptrs = 0
+    end
+    if g_sem_intern_keys != 0 do vec_free_rt(g_sem_intern_keys); g_sem_intern_keys = 0 end
+    if g_sem_intern_vals != 0 do vec_free_rt(g_sem_intern_vals); g_sem_intern_vals = 0 end
+    g_sem_intern_cap = 0
+    g_sem_intern_count = 0
+    if g_sem_node_keys != 0 do vec_free_rt(g_sem_node_keys); g_sem_node_keys = 0 end
+    if g_sem_node_tids != 0 do vec_free_rt(g_sem_node_tids); g_sem_node_tids = 0 end
+    if g_sem_node_ops != 0 do vec_free_rt(g_sem_node_ops); g_sem_node_ops = 0 end
+    if g_sem_node_aux != 0 do vec_free_rt(g_sem_node_aux); g_sem_node_aux = 0 end
+    g_sem_node_cap = 0
+    g_sem_node_count = 0
+    if g_sem_bind_tids != 0 do vec_free_rt(g_sem_bind_tids); g_sem_bind_tids = 0 end
+    g_sem_initialized = 0
+    g_sem_facts_verified = 0
+end.
+
+func sem_facts_begin():
+    sem_facts_reset()
+    g_sem_generation = bindingGeneration()
+    g_sem_type_kind = vec_new_rt()
+    g_sem_type_bits = vec_new_rt()
+    g_sem_type_flags = vec_new_rt()
+    g_sem_type_name = vec_new_rt()
+    g_sem_type_elem = vec_new_rt()
+    g_sem_type_val = vec_new_rt()
+    g_sem_type_ret = vec_new_rt()
+    g_sem_type_params = vec_new_rt()
+    g_sem_type_tdesc = vec_new_rt()
+    g_sem_type_qmeta = vec_new_rt()
+    g_sem_type_decl = vec_new_rt()
+    g_sem_owned_ptrs = vec_new_rt()
+    g_sem_owned_vecs = vec_new_rt()
+    sem_intern_table_init(256)
+    sem_node_table_init(1024)
+    g_sem_bind_tids = vec_new_rt()
+    # Index 0 = SEM_TID_UNRESOLVED
+    sem_type_push(TypeKind.Void, 0, 0, fat_str_new(""), 0, 0, 0, 0, 0, 0, 0)
+    # 1..17 = canonical primitive/builtin TypeIds matching constants above
+    sem_type_push(TypeKind.Void, 0, 0, fat_str_new("void"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 64, SEM_TFLAG_SIGNED, fat_str_new("int"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 8, SEM_TFLAG_SIGNED, fat_str_new("i8"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 16, SEM_TFLAG_SIGNED, fat_str_new("i16"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 32, SEM_TFLAG_SIGNED, fat_str_new("i32"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 64, SEM_TFLAG_SIGNED, fat_str_new("i64"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 8, 0, fat_str_new("u8"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 16, 0, fat_str_new("u16"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 32, 0, fat_str_new("u32"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Int, 64, 0, fat_str_new("u64"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Float, 32, SEM_TFLAG_F32, fat_str_new("f32"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Float, 64, 0, fat_str_new("float"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Bool, 1, 0, fat_str_new("bool"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.String, 64, 0, fat_str_new("string"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Pointer, 64, 0, fat_str_new("ptr"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.None, 0, 0, fat_str_new("none"), 0, 0, 0, 0, 0, 0, 0)
+    sem_type_push(TypeKind.Dict, 64, 0, fat_str_new("dict"), 0, 0, 0, 0, 0, 0, 0)
+    sem_intern_put(sem_str_own(fat_str_new("f64")), SEM_TID_F64)
+    sem_intern_put(sem_str_own(fat_str_new("uint")), SEM_TID_U64)
+    g_sem_initialized = 1
+end.
+
+func sem_facts_mark_verified():
+    g_sem_generation = bindingGeneration()
+    g_sem_facts_verified = 1
+end.
+
+func sem_facts_is_ready() -> int:
+    if g_sem_initialized == 1 & g_sem_facts_verified == 1 & g_sem_generation == bindingGeneration() do
+        out 1
+    end
+    out 0
+end.
+
+func sem_facts_generation() -> int:
+    out g_sem_generation
+end.
+
+func sem_facts_node_count() -> int:
+    out g_sem_node_count
+end.
+
+func sem_facts_type_count() -> i64:
+    if g_sem_type_kind == 0 do out 0 end
+    out vec_len_rt(g_sem_type_kind)
+end.
+
+# ═══════════════════════════════════════════════════════
+# NodeId & BindingId Side-Table Operations (O(1))
+# ═══════════════════════════════════════════════════════
+
+func sem_node_set_full(node: &AstNode, tid: i64, op_mode: int, aux_tid: i64):
+    if (node as i64) == 0 || g_sem_initialized == 0 do out end
+    if (g_sem_node_count + 1) * 10 >= g_sem_node_cap * 7 do
+        sem_node_table_rehash()
+    end
+    let key = node as i64
+        mask = (g_sem_node_cap - 1) as i64
+    var slot = sem_ptr_hash(key, mask)
+    when vec_get_rt(g_sem_node_keys, slot) != 0 loop
+        if vec_get_rt(g_sem_node_keys, slot) == key do
+            if tid != SEM_TID_UNRESOLVED do vec_set_rt(g_sem_node_tids, slot, tid) end
+            if op_mode != SEM_OP_NONE do vec_set_rt(g_sem_node_ops, slot, op_mode as i64) end
+            if aux_tid != SEM_TID_UNRESOLVED do vec_set_rt(g_sem_node_aux, slot, aux_tid) end
+            out
+        end
+        slot = (slot + 1) bit_and mask
+    end
+    vec_set_rt(g_sem_node_keys, slot, key)
+    vec_set_rt(g_sem_node_tids, slot, tid)
+    vec_set_rt(g_sem_node_ops, slot, op_mode as i64)
+    vec_set_rt(g_sem_node_aux, slot, aux_tid)
+    g_sem_node_count = g_sem_node_count + 1
+end.
+
+func sem_node_set(node: &AstNode, tid: i64):
+    sem_node_set_full(node, tid, SEM_OP_NONE, SEM_TID_UNRESOLVED)
+end.
+
+func sem_node_set_op(node: &AstNode, tid: i64, op_mode: int):
+    sem_node_set_full(node, tid, op_mode, SEM_TID_UNRESOLVED)
+end.
+
+func sem_node_slot(node: &AstNode) -> i64:
+    if (node as i64) == 0 || g_sem_node_cap == 0 do out 0 - 1 end
+    let key = node as i64
+        mask = (g_sem_node_cap - 1) as i64
+    var slot = sem_ptr_hash(key, mask)
+        probes = 0
+    when probes < g_sem_node_cap loop
+        let k = vec_get_rt(g_sem_node_keys, slot)
+        if k == 0 do out 0 - 1 end
+        if k == key do out slot end
+        slot = (slot + 1) bit_and mask
+        probes = probes + 1
+    end
+    out 0 - 1
+end.
+
+func sem_node_tid(node: &AstNode) -> i64:
+    let slot = sem_node_slot(node)
+    if slot < 0 do out SEM_TID_UNRESOLVED end
+    out vec_get_rt(g_sem_node_tids, slot)
+end.
+
+func sem_node_op_mode(node: &AstNode) -> int:
+    let slot = sem_node_slot(node)
+    if slot < 0 do out SEM_OP_NONE end
+    out vec_get_rt(g_sem_node_ops, slot) as int
+end.
+
+func sem_node_aux(node: &AstNode) -> i64:
+    let slot = sem_node_slot(node)
+    if slot < 0 do out SEM_TID_UNRESOLVED end
+    out vec_get_rt(g_sem_node_aux, slot)
+end.
+
+func sem_binding_set(decl: &AstNode, tid: i64):
+    if (decl as i64) == 0 || g_sem_initialized == 0 || tid == SEM_TID_UNRESOLVED do out end
+    let bid = bindingDefine(decl)
+    if bid <= 0 do out end
+    when vec_len_rt(g_sem_bind_tids) <= bid loop
+        g_sem_bind_tids = vec_push_rt(g_sem_bind_tids, SEM_TID_UNRESOLVED)
+    end
+    vec_set_rt(g_sem_bind_tids, bid, tid)
+    sem_node_set(decl, tid)
+end.
+
+func sem_binding_set_by_id(bid: int, tid: i64):
+    if bid <= 0 || g_sem_initialized == 0 || tid == SEM_TID_UNRESOLVED do out end
+    when vec_len_rt(g_sem_bind_tids) <= bid loop
+        g_sem_bind_tids = vec_push_rt(g_sem_bind_tids, SEM_TID_UNRESOLVED)
+    end
+    vec_set_rt(g_sem_bind_tids, bid, tid)
+end.
+
+func sem_binding_tid_by_id(bid: int) -> i64:
+    if bid <= 0 || g_sem_bind_tids == 0 do out SEM_TID_UNRESOLVED end
+    if bid >= vec_len_rt(g_sem_bind_tids) do out SEM_TID_UNRESOLVED end
+    out vec_get_rt(g_sem_bind_tids, bid)
+end.
+
+func sem_binding_tid(ref_or_decl: &AstNode) -> i64:
+    if (ref_or_decl as i64) == 0 || g_sem_bind_tids == 0 do out SEM_TID_UNRESOLVED end
+    if bindingDeclaration(ref_or_decl) == 0 do out SEM_TID_UNRESOLVED end
+    out sem_binding_tid_by_id(ref_or_decl.binding_id)
+end.
+
+# ═══════════════════════════════════════════════════════
+# O(1) Structural TypeId Predicates (Zero String Scanning)
+# ═══════════════════════════════════════════════════════
+
+func sem_type_valid(tid: i64) -> bool:
+    if g_sem_type_kind == 0 || tid <= 0 do out false end
+    out tid < vec_len_rt(g_sem_type_kind)
+end.
+
+func sem_type_is_poison(tid: i64) -> bool:
+    if tid < 0 do out true end
+    if not sem_type_valid(tid) do out false end
+    out ((vec_get_rt(g_sem_type_flags, tid) as int) bit_and SEM_TFLAG_POISON) != 0
+end.
+
+func sem_type_kind(tid: i64) -> TypeKind:
+    if not sem_type_valid(tid) do out TypeKind.Void end
+    out vec_get_rt(g_sem_type_kind, tid) as TypeKind
+end.
+
+func sem_type_bits(tid: i64) -> int:
+    if not sem_type_valid(tid) do out 0 end
+    out vec_get_rt(g_sem_type_bits, tid) as int
+end.
+
+func sem_type_flags(tid: i64) -> int:
+    if not sem_type_valid(tid) do out 0 end
+    out vec_get_rt(g_sem_type_flags, tid) as int
+end.
+
+func sem_type_name(tid: i64) -> string:
+    if not sem_type_valid(tid) do out fat_str_new("") end
+    out vec_get_rt(g_sem_type_name, tid) as string
+end.
+
+func sem_type_elem(tid: i64) -> i64:
+    if not sem_type_valid(tid) do out SEM_TID_UNRESOLVED end
+    out vec_get_rt(g_sem_type_elem, tid)
+end.
+
+func sem_type_val(tid: i64) -> i64:
+    if not sem_type_valid(tid) do out SEM_TID_UNRESOLVED end
+    out vec_get_rt(g_sem_type_val, tid)
+end.
+
+func sem_type_ret(tid: i64) -> i64:
+    if not sem_type_valid(tid) do out SEM_TID_UNRESOLVED end
+    out vec_get_rt(g_sem_type_ret, tid)
+end.
+
+func sem_type_params(tid: i64) -> i64:
+    if not sem_type_valid(tid) do out 0 end
+    out vec_get_rt(g_sem_type_params, tid)
+end.
+
+func sem_type_tdesc(tid: i64) -> i64:
+    if not sem_type_valid(tid) do out 0 end
+    out vec_get_rt(g_sem_type_tdesc, tid)
+end.
+
+func sem_type_quant_meta(tid: i64) -> i64:
+    if not sem_type_valid(tid) do out 0 end
+    out vec_get_rt(g_sem_type_qmeta, tid)
+end.
+
+func sem_type_decl(tid: i64) -> i64:
+    if not sem_type_valid(tid) do out 0 end
+    out vec_get_rt(g_sem_type_decl, tid)
+end.
+
+func sem_type_unwrap_ref(tid: i64) -> i64:
+    var cur = tid
+        guard = 0
+    when guard < 8 loop
+        let k = sem_type_kind(cur)
+        if k != TypeKind.Ref & k != TypeKind.MutRef do out cur end
+        let inner = sem_type_elem(cur)
+        if inner <= 0 do out cur end
+        cur = inner
+        guard = guard + 1
+    end
+    out cur
+end.
+
+func sem_type_is_string(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.String
+end.
+
+func sem_type_is_float(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Float
+end.
+
+func sem_type_is_f32(tid: i64) -> bool:
+    let u = sem_type_unwrap_ref(tid)
+    out sem_type_kind(u) == TypeKind.Float & (sem_type_flags(u) bit_and SEM_TFLAG_F32) != 0
+end.
+
+func sem_type_is_int(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Int
+end.
+
+func sem_type_is_unsigned(tid: i64) -> bool:
+    let u = sem_type_unwrap_ref(tid)
+    out sem_type_kind(u) == TypeKind.Int & (sem_type_flags(u) bit_and SEM_TFLAG_SIGNED) == 0
+end.
+
+func sem_type_is_bool(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Bool
+end.
+
+func sem_type_is_flux(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Flux
+end.
+
+func sem_type_flux_lanes(tid: i64) -> int:
+    let u = sem_type_unwrap_ref(tid)
+    if sem_type_kind(u) != TypeKind.Flux do out 0 end
+    out sem_type_val(u) as int
+end.
+
+func sem_type_is_tensor(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Tensor
+end.
+
+func sem_type_is_quantized(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.QuantizedTensor
+end.
+
+func sem_type_is_dict(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Dict
+end.
+
+func sem_type_is_array(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Array
+end.
+
+func sem_type_is_entity(tid: i64) -> bool:
+    let k = sem_type_kind(sem_type_unwrap_ref(tid))
+    out k == TypeKind.Entity || k == TypeKind.Packed || k == TypeKind.Register || k == TypeKind.Mold
+end.
+
+func sem_type_is_enum(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Enum
+end.
+
+func sem_type_is_callable(tid: i64) -> bool:
+    out sem_type_kind(sem_type_unwrap_ref(tid)) == TypeKind.Func
+end.
+
+func sem_type_is_scalar(tid: i64) -> bool:
+    let k = sem_type_kind(sem_type_unwrap_ref(tid))
+    out k == TypeKind.Int || k == TypeKind.Float || k == TypeKind.Bool
+end.
+
+export SEM_TID_POISON, SEM_TID_UNRESOLVED, SEM_TID_VOID, SEM_TID_INT, SEM_TID_I8, SEM_TID_I16, SEM_TID_I32, SEM_TID_I64,
+       SEM_TID_U8, SEM_TID_U16, SEM_TID_U32, SEM_TID_U64, SEM_TID_F32, SEM_TID_F64, SEM_TID_BOOL, SEM_TID_STRING,
+       SEM_TID_PTR, SEM_TID_NONE, SEM_TID_DICT,
+       SEM_TFLAG_SIGNED, SEM_TFLAG_F32, SEM_TFLAG_POISON, SEM_TFLAG_PACKED, SEM_TFLAG_REGISTER, SEM_TFLAG_GENERIC_PARAM,
+       SEM_OP_NONE, SEM_OP_INT, SEM_OP_FLOAT, SEM_OP_F32, SEM_OP_STRING, SEM_OP_FLUX, SEM_OP_TENSOR, SEM_OP_BOOL, SEM_OP_UNSIGNED,
+       sem_str_own, sem_intern_lookup, sem_intern_put, sem_type_push,
+       sem_facts_reset, sem_facts_begin, sem_facts_mark_verified, sem_facts_is_ready, sem_facts_generation,
+       sem_facts_node_count, sem_facts_type_count,
+       sem_node_set_full, sem_node_set, sem_node_set_op, sem_node_tid, sem_node_op_mode, sem_node_aux,
+       sem_binding_set, sem_binding_set_by_id, sem_binding_tid_by_id, sem_binding_tid,
+       sem_type_valid, sem_type_is_poison, sem_type_kind, sem_type_bits, sem_type_flags, sem_type_name,
+       sem_type_elem, sem_type_val, sem_type_ret, sem_type_params, sem_type_tdesc, sem_type_quant_meta, sem_type_decl,
+       sem_type_unwrap_ref, sem_type_is_string, sem_type_is_float, sem_type_is_f32, sem_type_is_int, sem_type_is_unsigned,
+       sem_type_is_bool, sem_type_is_flux, sem_type_flux_lanes, sem_type_is_tensor, sem_type_is_quantized,
+       sem_type_is_dict, sem_type_is_array, sem_type_is_entity, sem_type_is_enum, sem_type_is_callable, sem_type_is_scalar

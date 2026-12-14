@@ -3,11 +3,11 @@ id: "VIRC-ISS-0095"
 type: "ISSUE"
 domain: "VIRC"
 title: "Global entity field type pollution causes heap alloc integer addition to emit string concatenation and segfault"
-status: "OPEN"
+status: "CLOSED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-25"
-updated: "2026-10-25"
+updated: "2026-11-27"
 owners:
   - "compiler"
 components:
@@ -16,9 +16,12 @@ components:
   - "allocator"
   - "runtime"
 related:
-  issues: []
-  plans: []
-  reports: []
+  issues:
+    - "VIRC-ISS-0121"
+  plans:
+    - "VIRC-PLN-0071"
+  reports:
+    - "VIRC-RPT-0086"
 supersedes: null
 superseded_by: null
 tags:
@@ -230,11 +233,11 @@ Any ordinary user-space data model can silently break the compiler's own memory 
 
 ## 10. Acceptance Criteria
 
-- [ ] `compiler/src/lower/ast_to_mir/context.vri` does not populate `g_program_var_type_hash` with unqualified entity field names.
-- [ ] Reproduction probe `repro_iss_0095.vri` compiles and runs with exit code `0` across `-O0`, `-O1`, `-O2`, `-O3`.
-- [ ] Assembly output for `vir/rt/alloc.vri` (`_heap_alloc`) emits `add` for `rem_block + remainder` regardless of user entity field names.
-- [ ] Regression test added to compiler test suite `tests/` verifying entity field name collisions with runtime locals do not pollute inference.
-- [ ] Self-hosting 4-stage compiler bootstrap passes cleanly.
+- [x] `compiler/src/lower/ast_to_mir/context.vri` does not populate `g_program_var_type_hash` with unqualified entity field names.
+- [x] Reproduction probe `repro_iss_0095.vri` compiles and runs with exit code `0` across `-O0`, `-O1`, `-O2`, `-O3`.
+- [x] Assembly output for `vir/rt/alloc.vri` (`_heap_alloc`) emits `add` for `rem_block + remainder` regardless of user entity field names.
+- [x] Regression test added to compiler test suite `tests/strict_v2/entity_field_name_collision_e2e.vri` verifying entity field name collisions with runtime locals do not pollute inference.
+- [x] Self-hosting multi-stage compiler bootstrap passes cleanly.
 
 ## 11. Related Papers
 
@@ -247,3 +250,7 @@ Any ordinary user-space data model can silently break the compiler's own memory 
 | Date | Change |
 |---|---|
 | 2026-10-25 | Initial issue created following independent LLDB disassembly analysis and minimal 12-line reproduction. |
+| 2026-10-25 | Linked VIRC-PLN-0071 |
+| 2026-10-25 | Linked VIRC-RPT-0086 |
+| 2026-10-25 | Resolved and verified under VIRC-PLN-0071 and VIRC-RPT-0086. Status moved to CLOSED. |
+| 2026-11-27 | Linked VIRC-ISS-0121 |

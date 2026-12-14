@@ -20,7 +20,9 @@ substitutes for code, tests, or ordinary user documentation.
    authoritative specifications.
 
 `papers/STANDARD.md` is canonical. Do not restate its lifecycle tables, field
-definitions, or closure rules here.
+definitions, or closure rules here. Workflow D adds the repository-specific
+regression-test registration gate and per-ISSUE closure commit gate to those
+requirements.
 
 ## Evidence vocabulary
 
@@ -94,14 +96,45 @@ report. Record contradictory evidence and uncertainty.
 
 ## Workflow D — Verify and close
 
-1. Re-run the relevant tests and independent acceptance checks on the current
+1. Before closing each ISSUE, add or extend at least one automated regression
+   test that detects the issue's failure or guards its acceptance criteria.
+   Register it in the repository's `./run_tests.sh`, directly or through a
+   suite/manifest that the runner actually invokes. Follow
+   `vir-native-verification` for runner selection and execution. A test file
+   alone or an ad-hoc command does not satisfy registration.
+2. Run the owning `./run_tests.sh <group>` or applicable runner mode on the
+   current tree and verify that the registered regression test actually runs
+   and passes. A skipped, blocked, or unexecuted test does not satisfy this gate.
+   Record the ISSUE ID, test path/case ID, registration path and group/mode,
+   exact command, and result in the linked REPORT. For a REPORT covering several
+   ISSUEs, map at least one qualifying regression test to each ISSUE.
+3. Re-run the relevant tests and independent acceptance checks on the current
    tree. Compilation alone is not sufficient verification.
-2. Confirm the REPORT is accepted and links reciprocally to its PLAN and ISSUEs.
-3. Confirm each ISSUE acceptance criterion has direct evidence and that known
+4. Confirm the REPORT is accepted and links reciprocally to its PLAN and ISSUEs.
+5. Confirm each ISSUE acceptance criterion has direct evidence and that known
    limitations are either accepted explicitly or tracked by linked ISSUEs.
-4. Run `./paper validate` and require a clean result.
-5. Only then move the ISSUE through RESOLVED to CLOSED. Add a revision-history
-   row for each meaningful status or evidence change.
+6. Run `./paper validate` and require a clean result.
+7. Only then move the ISSUE through RESOLVED to CLOSED. Do not claim
+   `READY_FOR_CLOSE` or close an ISSUE without its registered, passing regression
+   test and recorded evidence. Add a revision-history row for each meaningful
+   status or evidence change.
+8. **Per-ISSUE Closure Commit Gate (`VIRC`, `VIRON`, `STLB`):** Whenever an
+   ISSUE in the `VIRC`, `VIRON`, or `STLB` domain transitions to `CLOSED`,
+   create **one dedicated local `git commit`** for that ISSUE after
+   `./paper registry --check` and `./paper validate` pass:
+   - Stage all files belonging to the closed ISSUE (code, regression tests,
+     synced generated/build artifacts required by the repo, linked
+     `ISSUE`/`PLAN`/`REPORT` papers, and `papers/REGISTRY.yaml`).
+   - Include the closed ISSUE ID in the commit subject (for example:
+     `feat(virc): <summary> (VIRC-ISS-XXXX)`,
+     `fix(viron): <summary> (VIRON-ISS-XXXX)`, or
+     `fix(stlb): <summary> (STLB-ISS-XXXX)`).
+   - Keep commits 1-to-1 per closed ISSUE: do not batch multiple closed ISSUEs
+     into a single commit and do not sweep unrelated dirty files into the
+     commit. If unrelated working-tree edits overlap files touched by the ISSUE
+     and cannot be cleanly separated, pause and confirm with the user before
+     committing.
+   - Do not `git push` unless the user explicitly requests it.
 
 ## Workflow E — Audit or migrate legacy documents
 
@@ -125,4 +158,5 @@ Run:
 ```
 
 Before finishing, inspect the resulting diff and report created IDs, lifecycle
-state, evidence run, unresolved limitations, and whether closure gates passed.
+state, evidence run, unresolved limitations, whether closure gates passed, and
+(for closed `VIRC`, `VIRON`, and `STLB` ISSUEs) the resulting commit hash.

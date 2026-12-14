@@ -1,0 +1,386 @@
+##
+ * vir/font/font.vri — TrueType & OpenType Font Parser
+ * ====================================================
+ * Pure Vir implementation with zero C wrappers.
+ * Validates table headers, parses cmap 4/12, head, hhea, hmtx, maxp, loca, glyf.
+ * Bounds-checked, handles missing glyphs gracefully.
+ ##
+
+include types
+import Result, Success, Failure, isFailure, unwrap from result
+import alloc, alloc_zeroed, free from alloc
+import mem_copy from copy
+import abs, min, max, clamp from math
+import sys_open, sys_read, sys_close, sys_lseek from vir.rt.syscall
+
+# ═══════════════════════════════════════════════════════
+# Font Entity & Metrics
+# ═══════════════════════════════════════════════════════
+
+entity GlyphMetrics:
+    advanceWidth:     int,
+    leftSideBearing:  int,
+    xMin:             int,
+    yMin:             int,
+    xMax:             int,
+    yMax:             int
+end.
+
+entity Font:
+    data:                ptr,
+    byteLen:             int,
+    unitsPerEm:          int,
+    numGlyphs:           int,
+    ascender:            int,
+    descender:           int,
+    lineGap:             int,
+    locaFormat:          int,
+    numberOfHMetrics:    int,
+    cmapOffset:          int,
+    cmapFormat:          int,
+    cmapSubtableOffset:  int,
+    headOffset:          int,
+    hheaOffset:          int,
+    hmtxOffset:          int,
+    maxpOffset:          int,
+    locaOffset:          int,
+    glyfOffset:          int
+end.
+
+# ═══════════════════════════════════════════════════════
+# Binary Big-Endian Readers (Bounds Checked)
+# ═══════════════════════════════════════════════════════
+
+func fontReadU8(p: ptr, len: int, offset: int) -> int:
+    if offset < 0 || offset >= len || (p as int) == 0 do out 0 end
+    out native_read_u8(p as int, offset)
+end.
+
+func fontReadU16(p: ptr, len: int, offset: int) -> int:
+    if offset < 0 || offset + 2 > len || (p as int) == 0 do out 0 end
+    let d = p as int
+    out (native_read_u8(d, offset) shl 8) bit_or native_read_u8(d, offset + 1)
+end.
+
+func fontReadI16(p: ptr, len: int, offset: int) -> int:
+    let u = fontReadU16(p, len, offset)
+    if (u bit_and 0x8000) != 0 do
+        out u - 65536
+    end
+    out u
+end.
+
+func fontReadU32(p: ptr, len: int, offset: int) -> int:
+    if offset < 0 || offset + 4 > len || (p as int) == 0 do out 0 end
+    let d = p as int
+    out (native_read_u8(d, offset) shl 24) bit_or
+        (native_read_u8(d, offset + 1) shl 16) bit_or
+        (native_read_u8(d, offset + 2) shl 8) bit_or
+        native_read_u8(d, offset + 3)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Font Parser
+# ═══════════════════════════════════════════════════════
+
+func parseFontBytes(data: ptr, byteLen: int) -> Result:
+    if (data as int) == 0 || byteLen < 12 do
+        out Failure("font buffer too small or null")
+    end
+
+    let sfntVersion = fontReadU32(data, byteLen, 0)
+    # 0x00010000 (TrueType), 0x74727565 ('true'), 0x4F54544F ('OTTO')
+    if sfntVersion != 0x00010000 & sfntVersion != 0x74727565 & sfntVersion != 0x4F54544F do
+        out Failure("unsupported font format: invalid sfntVersion")
+    end
+
+    let numTables = fontReadU16(data, byteLen, 4)
+    if numTables <= 0 || 12 + numTables * 16 > byteLen do
+        out Failure("corrupted table directory")
+    end
+
+    var cmapOff = 0; var cmapLen = 0
+    var headOff = 0; var headLen = 0
+    var hheaOff = 0; var hheaLen = 0
+    var hmtxOff = 0; var hmtxLen = 0
+    var maxpOff = 0; var maxpLen = 0
+    var locaOff = 0; var locaLen = 0
+    var glyfOff = 0; var glyfLen = 0
+
+    var i = 0
+    when i < numTables loop
+        let entryOffset = 12 + i * 16
+        let tag = fontReadU32(data, byteLen, entryOffset)
+        let off = fontReadU32(data, byteLen, entryOffset + 8)
+        let tLen = fontReadU32(data, byteLen, entryOffset + 12)
+
+        if off + tLen > byteLen do
+            out Failure("table offset extends beyond font boundary")
+        end
+
+        # 'cmap' = 0x636D6170
+        if tag == 0x636D6170 do cmapOff = off; cmapLen = tLen end
+        # 'head' = 0x68656164
+        if tag == 0x68656164 do headOff = off; headLen = tLen end
+        # 'hhea' = 0x68686561
+        if tag == 0x68686561 do hheaOff = off; hheaLen = tLen end
+        # 'hmtx' = 0x686D7478 do hmtxOff = off; hmtxLen = tLen end
+        if tag == 0x686D7478 do hmtxOff = off; hmtxLen = tLen end
+        # 'maxp' = 0x6D617870
+        if tag == 0x6D617870 do maxpOff = off; maxpLen = tLen end
+        # 'loca' = 0x6C6F6361
+        if tag == 0x6C6F6361 do locaOff = off; locaLen = tLen end
+        # 'glyf' = 0x676C7966
+        if tag == 0x676C7966 do glyfOff = off; glyfLen = tLen end
+
+        i = i + 1
+    end
+
+    if cmapOff == 0 || headOff == 0 || hheaOff == 0 || hmtxOff == 0 || maxpOff == 0 do
+        out Failure("missing required TrueType tables (head, hhea, hmtx, maxp, cmap)")
+    end
+
+    # Parse 'head'
+    let unitsPerEm = fontReadU16(data, byteLen, headOff + 18)
+    let locaFormat = fontReadI16(data, byteLen, headOff + 50)
+    if unitsPerEm <= 0 do
+        out Failure("invalid unitsPerEm in head table")
+    end
+
+    # Parse 'maxp'
+    let numGlyphs = fontReadU16(data, byteLen, maxpOff + 4)
+    if numGlyphs <= 0 do
+        out Failure("invalid numGlyphs in maxp table")
+    end
+
+    # Parse 'hhea'
+    let ascender = fontReadI16(data, byteLen, hheaOff + 4)
+    let descender = fontReadI16(data, byteLen, hheaOff + 6)
+    let lineGap = fontReadI16(data, byteLen, hheaOff + 8)
+    let numHMetrics = fontReadU16(data, byteLen, hheaOff + 34)
+
+    # Parse 'cmap'
+    let cmapNumTables = fontReadU16(data, byteLen, cmapOff + 2)
+    var selectedSubtableOff = 0
+    var selectedFormat = 0
+
+    var cIdx = 0
+    when cIdx < cmapNumTables loop
+        let subRecOff = cmapOff + 4 + cIdx * 8
+        let platformId = fontReadU16(data, byteLen, subRecOff)
+        let encodingId = fontReadU16(data, byteLen, subRecOff + 2)
+        let subOff = fontReadU32(data, byteLen, subRecOff + 4)
+        let actualSubOff = cmapOff + subOff
+
+        let subFmt = fontReadU16(data, byteLen, actualSubOff)
+
+        # Prioritize Format 12 (Unicode full) then Format 4 (Unicode BMP)
+        if subFmt == 12 do
+            selectedSubtableOff = actualSubOff
+            selectedFormat = 12
+        eif subFmt == 4 & selectedFormat != 12 do
+            if platformId == 0 || (platformId == 3 & (encodingId == 1 || encodingId == 10)) do
+                selectedSubtableOff = actualSubOff
+                selectedFormat = 4
+            end
+        end
+        cIdx = cIdx + 1
+    end
+
+    if selectedSubtableOff == 0 do
+        out Failure("no supported Unicode cmap subtable (format 4 or 12) found")
+    end
+
+    out Success(Font (
+        data: data,
+        byteLen: byteLen,
+        unitsPerEm: unitsPerEm,
+        numGlyphs: numGlyphs,
+        ascender: ascender,
+        descender: descender,
+        lineGap: lineGap,
+        locaFormat: locaFormat,
+        numberOfHMetrics: numHMetrics,
+        cmapOffset: cmapOff,
+        cmapFormat: selectedFormat,
+        cmapSubtableOffset: selectedSubtableOff,
+        headOffset: headOff,
+        hheaOffset: hheaOff,
+        hmtxOffset: hmtxOff,
+        maxpOffset: maxpOff,
+        locaOffset: locaOff,
+        glyfOffset: glyfOff
+    ))
+end.
+
+# ═══════════════════════════════════════════════════════
+# Unicode Codepoint to Glyph ID Lookup
+# ═══════════════════════════════════════════════════════
+
+func glyphIndex(f: &Font, codepoint: int) -> int:
+    if codepoint < 0 || (f.data as int) == 0 do out 0 end
+
+    if f.cmapFormat == 12 do
+        # Format 12: 32-bit segment coverage
+        let nGroups = fontReadU32(f.data, f.byteLen, f.cmapSubtableOffset + 12)
+        var low = 0
+        var high = nGroups - 1
+        when low <= high loop
+            let mid = (low + high) / 2
+            let grpOff = f.cmapSubtableOffset + 16 + mid * 12
+            let startChar = fontReadU32(f.data, f.byteLen, grpOff)
+            let endChar   = fontReadU32(f.data, f.byteLen, grpOff + 4)
+            let startGid  = fontReadU32(f.data, f.byteLen, grpOff + 8)
+
+            if codepoint >= startChar & codepoint <= endChar do
+                out startGid + (codepoint - startChar)
+            eif codepoint < startChar do
+                high = mid - 1
+            else
+                low = mid + 1
+            end
+        end
+        out 0
+    end
+
+    if f.cmapFormat == 4 do
+        # Format 4: 16-bit BMP segment mapping
+        if codepoint > 0xFFFF do out 0 end
+        let segCountX2 = fontReadU16(f.data, f.byteLen, f.cmapSubtableOffset + 6)
+        let segCount = segCountX2 / 2
+        let endCodesOff = f.cmapSubtableOffset + 14
+        let startCodesOff = endCodesOff + segCountX2 + 2
+        let idDeltaOff = startCodesOff + segCountX2
+        let idRangeOff = idDeltaOff + segCountX2
+
+        var s = 0
+        when s < segCount loop
+            let endCode = fontReadU16(f.data, f.byteLen, endCodesOff + s * 2)
+            if endCode >= codepoint do
+                let startCode = fontReadU16(f.data, f.byteLen, startCodesOff + s * 2)
+                if startCode <= codepoint do
+                    let idDelta = fontReadI16(f.data, f.byteLen, idDeltaOff + s * 2)
+                    let rangeOffset = fontReadU16(f.data, f.byteLen, idRangeOff + s * 2)
+                    if rangeOffset == 0 do
+                        out (idDelta + codepoint) bit_and 0xFFFF
+                    else
+                        let glyphAddr = (idRangeOff + s * 2) + rangeOffset + 2 * (codepoint - startCode)
+                        let gid = fontReadU16(f.data, f.byteLen, glyphAddr)
+                        if gid != 0 do
+                            out (gid + idDelta) bit_and 0xFFFF
+                        end
+                        out 0
+                    end
+                end
+                out 0
+            end
+            s = s + 1
+        end
+    end
+
+    out 0
+end.
+
+# ═══════════════════════════════════════════════════════
+# Glyph Metrics Query
+# ═══════════════════════════════════════════════════════
+
+func glyphMetrics(f: &Font, glyphId: int) -> GlyphMetrics:
+    if glyphId < 0 || glyphId >= f.numGlyphs || (f.data as int) == 0 do
+        out GlyphMetrics (
+            advanceWidth: 0,
+            leftSideBearing: 0,
+            xMin: 0, yMin: 0, xMax: 0, yMax: 0
+        )
+    end
+
+    # Advance width & LSB from 'hmtx'
+    var adv = 0
+    var lsb = 0
+    if glyphId < f.numberOfHMetrics do
+        adv = fontReadU16(f.data, f.byteLen, f.hmtxOffset + glyphId * 4)
+        lsb = fontReadI16(f.data, f.byteLen, f.hmtxOffset + glyphId * 4 + 2)
+    else
+        adv = fontReadU16(f.data, f.byteLen, f.hmtxOffset + (f.numberOfHMetrics - 1) * 4)
+        lsb = fontReadI16(f.data, f.byteLen, f.hmtxOffset + f.numberOfHMetrics * 4 + (glyphId - f.numberOfHMetrics) * 2)
+    end
+
+    # Bounding box from 'glyf'
+    var xMin = 0; var yMin = 0; var xMax = 0; var yMax = 0
+    if f.glyfOffset > 0 & f.locaOffset > 0 do
+        var gOff = 0
+        var nextOff = 0
+        if f.locaFormat == 0 do
+            gOff = fontReadU16(f.data, f.byteLen, f.locaOffset + glyphId * 2) * 2
+            nextOff = fontReadU16(f.data, f.byteLen, f.locaOffset + (glyphId + 1) * 2) * 2
+        else
+            gOff = fontReadU32(f.data, f.byteLen, f.locaOffset + glyphId * 4)
+            nextOff = fontReadU32(f.data, f.byteLen, f.locaOffset + (glyphId + 1) * 4)
+        end
+
+        if nextOff > gOff do
+            let actualGlyph = f.glyfOffset + gOff
+            xMin = fontReadI16(f.data, f.byteLen, actualGlyph + 2)
+            yMin = fontReadI16(f.data, f.byteLen, actualGlyph + 4)
+            xMax = fontReadI16(f.data, f.byteLen, actualGlyph + 6)
+            yMax = fontReadI16(f.data, f.byteLen, actualGlyph + 8)
+        end
+    end
+
+    out GlyphMetrics (
+        advanceWidth: adv,
+        leftSideBearing: lsb,
+        xMin: xMin,
+        yMin: yMin,
+        xMax: xMax,
+        yMax: yMax
+    )
+end.
+
+# ═══════════════════════════════════════════════════════
+# Font Loading from File / Memory Cleanup
+# ═══════════════════════════════════════════════════════
+
+func loadFont(path: string) -> Result:
+    let p = path as int
+    let fd = sys_open(p, 0, 0)
+    if fd < 0 do
+        out Failure("cannot open font file: " + path)
+    end
+    let sz = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+
+    if sz <= 0 || sz > 134217728 do
+        sys_close(fd)
+        out Failure("invalid font file size (limit 128MB)")
+    end
+
+    let buf = alloc(sz) as ptr
+    let bytesRead = sys_read(fd, buf as int, sz)
+    sys_close(fd)
+
+    if bytesRead < sz do
+        free(buf)
+        out Failure("failed to read full font file content")
+    end
+
+    let parseRes = parseFontBytes(buf, sz)
+    if isFailure(parseRes) do
+        free(buf)
+        out parseRes
+    end
+    out parseRes
+end.
+
+func freeFont(f: &Font):
+    if (f.data as int) != 0 do
+        free(f.data)
+        f.data = null as ptr
+        f.byteLen = 0
+    end
+end.
+
+export GlyphMetrics, Font
+export parseFontBytes, loadFont, freeFont
+export glyphIndex, glyphMetrics
+export fontReadU8, fontReadU16, fontReadI16, fontReadU32

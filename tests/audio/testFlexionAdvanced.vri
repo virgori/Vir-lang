@@ -1,0 +1,147 @@
+##
+ * tests/audio/testFlexionAdvanced.vri — Flexion Phase 2: Formant Liftering & Live Streaming
+ * ===========================================================================================
+ * Verifies cepstral liftering formant preservation (`FormantMode.Preserved`) keeps vocal
+ * formant centroid anchored when pitch-shifting +5 semitones, verifies `FlexionLiveStream`
+ * emits stretched audio incrementally before flush with click-free Hann crossfades, and
+ * validates negative error guards.
+ ##
+include types
+include resona
+include flexion
+
+func assertTrue(cond: bool, label: &string):
+    if !cond do
+        print("FAIL ")
+        print(label)
+        print("\n")
+        panic(label)
+    end
+end.
+
+func measureMidCentroid(buf: &AudioBuffer) -> float:
+    let cfg = stftDefaultConfig(512, 128)
+    var plan = analysisPlanCreate(buf, cfg)
+    var cent = spectralCentroid(plan.magnitudeSpec)
+    let mid = cent.frameCount / 2
+    let hz = featureSeriesGet(cent, mid)
+    out hz
+end.
+
+func main:
+    let sr = 16000
+    let len = 2048
+
+    # 1. Synthetic vowel-like harmonic complex: f0=200 Hz, strong formant peak around 1000 Hz
+    var vowel = audioBufferCreate(1, len, sr)
+    var i = 0
+    when i < len loop
+        let t = (i as float) / (sr as float)
+        var s = 0.0
+        var h = 1
+        when h <= 12 loop
+            let fh = (h as float) * 200.0
+            let dFormant = (fh - 1000.0) / 220.0
+            let envGain = mathExp(-0.5 * dFormant * dFormant) + 0.05
+            s = s + envGain * mathSin(mathTwoPi * fh * t)
+            h = h + 1
+        end
+        audioBufferSet(vowel, 0, i, s * 0.25)
+        i = i + 1
+    end
+
+    let origCentroid = measureMidCentroid(vowel)
+    let up5 = semitonesToPitchScale(5.0)
+
+    # Shifted formants (default chipmunk behavior: spectral centroid rises ~1.335x)
+    let cfgShifted = StretchConfig(
+        timeRatio: 1.0,
+        pitchScale: up5,
+        sampleRate: sr,
+        channels: 1,
+        shortFftSize: 256,
+        standardFftSize: 512,
+        longFftSize: 1024,
+        mode: FlexionMode.Offline,
+        formantMode: FormantMode.Shifted,
+        phaseLocking: true,
+        kaiserBeta: 7.0
+    )
+    var resShifted = flexionStretch(vowel, cfgShifted)
+    assertTrue(flexionResultIsOk(resShifted), "formant_shifted_ok")
+    let shiftedCentroid = measureMidCentroid(resShifted.audio)
+
+    # Preserved formants (cepstral liftering locks spectral envelope closer to original ~1000 Hz)
+    let cfgPreserved = StretchConfig(
+        timeRatio: 1.0,
+        pitchScale: up5,
+        sampleRate: sr,
+        channels: 1,
+        shortFftSize: 256,
+        standardFftSize: 512,
+        longFftSize: 1024,
+        mode: FlexionMode.Offline,
+        formantMode: FormantMode.Preserved,
+        phaseLocking: true,
+        kaiserBeta: 7.0
+    )
+    var resPreserved = flexionStretch(vowel, cfgPreserved)
+    assertTrue(flexionResultIsOk(resPreserved), "formant_preserved_ok")
+    let preservedCentroid = measureMidCentroid(resPreserved.audio)
+
+    let shiftedDrift = mathAbs(shiftedCentroid - origCentroid)
+    let preservedDrift = mathAbs(preservedCentroid - origCentroid)
+    assertTrue(shiftedDrift > 150.0, "shifted_centroid_moves_up")
+    assertTrue(preservedDrift < shiftedDrift * 0.65, "preserved_centroid_stays_anchored")
+
+    # 2. Low-latency incremental live streaming (`FlexionLiveStream`): 8 chunks of 512 frames @ 1.25x
+    let liveCfg = flexionDefaultConfig(sr, 1, 1.25, 1.0)
+    var live = flexionLiveCreate(liveCfg, 1024, 256)
+    assertTrue(live.prepared, "live_prepared")
+
+    var totalEmittedBeforeFlush = 0
+    var totalEmittedAll = 0
+    var chunkCount = 0
+    var maxSampleAbs = 0.0
+    when chunkCount < 8 loop
+        var chBuf = audioBufferCreate(1, 512, sr)
+        var j = 0
+        when j < 512 loop
+            let idx = chunkCount * 512 + j
+            let t = (idx as float) / (sr as float)
+            audioBufferSet(chBuf, 0, j, 0.7 * mathSin(mathTwoPi * 440.0 * t))
+            j = j + 1
+        end
+        var outChunk = flexionLiveProcessChunk(live, chBuf)
+        assertTrue(flexionResultIsOk(outChunk), "live_chunk_ok")
+        totalEmittedBeforeFlush = totalEmittedBeforeFlush + outChunk.audio.frameCount
+        totalEmittedAll = totalEmittedAll + outChunk.audio.frameCount
+        var m = 0
+        when m < outChunk.audio.frameCount loop
+            let a = mathAbs(audioBufferGet(outChunk.audio, 0, m))
+            if a > maxSampleAbs do maxSampleAbs = a end
+            m = m + 1
+        end
+        chunkCount = chunkCount + 1
+    end
+
+    # Must have emitted incremental audio BEFORE flush!
+    assertTrue(totalEmittedBeforeFlush >= 3000, "live_emits_before_flush")
+
+    var tail = flexionLiveFlush(live)
+    assertTrue(flexionResultIsOk(tail), "live_flush_ok")
+    totalEmittedAll = totalEmittedAll + tail.audio.frameCount
+    # Total input = 4096 frames @ 1.25x -> expected ~5120 frames (within block/overlap tolerance)
+    assertTrue(totalEmittedAll >= 4800 & totalEmittedAll <= 5450, "live_total_duration_conserved")
+    assertTrue(maxSampleAbs > 0.3 & maxSampleAbs < 1.5, "live_amplitude_stable")
+
+    # 3. Negative guards for live stream
+    var badLive = flexionLiveCreate(liveCfg, 128, 64)
+    assertTrue(!badLive.prepared, "neg_live_bad_blocksize")
+    var badProcess = flexionLiveProcessChunk(badLive, vowel)
+    assertTrue(badProcess.errorKind == FlexionErrorKind.InvalidState, "neg_live_unprepared_process")
+
+    # Cleanup
+    print("FLEXION_ADVANCED_PASS\n")
+    out 0
+end.

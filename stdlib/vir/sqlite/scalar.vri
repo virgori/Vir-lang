@@ -1,0 +1,566 @@
+# SQLite scalar functions, byte-preserving results and UTF-8 character offsets.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import SqlValue, sqlPayload, sqlCloneValue from sql.core
+import SqlAst from sql.syntax
+import SqContext, sqFail from sqlite.codec
+import sqTokenName, sqTextEqual, sqTokenIs from sqlite.model
+import SqNumeric, sqParseNumeric, sqNumericInt, sqNumericReal, sqCoerceNumeric, sqRealValue, sqValueText from sqlite.numeric
+import sqCompare from sqlite.compare
+import str_byte_len, str_from_bytes, str_free from string.legacy
+import Slice from slice
+import sql
+
+func sqScalarId(ref tree: SqlAst, node: int) -> int:
+    let name = (sqTokenName(tree, tree.nodeToken(node)) as ptr) as int
+    var functionId = 0
+    if sqTextEqual(name as string, "typeof") do functionId = 1
+    eif sqTextEqual(name as string, "length") do functionId = 2
+    eif sqTextEqual(name as string, "octet_length") do functionId = 3
+    eif sqTextEqual(name as string, "lower") do functionId = 4
+    eif sqTextEqual(name as string, "upper") do functionId = 5
+    eif sqTextEqual(name as string, "abs") do functionId = 6
+    eif sqTextEqual(name as string, "unicode") do functionId = 7
+    eif sqTextEqual(name as string, "char") do functionId = 8
+    eif sqTextEqual(name as string, "hex") do functionId = 9
+    eif sqTextEqual(name as string, "unhex") do functionId = 10
+    eif sqTextEqual(name as string, "substr") || sqTextEqual(name as string, "substring") do functionId = 11
+    eif sqTextEqual(name as string, "instr") do functionId = 12
+    eif sqTextEqual(name as string, "replace") do functionId = 13
+    eif sqTextEqual(name as string, "trim") do functionId = 14
+    eif sqTextEqual(name as string, "ltrim") do functionId = 15
+    eif sqTextEqual(name as string, "rtrim") do functionId = 16
+    eif sqTextEqual(name as string, "nullif") do functionId = 17
+    eif sqTextEqual(name as string, "coalesce") do functionId = 18
+    eif sqTextEqual(name as string, "ifnull") do functionId = 19
+    eif sqTextEqual(name as string, "iif") || sqTextEqual(name as string, "if") do functionId = 20
+    eif sqTextEqual(name as string, "min") do functionId = 21
+    eif sqTextEqual(name as string, "max") do functionId = 22
+    eif sqTextEqual(name as string, "like") do functionId = 23
+    eif sqTextEqual(name as string, "glob") do functionId = 24
+    eif sqTextEqual(name as string, "quote") do functionId = 26
+    eif sqTextEqual(name as string, "sign") do functionId = 27
+    eif sqTextEqual(name as string, "concat") do functionId = 28
+    eif sqTextEqual(name as string, "concat_ws") do functionId = 29
+    eif sqTextEqual(name as string, "zeroblob") do functionId = 30
+    eif sqTextEqual(name as string, "count") do functionId = 101
+    eif sqTextEqual(name as string, "sum") do functionId = 102
+    eif sqTextEqual(name as string, "avg") do functionId = 103
+    eif sqTextEqual(name as string, "total") do functionId = 104
+    eif sqTextEqual(name as string, "group_concat") || sqTextEqual(name as string, "string_agg") do functionId = 105 end
+    str_free(name as string)
+    out functionId
+end.
+
+func sqCallCount(ref tree: SqlAst, node: int) -> int:
+    var argument = tree.nodeRight(node); count = 0
+    when argument >= 0 loop count = count + 1; argument = tree.nodeNext(argument) end
+    out count
+end.
+
+func sqScalarCheck(ref context: SqContext, ref tree: SqlAst, node: int) -> int:
+    let functionId = sqScalarId(tree, node); count = sqCallCount(tree, node)
+    var valid = false
+    if functionId == 101 do valid = count == 0 || count == 1
+    eif functionId >= 1 & functionId <= 7 || functionId == 9 || functionId == 26 || functionId == 27 || functionId == 30 || (functionId >= 102 & functionId <= 104) do valid = count == 1
+    eif functionId == 8 do valid = true
+    eif functionId == 10 || functionId >= 14 & functionId <= 16 || functionId == 105 do valid = count == 1 || count == 2
+    eif functionId == 11 || functionId == 23 do valid = count == 2 || count == 3
+    eif functionId == 12 || functionId == 17 || functionId == 19 || functionId == 24 do valid = count == 2
+    eif functionId == 13 do valid = count == 3
+    eif functionId == 18 || functionId == 20 || functionId == 29 do valid = count >= 2
+    eif functionId == 21 || functionId == 22 || functionId == 28 do valid = count >= 1 end
+    if functionId == 105 & sqTokenIs(tree, tree.nodeToken(node), "string_agg") do valid = count == 2 end
+    if functionId == 0 do sqFail(context, 1, tree.nodeStart(node), "no such SQLite function")
+    eif !valid do sqFail(context, 1, tree.nodeStart(node), "wrong number of SQLite function arguments") end
+    out functionId
+end.
+
+func sqUtf8Next(source: int, size: int, position: int) -> int:
+    if position >= size do out size end
+    let byte = native_read_u8(source, position)
+    var count = 1
+    if byte >= 194 & byte <= 223 do count = 2
+    eif byte >= 224 & byte <= 239 do count = 3
+    eif byte >= 240 & byte <= 244 do count = 4 end
+    if count > size - position do out position + 1 end
+    var index = 1
+    when index < count loop
+        let next = native_read_u8(source, position + index)
+        if next < 128 || next > 191 do out position + 1 end
+        index = index + 1
+    end
+    out position + count
+end.
+
+func sqUtf8Code(source: int, size: int, position: int) -> int:
+    let next = sqUtf8Next(source, size, position); count = next - position; first = native_read_u8(source, position)
+    if count == 1 do out first end
+    var result = first and (127 shr count); index = position + 1
+    when index < next loop result = (result shl 6) or (native_read_u8(source, index) and 63); index = index + 1 end
+    if result > 1114111 || result >= 55296 & result <= 57343 || result == 65534 || result == 65535 do out 65533 end
+    out result
+end.
+
+func sqUtf8Put(ref target: Buffer, codepoint: int):
+    var point = codepoint
+    if point < 0 || point > 1114111 do point = 65533 end
+    if point < 128 do buffer_push(target, point)
+    eif point < 2048 do buffer_push(target, 192 or (point shr 6)); buffer_push(target, 128 or (point and 63))
+    eif point < 65536 do
+        buffer_push(target, 224 or (point shr 12)); buffer_push(target, 128 or ((point shr 6) and 63)); buffer_push(target, 128 or (point and 63))
+    else
+        buffer_push(target, 240 or (point shr 18)); buffer_push(target, 128 or ((point shr 12) and 63))
+        buffer_push(target, 128 or ((point shr 6) and 63)); buffer_push(target, 128 or (point and 63))
+    end
+end.
+
+func sqScalarText(ref bytes: Buffer) -> SqlValue:
+    let text = (str_from_bytes(bytes.data, bytes.len) as ptr) as int
+    let value = sql.text(text as string)
+    str_free(text as string)
+    out value
+end.
+
+func sqScalarAppend:
+    ref context: SqContext; target: Buffer
+    in source: int; size: int
+    if size < 0 || target.len > context.maximumValueBytes || size > context.maximumValueBytes - target.len do
+        sqFail(context, 18, 0, "configured SQLite value byte budget exceeded"); out
+    end
+    if context.code == 0 do buffer_write_bytes(target, source as ptr, size) end
+end.
+
+func sqByteEqual(first: int, second: int, size: int) -> bool:
+    var index = 0
+    when index < size loop
+        if native_read_u8(first, index) != native_read_u8(second, index) do out false end
+        index = index + 1
+    end
+    out true
+end.
+
+func sqSaturatedAdd(first: int, second: int) -> int:
+    if second > 0 & first > 9223372036854775807 - second do out 9223372036854775807 end
+    if second < 0 & first < -9223372036854775807 - 1 - second do out -9223372036854775807 - 1 end
+    out first + second
+end.
+
+func sqScalarSubstring(ref arguments: Buffer) -> SqlValue:
+    let address = native_read_i64(arguments.data, 0); item = sqlPayload(address)
+        startAddress = native_read_i64(arguments.data, 8)
+    if item.tag == 0 || sqlPayload(startAddress).tag == 0 do out sql.null() end
+    if arguments.len == 24 & sqlPayload(native_read_i64(arguments.data, 16)).tag == 0 do out sql.null() end
+    sqCoerceNumeric(startAddress, true)
+    let text = (sqValueText(address) as ptr) as int; bytes = str_byte_len(text as string)
+    var offsets = buffer_new(64); position = 0
+    buffer_push_u64(offsets, 0)
+    if item.tag != 4 do
+        when position < bytes & native_read_u8(text, position) != 0 loop
+            position = sqUtf8Next(text, bytes, position); buffer_push_u64(offsets, position)
+        end
+    end
+    var length = offsets.len / 8 - 1
+    if item.tag == 4 do length = bytes end
+    var first = sqNumericInt(startAddress); count = length
+    if arguments.len == 24 do
+        let countAddress = native_read_i64(arguments.data, 16)
+        sqCoerceNumeric(countAddress, true)
+        count = sqNumericInt(countAddress)
+    end
+    # Match SQLite substrFunc's normalization before clipping to the input.
+    # Doing the clipping first changes INT64_MIN/MAX and negative lengths.
+    if first < 0 do
+        first = first + length
+        if first < 0 do
+            if count < 0 do count = 0 else count = count + first end
+            first = 0
+        end
+    eif first > 0 do first = first - 1
+    eif count > 0 do count = count - 1 end
+    if count < 0 do
+        if count < -first do count = first else count = -count end
+        first = first - count
+    end
+    if first > length do first = length end
+    if count > length - first do count = length - first end
+    let last = first + count
+    var beginByte = first; endByte = last
+    if item.tag != 4 do beginByte = native_read_i64(offsets.data, first * 8); endByte = native_read_i64(offsets.data, last * 8) end
+    var result = sql.null()
+    result.free()
+    if item.tag == 4 do result = sql.blob(Slice(data: (text + beginByte) as ptr, len: endByte - beginByte))
+    else
+        let copied = (str_from_bytes((text + beginByte) as ptr, endByte - beginByte) as ptr) as int
+        result = sql.text(copied as string); str_free(copied as string)
+    end
+    buffer_free(offsets); str_free(text as string)
+    out result
+end.
+
+func sqHexDigit(byte: int) -> int:
+    if byte >= 48 & byte <= 57 do out byte - 48 end
+    if byte >= 65 & byte <= 70 do out byte - 55 end
+    if byte >= 97 & byte <= 102 do out byte - 87 end
+    out -1
+end.
+
+# Iterative matching keeps wildcard input off the native call stack.
+func sqPattern -> bool:
+    in pattern: int; patternSize: int; text: int; textSize: int
+       glob: bool; escape: int
+    var p = 0; s = 0; starPattern = -1; starText = 0
+    when p < patternSize & native_read_u8(pattern, p) != 0 || s < textSize & native_read_u8(text, s) != 0 loop
+        let patternEnd = p >= patternSize || native_read_u8(pattern, p) == 0
+            textEnd = s >= textSize || native_read_u8(text, s) == 0
+        var matched = false; next = p
+        if !patternEnd do
+            var point = sqUtf8Code(pattern, patternSize, p)
+            next = sqUtf8Next(pattern, patternSize, p)
+            if !glob & point == escape do
+                if next >= patternSize || native_read_u8(pattern, next) == 0 do out false end
+                point = sqUtf8Code(pattern, patternSize, next)
+                next = sqUtf8Next(pattern, patternSize, next)
+                if !textEnd do
+                    var character = sqUtf8Code(text, textSize, s)
+                    if point >= 65 & point <= 90 do point = point + 32 end
+                    if character >= 65 & character <= 90 do character = character + 32 end
+                    matched = point == character
+                end
+            eif glob & point == 42 || !glob & point == 37 do
+                starPattern = next; starText = s; p = next; skip
+            eif !textEnd do
+                var character = sqUtf8Code(text, textSize, s)
+                if glob & point == 63 || !glob & point == 95 do matched = true
+                eif glob & point == 91 do
+                    var inverted = false; member = false; previous = -1; closed = false
+                    if next < patternSize & native_read_u8(pattern, next) == 94 do inverted = true; next = next + 1 end
+                    if next < patternSize & native_read_u8(pattern, next) == 93 do
+                        member = character == 93; previous = 93; next = next + 1
+                    end
+                    when next < patternSize & native_read_u8(pattern, next) != 0 loop
+                        let item = sqUtf8Code(pattern, patternSize, next)
+                        next = sqUtf8Next(pattern, patternSize, next)
+                        if item == 93 do closed = true; break end
+                        if item == 45 & previous >= 0 & next < patternSize & native_read_u8(pattern, next) != 93 & native_read_u8(pattern, next) != 0 do
+                            let upper = sqUtf8Code(pattern, patternSize, next)
+                            next = sqUtf8Next(pattern, patternSize, next)
+                            if character >= previous & character <= upper do member = true end
+                            previous = -1
+                        else
+                            if character == item do member = true end
+                            previous = item
+                        end
+                    end
+                    if !closed do out false end
+                    matched = member != inverted
+                else
+                    if !glob do
+                        if point >= 65 & point <= 90 do point = point + 32 end
+                        if character >= 65 & character <= 90 do character = character + 32 end
+                    end
+                    matched = point == character
+                end
+            end
+        end
+        if matched do p = next; s = sqUtf8Next(text, textSize, s)
+        eif starPattern >= 0 & starText < textSize & native_read_u8(text, starText) != 0 do
+            starText = sqUtf8Next(text, textSize, starText); s = starText; p = starPattern
+        else out false end
+    end
+    out true
+end.
+
+func sqTrimMember -> bool:
+    in text: int; width: int; characters: int; size: int
+    var position = 0
+    when position < size loop
+        let next = sqUtf8Next(characters, size, position)
+        if next - position == width & sqByteEqual(text, characters + position, width) do out true end
+        position = next
+    end
+    out false
+end.
+
+func sqScalar -> SqlValue:
+    ref context: SqContext; arguments: Buffer
+    in functionId: int
+    let count = arguments.len / 8
+    var first = 0
+    if count > 0 do first = native_read_i64(arguments.data, 0) end
+    if functionId == 8 do
+        var bytes = buffer_new(64); index = 0
+        when index < count loop
+            let address = native_read_i64(arguments.data, index * 8)
+            sqCoerceNumeric(address, true)
+            var point = 0
+            if sqlPayload(address).tag != 0 do point = sqNumericInt(address) end
+            sqUtf8Put(bytes, point); index = index + 1
+            if bytes.len > context.maximumValueBytes do buffer_free(bytes); sqFail(context, 18, 0, "configured SQLite value byte budget exceeded"); out sql.null() end
+        end
+        let value = sqScalarText(bytes)
+        buffer_free(bytes); out value
+    end
+    let item = sqlPayload(first)
+    if functionId == 1 do
+        if item.tag == 0 do out sql.text("null") end
+        if item.tag == 1 || item.tag == 5 do out sql.text("integer") end
+        if item.tag == 2 do out sql.text("real") end
+        if item.tag == 3 do out sql.text("text") end
+        out sql.text("blob")
+    end
+    if functionId == 28 || functionId == 29 do
+        if functionId == 29 & item.tag == 0 do out sql.null() end
+        var output = buffer_new(64); index = 0; separator = 0; written = false
+        if functionId == 29 do separator = (sqValueText(first) as ptr) as int; index = 1 end
+        when index < count loop
+            let address = native_read_i64(arguments.data, index * 8)
+            if sqlPayload(address).tag != 0 do
+                if written & separator != 0 do sqScalarAppend(context, output, separator, str_byte_len(separator as string)) end
+                let text = (sqValueText(address) as ptr) as int
+                sqScalarAppend(context, output, text, str_byte_len(text as string)); str_free(text as string); written = true
+            end
+            index = index + 1
+        end
+        let value = sqScalarText(output)
+        buffer_free(output); if separator != 0 do str_free(separator as string) end
+        out value
+    end
+    if functionId == 17 do
+        let second = native_read_i64(arguments.data, 8)
+        if item.tag != 0 & sqlPayload(second).tag != 0 & sqCompare(context, first, second) == 0 do out sql.null() end
+        out SqlValue(storage: sqlCloneValue(first))
+    end
+    if functionId == 21 || functionId == 22 do
+        var chosen = first; index = 0
+        when index < count loop
+            let address = native_read_i64(arguments.data, index * 8)
+            if sqlPayload(address).tag == 0 do out sql.null() end
+            let order = sqCompare(context, address, chosen)
+            if functionId == 21 & order <= 0 || functionId == 22 & order > 0 do chosen = address end
+            index = index + 1
+        end
+        out SqlValue(storage: sqlCloneValue(chosen))
+    end
+    if functionId == 26 do
+        if item.tag == 0 do out sql.text("NULL") end
+        if item.tag == 1 || item.tag == 2 do
+            if item.tag == 2 & ((native_read_i64(first, 16) shr 52) and 2047) == 2047 do
+                if native_read_i64(first, 16) < 0 do out sql.text("-9.0e+999") end
+                out sql.text("9.0e+999")
+            end
+            let text = (sqValueText(first) as ptr) as int
+            let value = sql.text(text as string)
+            str_free(text as string); out value
+        end
+        let source = (item.content as ptr) as int; size = str_byte_len(source as string)
+        var bytes = buffer_new(64); index = 0
+        if item.tag == 4 do
+            buffer_push(bytes, 88); buffer_push(bytes, 39)
+            let alphabet = "0123456789ABCDEF" as int
+            when index < size loop
+                let byte = native_read_u8(source, index)
+                buffer_push(bytes, native_read_u8(alphabet, byte shr 4)); buffer_push(bytes, native_read_u8(alphabet, byte and 15)); index = index + 1
+            end
+        else
+            buffer_push(bytes, 39)
+            when index < size & native_read_u8(source, index) != 0 loop
+                let byte = native_read_u8(source, index)
+                buffer_push(bytes, byte); if byte == 39 do buffer_push(bytes, byte) end
+                index = index + 1
+            end
+        end
+        buffer_push(bytes, 39)
+        let value = sqScalarText(bytes)
+        buffer_free(bytes); out value
+    end
+    if functionId == 9 & item.tag == 0 do out sql.text("") end
+    if functionId == 30 & item.tag == 0 do out sql.blob(Slice(data: 0 as ptr, len: 0)) end
+    if functionId == 23 || functionId == 24 do
+        let second = native_read_i64(arguments.data, 8)
+        var escape = -1
+        if count == 3 do
+            let third = native_read_i64(arguments.data, 16)
+            if sqlPayload(third).tag == 0 do out sql.null() end
+            let escaped = (sqValueText(third) as ptr) as int; available = str_byte_len(escaped as string)
+            var width = 0
+            when width < available & native_read_u8(escaped, width) != 0 loop width = width + 1 end
+            if width == 0 || sqUtf8Next(escaped, width, 0) != width do
+                str_free(escaped as string); sqFail(context, 1, 0, "ESCAPE expression must be a single character"); out sql.null()
+            end
+            escape = sqUtf8Code(escaped, width, 0); str_free(escaped as string)
+        end
+        if item.tag == 0 || sqlPayload(second).tag == 0 do out sql.null() end
+        let pattern = (sqValueText(first) as ptr) as int; text = (sqValueText(second) as ptr) as int
+            matches = sqPattern(pattern, str_byte_len(pattern as string), text, str_byte_len(text as string), functionId == 24, escape)
+        str_free(pattern as string); str_free(text as string)
+        if matches do out sql.integer(1) end
+        out sql.integer(0)
+    end
+    if item.tag == 0 do out sql.null() end
+    if functionId == 11 do out sqScalarSubstring(arguments) end
+    if functionId == 6 || functionId == 27 || functionId == 30 do
+        let originalType = item.tag
+        if functionId == 27 & item.tag == 4 do out sql.null() end
+        if functionId == 27 & (item.tag == 3 || item.tag == 4) do
+            let source = (item.content as ptr) as int
+            var checked: SqNumeric = sqParseNumeric(source, str_byte_len(source as string), false, false, false)
+            let valid = checked.valid
+            checked.value.free()
+            if !valid do out sql.null() end
+        end
+        sqCoerceNumeric(first, true)
+        if functionId == 30 do
+            let size = sqNumericInt(first)
+            if size > context.maximumValueBytes do sqFail(context, 18, 0, "configured SQLite value byte budget exceeded"); out sql.null() end
+            var bytes = buffer_new(64); index = 0
+            when index < size loop buffer_push(bytes, 0); index = index + 1 end
+            let value = sql.blob(Slice(data: bytes.data, len: bytes.len))
+            buffer_free(bytes); out value
+        end
+        if functionId == 27 do
+            let value = sqNumericReal(first)
+            if value < 0.0 do out sql.integer(-1) end
+            if value > 0.0 do out sql.integer(1) end
+            out sql.integer(0)
+        end
+        if originalType == 1 do
+            if item.integral == -9223372036854775807 - 1 do sqFail(context, 1, 0, "SQLite integer overflow"); out sql.null() end
+            var absolute = item.integral
+            if absolute < 0 do absolute = -absolute end
+            out sql.integer(absolute)
+        end
+        var absolute = sqNumericReal(first)
+        if absolute < 0.0 do absolute = -absolute end
+        out sqRealValue(absolute)
+    end
+    let text = (sqValueText(first) as ptr) as int; size = str_byte_len(text as string)
+    if functionId == 2 || functionId == 3 || functionId == 7 do
+        var length = 0; position = 0
+        if functionId == 3 || item.tag == 4 & functionId == 2 do length = size
+        else
+            when position < size & native_read_u8(text, position) != 0 loop position = sqUtf8Next(text, size, position); length = length + 1 end
+        end
+        var value = sql.null()
+        value.free()
+        if functionId == 7 do
+            if size == 0 || native_read_u8(text, 0) == 0 do value = sql.null()
+            else value = sql.integer(sqUtf8Code(text, size, 0)) end
+        else value = sql.integer(length) end
+        str_free(text as string); out value
+    end
+    var output = buffer_new(64)
+    if functionId == 4 || functionId == 5 do
+        var index = 0
+        when index < size loop
+            var byte = native_read_u8(text, index)
+            if functionId == 4 & byte >= 65 & byte <= 90 do byte = byte + 32
+            eif functionId == 5 & byte >= 97 & byte <= 122 do byte = byte - 32 end
+            buffer_push(output, byte); index = index + 1
+        end
+    eif functionId == 9 do
+        if size > context.maximumValueBytes / 2 do
+            str_free(text as string); buffer_free(output); sqFail(context, 18, 0, "configured SQLite value byte budget exceeded"); out sql.null()
+        end
+        let alphabet = "0123456789ABCDEF" as int
+        var index = 0
+        when index < size loop
+            let byte = native_read_u8(text, index)
+            buffer_push(output, native_read_u8(alphabet, byte shr 4)); buffer_push(output, native_read_u8(alphabet, byte and 15)); index = index + 1
+        end
+    eif functionId == 10 do
+        var ignored = 0; high = -1; index = 0; valid = true
+        if count == 2 do
+            let address = native_read_i64(arguments.data, 8)
+            if sqlPayload(address).tag == 0 do str_free(text as string); buffer_free(output); out sql.null() end
+            ignored = (sqValueText(address) as ptr) as int
+        end
+        when index < size & valid & native_read_u8(text, index) != 0 loop
+            let byte = native_read_u8(text, index); digit = sqHexDigit(byte)
+            if digit >= 0 do
+                if high < 0 do high = digit
+                else buffer_push(output, high * 16 + digit); high = -1 end
+            else
+                var found = false; position = 0
+                let point = sqUtf8Code(text, size, index)
+                if ignored != 0 do
+                    when position < str_byte_len(ignored as string) loop
+                        if sqUtf8Code(ignored, str_byte_len(ignored as string), position) == point do found = true; break end
+                        position = sqUtf8Next(ignored, str_byte_len(ignored as string), position)
+                    end
+                end
+                if !found || high >= 0 do valid = false end
+                index = sqUtf8Next(text, size, index); skip
+            end
+            index = index + 1
+        end
+        if ignored != 0 do str_free(ignored as string) end
+        str_free(text as string)
+        var value = sql.null()
+        if valid & high < 0 do value.free(); value = sql.blob(Slice(data: output.data, len: output.len)) end
+        buffer_free(output); out value
+    eif functionId >= 14 & functionId <= 16 do
+        var characters = (" " as ptr) as int; owned = false
+        if count == 2 do
+            let second = native_read_i64(arguments.data, 8)
+            if sqlPayload(second).tag == 0 do str_free(text as string); buffer_free(output); out sql.null() end
+            characters = (sqValueText(second) as ptr) as int; owned = true
+        end
+        var characterSize = 0
+        let available = str_byte_len(characters as string)
+        when characterSize < available & native_read_u8(characters, characterSize) != 0 loop characterSize = characterSize + 1 end
+        var begin = 0; finish = size
+        if functionId != 16 do
+            when begin < finish loop
+                let next = sqUtf8Next(text, size, begin)
+                if !sqTrimMember(text + begin, next - begin, characters, characterSize) do break end
+                begin = next
+            end
+        end
+        if functionId != 15 do
+            var position = begin; last = begin
+            when position < finish loop
+                let next = sqUtf8Next(text, size, position)
+                if !sqTrimMember(text + position, next - position, characters, characterSize) do last = next end
+                position = next
+            end
+            finish = last
+        end
+        buffer_write_bytes(output, (text + begin) as ptr, finish - begin)
+        if owned do str_free(characters as string) end
+    eif functionId == 12 || functionId == 13 do
+        let secondAddress = native_read_i64(arguments.data, 8)
+        if sqlPayload(secondAddress).tag == 0 do str_free(text as string); buffer_free(output); out sql.null() end
+        let needle = (sqValueText(secondAddress) as ptr) as int; needleSize = str_byte_len(needle as string)
+        var replacement = 0
+        if functionId == 13 do
+            let thirdAddress = native_read_i64(arguments.data, 16)
+            if sqlPayload(thirdAddress).tag == 0 do str_free(text as string); str_free(needle as string); buffer_free(output); out sql.null() end
+            replacement = (sqValueText(thirdAddress) as ptr) as int
+        end
+        var position = 0; character = 1; foundAt = 0
+        if needleSize == 0 & functionId == 12 do foundAt = 1 end
+        when position < size & foundAt == 0 loop
+            if needleSize > 0 & needleSize <= size - position & sqByteEqual(text + position, needle, needleSize) do
+                if functionId == 12 do foundAt = character; break end
+                sqScalarAppend(context, output, replacement, str_byte_len(replacement as string)); position = position + needleSize
+            else
+                var next = position + 1
+                if functionId == 12 & !(item.tag == 4 & sqlPayload(secondAddress).tag == 4) do next = sqUtf8Next(text, size, position) end
+                sqScalarAppend(context, output, text + position, next - position); position = next
+            end
+            character = character + 1
+        end
+        str_free(needle as string); if replacement != 0 do str_free(replacement as string) end
+        if functionId == 12 do str_free(text as string); buffer_free(output); out sql.integer(foundAt) end
+    else sqFail(context, 1, 0, "SQLite scalar function has no executor") end
+    str_free(text as string)
+    let value = sqScalarText(output)
+    buffer_free(output)
+    out value
+end.
+
+export sqScalarId, sqCallCount, sqScalarCheck, sqScalar
+export sqUtf8Next, sqUtf8Code, sqUtf8Put, sqByteEqual, sqScalarText
+export sqHexDigit
+export sqScalarAppend

@@ -1,0 +1,245 @@
+##
+ * stdlib/vir/scaena/model.vri — Scaena Scene Graph & Command List Data Model
+ * ===========================================================================
+ * STLB-PLN-0062 Phase 2: Arena-native retained scene model for high-throughput
+ * 2D composition (backdrop + retained overlay layers + compact 64-byte primitive
+ * commands). Portable across macOS, Linux, and Windows.
+ ##
+module vir.scaena.model
+
+include pictura.model
+include audio.math
+
+const SCAENA_MAX_LAYERS: int = 16
+const SCAENA_CMD_STRIDE: int = 64
+
+enum ScaenaPrimitiveKind:
+    None = 0,
+    LineAa = 1,
+    EllipseStroke = 2,
+    EllipseFill = 3,
+    RoundedRectFill = 4,
+    LayerBlit = 5
+end.
+
+entity ScaenaScene:
+    width: int,
+    height: int,
+    hasBackdrop: bool,
+    backdrop: Surface,
+    layerCount: int,
+    layerPixels: ptr,
+    layerWidths: ptr,
+    layerHeights: ptr,
+    layerStrides: ptr,
+    commandData: ptr,
+    commandCount: int,
+    commandCapacity: int
+end.
+
+func scaenaWriteU32Le(base: int, offset: int, val: int):
+    native_write_u8(base, offset, val bit_and 255)
+    native_write_u8(base, offset + 1, (val shr 8) bit_and 255)
+    native_write_u8(base, offset + 2, (val shr 16) bit_and 255)
+    native_write_u8(base, offset + 3, (val shr 24) bit_and 255)
+end.
+
+func scaenaReadU32Le(base: int, offset: int) -> int:
+    let b0 = native_read_u8(base, offset)
+    let b1 = native_read_u8(base, offset + 1)
+    let b2 = native_read_u8(base, offset + 2)
+    let b3 = native_read_u8(base, offset + 3)
+    out b0 bit_or (b1 shl 8) bit_or (b2 shl 16) bit_or (b3 shl 24)
+end.
+
+func scaenaFloatToF32Bits(value: float) -> int:
+    if value == 0.0 do out 0 end
+    var signBit = 0
+    var x = value
+    if x < 0.0 do
+        signBit = 1
+        x = 0.0 - x
+    end
+    var exp = 127
+    when x >= 2.0 & exp < 254 loop
+        x = x * 0.5
+        exp = exp + 1
+    end
+    when x < 1.0 & exp > 1 loop
+        x = x * 2.0
+        exp = exp - 1
+    end
+    if exp >= 254 do
+        out (signBit shl 31) bit_or (254 shl 23) bit_or 0x7FFFFF
+    end
+    if x < 1.0 do out (signBit shl 31) end
+    var mant = ((x - 1.0) * 8388608.0 + 0.5) as int
+    if mant >= 8388608 do
+        mant = 0
+        exp = exp + 1
+    end
+    out (signBit shl 31) bit_or ((exp bit_and 255) shl 23) bit_or (mant bit_and 0x7FFFFF)
+end.
+
+func scaenaWriteF32Le(base: int, offset: int, value: float):
+    let bits = scaenaFloatToF32Bits(value)
+    scaenaWriteU32Le(base, offset, bits)
+end.
+
+func scaenaReadF32Le(base: int, offset: int) -> float:
+    let bits = scaenaReadU32Le(base, offset)
+    let signBit = (bits shr 31) bit_and 1
+    let expBits = (bits shr 23) bit_and 255
+    let fracBits = bits bit_and 0x7FFFFF
+    if expBits == 0 & fracBits == 0 do out 0.0 end
+    if expBits == 255 do out 0.0 end
+    var mant = 1.0 + (fracBits as float) / 8388608.0
+    var e = expBits - 127
+    if expBits == 0 do
+        mant = (fracBits as float) / 8388608.0
+        e = -126
+    end
+    var val = mant
+    when e > 0 loop
+        val = val * 2.0
+        e = e - 1
+    end
+    when e < 0 loop
+        val = val * 0.5
+        e = e + 1
+    end
+    if signBit != 0 do val = 0.0 - val end
+    out val
+end.
+
+func scaenaPackRgba(color: &RgbaColor) -> int:
+    let r = clampByte(color.r)
+    let g = clampByte(color.g)
+    let b = clampByte(color.b)
+    let a = clampByte(color.a)
+    out r bit_or (g shl 8) bit_or (b shl 16) bit_or (a shl 24)
+end.
+
+func scaenaBlendModeToInt(mode: BlendMode) -> int:
+    var code = 0
+    case mode
+        BlendMode.Additive: code = 1
+        BlendMode.Screen: code = 2
+        BlendMode.Multiply: code = 3
+        else code = 0
+    end
+    out code
+end.
+
+func scaenaIntToBlendMode(code: int) -> BlendMode:
+    var mode = BlendMode.SourceOver
+    case code
+        1: mode = BlendMode.Additive
+        2: mode = BlendMode.Screen
+        3: mode = BlendMode.Multiply
+        else mode = BlendMode.SourceOver
+    end
+    out mode
+end.
+
+func scaenaCreate(width: int, height: int) -> ScaenaScene:
+    let cap = 512
+    let cmdMem = alloc(cap * SCAENA_CMD_STRIDE)
+    let lPix = alloc(SCAENA_MAX_LAYERS * 8)
+    let lW = alloc(SCAENA_MAX_LAYERS * 8)
+    let lH = alloc(SCAENA_MAX_LAYERS * 8)
+    let lS = alloc(SCAENA_MAX_LAYERS * 8)
+    var i = 0
+    when i < SCAENA_MAX_LAYERS loop
+        native_write_i64(lPix as int, i * 8, 0)
+        native_write_i64(lW as int, i * 8, 0)
+        native_write_i64(lH as int, i * 8, 0)
+        native_write_i64(lS as int, i * 8, 0)
+        i = i + 1
+    end
+    out ScaenaScene(
+        width: width,
+        height: height,
+        hasBackdrop: false,
+        backdrop: surfaceError(PicturaError.InvalidArgument),
+        layerCount: 0,
+        layerPixels: lPix,
+        layerWidths: lW,
+        layerHeights: lH,
+        layerStrides: lS,
+        commandData: cmdMem,
+        commandCount: 0,
+        commandCapacity: cap
+    )
+end.
+
+func scaenaIsOk(scene: &ScaenaScene) -> bool:
+    out scene.width > 0 & scene.height > 0 & scene.commandData != null
+end.
+
+func scaenaSetBackdrop(ref scene: ScaenaScene, backdrop: &Surface) -> bool:
+    if !surfaceIsOk(backdrop) || backdrop.width != scene.width || backdrop.height != scene.height do
+        out false
+    end
+    scene.backdrop = surfaceClone(backdrop)
+    scene.hasBackdrop = surfaceIsOk(scene.backdrop)
+    out scene.hasBackdrop
+end.
+
+func scaenaAddLayer(ref scene: ScaenaScene, layer: &Surface) -> int:
+    if !surfaceIsOk(layer) || scene.layerCount >= SCAENA_MAX_LAYERS do
+        out -1
+    end
+    let copied = surfaceClone(layer)
+    if !surfaceIsOk(copied) do out -1 end
+    let id = scene.layerCount
+    native_write_i64(scene.layerPixels as int, id * 8, copied.pixels as int)
+    native_write_i64(scene.layerWidths as int, id * 8, copied.width)
+    native_write_i64(scene.layerHeights as int, id * 8, copied.height)
+    native_write_i64(scene.layerStrides as int, id * 8, copied.stride)
+    scene.layerCount = id + 1
+    out id
+end.
+
+func scaenaGetLayerSurface(scene: &ScaenaScene, layerId: int) -> Surface:
+    if layerId < 0 || layerId >= scene.layerCount do
+        out surfaceError(PicturaError.InvalidArgument)
+    end
+    let p = native_read_i64(scene.layerPixels as int, layerId * 8) as ptr
+    let w = native_read_i64(scene.layerWidths as int, layerId * 8)
+    let h = native_read_i64(scene.layerHeights as int, layerId * 8)
+    let s = native_read_i64(scene.layerStrides as int, layerId * 8)
+    out Surface(
+        width: w,
+        height: h,
+        stride: s,
+        byteCount: s * h,
+        pixels: p,
+        errorKind: PicturaError.None
+    )
+end.
+
+func scaenaBeginFrame(ref scene: ScaenaScene):
+    scene.commandCount = 0
+end.
+
+func scaenaEnsureCommandSlot(ref scene: ScaenaScene) -> int:
+    if scene.commandCount >= scene.commandCapacity do
+        let newCap = scene.commandCapacity * 2
+        let newMem = alloc(newCap * SCAENA_CMD_STRIDE)
+        if newMem == null do out -1 end
+        copyBytesFast(newMem as int, scene.commandData as int, scene.commandCount * SCAENA_CMD_STRIDE)
+        scene.commandData = newMem
+        scene.commandCapacity = newCap
+    end
+    let idx = scene.commandCount
+    scene.commandCount = idx + 1
+    out idx
+end.
+
+export SCAENA_MAX_LAYERS, SCAENA_CMD_STRIDE
+export ScaenaPrimitiveKind, ScaenaScene
+export scaenaWriteU32Le, scaenaReadU32Le, scaenaWriteF32Le, scaenaReadF32Le
+export scaenaPackRgba, scaenaBlendModeToInt, scaenaIntToBlendMode
+export scaenaCreate, scaenaIsOk, scaenaSetBackdrop, scaenaAddLayer, scaenaGetLayerSurface
+export scaenaBeginFrame, scaenaEnsureCommandSlot

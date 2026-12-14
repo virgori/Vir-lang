@@ -5,7 +5,7 @@ summary: Runtime dynamic $ templates — not native source interpolation.
 source:
   - name: fmt
     path: vir/fmt/fmt.vri
-status: closed
+status: stable
 notes: >-
   $ grammar aligned with Vir native interpolation; no {} and no new compiler
   syntax. fmt.format → Result of (string). printf/printfln planned under fmt. Float specs

@@ -1,0 +1,176 @@
+# Bound, decoded query scopes. Each row owns its values; table models retain
+# their encoded records, so joining never changes a persistent table.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_free from buffer
+import alloc from alloc
+import SqlAst from sql.syntax
+import sqlCopy, sqlCloneValue, sqlReleaseValue, sqlReleaseParameters from sql.core
+import sql
+import SqContext, sqFail, sqDecodeRecord from sqlite.codec
+import SqRecord, sqRecordNew from sqlite.btree
+import SqTable, SqModel, sqFindTable, sqFindColumn, sqTableFree, sqTextEqual, sqTokenName, sqTokenIs from sqlite.model
+import sqEval, sqApplyAffinity, sqBindExpression from sqlite.expr
+import sqTruth from sqlite.numeric
+import sqRowFree from sqlite.rows
+import str_free from string.legacy
+
+func sqScopeNew() -> int:
+    let address = (alloc(104) as ptr) as int
+    if address == 0 do panic("sqlite: scope allocation failed") end
+    let table = address as SqTable
+    table.name = sqlCopy(""); table.definition = sqlCopy(""); table.rootPage = -1
+    table.columns = buffer_new(64); table.rows = buffer_new(64); table.primaryColumn = -1
+    table.qualifiers = buffer_new(64)
+    out address
+end.
+
+func sqScopeFree(address: int):
+    let table = address as SqTable
+    var position = 0
+    when position < table.rows.len loop sqRowFree(native_read_i64(table.rows.data, position)); position = position + 8 end
+    table.rows.len = 0
+    sqTableFree(address)
+end.
+
+func sqScopeColumn:
+    ref table: SqTable
+    in name: string; qualifier: string; affinity: int; hidden: bool
+    buffer_push_u64(table.columns, (sqlCopy(name) as ptr) as int)
+    buffer_push_u64(table.columns, affinity)
+    var visibility = 0
+    if hidden do visibility = -1 end
+    buffer_push_u64(table.columns, visibility)
+    buffer_push_u64(table.qualifiers, (sqlCopy(qualifier) as ptr) as int)
+end.
+
+func sqScopeTable -> int:
+    ref context: SqContext; tree: SqlAst; model: SqModel
+    in node: int
+    let result = sqScopeNew()
+    var nameNode = node; qualifier = 0
+    if (tree.nodeKind(node) as int) == 16 do
+        nameNode = tree.nodeLeft(node)
+        qualifier = (sqTokenName(tree, tree.nodeToken(tree.nodeRight(node))) as ptr) as int
+    end
+    var nameToken = tree.nodeToken(nameNode)
+    if sqTokenIs(tree, nameToken + 1, ".") do
+        if !sqTokenIs(tree, nameToken, "main") do sqFail(context, 1, tree.nodeStart(nameNode), "unknown SQLite database name") end
+        nameToken = nameToken + 2
+    end
+    let name = (sqTokenName(tree, nameToken) as ptr) as int
+        address = sqFindTable(model, name as string)
+    if qualifier == 0 do qualifier = (sqlCopy(name as string) as ptr) as int end
+    str_free(name as string)
+    if address == 0 do
+        str_free(qualifier as string); sqFail(context, 1, tree.nodeStart(nameNode), "SQLite table does not exist"); out result
+    end
+    var source = address as SqTable; target = result as SqTable
+    var position = 0
+    when position < source.columns.len loop
+        sqScopeColumn(target, native_read_i64(source.columns.data, position) as string, qualifier as string, native_read_i64(source.columns.data, position + 8), false)
+        position = position + 24
+    end
+    var aliases = buffer_new(24)
+    buffer_push_u64(aliases, "rowid" as int); buffer_push_u64(aliases, "_rowid_" as int); buffer_push_u64(aliases, "oid" as int)
+    position = 0
+    when position < aliases.len loop
+        let alias = native_read_i64(aliases.data, position)
+        if sqFindColumn(source, alias as string) < 0 do sqScopeColumn(target, alias as string, qualifier as string, 1, true) end
+        position = position + 8
+    end
+    buffer_free(aliases); str_free(qualifier as string)
+    position = 0
+    when position < source.rows.len & context.code == 0 loop
+        let entry = native_read_i64(source.rows.data, position) as SqRecord
+        var fields = sqDecodeRecord(context, entry.payload.data as int, entry.payload.len); column = 0
+        when column < source.columns.len / 24 loop
+            if column == source.primaryColumn do
+                let value = sql.integer(entry.rowid)
+                sqlReleaseValue(native_read_i64(fields.data, column * 8))
+                native_write_i64(fields.data, column * 8, value.storage)
+            eif native_read_i64(source.columns.data, column * 24 + 8) == 2 do
+                sqApplyAffinity(context, native_read_i64(fields.data, column * 8), 2)
+            end
+            column = column + 1
+        end
+        when fields.len / 8 < target.columns.len / 24 loop
+            let value = sql.integer(entry.rowid)
+            buffer_push_u64(fields, value.storage)
+        end
+        buffer_push_u64(target.rows, sqRecordNew(entry.rowid, fields)); position = position + 8
+    end
+    out result
+end.
+
+func sqScopeConcat(ref first: Buffer, ref second: Buffer) -> Buffer:
+    var result = buffer_new(first.len + second.len); position = 0
+    when position < first.len loop buffer_push_u64(result, sqlCloneValue(native_read_i64(first.data, position))); position = position + 8 end
+    position = 0
+    when position < second.len loop buffer_push_u64(result, sqlCloneValue(native_read_i64(second.data, position))); position = position + 8 end
+    out result
+end.
+
+func sqScopeJoin -> int:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer
+    in first: int; second: int; predicate: int; mode: int
+    let address = sqScopeNew()
+    var target = address as SqTable; left = first as SqTable; right = second as SqTable
+    var side = 0
+    when side < 2 loop
+        var source = first as SqTable
+        if side == 1 do source = second as SqTable end
+        var position = 0
+        when position < source.columns.len loop
+            sqScopeColumn(target, native_read_i64(source.columns.data, position) as string,
+                native_read_i64(source.qualifiers.data, position / 3) as string,
+                native_read_i64(source.columns.data, position + 8), native_read_i64(source.columns.data, position + 16) < 0)
+            position = position + 24
+        end
+        side = side + 1
+    end
+    var matchedRight = buffer_new(64); position = 0
+    if predicate >= 0 do sqBindExpression(context, tree, address, predicate) end
+    when position < right.rows.len / 8 loop buffer_push(matchedRight, 0); position = position + 1 end
+    var nullLeft = buffer_new(64); nullRight = buffer_new(64)
+    position = 0
+    when position < left.columns.len / 24 loop let value = sql.null(); buffer_push_u64(nullLeft, value.storage); position = position + 1 end
+    position = 0
+    when position < right.columns.len / 24 loop let value = sql.null(); buffer_push_u64(nullRight, value.storage); position = position + 1 end
+    var i = 0
+    when i < left.rows.len & context.code == 0 loop
+        var leftRow = native_read_i64(left.rows.data, i) as SqRecord; found = false; j = 0
+        when j < right.rows.len & context.code == 0 loop
+            var rightRow = native_read_i64(right.rows.data, j) as SqRecord
+            var fields = sqScopeConcat(leftRow.payload, rightRow.payload); accepted = true
+            if predicate >= 0 do
+                var value = sqEval(context, tree, bindings, fields, address, predicate, 0)
+                accepted = sqTruth(context, value.storage) == 1; value.free()
+            end
+            if accepted & context.code == 0 do
+                found = true; native_write_u8(matchedRight.data as int, j / 8, 1)
+                buffer_push_u64(target.rows, sqRecordNew(0, fields))
+            else sqlReleaseParameters(fields) end
+            j = j + 8
+        end
+        if !found & (mode == 1 || mode == 3) & context.code == 0 do
+            var fields = sqScopeConcat(leftRow.payload, nullRight)
+            buffer_push_u64(target.rows, sqRecordNew(0, fields))
+        end
+        i = i + 8
+    end
+    if mode == 2 || mode == 3 do
+        var j = 0
+        when j < right.rows.len & context.code == 0 loop
+            if native_read_u8(matchedRight.data as int, j / 8) == 0 do
+                var rightRow = native_read_i64(right.rows.data, j) as SqRecord
+                var fields = sqScopeConcat(nullLeft, rightRow.payload)
+                buffer_push_u64(target.rows, sqRecordNew(0, fields))
+            end
+            j = j + 8
+        end
+    end
+    sqlReleaseParameters(nullLeft); sqlReleaseParameters(nullRight); buffer_free(matchedRight)
+    out address
+end.
+
+export sqScopeNew, sqScopeFree, sqScopeColumn, sqScopeTable, sqScopeJoin

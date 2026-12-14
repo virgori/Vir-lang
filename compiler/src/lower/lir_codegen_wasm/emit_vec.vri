@@ -1,0 +1,435 @@
+##
+ * compiler/src/lower/lir_codegen_wasm/emit_vec.vri — WASI LIR Vector & SIMD Emitter
+ ##
+
+include sem_pass10_diagnostics
+import bvec_new, bvec_push, bvec_len, bvec_data_ptr, vec_new_rt, vec_push_rt, vec_get_rt, vec_len_rt from rt_vec_rt
+import write_file_bytes, print_str, print_ln, print_int, print_newline from rt_io
+import sys_exit from rt_syscall
+include rt_string_rt
+include lir
+include mir
+include ffi_imports
+include lir_codegen
+include target
+include context
+include lir_codegen_wasm_rt_stubs
+
+# Typed Wasm SIMD128 opcode table & verified emitter (rejects illegal opcodes
+# or SIMD emission when SIMD128 is disabled by `--no-simd`).
+enum WasmSimdOp:
+    V128Load    = 0x00
+    V128Store   = 0x0B
+    I64x2Splat  = 0x12
+    F64x2Splat  = 0x14
+    I64x2Add    = 0xCE
+    I64x2Sub    = 0xD1
+    I64x2Mul    = 0xD5
+    F64x2Add    = 0xF0
+    F64x2Sub    = 0xF1
+    F64x2Mul    = 0xF2
+end.
+
+func wasm_simd_op_is_legal(op_code: int) -> int:
+    if op_code == (WasmSimdOp.V128Load as int) || op_code == (WasmSimdOp.V128Store as int) ||
+       op_code == (WasmSimdOp.I64x2Splat as int) || op_code == (WasmSimdOp.F64x2Splat as int) ||
+       op_code == (WasmSimdOp.I64x2Add as int) || op_code == (WasmSimdOp.I64x2Sub as int) ||
+       op_code == (WasmSimdOp.I64x2Mul as int) || op_code == (WasmSimdOp.F64x2Add as int) ||
+       op_code == (WasmSimdOp.F64x2Sub as int) || op_code == (WasmSimdOp.F64x2Mul as int) do
+        out 1
+    end
+    out 0
+end.
+
+func wasm_emit_simd_op(code: int, op_code: int) -> int:
+    if target_has_wasm_simd128() == 0 || wasm_simd_op_is_legal(op_code) == 0 do
+        print_str("virc: error: [E-WASM-SIMD] illegal or disabled Wasm SIMD128 opcode: ")
+        print_int(op_code)
+        print_newline()
+        sys_exit(1)
+    end
+    code = bvec_push(code, 0xfd)
+    out w_u(code, op_code)
+end.
+
+func wasm_emit_simd_mem(code: int, op_code: int, align_log2: int, offset: int) -> int:
+    code = wasm_emit_simd_op(code, op_code)
+    code = w_u(code, align_log2)
+    out w_u(code, offset)
+end.
+
+func wasm_lir_emit_vec(code: int, op: int, ins: int, dst: int, src1: int, src2: int, args_base: int) -> int:
+    if op == LirOp.Splat as int do
+        sp_aux = lir_instr_aux(ins)
+        var sp_lanes = (sp_aux shr 8) and 255
+        if sp_lanes <= 0 do sp_lanes = 4 end
+        var spi = 0
+        if target_has_wasm_simd128() == 1 do
+            when spi + 2 <= sp_lanes loop
+                code = w_opnd(code, dst)
+                code = w_i64_const(code, 16 + spi * 8)
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                code = w_opnd(code, src1)
+                code = wasm_emit_simd_op(code, WasmSimdOp.I64x2Splat as int)
+                code = wasm_emit_simd_mem(code, WasmSimdOp.V128Store as int, 3, 0)
+                spi = spi + 2
+            end
+        end
+        when spi < sp_lanes loop
+            code = w_opnd(code, dst)
+            code = w_i64_const(code, 16 + spi * 8)
+            code = bvec_push(code, 0x7c)
+            code = bvec_push(code, W_I32_WRAP_I64)
+            code = w_opnd(code, src1)
+            code = bvec_push(code, 0x37)
+            code = bvec_push(code, 3)
+            code = bvec_push(code, 0)
+            spi = spi + 1
+        end
+    eif op == LirOp.Shuffle as int do
+        sh_aux = lir_instr_aux(ins)
+        var sh_lanes = (sh_aux shr 8) and 255
+        if sh_lanes <= 0 do sh_lanes = 4 end
+        let sh_mask = (sh_aux shr 32)
+        var shi = 0
+        when shi < sh_lanes loop
+            let src_lane = (sh_mask shr (shi * 4)) and 15
+            code = w_opnd(code, dst)
+            code = w_i64_const(code, 16 + shi * 8)
+            code = bvec_push(code, 0x7c)
+            code = bvec_push(code, W_I32_WRAP_I64)
+            code = w_opnd(code, src1)
+            code = w_i64_const(code, 16 + src_lane * 8)
+            code = bvec_push(code, 0x7c)
+            code = bvec_push(code, W_I32_WRAP_I64)
+            code = bvec_push(code, 0x29)
+            code = bvec_push(code, 3)
+            code = bvec_push(code, 0)
+            code = bvec_push(code, 0x37)
+            code = bvec_push(code, 3)
+            code = bvec_push(code, 0)
+            shi = shi + 1
+        end
+    eif op == LirOp.VAdd as int || op == LirOp.VSub as int || op == LirOp.VMul as int || op == LirOp.VFma as int do
+        v_aux = lir_instr_aux(ins)
+        var v_lanes = (v_aux shr 8) and 255
+        if v_lanes <= 0 do v_lanes = 4 end
+        var v_is_float = 0
+        if (v_aux and 255) == 2 || lir_instr_typ(ins) == (LirType.F64 as int) || lir_instr_typ(ins) == (LirType.F32 as int) do
+            v_is_float = 1
+        end
+        let v_l_scalar = (v_aux shr 24) and 1
+        let v_r_scalar = (v_aux shr 25) and 1
+        let v_dyn_idx = (v_aux shr 26) and 1
+        var vi = 0
+        if target_has_wasm_simd128() == 1 do
+            when vi + 2 <= v_lanes loop
+                code = w_opnd(code, dst)
+                if v_dyn_idx == 1 do
+                    code = w_local_get(code, args_base)
+                    if vi > 0 do
+                        code = w_i64_const(code, vi)
+                        code = bvec_push(code, 0x7c)
+                    end
+                    code = w_i64_const(code, 8)
+                    code = bvec_push(code, 0x7e)
+                    code = w_i64_const(code, 16)
+                    code = bvec_push(code, 0x7c)
+                else
+                    code = w_i64_const(code, 16 + vi * 8)
+                end
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                if op == LirOp.VFma as int do
+                    code = w_opnd(code, dst)
+                    if v_dyn_idx == 1 do
+                        code = w_local_get(code, args_base)
+                        if vi > 0 do
+                            code = w_i64_const(code, vi)
+                            code = bvec_push(code, 0x7c)
+                        end
+                        code = w_i64_const(code, 8)
+                        code = bvec_push(code, 0x7e)
+                        code = w_i64_const(code, 16)
+                        code = bvec_push(code, 0x7c)
+                    else
+                        code = w_i64_const(code, 16 + vi * 8)
+                    end
+                    code = bvec_push(code, 0x7c)
+                    code = bvec_push(code, W_I32_WRAP_I64)
+                    code = wasm_emit_simd_mem(code, WasmSimdOp.V128Load as int, 3, 0)
+                end
+                if v_l_scalar == 1 do
+                    code = w_opnd(code, src1)
+                    if v_is_float == 1 do
+                        code = bvec_push(code, W_F64_REINTERPRET_I64)
+                        code = wasm_emit_simd_op(code, WasmSimdOp.F64x2Splat as int)
+                    else
+                        code = wasm_emit_simd_op(code, WasmSimdOp.I64x2Splat as int)
+                    end
+                else
+                    code = w_opnd(code, src1)
+                    if v_dyn_idx == 1 do
+                        code = w_local_get(code, args_base)
+                        if vi > 0 do
+                            code = w_i64_const(code, vi)
+                            code = bvec_push(code, 0x7c)
+                        end
+                        code = w_i64_const(code, 8)
+                        code = bvec_push(code, 0x7e)
+                        code = w_i64_const(code, 16)
+                        code = bvec_push(code, 0x7c)
+                    else
+                        code = w_i64_const(code, 16 + vi * 8)
+                    end
+                    code = bvec_push(code, 0x7c)
+                    code = bvec_push(code, W_I32_WRAP_I64)
+                    code = wasm_emit_simd_mem(code, WasmSimdOp.V128Load as int, 3, 0)
+                end
+                if v_r_scalar == 1 do
+                    code = w_opnd(code, src2)
+                    if v_is_float == 1 do
+                        code = bvec_push(code, W_F64_REINTERPRET_I64)
+                        code = wasm_emit_simd_op(code, WasmSimdOp.F64x2Splat as int)
+                    else
+                        code = wasm_emit_simd_op(code, WasmSimdOp.I64x2Splat as int)
+                    end
+                else
+                    code = w_opnd(code, src2)
+                    if v_dyn_idx == 1 do
+                        code = w_local_get(code, args_base)
+                        if vi > 0 do
+                            code = w_i64_const(code, vi)
+                            code = bvec_push(code, 0x7c)
+                        end
+                        code = w_i64_const(code, 8)
+                        code = bvec_push(code, 0x7e)
+                        code = w_i64_const(code, 16)
+                        code = bvec_push(code, 0x7c)
+                    else
+                        code = w_i64_const(code, 16 + vi * 8)
+                    end
+                    code = bvec_push(code, 0x7c)
+                    code = bvec_push(code, W_I32_WRAP_I64)
+                    code = wasm_emit_simd_mem(code, WasmSimdOp.V128Load as int, 3, 0)
+                end
+                if v_is_float == 1 do
+                    if op == LirOp.VAdd as int do code = wasm_emit_simd_op(code, WasmSimdOp.F64x2Add as int) end
+                    if op == LirOp.VSub as int do code = wasm_emit_simd_op(code, WasmSimdOp.F64x2Sub as int) end
+                    if op == LirOp.VMul as int do code = wasm_emit_simd_op(code, WasmSimdOp.F64x2Mul as int) end
+                    if op == LirOp.VFma as int do
+                        wasm_lir_unsupported(op, 0)
+                    end
+                else
+                    if op == LirOp.VAdd as int do code = wasm_emit_simd_op(code, WasmSimdOp.I64x2Add as int) end
+                    if op == LirOp.VSub as int do code = wasm_emit_simd_op(code, WasmSimdOp.I64x2Sub as int) end
+                    if op == LirOp.VMul as int do code = wasm_emit_simd_op(code, WasmSimdOp.I64x2Mul as int) end
+                    if op == LirOp.VFma as int do
+                        wasm_lir_unsupported(op, 0)
+                    end
+                end
+                code = wasm_emit_simd_mem(code, WasmSimdOp.V128Store as int, 3, 0)
+                vi = vi + 2
+            end
+        end
+        when vi < v_lanes loop
+            code = w_opnd(code, dst)
+            if v_dyn_idx == 1 do
+                code = w_local_get(code, args_base)
+                if vi > 0 do
+                    code = w_i64_const(code, vi)
+                    code = bvec_push(code, 0x7c)
+                end
+                code = w_i64_const(code, 8)
+                code = bvec_push(code, 0x7e)
+                code = w_i64_const(code, 16)
+                code = bvec_push(code, 0x7c)
+            else
+                code = w_i64_const(code, 16 + vi * 8)
+            end
+            code = bvec_push(code, 0x7c)
+            code = bvec_push(code, W_I32_WRAP_I64)
+            if op == LirOp.VFma as int do
+                code = w_opnd(code, dst)
+                if v_dyn_idx == 1 do
+                    code = w_local_get(code, args_base)
+                    if vi > 0 do
+                        code = w_i64_const(code, vi)
+                        code = bvec_push(code, 0x7c)
+                    end
+                    code = w_i64_const(code, 8)
+                    code = bvec_push(code, 0x7e)
+                    code = w_i64_const(code, 16)
+                    code = bvec_push(code, 0x7c)
+                else
+                    code = w_i64_const(code, 16 + vi * 8)
+                end
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                if v_is_float == 1 do
+                    code = bvec_push(code, 0x2b)
+                else
+                    code = bvec_push(code, 0x29)
+                end
+                code = bvec_push(code, 3)
+                code = bvec_push(code, 0)
+            end
+            if v_l_scalar == 1 do
+                code = w_opnd(code, src1)
+                if v_is_float == 1 do
+                    code = bvec_push(code, W_F64_REINTERPRET_I64)
+                end
+            else
+                code = w_opnd(code, src1)
+                if v_dyn_idx == 1 do
+                    code = w_local_get(code, args_base)
+                    if vi > 0 do
+                        code = w_i64_const(code, vi)
+                        code = bvec_push(code, 0x7c)
+                    end
+                    code = w_i64_const(code, 8)
+                    code = bvec_push(code, 0x7e)
+                    code = w_i64_const(code, 16)
+                    code = bvec_push(code, 0x7c)
+                else
+                    code = w_i64_const(code, 16 + vi * 8)
+                end
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                if v_is_float == 1 do
+                    code = bvec_push(code, 0x2b)
+                else
+                    code = bvec_push(code, 0x29)
+                end
+                code = bvec_push(code, 3)
+                code = bvec_push(code, 0)
+            end
+            if v_r_scalar == 1 do
+                code = w_opnd(code, src2)
+                if v_is_float == 1 do
+                    code = bvec_push(code, W_F64_REINTERPRET_I64)
+                end
+            else
+                code = w_opnd(code, src2)
+                if v_dyn_idx == 1 do
+                    code = w_local_get(code, args_base)
+                    if vi > 0 do
+                        code = w_i64_const(code, vi)
+                        code = bvec_push(code, 0x7c)
+                    end
+                    code = w_i64_const(code, 8)
+                    code = bvec_push(code, 0x7e)
+                    code = w_i64_const(code, 16)
+                    code = bvec_push(code, 0x7c)
+                else
+                    code = w_i64_const(code, 16 + vi * 8)
+                end
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                if v_is_float == 1 do
+                    code = bvec_push(code, 0x2b)
+                else
+                    code = bvec_push(code, 0x29)
+                end
+                code = bvec_push(code, 3)
+                code = bvec_push(code, 0)
+            end
+            if v_is_float == 1 do
+                if op == LirOp.VAdd as int do code = bvec_push(code, 0xa0) end
+                if op == LirOp.VSub as int do code = bvec_push(code, 0xa1) end
+                if op == LirOp.VMul as int do code = bvec_push(code, 0xa2) end
+                if op == LirOp.VFma as int do
+                    wasm_lir_unsupported(op, 0)
+                end
+                code = bvec_push(code, 0x39)
+            else
+                if op == LirOp.VAdd as int do code = bvec_push(code, 0x7c) end
+                if op == LirOp.VSub as int do code = bvec_push(code, 0x7d) end
+                if op == LirOp.VMul as int do code = bvec_push(code, 0x7e) end
+                if op == LirOp.VFma as int do
+                    wasm_lir_unsupported(op, 0)
+                end
+                code = bvec_push(code, 0x37)
+            end
+            code = bvec_push(code, 3)
+            code = bvec_push(code, 0)
+            vi = vi + 1
+        end
+    eif op == LirOp.VLoad as int do
+        vl_aux = lir_instr_aux(ins)
+        var vl_lanes = (vl_aux shr 8) and 255
+        if vl_lanes <= 0 do vl_lanes = 4 end
+        var vli = 0
+        if target_has_wasm_simd128() == 1 do
+            when vli + 2 <= vl_lanes loop
+                code = w_opnd(code, dst)
+                code = w_i64_const(code, 16 + vli * 8)
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                code = w_opnd(code, src1)
+                code = w_i64_const(code, vli * 8)
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                code = wasm_emit_simd_mem(code, WasmSimdOp.V128Load as int, 3, 0)
+                code = wasm_emit_simd_mem(code, WasmSimdOp.V128Store as int, 3, 0)
+                vli = vli + 2
+            end
+        end
+        when vli < vl_lanes loop
+            code = w_opnd(code, dst)
+            code = w_i64_const(code, 16 + vli * 8)
+            code = bvec_push(code, 0x7c)
+            code = bvec_push(code, W_I32_WRAP_I64)
+            code = w_opnd(code, src1)
+            code = w_i64_const(code, vli * 8)
+            code = bvec_push(code, 0x7c)
+            code = bvec_push(code, W_I32_WRAP_I64)
+            code = bvec_push(code, 0x29)
+            code = bvec_push(code, 3)
+            code = bvec_push(code, 0)
+            code = bvec_push(code, 0x37)
+            code = bvec_push(code, 3)
+            code = bvec_push(code, 0)
+            vli = vli + 1
+        end
+    eif op == LirOp.VStore as int do
+        vs_aux = lir_instr_aux(ins)
+        var vs_lanes = (vs_aux shr 8) and 255
+        if vs_lanes <= 0 do vs_lanes = 4 end
+        var vsi = 0
+        if target_has_wasm_simd128() == 1 do
+            when vsi + 2 <= vs_lanes loop
+                code = w_opnd(code, src1)
+                code = w_i64_const(code, vsi * 8)
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                code = w_opnd(code, src2)
+                code = w_i64_const(code, 16 + vsi * 8)
+                code = bvec_push(code, 0x7c)
+                code = bvec_push(code, W_I32_WRAP_I64)
+                code = wasm_emit_simd_mem(code, WasmSimdOp.V128Load as int, 3, 0)
+                code = wasm_emit_simd_mem(code, WasmSimdOp.V128Store as int, 3, 0)
+                vsi = vsi + 2
+            end
+        end
+        when vsi < vs_lanes loop
+            code = w_opnd(code, src1)
+            code = w_i64_const(code, vsi * 8)
+            code = bvec_push(code, 0x7c)
+            code = bvec_push(code, W_I32_WRAP_I64)
+            code = w_opnd(code, src2)
+            code = w_i64_const(code, 16 + vsi * 8)
+            code = bvec_push(code, 0x7c)
+            code = bvec_push(code, W_I32_WRAP_I64)
+            code = bvec_push(code, 0x29)
+            code = bvec_push(code, 3)
+            code = bvec_push(code, 0)
+            code = bvec_push(code, 0x37)
+            code = bvec_push(code, 3)
+            code = bvec_push(code, 0)
+            vsi = vsi + 1
+        end
+    end
+    out code
+end.

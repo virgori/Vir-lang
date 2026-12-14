@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Eliminate redundant include and selective import pairs across compiler sources"
 status: "COMPLETED"
 created: "2026-10-02"
-updated: "2026-10-03"
+updated: "2026-10-18"
 owners:
   - "VIRC"
 components:
@@ -31,6 +31,18 @@ tags:
 # VIRC-PLN-0005 — Eliminate redundant include and selective import pairs across compiler sources
 
 ## 1. Objective
+
+Corrective continuation (2026-10-18): previous completion and Python commands
+below are historical. Current owner is native `tools/vir-pass-check/src/main.vri`
+and `run_tests.sh 3`. Retain implementation-composition includes, remove their
+redundant selective-import aliases, and compare exact compiler registry paths
+plus the existing compiler/virc namespace spellings in the hygiene gate.
+Mutation tests must detect equivalent aliases and a conflict beyond the old
+128-entry buffer; source-sized allocation must replace silent truncation.
+Preserve continuation source-marker line anchors during synchronization.
+Reverify actual modular entry from root and alternate CWD, its executable,
+generated compiler fixed point, version metadata, and the module owner group.
+Do not broaden this work to the separately tracked Vec parse failure.
 
 Enforce a single, disciplined dependency declaration per canonical module across the entire compiler source tree (`compiler/src/**/*.vri`), resolving [VIRC-ISS-0007](file:///Users/gengyang/Vir-3.0/papers/VIRC/issues/VIRC-ISS-0007_compiler_sources_redundantly_combine_include_with_selective_import.md).
 
@@ -231,6 +243,8 @@ If any unresolvable preprocessor defect is discovered, git revert the cleanup co
 
 | Date | Change |
 |---|---|
+| 2026-10-18 | Corrective continuation completed: native dependency mutations, current modular ingestion, CLI 22/22, synchronization and installed .18 fixed point pass. Owner group 3 is 86/90 with four existing Vec failures tracked separately by STLB-ISS-0007; see accepted VIRC-RPT-0017 section 14. |
+| 2026-10-18 | Reactivated after E2115 modular-ingestion failure; native alias-aware hygiene and growth mutations replace historical Python verification. |
 | 2026-10-02 | Initial plan drafted from VIRC-ISS-0007 context and preprocessor audit |
 | 2026-10-03 | Linked VIRC-RPT-0017 |
 | 2026-10-03 | Completed all phases; verified with bit-identical stage 2/stage 3 fixed point; linked VIRC-RPT-0017 |

@@ -1,0 +1,307 @@
+##
+ * stdlib/vir/flexion/engine.vri — Flexion Multi-Scale R3 Synthesis & Pitch Engine
+ * =================================================================================
+ * STLB-PLN-0053 Phase 4-5: Combines Short/Standard/Long windowed phase vocoders
+ * via partition-of-unity band crossovers, transient phase resets, and Kaiser
+ * windowed-sinc pitch resampling for independent time & pitch scaling.
+ ##
+module vir.flexion.engine
+
+include audio.math
+include audio.model
+include audio.window
+include audio.fourier
+include audio.resample
+include flexion.model
+include flexion.guide
+include flexion.phase
+include flexion.formant
+
+func sampleChannelClamped(buf: &AudioBuffer, ch: int, pos: float) -> float:
+    if buf.frameCount <= 0 || ch < 0 || ch >= buf.channels do out 0.0 end
+    out cubicHermiteSampleAt(buf.samples, ch * buf.frameStride, buf.frameCount, pos)
+end.
+
+func stretchSingleScaleWithScratch:
+    in  src: &AudioBuffer
+        ch: int
+        stretchRatio: float
+        fftSize: int
+        scale: WindowScale
+        phaseLocking: bool
+        xover: &BandCrossover
+        outFrames: int
+        scaleAccum: ptr
+        scaleNorm: ptr
+        accumOut: ptr
+    let bins = (fftSize / 2) + 1
+    let synthHop = fftSize / 4
+    let analysisHop = (synthHop as float) / stretchRatio
+    let halfFft = fftSize / 2
+    let workLen = outFrames + fftSize
+    let numFrames = ((outFrames + halfFft) / synthHop) + 2
+
+    zeroFloatArray(scaleAccum, workLen)
+    zeroFloatArray(scaleNorm, workLen)
+
+    arena:
+        let win = makeWindow(fftSize, WindowKind.Hann, true, 0.0)
+        let bandWeights = allocFloatArray(bins)
+        let binStep = (src.sampleRate as float) / (fftSize as float)
+        var minActive = bins
+        var maxActive = -1
+        var bwIdx = 0
+        when bwIdx < bins loop
+            let freqHz = (bwIdx as float) * binStep
+            let w = scaleBandWeight(freqHz, scale, xover)
+            writeSample(bandWeights, bwIdx, w)
+            if w > 1.0e-9 do
+                if bwIdx < minActive do minActive = bwIdx end
+                if bwIdx > maxActive do maxActive = bwIdx end
+            end
+            bwIdx = bwIdx + 1
+        end
+        if minActive > maxActive do out 0 end
+
+        let realBuf = allocFloatArray(fftSize)
+        let imagBuf = allocFloatArray(fftSize)
+        let curMag = allocFloatArray(bins)
+        let synthReal = allocFloatArray(bins)
+        let synthImag = allocFloatArray(bins)
+        var pv = phaseVocoderStateCreate(fftSize)
+        let usePlan = isPowerOfTwo(fftSize)
+        let plan = fftPlanCreate(fftSize)
+
+        let srcSamples = src.samples
+        let srcFrames = src.frameCount
+        let chBase = ch * src.frameStride
+
+        var f = 0
+        when f < numFrames loop
+            let aStart = ((f as float) * analysisHop) - (halfFft as float)
+            let iStart = mathFloor(aStart) as int
+            let frac = aStart - (iStart as float)
+            let frac2 = frac * frac
+            let frac3 = frac2 * frac
+            let fastInterior = iStart >= 1 & (iStart + fftSize + 2) < srcFrames
+            var n = 0
+            if fastInterior do
+                when n < fftSize loop
+                    let p = chBase + iStart + n
+                    let y0: float = srcSamples[p - 1]
+                    let y1: float = srcSamples[p]
+                    let y2: float = srcSamples[p + 1]
+                    let y3: float = srcSamples[p + 2]
+                    let c0 = y1
+                    let c1 = 0.5 * (y2 - y0)
+                    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+                    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+                    let s = ((c3 * frac + c2) * frac + c1) * frac + c0
+                    let wv: float = win[n]
+                    realBuf[n] = s * wv
+                    imagBuf[n] = 0.0
+                    n = n + 1
+                end
+            else
+                when n < fftSize loop
+                    let s = sampleChannelClamped(src, ch, aStart + (n as float))
+                    let wv: float = win[n]
+                    realBuf[n] = s * wv
+                    imagBuf[n] = 0.0
+                    n = n + 1
+                end
+            end
+            if usePlan do
+                fftExecutePlan(plan, realBuf, imagBuf, false)
+            else
+                fftComplexInPlace(realBuf, imagBuf, fftSize, false)
+            end
+
+            var transientReset = false
+            if scale == WindowScale.Short do
+                var k = minActive
+                when k <= maxActive loop
+                    let re = readSample(realBuf, k)
+                    let im = readSample(imagBuf, k)
+                    writeSample(curMag, k, mathSqrt(re * re + im * im))
+                    k = k + 1
+                end
+                if pv.initialized do
+                    let flux = computeSpectralFlux(curMag, pv.prevMagnitude, bins)
+                    if flux > xover.transientThreshold do
+                        transientReset = true
+                    end
+                end
+            end
+
+            advanceFramePhasesBand(
+                pv,
+                realBuf,
+                imagBuf,
+                analysisHop,
+                synthHop as float,
+                phaseLocking,
+                transientReset,
+                minActive,
+                maxActive,
+                synthReal,
+                synthImag
+            )
+
+            zeroFloatArray(realBuf, fftSize)
+            zeroFloatArray(imagBuf, fftSize)
+            var kb = minActive
+            when kb <= maxActive loop
+                let wBand = readSample(bandWeights, kb)
+                let kr = readSample(synthReal, kb) * wBand
+                let ki = readSample(synthImag, kb) * wBand
+                writeSample(realBuf, kb, kr)
+                writeSample(imagBuf, kb, ki)
+                if kb > 0 & (fftSize - kb) > kb do
+                    writeSample(realBuf, fftSize - kb, kr)
+                    writeSample(imagBuf, fftSize - kb, 0.0 - ki)
+                end
+                kb = kb + 1
+            end
+            if usePlan do
+                fftExecutePlan(plan, realBuf, imagBuf, true)
+            else
+                fftComplexInPlace(realBuf, imagBuf, fftSize, true)
+            end
+
+            let sBase = f * synthHop
+            var m = 0
+            when m < fftSize loop
+                let pos = sBase + m
+                if pos >= 0 & pos < workLen do
+                    let w = readSample(win, m)
+                    writeSample(scaleAccum, pos, readSample(scaleAccum, pos) + readSample(realBuf, m) * w)
+                    writeSample(scaleNorm, pos, readSample(scaleNorm, pos) + w * w)
+                end
+                m = m + 1
+            end
+            f = f + 1
+        end
+
+        var outIdx = 0
+        when outIdx < outFrames loop
+            let pos = outIdx + halfFft
+            let denom = readSample(scaleNorm, pos)
+            if denom > 1.0e-12 do
+                let val = readSample(scaleAccum, pos) / denom
+                writeSample(accumOut, outIdx, readSample(accumOut, outIdx) + val)
+            end
+            outIdx = outIdx + 1
+        end
+    end
+    out 0
+end.
+
+func stretchSingleScaleInto:
+    in  src: &AudioBuffer
+        ch: int
+        stretchRatio: float
+        fftSize: int
+        scale: WindowScale
+        phaseLocking: bool
+        xover: &BandCrossover
+        outFrames: int
+        accumOut: ptr
+    let workLen = outFrames + fftSize
+    arena:
+        let scaleAccum = allocFloatArray(workLen)
+        let scaleNorm = allocFloatArray(workLen)
+        stretchSingleScaleWithScratch(src, ch, stretchRatio, fftSize, scale, phaseLocking, xover, outFrames, scaleAccum, scaleNorm, accumOut)
+    end
+    out 0
+end.
+
+func resampleToFrameCount:
+    in  src: &AudioBuffer
+        targetFrames: int
+        kaiserBeta: float
+    if !audioBufferIsValid(src) || targetFrames <= 0 || src.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    out polyphaseResampleBuffer(src, targetFrames, src.sampleRate, 12, kaiserBeta, 0.94)
+end.
+
+func flexionStretch(buf: &AudioBuffer, cfg: &StretchConfig) -> FlexionResult:
+    if !flexionConfigIsValid(cfg) do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || buf.frameCount <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    if buf.sampleRate != cfg.sampleRate || buf.channels != cfg.channels do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+
+    let timeRatio: float = cfg.timeRatio
+    let pitchScale: float = cfg.pitchScale
+    let kaiserBeta: float = cfg.kaiserBeta
+    let targetFrames = resampledFrameCountByRatio(buf.frameCount, timeRatio)
+    let effectiveRatio: float = timeRatio * pitchScale
+    let stretchedFrames = resampledFrameCountByRatio(buf.frameCount, effectiveRatio)
+    if targetFrames <= 0 || stretchedFrames <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidRatio)
+    end
+
+    let xover = defaultBandCrossover()
+    if mathAbs(pitchScale - 1.0) < 1.0e-9 do
+        var stretched = audioBufferCreate(buf.channels, stretchedFrames, buf.sampleRate)
+        arena:
+            let chAccum = allocFloatArray(stretchedFrames)
+            var ch = 0
+            when ch < buf.channels loop
+                zeroFloatArray(chAccum, stretchedFrames)
+                stretchSingleScaleInto(buf, ch, effectiveRatio, cfg.longFftSize, WindowScale.Long, cfg.phaseLocking, xover, stretchedFrames, chAccum)
+                stretchSingleScaleInto(buf, ch, effectiveRatio, cfg.standardFftSize, WindowScale.Standard, cfg.phaseLocking, xover, stretchedFrames, chAccum)
+                stretchSingleScaleInto(buf, ch, effectiveRatio, cfg.shortFftSize, WindowScale.Short, cfg.phaseLocking, xover, stretchedFrames, chAccum)
+                var i = 0
+                when i < stretchedFrames loop
+                    audioBufferSet(stretched, ch, i, readSample(chAccum, i))
+                    i = i + 1
+                end
+                ch = ch + 1
+            end
+        end
+        out FlexionResult(audio: stretched, errorKind: FlexionErrorKind.None)
+    end
+
+    var finalOut = audioBufferCreate(buf.channels, targetFrames, buf.sampleRate)
+    arena:
+        var stretched = audioBufferCreate(buf.channels, stretchedFrames, buf.sampleRate)
+        let chAccum = allocFloatArray(stretchedFrames)
+        var ch = 0
+        when ch < buf.channels loop
+            zeroFloatArray(chAccum, stretchedFrames)
+            stretchSingleScaleInto(buf, ch, effectiveRatio, cfg.longFftSize, WindowScale.Long, cfg.phaseLocking, xover, stretchedFrames, chAccum)
+            stretchSingleScaleInto(buf, ch, effectiveRatio, cfg.standardFftSize, WindowScale.Standard, cfg.phaseLocking, xover, stretchedFrames, chAccum)
+            stretchSingleScaleInto(buf, ch, effectiveRatio, cfg.shortFftSize, WindowScale.Short, cfg.phaseLocking, xover, stretchedFrames, chAccum)
+            var i = 0
+            when i < stretchedFrames loop
+                audioBufferSet(stretched, ch, i, readSample(chAccum, i))
+                i = i + 1
+            end
+            ch = ch + 1
+        end
+        var shifted = resampleToFrameCount(stretched, targetFrames, kaiserBeta)
+        if cfg.formantMode == FormantMode.Preserved do
+            let lifterOrder = cfg.standardFftSize / 16
+            shifted = preserveFormantsBuffer(buf, shifted, cfg.standardFftSize, lifterOrder)
+        end
+        var cOut = 0
+        when cOut < buf.channels loop
+            var fOut = 0
+            when fOut < targetFrames & fOut < shifted.frameCount loop
+                audioBufferSet(finalOut, cOut, fOut, audioBufferGet(shifted, cOut, fOut))
+                fOut = fOut + 1
+            end
+            cOut = cOut + 1
+        end
+    end
+    out FlexionResult(audio: finalOut, errorKind: FlexionErrorKind.None)
+end.
+
+export sampleChannelClamped, stretchSingleScaleWithScratch, stretchSingleScaleInto, resampleToFrameCount, flexionStretch

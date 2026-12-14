@@ -1,0 +1,473 @@
+# Relational SELECT over bound scopes, with owned projection and sorting keys.
+include types
+import Buffer, buffer_new, buffer_push_u64, buffer_free from buffer
+import free from alloc
+import SqlAst, sqlNodePut from sql.syntax
+import SqlValue, sqlPayload, sqlCloneValue, sqlReleaseParameters, sqlCopy from sql.core
+import sql
+import SqContext, sqFail from sqlite.codec
+import SqRecord, sqRecordNew from sqlite.btree
+import SqTable, SqModel, sqTokenIs, sqTokenName, sqTextEqual, sqResolveColumn from sqlite.model
+import sqScopeNew, sqScopeFree, sqScopeTable, sqScopeJoin from sqlite.scope
+import SqliteRows, sqRowsNew, sqRowFree from sqlite.rows
+import sqEval, sqEvalGroup, sqBindExpression, sqBindGroupExpression, sqIsAggregate from sqlite.expr
+import sqTruth, sqCoerceNumeric, sqNumericInt from sqlite.numeric
+import sqCompare from sqlite.compare
+import str_from_bytes, str_free from string.legacy
+
+func sqQueryWildcard(ref tree: SqlAst, node: int) -> bool:
+    if (tree.nodeKind(node) as int) != 10 do out false end
+    let token = tree.nodeToken(node)
+    out sqTokenIs(tree, token, "*") || sqTokenIs(tree, token + 1, ".") & sqTokenIs(tree, token + 2, "*")
+end.
+
+func sqQueryProjection -> Buffer:
+    ref context: SqContext; tree: SqlAst; rows: SqliteRows
+    in address: int; projection: int
+    let scope = address as SqTable
+    var mapping = buffer_new(64); node = projection
+    when node >= 0 & context.code == 0 loop
+        let token = tree.nodeToken(node)
+        if sqQueryWildcard(tree, node) do
+            var qualifier = 0; position = 0; found = false
+            if !sqTokenIs(tree, token, "*") do qualifier = (sqTokenName(tree, token) as ptr) as int end
+            when position < scope.columns.len loop
+                var qualified = true
+                if qualifier != 0 do qualified = sqTextEqual(native_read_i64(scope.qualifiers.data, position / 3) as string, qualifier as string) end
+                if qualified & native_read_i64(scope.columns.data, position + 16) >= 0 do
+                    buffer_push_u64(mapping, -position / 24 - 1)
+                    buffer_push_u64(rows.names, (sqlCopy(native_read_i64(scope.columns.data, position) as string) as ptr) as int)
+                    found = true
+                end
+                position = position + 24
+            end
+            if qualifier != 0 do str_free(qualifier as string) end
+            if !found do sqFail(context, 1, tree.nodeStart(node), "wildcard has no matching SQLite table") end
+        else
+            sqBindGroupExpression(context, tree, address, node)
+            buffer_push_u64(mapping, node)
+            var name = 0
+            if (tree.nodeKind(node) as int) == 16 do name = (sqTokenName(tree, tree.nodeToken(tree.nodeRight(node))) as ptr) as int
+            eif (tree.nodeKind(node) as int) == 10 & ((tree.tokenKind(token) as int) == 1 || (tree.tokenKind(token) as int) == 2) do
+                var nameToken = token
+                if sqTokenIs(tree, nameToken + 1, ".") do nameToken = nameToken + 2 end
+                if sqTokenIs(tree, nameToken + 1, ".") do nameToken = nameToken + 2 end
+                name = (sqTokenName(tree, nameToken) as ptr) as int
+            else
+                let source = (tree.source as ptr) as int; start = tree.nodeStart(node)
+                var finish = tree.nodeEnd(node)
+                when finish > start loop
+                    let byte = native_read_u8(source, finish - 1)
+                    if byte != 32 & byte != 9 & byte != 10 & byte != 13 do break end
+                    finish = finish - 1
+                end
+                name = (str_from_bytes((source + start) as ptr, finish - start) as ptr) as int
+            end
+            buffer_push_u64(rows.names, name)
+        end
+        node = tree.nodeNext(node)
+    end
+    out mapping
+end.
+
+func sqQueryProject -> Buffer:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; fields: Buffer; mapping: Buffer
+    in address: int; groupAddress: int
+    var values = buffer_new(64); position = 0
+    when position < mapping.len & context.code == 0 loop
+        let node = native_read_i64(mapping.data, position)
+        var value = sql.null()
+        value.free()
+        if node < 0 do value = SqlValue(storage: sqlCloneValue(native_read_i64(fields.data, (-node - 1) * 8)))
+        else value = sqEvalGroup(context, tree, bindings, fields, address, node, 0, groupAddress) end
+        buffer_push_u64(values, value.storage); position = position + 8
+    end
+    out values
+end.
+
+func sqQueryEqual(ref context: SqContext, ref first: Buffer, ref second: Buffer) -> bool:
+    if first.len != second.len do out false end
+    var position = 0
+    when position < first.len loop
+        if sqCompare(context, native_read_i64(first.data, position), native_read_i64(second.data, position)) != 0 do out false end
+        position = position + 8
+    end
+    out true
+end.
+
+func sqQueryOrder -> Buffer:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; rows: SqliteRows
+    in address: int; ordering: int
+    var mapping = buffer_new(64); item = ordering; empty = buffer_new(8)
+    when item >= 0 & context.code == 0 loop
+        let expression = tree.nodeLeft(item); token = tree.nodeToken(expression)
+        var resolved = expression; output = -1
+        if (tree.nodeKind(expression) as int) == 10 do
+            if (tree.tokenKind(token) as int) == 4 do
+                var ordinal = sqEval(context, tree, bindings, empty, 0, expression, 0)
+                if sqlPayload(ordinal.storage).tag == 1 do
+                    output = sqlPayload(ordinal.storage).integral - 1
+                    if output < 0 || output >= rows.names.len / 8 do sqFail(context, 1, tree.nodeStart(expression), "ORDER BY position is outside the result columns") end
+                end
+                ordinal.free()
+            eif !sqTokenIs(tree, token + 1, ".") do
+                let name = (sqTokenName(tree, token) as ptr) as int
+                var position = 0
+                when position < rows.names.len loop
+                    if sqTextEqual(native_read_i64(rows.names.data, position) as string, name as string) do output = position / 8; break end
+                    position = position + 8
+                end
+                str_free(name as string)
+            end
+        end
+        if output >= 0 do resolved = -output - 1
+        else sqBindGroupExpression(context, tree, address, expression) end
+        buffer_push_u64(mapping, resolved); item = tree.nodeNext(item)
+    end
+    buffer_free(empty)
+    out mapping
+end.
+
+func sqQueryKeys -> Buffer:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; fields: Buffer; projected: Buffer; mapping: Buffer
+    in address: int; groupAddress: int
+    var values = buffer_new(64); position = 0
+    when position < mapping.len & context.code == 0 loop
+        let node = native_read_i64(mapping.data, position)
+        var value = sql.null()
+        value.free()
+        if node < 0 do value = SqlValue(storage: sqlCloneValue(native_read_i64(projected.data, (-node - 1) * 8)))
+        else value = sqEvalGroup(context, tree, bindings, fields, address, node, 0, groupAddress) end
+        buffer_push_u64(values, value.storage); position = position + 8
+    end
+    out values
+end.
+
+func sqQueryCompare -> int:
+    ref context: SqContext; tree: SqlAst
+    in first: int; second: int; ordering: int
+    let left = first as SqRecord; right = second as SqRecord
+    var item = ordering; position = 0
+    when item >= 0 loop
+        let a = native_read_i64(left.payload.data, position); b = native_read_i64(right.payload.data, position)
+            flags = tree.nodeRight(item); nullA = sqlPayload(a).tag == 0; nullB = sqlPayload(b).tag == 0
+        var comparison = sqCompare(context, a, b)
+        if nullA != nullB & (flags and 6) != 0 do
+            comparison = 1
+            if nullA do comparison = -1 end
+            if (flags and 4) != 0 do comparison = -comparison end
+        eif (flags and 1) != 0 do comparison = -comparison end
+        if comparison != 0 do out comparison end
+        item = tree.nodeNext(item); position = position + 8
+    end
+    out 0
+end.
+
+func sqQuerySort:
+    ref context: SqContext; tree: SqlAst; rows: SqliteRows; keys: Buffer
+    in ordering: int
+    let count = rows.entries.len / 8
+    var temporaryRows = buffer_new(rows.entries.len); temporaryKeys = buffer_new(keys.len); index = 0
+    when index < count loop buffer_push_u64(temporaryRows, 0); buffer_push_u64(temporaryKeys, 0); index = index + 1 end
+    var width = 1
+    when width < count loop
+        var begin = 0
+        when begin < count loop
+            var middle = begin + width; finish = middle + width
+            if middle > count do middle = count end
+            if finish > count do finish = count end
+            var left = begin; right = middle; target = begin
+            when target < finish loop
+                var chosen = left
+                if left >= middle do chosen = right; right = right + 1
+                eif right >= finish do left = left + 1
+                eif sqQueryCompare(context, tree, native_read_i64(keys.data, left * 8), native_read_i64(keys.data, right * 8), ordering) <= 0 do left = left + 1
+                else chosen = right; right = right + 1 end
+                native_write_i64(temporaryRows.data, target * 8, native_read_i64(rows.entries.data, chosen * 8))
+                native_write_i64(temporaryKeys.data, target * 8, native_read_i64(keys.data, chosen * 8)); target = target + 1
+            end
+            begin = finish
+        end
+        var swap = rows.entries
+        rows.entries = temporaryRows; temporaryRows = swap
+        swap = keys; keys = temporaryKeys; temporaryKeys = swap
+        if width > count / 2 do break end
+        width = width * 2
+    end
+    buffer_free(temporaryRows); buffer_free(temporaryKeys)
+end.
+
+func sqQueryLimit -> int:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer
+    in node: int; fallback: int
+    if node < 0 do out fallback end
+    var empty = buffer_new(8); value = sqEval(context, tree, bindings, empty, 0, node, 0)
+    let item = sqlPayload(value.storage)
+    sqCoerceNumeric(value.storage, false)
+    var result = fallback
+    if item.tag == 1 do result = item.integral
+    eif item.tag == 2 & item.fractional >= -9223372036854775808.0 & item.fractional < 9223372036854775808.0 do
+        result = item.fractional as int
+        if result as float != item.fractional do sqFail(context, 20, tree.nodeStart(node), "LIMIT/OFFSET requires an integer") end
+    else sqFail(context, 20, tree.nodeStart(node), "LIMIT/OFFSET requires an integer") end
+    value.free(); buffer_free(empty)
+    out result
+end.
+
+func sqQueryGroupMapping -> Buffer:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; rows: SqliteRows; projection: Buffer
+    in address: int; grouping: int
+    var mapping: Buffer = buffer_new(64); node: int = grouping; empty: Buffer = buffer_new(8)
+    when node >= 0 & context.code == 0 loop
+        let token = tree.nodeToken(node)
+        var output: int = -1; resolved: int = node
+        if (tree.nodeKind(node) as int) == 10 do
+            if (tree.tokenKind(token) as int) == 4 do
+                var value = sqEval(context, tree, bindings, empty, 0, node, 0)
+                if sqlPayload(value.storage).tag == 1 do
+                    output = sqlPayload(value.storage).integral - 1
+                    if output < 0 || output >= projection.len / 8 do sqFail(context, 1, tree.nodeStart(node), "GROUP BY position is outside the result columns") end
+                end
+                value.free()
+            eif !sqTokenIs(tree, token + 1, ".") & sqResolveColumn(tree, address, node) == -1 do
+                let name = (sqTokenName(tree, token) as ptr) as int
+                var position = 0
+                when position < rows.names.len loop
+                    if sqTextEqual(native_read_i64(rows.names.data, position) as string, name as string) do output = position / 8; break end
+                    position = position + 8
+                end
+                str_free(name as string)
+            end
+        end
+        if output >= 0 & output < projection.len / 8 do resolved = native_read_i64(projection.data, output * 8) end
+        if resolved >= 0 do sqBindExpression(context, tree, address, resolved) end
+        buffer_push_u64(mapping, resolved); node = tree.nodeNext(node)
+    end
+    buffer_free(empty)
+    out mapping
+end.
+
+# Resolve SQLite's result aliases in WHERE/HAVING and ORDER expressions.
+# Existing input columns take precedence inside expressions. A copied alias
+# uses already-bound projection children and is not expanded recursively.
+func sqQueryAliases:
+    ref tree: SqlAst; rows: SqliteRows; mapping: Buffer
+    in address: int; root: int
+    var pending = buffer_new(64)
+    if root >= 0 do buffer_push_u64(pending, root) end
+    when pending.len > 0 loop
+        let node = native_read_i64(pending.data, pending.len - 8); kind = tree.nodeKind(node) as int
+        pending.len = pending.len - 8
+        if kind == 10 do
+            let token = tree.nodeToken(node); tokenKind = tree.tokenKind(token) as int
+            if tokenKind != 1 & tokenKind != 2 || sqTokenIs(tree, token + 1, ".") || sqResolveColumn(tree, address, node) != -1 do skip end
+            let name = (sqTokenName(tree, token) as ptr) as int
+            var position = 0
+            when position < rows.names.len loop
+                if sqTextEqual(native_read_i64(rows.names.data, position) as string, name as string) do
+                    var expression = native_read_i64(mapping.data, position)
+                    if expression >= 0 do
+                        if (tree.nodeKind(expression) as int) == 16 do expression = tree.nodeLeft(expression) end
+                        sqlNodePut(tree, node, 0, tree.nodeKind(expression) as int)
+                        sqlNodePut(tree, node, 1, tree.nodeToken(expression)); sqlNodePut(tree, node, 2, tree.nodeLeft(expression))
+                        sqlNodePut(tree, node, 3, tree.nodeRight(expression))
+                    end
+                    break
+                end
+                position = position + 8
+            end
+            str_free(name as string)
+        eif kind == 13 do
+            var argument = tree.nodeRight(node)
+            when argument >= 0 loop buffer_push_u64(pending, argument); argument = tree.nodeNext(argument) end
+        eif kind == 12 do buffer_push_u64(pending, tree.nodeLeft(node)); buffer_push_u64(pending, tree.nodeRight(node))
+        eif kind == 11 || kind == 14 || kind == 16 || kind == 17 || kind == 21 do buffer_push_u64(pending, tree.nodeLeft(node))
+        eif kind == 15 do
+            var item = tree.nodeLeft(node)
+            when item >= 0 loop buffer_push_u64(pending, item); item = tree.nodeNext(item) end
+            if tree.nodeRight(node) >= 0 do buffer_push_u64(pending, tree.nodeRight(node)) end
+        eif kind == 22 do
+            if tree.nodeLeft(node) >= 0 do buffer_push_u64(pending, tree.nodeLeft(node)) end
+            var branch = tree.nodeRight(node)
+            when branch >= 0 loop
+                if tree.nodeLeft(branch) >= 0 do buffer_push_u64(pending, tree.nodeLeft(branch)) end
+                buffer_push_u64(pending, tree.nodeRight(branch)); branch = tree.nodeNext(branch)
+            end
+        end
+    end
+    buffer_free(pending)
+end.
+
+func sqQueryGroups -> Buffer:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; mapping: Buffer
+    in address: int; predicate: int; aggregate: bool
+    var groups: Buffer = buffer_new(64); keys: Buffer = buffer_new(64)
+        scope: SqTable = address as SqTable; position: int = 0
+    if aggregate & mapping.len == 0 do
+        var members = buffer_new(64)
+        buffer_push_u64(groups, sqRecordNew(0, members))
+    end
+    when position < scope.rows.len & context.code == 0 loop
+        let rowAddress = native_read_i64(scope.rows.data, position)
+        var source = rowAddress as SqRecord; accepted = true
+        position = position + 8
+        if predicate >= 0 do
+            var value = sqEval(context, tree, bindings, source.payload, address, predicate, 0)
+            accepted = sqTruth(context, value.storage) == 1; value.free()
+        end
+        if !accepted || context.code != 0 do skip end
+        var found: int = -1
+        var values: Buffer = buffer_new(8)
+        if aggregate & mapping.len > 0 do
+            buffer_free(values); values = sqQueryProject(context, tree, bindings, source.payload, mapping, address, 0)
+            var previous = 0
+            when previous < keys.len loop
+                var entry = native_read_i64(keys.data, previous) as SqRecord
+                if sqQueryEqual(context, entry.payload, values) do found = previous; break end
+                previous = previous + 8
+            end
+        eif aggregate do found = 0 end
+        if found < 0 do
+            var members = buffer_new(64)
+            found = groups.len
+            buffer_push_u64(groups, sqRecordNew(rowAddress, members))
+            buffer_push_u64(keys, sqRecordNew(0, values))
+        else sqlReleaseParameters(values) end
+        var group: SqRecord = native_read_i64(groups.data, found) as SqRecord
+        if group.payload.len == 0 do group.rowid = rowAddress end
+        buffer_push_u64(group.payload, rowAddress)
+    end
+    position = 0
+    when position < keys.len loop sqRowFree(native_read_i64(keys.data, position)); position = position + 8 end
+    buffer_free(keys)
+    out groups
+end.
+
+func sqQuery -> SqliteRows:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; model: SqModel
+    var rows: SqliteRows = sqRowsNew(); address = sqScopeNew()
+    var initial = address as SqTable
+    var unit = buffer_new(8)
+    buffer_push_u64(initial.rows, sqRecordNew(0, unit))
+    let firstClause = tree.nodeLeft(tree.root()); projection = tree.nodeLeft(firstClause)
+    var clause = tree.nodeNext(firstClause); predicate = -1; ordering = -1; limitNode = -1; offsetNode = -1; grouping = -1; having = -1
+    when clause >= 0 & context.code == 0 loop
+        let token = tree.nodeToken(clause); expression = tree.nodeLeft(clause)
+        if sqTokenIs(tree, token, "FROM") do
+            sqScopeFree(address); address = sqScopeTable(context, tree, model, expression)
+        eif sqTokenIs(tree, token, "WHERE") do predicate = expression
+        eif sqTokenIs(tree, token, "ORDER") do ordering = expression
+        eif sqTokenIs(tree, token, "LIMIT") do limitNode = expression
+        eif sqTokenIs(tree, token, "GROUP") do grouping = expression
+        eif sqTokenIs(tree, token, "HAVING") do having = expression
+        eif sqTokenIs(tree, token, "OFFSET") || sqTokenIs(tree, token, ",") & (tree.nodeKind(expression) as int) != 15 do offsetNode = expression
+        eif (tree.nodeKind(expression) as int) == 15 do
+            let right = sqScopeTable(context, tree, model, tree.nodeLeft(expression))
+            var mode = 0
+            if sqTokenIs(tree, token, "LEFT") do mode = 1
+            eif sqTokenIs(tree, token, "RIGHT") do mode = 2
+            eif sqTokenIs(tree, token, "FULL") do mode = 3 end
+            let joined = sqScopeJoin(context, tree, bindings, address, right, tree.nodeRight(expression), mode)
+            sqScopeFree(address); sqScopeFree(right); address = joined
+        else sqFail(context, 1000, tree.nodeStart(clause), "SQLite grouping requires an aggregate query scope") end
+        clause = tree.nodeNext(clause)
+    end
+    var mapping: Buffer = sqQueryProjection(context, tree, rows, address, projection)
+    sqQueryAliases(tree, rows, mapping, address, predicate)
+    sqQueryAliases(tree, rows, mapping, address, having)
+    var orderItem = ordering
+    when orderItem >= 0 loop
+        sqQueryAliases(tree, rows, mapping, address, tree.nodeLeft(orderItem)); orderItem = tree.nodeNext(orderItem)
+    end
+    var orderMapping: Buffer = sqQueryOrder(context, tree, bindings, rows, address, ordering)
+    if predicate >= 0 do sqBindExpression(context, tree, address, predicate) end
+    var aggregate = grouping >= 0; aggregateNode = 0
+    when aggregateNode < tree.nodeCount() loop
+        if sqIsAggregate(tree, aggregateNode) do aggregate = true end
+        aggregateNode = aggregateNode + 1
+    end
+    if having >= 0 do
+        if !aggregate do sqFail(context, 1, tree.nodeStart(having), "HAVING requires an aggregate query") end
+        sqBindGroupExpression(context, tree, address, having)
+    end
+    var groupMapping: Buffer = sqQueryGroupMapping(context, tree, bindings, rows, mapping, address, grouping)
+    let limit = sqQueryLimit(context, tree, bindings, limitNode, -1)
+    var offset = sqQueryLimit(context, tree, bindings, offsetNode, 0)
+    if offset < 0 do offset = 0 end
+    let distinct = sqTokenIs(tree, tree.nodeToken(tree.root()) + 1, "DISTINCT")
+    var scope = address as SqTable; position = 0
+    var groups: Buffer = buffer_new(64)
+    if limit != 0 & context.code == 0 do
+        buffer_free(groups); groups = sqQueryGroups(context, tree, bindings, groupMapping, address, predicate, aggregate)
+    end
+    var emptyFields = buffer_new(64); column = 0
+    when column < scope.columns.len / 24 loop let value = sql.null(); buffer_push_u64(emptyFields, value.storage); column = column + 1 end
+    let emptyAddress = sqRecordNew(0, emptyFields)
+    var emptyRecord = emptyAddress as SqRecord
+    var keys: Buffer = buffer_new(64)
+    when position < groups.len & context.code == 0 & limit != 0 loop
+        let groupAddress = native_read_i64(groups.data, position)
+        var group = groupAddress as SqRecord; groupContext = 0; accepted = true
+        if aggregate do groupContext = groupAddress end
+        # Resolve min/max before bare columns, preserving SQLite's selected-row
+        # behavior even when a bare projection precedes the aggregate call.
+        aggregateNode = 0
+        when aggregateNode < tree.nodeCount() & context.code == 0 loop
+            if aggregate & sqIsAggregate(tree, aggregateNode) do
+                if sqTokenIs(tree, tree.nodeToken(aggregateNode), "min") || sqTokenIs(tree, tree.nodeToken(aggregateNode), "max") do
+                    var ignored = sqEvalGroup(context, tree, bindings, emptyRecord.payload, address, aggregateNode, 0, groupContext)
+                    ignored.free()
+                end
+            end
+            aggregateNode = aggregateNode + 1
+        end
+        var representativeAddress = group.rowid
+        if representativeAddress == 0 do representativeAddress = emptyAddress end
+        var representative = representativeAddress as SqRecord
+        if having >= 0 do
+            var value = sqEvalGroup(context, tree, bindings, representative.payload, address, having, 0, groupContext)
+            accepted = sqTruth(context, value.storage) == 1; value.free()
+        end
+        if accepted & context.code == 0 do
+            var projected = sqQueryProject(context, tree, bindings, representative.payload, mapping, address, groupContext); duplicate = false
+            if distinct do
+                var previous = 0
+                when previous < rows.entries.len loop
+                    var entry = native_read_i64(rows.entries.data, previous) as SqRecord
+                    if sqQueryEqual(context, entry.payload, projected) do duplicate = true; break end
+                    previous = previous + 8
+                end
+            end
+            if duplicate || context.code != 0 do sqlReleaseParameters(projected)
+            else
+                var sortKeys = sqQueryKeys(context, tree, bindings, representative.payload, projected, orderMapping, address, groupContext)
+                buffer_push_u64(rows.entries, sqRecordNew(0, projected)); buffer_push_u64(keys, sqRecordNew(0, sortKeys))
+            end
+        end
+        position = position + 8
+    end
+    if ordering >= 0 & context.code == 0 do sqQuerySort(context, tree, rows, keys, ordering) end
+    position = 0
+    when position < keys.len loop sqRowFree(native_read_i64(keys.data, position)); position = position + 8 end
+    position = 0
+    when position < groups.len loop
+        let groupAddress = native_read_i64(groups.data, position)
+        var group = groupAddress as SqRecord
+        buffer_free(group.payload); free(groupAddress as ptr); position = position + 8
+    end
+    sqRowFree(emptyAddress); buffer_free(groups); buffer_free(groupMapping)
+    buffer_free(keys); buffer_free(mapping); buffer_free(orderMapping); sqScopeFree(address)
+    var retained = 0; index = 0
+    var finalEntries: Buffer = rows.entries
+    when index < finalEntries.len / 8 loop
+        let entry = native_read_i64(finalEntries.data, index * 8)
+        if index >= offset & (limit < 0 || retained < limit) do
+            native_write_i64(finalEntries.data, retained * 8, entry); retained = retained + 1
+        else sqRowFree(entry) end
+        index = index + 1
+    end
+    finalEntries.len = retained * 8; rows.entries = finalEntries
+    out rows
+end.
+
+export sqQuery

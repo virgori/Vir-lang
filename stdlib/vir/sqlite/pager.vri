@@ -1,0 +1,171 @@
+# SQLite DELETE rollback journal with a full before-image. Format/ordering:
+# https://www.sqlite.org/fileformat.html#the_rollback_journal
+# https://www.sqlite.org/atomiccommit.html (single database commit).
+include types
+import Buffer, buffer_new, buffer_write_bytes, buffer_free from buffer
+import mem_copy from copy
+import str_free from string.legacy
+import sys_close from syscall
+import SqContext, sqFail, sqZeros, sqReadBE, sqWriteBE, sqAppendBE, sqCopyBuffer from sqlite.codec
+import SqIo, sqSuffix, sqReadFd, sqWriteFd, sqSync, sqSyncDirectory from sqlite.io
+import sqSideOpen, sqCreateSide, sqRemoveSide, sqTruncate, sqNonce from sqlite.io
+
+func sqJournalChecksum(source: int, pageSize: int, nonce: int) -> int:
+    var checksum = nonce; index = pageSize - 200
+    when index >= 0 loop
+        checksum = (checksum + native_read_u8(source, index)) and 4294967295
+        index = index - 200
+    end
+    out checksum
+end.
+
+func sqJournalMagic(target: int):
+    sqWriteBE(target, 0, 4, 0xd9d505f9)
+    sqWriteBE(target, 4, 4, 0x20a163d7)
+end.
+
+func sqJournalIsMagic(source: int) -> bool:
+    var magicContext = SqContext(code: 0, offset: 0, message: "", maximumValueBytes: 67108864)
+    out sqReadBE(magicContext, source, 8, 0, 4) == 0xd9d505f9 & sqReadBE(magicContext, source, 8, 4, 4) == 0x20a163d7
+end.
+
+func sqRejectWal:
+    ref context: SqContext; handle: SqIo
+    let borrowedPath = (handle.path as ptr) as int
+        side = (sqSuffix(borrowedPath as string, "-wal") as ptr) as int
+        fd = sqSideOpen(side as string)
+    if fd >= 0 do sys_close(fd); sqFail(context, 1000, 0, "WAL sidecar requires the SQLite WAL engine") end
+    if fd < 0 & fd != -2 do sqFail(context, 14, 0, "cannot inspect SQLite WAL sidecar") end
+    str_free(side as string)
+end.
+
+# Returns a validated original image without touching the database. This initial
+# recovery profile accepts a single journal header and a complete before-image;
+# foreign subset/multi-header journals fail closed for upstream recovery.
+func sqJournalRestore -> Buffer:
+    ref context: SqContext; journal: Buffer
+    in maximumBytes: int
+    var restored = buffer_new(256)
+    if journal.len < 28 || !sqJournalIsMagic(journal.data as int) do sqFail(context, 11, 0, "invalid SQLite rollback journal"); out restored end
+    let source = journal.data as int
+        count = sqReadBE(context, source, journal.len, 8, 4)
+        nonce = sqReadBE(context, source, journal.len, 12, 4)
+        pages = sqReadBE(context, source, journal.len, 16, 4)
+        sector = sqReadBE(context, source, journal.len, 20, 4)
+        pageSize = sqReadBE(context, source, journal.len, 24, 4)
+    if sector < 512 || sector > 65536 || (sector and (sector - 1)) != 0 || pageSize < 512 || pageSize > 65536 || (pageSize and (pageSize - 1)) != 0 do
+        sqFail(context, 11, 20, "invalid rollback journal sector/page size"); out restored
+    end
+    if count != pages do sqFail(context, 1000, 8, "foreign partial rollback journal requires upstream recovery"); out restored end
+    if pages > maximumBytes / pageSize do sqFail(context, 18, 16, "journal exceeds configured SQLite file-memory budget"); out restored end
+    if sector + count * (pageSize + 8) != journal.len do sqFail(context, 11, 8, "truncated or multi-header rollback journal"); out restored end
+    sqZeros(restored, pages * pageSize)
+    var seen = buffer_new(pages)
+    sqZeros(seen, pages)
+    var index = 0
+    when index < count & context.code == 0 loop
+        let position = sector + index * (pageSize + 8)
+            page = sqReadBE(context, source, journal.len, position, 4)
+        if page < 1 || page > pages do sqFail(context, 11, position, "journal page number outside original database"); break end
+        if native_read_u8(seen.data, page - 1) != 0 do sqFail(context, 11, position, "duplicate rollback journal page"); break end
+        native_write_u8(seen.data, page - 1, 1)
+        let checksum = sqReadBE(context, source, journal.len, position + 4 + pageSize, 4)
+        if checksum != sqJournalChecksum(source + position + 4, pageSize, nonce) do sqFail(context, 11, position, "rollback journal checksum mismatch"); break end
+        mem_copy(restored.data + (page - 1) * pageSize, journal.data + position + 4, pageSize)
+        index = index + 1
+    end
+    buffer_free(seen)
+    out restored
+end.
+
+func sqRecover:
+    ref context: SqContext; handle: SqIo
+    in maximumBytes: int
+    if context.code != 0 do out end
+    sqRejectWal(context, handle)
+    if context.code != 0 do out end
+    let borrowedPath = (handle.path as ptr) as int
+        path = (sqSuffix(borrowedPath as string, "-journal") as ptr) as int
+        fd = sqSideOpen(path as string)
+    if fd < 0 do
+        if fd != -2 do sqFail(context, 14, 0, "cannot inspect SQLite rollback journal") end
+        str_free(path as string); out
+    end
+    if handle.readOnly do sys_close(fd); str_free(path as string); sqFail(context, 8, 0, "read-only connection cannot recover a rollback journal"); out end
+    var journal = sqReadFd(context, fd, maximumBytes + maximumBytes / 64 + 65536)
+    sys_close(fd)
+    if context.code == 0 do
+        # Our pre-publication journal starts with eight zero bytes. No database
+        # write is allowed before the valid header and directory are durable.
+        var unpublished = true; index = 0
+        when index < 8 & index < journal.len loop
+            if native_read_u8(journal.data, index) != 0 do unpublished = false end
+            index = index + 1
+        end
+        if !unpublished do
+            var original = sqJournalRestore(context, journal, maximumBytes)
+            if context.code == 0 do
+                sqWriteFd(context, handle.fd, original.data as int, original.len, 0)
+                sqTruncate(context, handle.fd, original.len)
+                sqSync(context, handle.fd)
+            end
+            buffer_free(original)
+        end
+        if context.code == 0 do sqRemoveSide(context, path as string) end
+    end
+    buffer_free(journal)
+    str_free(path as string)
+end.
+
+# faultAfterPages is an internal deterministic crash seam: -1 disables it,
+# 0 interrupts after journal publication, N after N database pages. On any
+# post-publication failure the valid journal stays for reopening/recovery.
+func sqCommit:
+    ref context: SqContext; handle: SqIo; before: Buffer; after: Buffer
+    in pageSize: int; faultAfterPages: int
+    if context.code != 0 do out end
+    if handle.readOnly do sqFail(context, 8, 0, "read-only SQLite database"); out end
+    if pageSize < 512 || pageSize > 65536 || (pageSize and (pageSize - 1)) != 0 do sqFail(context, 21, 0, "invalid SQLite commit page size"); out end
+    if before.len mod pageSize != 0 || after.len mod pageSize != 0 do sqFail(context, 21, 0, "unaligned SQLite commit image"); out end
+    sqRejectWal(context, handle)
+    if context.code != 0 do out end
+    let borrowedPath = (handle.path as ptr) as int
+        path = (sqSuffix(borrowedPath as string, "-journal") as ptr) as int
+        fd = sqCreateSide(path as string)
+    if fd < 0 do str_free(path as string); sqFail(context, 14, 0, "cannot create exclusive SQLite rollback journal"); out end
+    var journal = buffer_new(4096)
+    sqZeros(journal, 4096)
+    let nonce = sqNonce(context); pages = before.len / pageSize
+    var index = 0
+    when index < pages loop
+        sqAppendBE(journal, 4, index + 1)
+        buffer_write_bytes(journal, before.data + index * pageSize, pageSize)
+        sqAppendBE(journal, 4, sqJournalChecksum(before.data as int + index * pageSize, pageSize, nonce))
+        index = index + 1
+    end
+    sqWriteFd(context, fd, journal.data as int, journal.len, 0)
+    sqSync(context, fd)
+    sqJournalMagic(journal.data as int)
+    sqWriteBE(journal.data as int, 8, 4, pages)
+    sqWriteBE(journal.data as int, 12, 4, nonce)
+    sqWriteBE(journal.data as int, 16, 4, pages)
+    sqWriteBE(journal.data as int, 20, 4, 4096)
+    sqWriteBE(journal.data as int, 24, 4, pageSize)
+    sqWriteFd(context, fd, journal.data as int, 28, 0)
+    sqSync(context, fd)
+    sqSyncDirectory(context, borrowedPath as string)
+    sys_close(fd); buffer_free(journal)
+    if context.code == 0 & faultAfterPages == 0 do sqFail(context, 10, 0, "injected interruption after journal publication") end
+    index = 0
+    when index < after.len / pageSize & context.code == 0 loop
+        sqWriteFd(context, handle.fd, after.data as int + index * pageSize, pageSize, index * pageSize)
+        index = index + 1
+        if index == faultAfterPages do sqFail(context, 10, index * pageSize, "injected interruption during database write") end
+    end
+    sqTruncate(context, handle.fd, after.len)
+    sqSync(context, handle.fd)
+    if context.code == 0 do sqRemoveSide(context, path as string) end
+    str_free(path as string)
+end.
+
+export sqJournalChecksum, sqJournalRestore, sqRecover, sqCommit

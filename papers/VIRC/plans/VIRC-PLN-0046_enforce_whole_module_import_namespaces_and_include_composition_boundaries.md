@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Enforce whole module import namespaces and include composition boundaries"
 status: "COMPLETED"
 created: "2026-10-10"
-updated: "2026-10-11"
+updated: "2026-12-10"
 owners:
   - "compiler"
   - "frontend"
@@ -24,6 +24,7 @@ related:
   plans: []
   reports:
     - "VIRC-RPT-0063"
+    - "VIRC-RPT-0141"
 supersedes: null
 superseded_by: null
 tags:
@@ -276,3 +277,4 @@ Khôi phục các files đã sửa đổi từ git commit trước đó (`git ch
 | 2026-10-10 | Created initial implementation plan for VIRC-ISS-0065 |
 | 2026-10-11 | Linked VIRC-RPT-0063 |
 | 2026-10-11 | Audit remediation completed: extended whole-module qualification and export enforcement to constants, enums, and entities, resolved parser E1001 for qualified entity construction, added comprehensive regression tests; marked COMPLETED |
+| 2026-12-10 | Linked VIRC-RPT-0141 |

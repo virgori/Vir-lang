@@ -1,0 +1,590 @@
+##
+ * compiler/src/backend/mc_encoder_arm64/stream.vri — ARM64 Per-Function Streaming Encoder
+ ##
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include mc
+include mc_module
+include mc_verify
+include codegen
+include mc_encoder_arm64_inst
+include mc_encoder_arm64_relax
+include mc_encoder_arm64_finalize
+
+var
+    g_arm64_stream_em: i64 = 0
+    g_arm64_stream_cb: i64 = 0
+    g_arm64_stream_fn_names: i64 = 0
+    g_arm64_stream_fn_offs: i64 = 0
+    g_arm64_stream_def_fixups: i64 = 0
+    g_arm64_stream_def_labels: i64 = 0
+    g_arm64_stream_def_widths: i64 = 0
+    g_arm64_stream_all_lids: i64 = 0
+    g_arm64_stream_all_loffs: i64 = 0
+    g_arm64_stream_ginit_off: int = 0 - 1
+    g_arm64_stream_mc_mod: i64 = 0
+    g_arm64_stream_str_buf: i64 = 0
+    g_arm64_stream_str_count: int = 0
+
+func mc_arm64_stream_begin(m: &MCModule):
+    g_arm64_stream_mc_mod = m as i64
+    g_arm64_stream_em = encoded_module_new(mc_module_arch(m), mc_module_os(m), mc_module_format(m)) as i64
+    g_arm64_stream_cb = codebuf_new(TargetArch.ARM64) as i64
+    g_arm64_stream_str_buf = codebuf_new(TargetArch.ARM64) as i64
+    g_arm64_stream_str_count = 0
+    g_arm64_fixups_active = 1
+    g_arm64_call_fixups = vec_new_rt()
+    g_arm64_call_symbols = vec_new_rt()
+    g_arm64_branch_fixups = vec_new_rt()
+    g_arm64_branch_labels = vec_new_rt()
+    g_arm64_branch_widths = vec_new_rt()
+    g_arm64_label_ids = vec_new_rt()
+    g_arm64_label_offs = vec_new_rt()
+    g_arm64_adrp_sites = vec_new_rt()
+    g_arm64_adrp_syms = vec_new_rt()
+    g_arm64_adrp_rds = vec_new_rt()
+    g_arm64_stream_fn_names = vec_new_rt()
+    g_arm64_stream_fn_offs = vec_new_rt()
+    g_arm64_stream_def_fixups = vec_new_rt()
+    g_arm64_stream_def_labels = vec_new_rt()
+    g_arm64_stream_def_widths = vec_new_rt()
+    g_arm64_stream_all_lids = vec_new_rt()
+    g_arm64_stream_all_loffs = vec_new_rt()
+    g_arm64_stream_ginit_off = 0 - 1
+end.
+
+func mc_arm64_stream_encode_func(f: &MCFunction) -> int:
+    # 1. Single-function conditional branch relaxation inside caller's per-function arena:
+    var tmp_funcs = avec_new_cap_rt(1)
+    tmp_funcs = vec_push_rt(tmp_funcs, f as i64)
+    let tmp_m = MCModule(
+        target_arch: TargetArch.ARM64,
+        target_os: TargetOS.Darwin,
+        target_abi: TargetABI.AAPCS64,
+        object_format: ObjectFormat.MachO,
+        asm_dialect: AsmDialect.DarwinAsm,
+        functions: tmp_funcs,
+        data_fragments: 0,
+        symbols: 0,
+        relocations: 0,
+        entry_symbol: 0 as string,
+        standalone_runtime: 0,
+        provider: 0,
+        is_relaxed: 0
+    )
+    if mc_arm64_relax_module(tmp_m) == 0 do
+        out 0 - 1
+    end
+
+    let insts = mc_function_instructions(f)
+    if mc_verify_function(insts, TargetArch.ARM64) == 0 do
+        out 0 - 2
+    end
+
+    let cb = g_arm64_stream_cb as CodeBuf
+    vec_clear_rt(g_arm64_branch_fixups)
+    vec_clear_rt(g_arm64_branch_labels)
+    vec_clear_rt(g_arm64_branch_widths)
+    vec_clear_rt(g_arm64_label_ids)
+    vec_clear_rt(g_arm64_label_offs)
+
+    let function_name = mc_function_name(f)
+    let function_offset = codebuf_offset(cb)
+    g_arm64_stream_fn_names = vec_push_rt(g_arm64_stream_fn_names, function_name as i64)
+    g_arm64_stream_fn_offs = vec_push_rt(g_arm64_stream_fn_offs, function_offset as i64)
+    if rt_streq(function_name as int, "__vir_global_init" as int) == 1 do
+        g_arm64_stream_ginit_off = function_offset
+    end
+
+    let ni = vec_len_rt(insts)
+    var ii = 0
+    when ii < ni loop
+        let ins = vec_get_rt(insts, ii) as MCInst
+        if mc_encode_inst_arm64(cb, ins) == 0 do
+            print_ln("mc_encoder_arm64: encoding failed for instruction")
+            g_arm64_fixups_active = 0
+            out 0
+        end
+        ii = ii + 1
+    end
+
+    let fn_branch_count = vec_len_rt(g_arm64_branch_fixups)
+    let fn_label_count = vec_len_rt(g_arm64_label_ids)
+    var fn_li = 0
+    when fn_li < fn_label_count loop
+        g_arm64_stream_all_lids = vec_push_rt(g_arm64_stream_all_lids, vec_get_rt(g_arm64_label_ids, fn_li))
+        g_arm64_stream_all_loffs = vec_push_rt(g_arm64_stream_all_loffs, vec_get_rt(g_arm64_label_offs, fn_li))
+        fn_li = fn_li + 1
+    end
+    if fn_branch_count > 0 do
+        if fn_label_count > 8 do
+            var patch_ok = 1
+            arena:
+                let lcap = mc_arm64_pow2_cap(fn_label_count)
+                let lmask = lcap - 1
+                let lkeys = avec_new_zeroed_rt(lcap)
+                let lvals = avec_new_zeroed_rt(lcap)
+                let locc = avec_new_zeroed_rt(lcap)
+                var li_h = 0
+                when li_h < fn_label_count loop
+                    let lid = vec_get_rt(g_arm64_label_ids, li_h)
+                    let loff = vec_get_rt(g_arm64_label_offs, li_h)
+                    var sl = lid and lmask
+                    var inserted = 0
+                    when vec_get_rt(locc, sl) == 1 & inserted == 0 loop
+                        if vec_get_rt(lkeys, sl) == lid do
+                            inserted = 1
+                        else
+                            sl = (sl + 1) and lmask
+                        end
+                    end
+                    if inserted == 0 do
+                        vec_set_rt(locc, sl, 1)
+                        vec_set_rt(lkeys, sl, lid)
+                        vec_set_rt(lvals, sl, loff)
+                    end
+                    li_h = li_h + 1
+                end
+                var fn_bi = 0
+                when fn_bi < fn_branch_count & patch_ok == 1 loop
+                    let site = vec_get_rt(g_arm64_branch_fixups, fn_bi)
+                    let label = vec_get_rt(g_arm64_branch_labels, fn_bi)
+                    let width = vec_get_rt(g_arm64_branch_widths, fn_bi)
+                    var target_offset = 0 - 1
+                    var sl = label and lmask
+                    when vec_get_rt(locc, sl) == 1 loop
+                        if vec_get_rt(lkeys, sl) == label do
+                            target_offset = vec_get_rt(lvals, sl)
+                            break
+                        end
+                        sl = (sl + 1) and lmask
+                    end
+                    if target_offset >= 0 do
+                        if arm64_patch_pc_relative(cb, site, target_offset, width) == 0 do
+                            patch_ok = 0
+                        end
+                    else
+                        g_arm64_stream_def_fixups = vec_push_rt(g_arm64_stream_def_fixups, site)
+                        g_arm64_stream_def_labels = vec_push_rt(g_arm64_stream_def_labels, label)
+                        g_arm64_stream_def_widths = vec_push_rt(g_arm64_stream_def_widths, width)
+                    end
+                    fn_bi = fn_bi + 1
+                end
+            end
+            if patch_ok == 0 do
+                g_arm64_fixups_active = 0
+                out 0
+            end
+        else
+            var fn_bi = 0
+            when fn_bi < fn_branch_count loop
+                let site = vec_get_rt(g_arm64_branch_fixups, fn_bi)
+                let label = vec_get_rt(g_arm64_branch_labels, fn_bi)
+                let width = vec_get_rt(g_arm64_branch_widths, fn_bi)
+                var target_offset = 0 - 1
+                var label_index = 0
+                when label_index < fn_label_count loop
+                    if vec_get_rt(g_arm64_label_ids, label_index) == label do
+                        target_offset = vec_get_rt(g_arm64_label_offs, label_index)
+                        label_index = fn_label_count
+                    end
+                    label_index = label_index + 1
+                end
+                if target_offset >= 0 do
+                    if arm64_patch_pc_relative(cb, site, target_offset, width) == 0 do
+                        g_arm64_fixups_active = 0
+                        out 0
+                    end
+                else
+                    g_arm64_stream_def_fixups = vec_push_rt(g_arm64_stream_def_fixups, site)
+                    g_arm64_stream_def_labels = vec_push_rt(g_arm64_stream_def_labels, label)
+                    g_arm64_stream_def_widths = vec_push_rt(g_arm64_stream_def_widths, width)
+                end
+                fn_bi = fn_bi + 1
+            end
+        end
+    end
+    out 1
+end.
+
+func mc_arm64_stream_finish(m: &MCModule) -> &EncodedModule:
+    let em = g_arm64_stream_em as EncodedModule
+    var cb = g_arm64_stream_cb as CodeBuf
+    var function_names = g_arm64_stream_fn_names
+    var function_offsets = g_arm64_stream_fn_offs
+    let function_count = vec_len_rt(function_names)
+    let entry_sym = mc_module_entry(m)
+    var entry_offset = 0
+    var fi_e = 0
+    when fi_e < function_count loop
+        let fname = vec_get_rt(function_names, fi_e)
+        if entry_sym != 0 & rt_streq(fname as int, entry_sym as int) == 1 do
+            entry_offset = vec_get_rt(function_offsets, fi_e) as int
+            break
+        eif entry_sym == 0 & rt_streq(fname as int, "main" as int) == 1 do
+            entry_offset = vec_get_rt(function_offsets, fi_e) as int
+            break
+        end
+        fi_e = fi_e + 1
+    end
+    out mc_arm64_finalize_encoded_module(
+        m, em, cb, function_names, function_offsets, function_count,
+        entry_offset, g_arm64_stream_ginit_off,
+        g_arm64_stream_def_fixups, g_arm64_stream_def_labels, g_arm64_stream_def_widths,
+        g_arm64_stream_all_lids, g_arm64_stream_all_loffs
+    )
+end.
+
+func mc_arm64_shm_write_cstr(shm: int, cursor: int, cap: int, cstr: int) -> int:
+    var slen = 0
+    if cstr != 0 do slen = rt_strlen(cstr) end
+    let need = 8 + slen + 1
+    if cursor + need > cap do out 0 - 1 end
+    native_write_i64(shm, cursor, slen)
+    if slen > 0 do
+        rt_memcpy(shm + cursor + 8, cstr, slen)
+    end
+    native_write_u8(shm, cursor + 8 + slen, 0)
+    out cursor + need
+end.
+
+func mc_arm64_shm_read_cstr(shm: int, cursor: int) -> (int, int):
+    let slen = native_read_i64(shm, cursor)
+    let buf = vir_alloc(slen + 1)
+    if slen > 0 do
+        rt_memcpy(buf, shm + cursor + 8, slen)
+    end
+    native_write_u8(buf, slen, 0)
+    out (buf, cursor + 8 + slen + 1)
+end.
+
+func mc_arm64_stream_add_str_frag(sym_cstr: int, val_fat: int):
+    var sb = g_arm64_stream_str_buf as CodeBuf
+    let sym_len = rt_strlen(sym_cstr)
+    let val_len = fat_str_len(val_fat)
+    sb = codebuf_emit_u64(sb, sym_len)
+    if sym_len > 0 do
+        sb = codebuf_emit_bytes(sb, sym_cstr, sym_len)
+    end
+    sb = codebuf_emit_byte(sb, 0)
+    sb = codebuf_emit_u64(sb, val_len)
+    if val_len > 0 do
+        if fat_str_is_fat(val_fat) == 1 do
+            sb = codebuf_emit_bytes(sb, fat_str_data(val_fat), val_len)
+        else
+            var vi = 0
+            when vi < val_len loop
+                sb = codebuf_emit_byte(sb, fat_str_byte_at(val_fat, vi))
+                vi = vi + 1
+            end
+        end
+    end
+    g_arm64_stream_str_buf = sb as i64
+    g_arm64_stream_str_count = g_arm64_stream_str_count + 1
+end.
+
+# Serialize this worker's encoded ARM64 chunk into a MAP_SHARED buffer.
+# Returns 1 on success, -1 on shared-memory buffer overflow.
+func mc_arm64_stream_serialize_chunk(shm: int, cap: int) -> int:
+    let cb = g_arm64_stream_cb as CodeBuf
+    let code_len = codebuf_offset(cb)
+    let fn_count = vec_len_rt(g_arm64_stream_fn_names)
+    let call_count = vec_len_rt(g_arm64_call_fixups)
+    let adrp_count = vec_len_rt(g_arm64_adrp_sites)
+    let def_count = vec_len_rt(g_arm64_stream_def_fixups)
+    let label_count = vec_len_rt(g_arm64_stream_all_lids)
+    let ffi_count = ffi_import_count()
+
+    let header_bytes = 96
+    let aligned_code = (code_len + 7) and (0 - 8)
+    let total_i64s = fn_count + call_count + (adrp_count * 2) + (def_count * 3) + (label_count * 2) + ffi_count
+    let fixed_end = header_bytes + aligned_code + (total_i64s * 8)
+    if fixed_end > cap do
+        native_write_i64(shm, 0, 0 - 1)
+        out 0 - 1
+    end
+
+    var cursor = header_bytes
+    if code_len > 0 do
+        rt_memcpy(shm + cursor, codebuf_data(cb), code_len)
+    end
+    cursor = header_bytes + aligned_code
+
+    var i = 0
+    when i < fn_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_stream_fn_offs, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < call_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_call_fixups, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < adrp_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_adrp_sites, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < adrp_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_adrp_rds, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < def_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_stream_def_fixups, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < def_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_stream_def_labels, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < def_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_stream_def_widths, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < label_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_stream_all_lids, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < label_count loop
+        native_write_i64(shm, cursor, vec_get_rt(g_arm64_stream_all_loffs, i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < ffi_count loop
+        native_write_i64(shm, cursor, ffi_import_is_used(i))
+        cursor = cursor + 8
+        i = i + 1
+    end
+
+    i = 0
+    when i < fn_count loop
+        cursor = mc_arm64_shm_write_cstr(shm, cursor, cap, vec_get_rt(g_arm64_stream_fn_names, i) as int)
+        if cursor < 0 do
+            native_write_i64(shm, 0, 0 - 1)
+            out 0 - 1
+        end
+        i = i + 1
+    end
+    i = 0
+    when i < call_count loop
+        cursor = mc_arm64_shm_write_cstr(shm, cursor, cap, vec_get_rt(g_arm64_call_symbols, i) as int)
+        if cursor < 0 do
+            native_write_i64(shm, 0, 0 - 1)
+            out 0 - 1
+        end
+        i = i + 1
+    end
+    i = 0
+    when i < adrp_count loop
+        cursor = mc_arm64_shm_write_cstr(shm, cursor, cap, vec_get_rt(g_arm64_adrp_syms, i) as int)
+        if cursor < 0 do
+            native_write_i64(shm, 0, 0 - 1)
+            out 0 - 1
+        end
+        i = i + 1
+    end
+
+    let str_cb = g_arm64_stream_str_buf as CodeBuf
+    let str_bytes = codebuf_offset(str_cb)
+    if cursor + str_bytes > cap do
+        native_write_i64(shm, 0, 0 - 1)
+        out 0 - 1
+    end
+    if str_bytes > 0 do
+        rt_memcpy(shm + cursor, codebuf_data(str_cb), str_bytes)
+        cursor = cursor + str_bytes
+    end
+
+    native_write_i64(shm, 8, code_len)
+    native_write_i64(shm, 16, fn_count)
+    native_write_i64(shm, 24, call_count)
+    native_write_i64(shm, 32, adrp_count)
+    native_write_i64(shm, 40, def_count)
+    native_write_i64(shm, 48, label_count)
+    native_write_i64(shm, 56, g_arm64_stream_ginit_off)
+    native_write_i64(shm, 64, ffi_count)
+    native_write_i64(shm, 72, cursor)
+    native_write_i64(shm, 80, g_arm64_stream_str_count)
+    native_write_i64(shm, 88, str_bytes)
+    native_write_i64(shm, 0, 1)
+    out 1
+end.
+
+# Merge one worker's serialized ARM64 chunk into parent's active stream in deterministic order.
+func mc_arm64_stream_merge_chunk(shm: int) -> int:
+    let status = native_read_i64(shm, 0)
+    if status != 1 do out 0 end
+
+    let code_len = native_read_i64(shm, 8)
+    let fn_count = native_read_i64(shm, 16)
+    let call_count = native_read_i64(shm, 24)
+    let adrp_count = native_read_i64(shm, 32)
+    let def_count = native_read_i64(shm, 40)
+    let label_count = native_read_i64(shm, 48)
+    let ginit_off = native_read_i64(shm, 56)
+    let ffi_count = native_read_i64(shm, 64)
+
+    var cb = g_arm64_stream_cb as CodeBuf
+    let base_off = codebuf_offset(cb)
+    let header_bytes = 96
+    let aligned_code = (code_len + 7) and (0 - 8)
+
+    if code_len > 0 do
+        cb = codebuf_emit_bytes(cb, shm + header_bytes, code_len)
+        g_arm64_stream_cb = cb as i64
+    end
+
+    if ginit_off >= 0 & g_arm64_stream_ginit_off < 0 do
+        g_arm64_stream_ginit_off = base_off + ginit_off
+    end
+
+    var cursor = header_bytes + aligned_code
+    var i = 0
+    when i < fn_count loop
+        let loff = native_read_i64(shm, cursor)
+        g_arm64_stream_fn_offs = vec_push_rt(g_arm64_stream_fn_offs, base_off + loff)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < call_count loop
+        let site = native_read_i64(shm, cursor)
+        g_arm64_call_fixups = vec_push_rt(g_arm64_call_fixups, base_off + site)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < adrp_count loop
+        let site = native_read_i64(shm, cursor)
+        g_arm64_adrp_sites = vec_push_rt(g_arm64_adrp_sites, base_off + site)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < adrp_count loop
+        let rd = native_read_i64(shm, cursor)
+        g_arm64_adrp_rds = vec_push_rt(g_arm64_adrp_rds, rd)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < def_count loop
+        let site = native_read_i64(shm, cursor)
+        g_arm64_stream_def_fixups = vec_push_rt(g_arm64_stream_def_fixups, base_off + site)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < def_count loop
+        let lbl = native_read_i64(shm, cursor)
+        g_arm64_stream_def_labels = vec_push_rt(g_arm64_stream_def_labels, lbl)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < def_count loop
+        let wid = native_read_i64(shm, cursor)
+        g_arm64_stream_def_widths = vec_push_rt(g_arm64_stream_def_widths, wid)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < label_count loop
+        let lid = native_read_i64(shm, cursor)
+        g_arm64_stream_all_lids = vec_push_rt(g_arm64_stream_all_lids, lid)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < label_count loop
+        let loff = native_read_i64(shm, cursor)
+        g_arm64_stream_all_loffs = vec_push_rt(g_arm64_stream_all_loffs, base_off + loff)
+        cursor = cursor + 8
+        i = i + 1
+    end
+    i = 0
+    when i < ffi_count loop
+        if native_read_i64(shm, cursor) != 0 do
+            ffi_import_mark_used(i)
+        end
+        cursor = cursor + 8
+        i = i + 1
+    end
+
+    i = 0
+    when i < fn_count loop
+        let (cstr, next_c) = mc_arm64_shm_read_cstr(shm, cursor)
+        g_arm64_stream_fn_names = vec_push_rt(g_arm64_stream_fn_names, cstr)
+        cursor = next_c
+        i = i + 1
+    end
+    i = 0
+    when i < call_count loop
+        let (cstr, next_c) = mc_arm64_shm_read_cstr(shm, cursor)
+        g_arm64_call_symbols = vec_push_rt(g_arm64_call_symbols, cstr)
+        cursor = next_c
+        i = i + 1
+    end
+    i = 0
+    when i < adrp_count loop
+        let (cstr, next_c) = mc_arm64_shm_read_cstr(shm, cursor)
+        g_arm64_adrp_syms = vec_push_rt(g_arm64_adrp_syms, cstr)
+        cursor = next_c
+        i = i + 1
+    end
+
+    let str_count = native_read_i64(shm, 80)
+    if str_count > 0 & g_arm64_stream_mc_mod != 0 do
+        let mc_mod = g_arm64_stream_mc_mod as MCModule
+        var si = 0
+        when si < str_count loop
+            let (str_sym, c1) = mc_arm64_shm_read_cstr(shm, cursor)
+            cursor = c1
+            let val_len = native_read_i64(shm, cursor)
+            cursor = cursor + 8
+            if str_sym != 0 do
+                mc_verify_register_symbol_cstr(str_sym)
+            end
+            var str_b = bvec_new_cap(val_len + 9)
+            str_b = bvec_push(str_b, val_len and 255)
+            str_b = bvec_push(str_b, (val_len shr 8) and 255)
+            str_b = bvec_push(str_b, (val_len shr 16) and 255)
+            str_b = bvec_push(str_b, (val_len shr 24) and 255)
+            str_b = bvec_push(str_b, (val_len shr 32) and 255)
+            str_b = bvec_push(str_b, (val_len shr 40) and 255)
+            str_b = bvec_push(str_b, (val_len shr 48) and 255)
+            str_b = bvec_push(str_b, (val_len shr 56) and 255)
+            var sbi = 0
+            when sbi < val_len loop
+                str_b = bvec_push(str_b, native_read_u8(shm, cursor + sbi))
+                sbi = sbi + 1
+            end
+            str_b = bvec_push(str_b, 0)
+            cursor = cursor + val_len
+            let str_sym_name = str_sym as string
+            let df = mc_data_fragment_new(str_sym_name, str_b, 8, 1, 0)
+            mc_module_add_data(mc_mod, df)
+            mc_module_add_symbol(mc_mod, mc_symbol_new(str_sym_name, 0, 0, 8, 1))
+            si = si + 1
+        end
+    end
+    out 1
+end.
+

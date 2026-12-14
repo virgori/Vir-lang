@@ -1,0 +1,416 @@
+##
+ * stdlib/vir/flexion/stream.vri — Flexion Buffered & Low-Latency Live Streaming
+ * ===============================================================================
+ * STLB-PLN-0053 Phase 5: Provides both exact-parity buffered streaming
+ * (`FlexionStream`) and low-latency incremental block streaming with Hann
+ * crossfade overlap-save (`FlexionLiveStream`) emitting audio on every chunk.
+ ##
+module vir.flexion.stream
+
+include audio.math
+include audio.model
+include audio.resample
+include flexion.model
+include flexion.engine
+
+entity FlexionStream:
+    config: StretchConfig,
+    ringData: ptr,
+    capacityFrames: int,
+    bufferedFrames: int,
+    prepared: bool
+end.
+
+entity FlexionLiveStream:
+    config: StretchConfig,
+    blockFrames: int,
+    overlapFrames: int,
+    pendingData: ptr,
+    pendingCap: int,
+    pendingCount: int,
+    tailData: ptr,
+    tailCap: int,
+    tailLen: int,
+    hasTail: bool,
+    prepared: bool
+end.
+
+func copyConfigWithMode(cfg: &StretchConfig, mode: FlexionMode) -> StretchConfig:
+    out StretchConfig(
+        timeRatio: cfg.timeRatio,
+        pitchScale: cfg.pitchScale,
+        sampleRate: cfg.sampleRate,
+        channels: cfg.channels,
+        shortFftSize: cfg.shortFftSize,
+        standardFftSize: cfg.standardFftSize,
+        longFftSize: cfg.longFftSize,
+        mode: mode,
+        formantMode: cfg.formantMode,
+        phaseLocking: cfg.phaseLocking,
+        kaiserBeta: cfg.kaiserBeta
+    )
+end.
+
+func flexionStreamCreate(cfg: &StretchConfig, maxInputFrames: int) -> FlexionStream:
+    if !flexionConfigIsValid(cfg) || maxInputFrames <= 0 do
+        out FlexionStream(
+            config: flexionDefaultConfig(0, 0, 1.0, 1.0),
+            ringData: null,
+            capacityFrames: 0,
+            bufferedFrames: 0,
+            prepared: false
+        )
+    end
+    let total = cfg.channels * maxInputFrames
+    out FlexionStream(
+        config: copyConfigWithMode(cfg, FlexionMode.Streaming),
+        ringData: allocFloatArray(total),
+        capacityFrames: maxInputFrames,
+        bufferedFrames: 0,
+        prepared: true
+    )
+end.
+
+func flexionStreamPush(ref st: FlexionStream, chunk: &AudioBuffer) -> FlexionErrorKind:
+    if !st.prepared || st.ringData == null do
+        out FlexionErrorKind.InvalidState
+    end
+    if !audioBufferIsValid(chunk) || !audioBufferIsFinite(chunk) || chunk.channels != st.config.channels || chunk.sampleRate != st.config.sampleRate do
+        out FlexionErrorKind.InvalidInput
+    end
+    if chunk.frameCount == 0 do
+        out FlexionErrorKind.None
+    end
+    if st.bufferedFrames + chunk.frameCount > st.capacityFrames do
+        out FlexionErrorKind.InvalidState
+    end
+    var ch = 0
+    when ch < chunk.channels loop
+        let chBase = ch * st.capacityFrames + st.bufferedFrames
+        var f = 0
+        when f < chunk.frameCount loop
+            writeSample(st.ringData, chBase + f, audioBufferGet(chunk, ch, f))
+            f = f + 1
+        end
+        ch = ch + 1
+    end
+    st.bufferedFrames = st.bufferedFrames + chunk.frameCount
+    out FlexionErrorKind.None
+end.
+
+func flexionStreamDrain(ref st: FlexionStream) -> FlexionResult:
+    if !st.prepared || st.ringData == null do
+        out flexionResultError(FlexionErrorKind.InvalidState)
+    end
+    if st.bufferedFrames <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    let totalIn = st.bufferedFrames
+    let trDrain: float = st.config.timeRatio
+    let outEst = resampledFrameCountByRatio(totalIn, trDrain)
+    if outEst <= 0 do
+        st.bufferedFrames = 0
+        out flexionResultError(FlexionErrorKind.InvalidRatio)
+    end
+    var outBuf = audioBufferCreate(st.config.channels, outEst, st.config.sampleRate)
+    var errKind = FlexionErrorKind.None
+    var actualFrames = 0
+    arena:
+        var full = audioBufferCreate(st.config.channels, totalIn, st.config.sampleRate)
+        var ch = 0
+        when ch < st.config.channels loop
+            let chBase = ch * st.capacityFrames
+            var f = 0
+            when f < totalIn loop
+                audioBufferSet(full, ch, f, readSample(st.ringData, chBase + f))
+                f = f + 1
+            end
+            ch = ch + 1
+        end
+        let result = flexionStretch(full, st.config)
+        if !flexionResultIsOk(result) do
+            errKind = result.errorKind
+        else
+            actualFrames = result.audio.frameCount
+            var c1 = 0
+            when c1 < st.config.channels loop
+                var f1 = 0
+                when f1 < actualFrames & f1 < outEst loop
+                    audioBufferSet(outBuf, c1, f1, audioBufferGet(result.audio, c1, f1))
+                    f1 = f1 + 1
+                end
+                c1 = c1 + 1
+            end
+        end
+    end
+    st.bufferedFrames = 0
+    if errKind != FlexionErrorKind.None do
+        out flexionResultError(errKind)
+    end
+    outBuf.frameCount = actualFrames
+    out FlexionResult(audio: outBuf, errorKind: FlexionErrorKind.None)
+end.
+
+func flexionStreamReset(ref st: FlexionStream):
+    st.bufferedFrames = 0
+end.
+
+func flexionLiveCreate:
+    in  cfg: &StretchConfig
+        blockFrames: int
+        overlapFrames: int
+    if !flexionConfigIsValid(cfg) || blockFrames < 256 || overlapFrames < 32 || overlapFrames >= blockFrames / 2 do
+        out FlexionLiveStream(
+            config: flexionDefaultConfig(0, 0, 1.0, 1.0),
+            blockFrames: 0,
+            overlapFrames: 0,
+            pendingData: null,
+            pendingCap: 0,
+            pendingCount: 0,
+            tailData: null,
+            tailCap: 0,
+            tailLen: 0,
+            hasTail: false,
+            prepared: false
+        )
+    end
+    let pendCap = blockFrames * 4
+    let tr: float = cfg.timeRatio
+    var tCap = resampledFrameCountByRatio(overlapFrames, tr) + 64
+    if tCap < 64 do tCap = 64 end
+    out FlexionLiveStream(
+        config: copyConfigWithMode(cfg, FlexionMode.Streaming),
+        blockFrames: blockFrames,
+        overlapFrames: overlapFrames,
+        pendingData: allocFloatArray(cfg.channels * pendCap),
+        pendingCap: pendCap,
+        pendingCount: 0,
+        tailData: allocFloatArray(cfg.channels * tCap),
+        tailCap: tCap,
+        tailLen: 0,
+        hasTail: false,
+        prepared: true
+    )
+end.
+
+func flexionLiveProcessChunk(ref live: FlexionLiveStream, chunk: &AudioBuffer) -> FlexionResult:
+    if !live.prepared || live.pendingData == null do
+        out flexionResultError(FlexionErrorKind.InvalidState)
+    end
+    if !audioBufferIsValid(chunk) || !audioBufferIsFinite(chunk) || chunk.channels != live.config.channels || chunk.sampleRate != live.config.sampleRate do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    if chunk.frameCount == 0 do
+        out FlexionResult(
+            audio: audioBufferCreate(live.config.channels, 0, live.config.sampleRate),
+            errorKind: FlexionErrorKind.None
+        )
+    end
+    if live.pendingCount + chunk.frameCount > live.pendingCap do
+        out flexionResultError(FlexionErrorKind.InvalidState)
+    end
+
+    # Append incoming chunk into pending buffer
+    var ch = 0
+    when ch < chunk.channels loop
+        let base = ch * live.pendingCap + live.pendingCount
+        var f = 0
+        when f < chunk.frameCount loop
+            writeSample(live.pendingData, base + f, audioBufferGet(chunk, ch, f))
+            f = f + 1
+        end
+        ch = ch + 1
+    end
+    live.pendingCount = live.pendingCount + chunk.frameCount
+
+    # Not enough samples yet to emit a full block -> return empty valid AudioBuffer
+    if live.pendingCount < live.blockFrames do
+        out FlexionResult(
+            audio: audioBufferCreate(live.config.channels, 0, live.config.sampleRate),
+            errorKind: FlexionErrorKind.None
+        )
+    end
+
+    # Count how many blocks we can emit immediately
+    let step = live.blockFrames - live.overlapFrames
+    let tr: float = live.config.timeRatio
+    let outOverlap = resampledFrameCountByRatio(live.overlapFrames, tr)
+    let outBlockEst = resampledFrameCountByRatio(live.blockFrames, tr)
+    var numBlocks = 0
+    var simPend = live.pendingCount
+    when simPend >= live.blockFrames loop
+        numBlocks = numBlocks + 1
+        simPend = simPend - step
+    end
+
+    let maxEmit = numBlocks * (outBlockEst + 16)
+    var outBuf = audioBufferCreate(live.config.channels, maxEmit, live.config.sampleRate)
+    var emittedFrames = 0
+    var blockFailed = false
+
+    arena:
+        var bIdx = 0
+        when bIdx < numBlocks & !blockFailed loop
+            var blockBuf = audioBufferCreate(live.config.channels, live.blockFrames, live.config.sampleRate)
+            var c0 = 0
+            when c0 < live.config.channels loop
+                let pBase = c0 * live.pendingCap
+                var n = 0
+                when n < live.blockFrames loop
+                    audioBufferSet(blockBuf, c0, n, readSample(live.pendingData, pBase + n))
+                    n = n + 1
+                end
+                var rem = live.pendingCount - step
+                var s = 0
+                when s < rem loop
+                    writeSample(live.pendingData, pBase + s, readSample(live.pendingData, pBase + step + s))
+                    s = s + 1
+                end
+                c0 = c0 + 1
+            end
+            live.pendingCount = live.pendingCount - step
+
+            let stretchedRes = flexionStretch(blockBuf, live.config)
+            if !flexionResultIsOk(stretchedRes) do
+                blockFailed = true
+            else
+                let sLen = stretchedRes.audio.frameCount
+                var xfade = outOverlap
+                if xfade > sLen / 2 do xfade = sLen / 2 end
+                if xfade > live.tailCap do xfade = live.tailCap end
+                let emitLen = sLen - xfade
+
+                var c1 = 0
+                when c1 < live.config.channels loop
+                    let tBase = c1 * live.tailCap
+                    var k = 0
+                    when k < emitLen loop
+                        var v = audioBufferGet(stretchedRes.audio, c1, k)
+                        if live.hasTail & k < live.tailLen do
+                            let alpha = 0.5 * (1.0 - mathCos((mathPi * (k as float)) / (live.tailLen as float)))
+                            let prevV = readSample(live.tailData, tBase + k)
+                            v = prevV * (1.0 - alpha) + v * alpha
+                        end
+                        audioBufferSet(outBuf, c1, emittedFrames + k, v)
+                        k = k + 1
+                    end
+                    var t = 0
+                    when t < xfade loop
+                        writeSample(live.tailData, tBase + t, audioBufferGet(stretchedRes.audio, c1, emitLen + t))
+                        t = t + 1
+                    end
+                    c1 = c1 + 1
+                end
+                live.tailLen = xfade
+                live.hasTail = true
+                emittedFrames = emittedFrames + emitLen
+            end
+            bIdx = bIdx + 1
+        end
+    end
+
+    if blockFailed do
+        out flexionResultError(FlexionErrorKind.InvalidState)
+    end
+    outBuf.frameCount = emittedFrames
+    out FlexionResult(audio: outBuf, errorKind: FlexionErrorKind.None)
+end.
+
+func flexionLiveFlush(ref live: FlexionLiveStream) -> FlexionResult:
+    if !live.prepared || live.pendingData == null do
+        out flexionResultError(FlexionErrorKind.InvalidState)
+    end
+    if live.pendingCount <= 0 do
+        if !live.hasTail || live.tailLen <= 0 do
+            out FlexionResult(
+                audio: audioBufferCreate(live.config.channels, 0, live.config.sampleRate),
+                errorKind: FlexionErrorKind.None
+            )
+        end
+        let tailOnly = audioBufferCreate(live.config.channels, live.tailLen, live.config.sampleRate)
+        var c0 = 0
+        when c0 < live.config.channels loop
+            let tBase = c0 * live.tailCap
+            var t = 0
+            when t < live.tailLen loop
+                audioBufferSet(tailOnly, c0, t, readSample(live.tailData, tBase + t))
+                t = t + 1
+            end
+            c0 = c0 + 1
+        end
+        live.tailLen = 0
+        live.hasTail = false
+        out FlexionResult(audio: tailOnly, errorKind: FlexionErrorKind.None)
+    end
+
+    let remCount = live.pendingCount
+    let trFlush: float = live.config.timeRatio
+    let outEst = resampledFrameCountByRatio(remCount, trFlush)
+    if outEst <= 0 do
+        live.pendingCount = 0
+        live.tailLen = 0
+        live.hasTail = false
+        out flexionResultError(FlexionErrorKind.InvalidRatio)
+    end
+    var outBuf = audioBufferCreate(live.config.channels, outEst, live.config.sampleRate)
+    var errKind = FlexionErrorKind.None
+    var actualFrames = 0
+    arena:
+        var remBuf = audioBufferCreate(live.config.channels, remCount, live.config.sampleRate)
+        var ch = 0
+        when ch < live.config.channels loop
+            let pBase = ch * live.pendingCap
+            var i = 0
+            when i < remCount loop
+                audioBufferSet(remBuf, ch, i, readSample(live.pendingData, pBase + i))
+                i = i + 1
+            end
+            ch = ch + 1
+        end
+        let res = flexionStretch(remBuf, live.config)
+        if !flexionResultIsOk(res) do
+            errKind = res.errorKind
+        else
+            actualFrames = res.audio.frameCount
+            var c1 = 0
+            when c1 < live.config.channels loop
+                let tBase = c1 * live.tailCap
+                var k = 0
+                when k < actualFrames & k < outEst loop
+                    var curV = audioBufferGet(res.audio, c1, k)
+                    if live.hasTail & k < live.tailLen do
+                        let alpha = 0.5 * (1.0 - mathCos((mathPi * (k as float)) / (live.tailLen as float)))
+                        let prevV = readSample(live.tailData, tBase + k)
+                        curV = prevV * (1.0 - alpha) + curV * alpha
+                    end
+                    audioBufferSet(outBuf, c1, k, curV)
+                    k = k + 1
+                end
+                c1 = c1 + 1
+            end
+        end
+    end
+    live.pendingCount = 0
+    live.tailLen = 0
+    live.hasTail = false
+    if errKind != FlexionErrorKind.None do
+        out flexionResultError(errKind)
+    end
+    outBuf.frameCount = actualFrames
+    out FlexionResult(audio: outBuf, errorKind: FlexionErrorKind.None)
+end.
+
+func flexionLiveLatencyFrames(live: &FlexionLiveStream) -> int:
+    if !live.prepared do out 0 end
+    out live.blockFrames
+end.
+
+func flexionLiveReset(ref live: FlexionLiveStream):
+    live.pendingCount = 0
+    live.tailLen = 0
+    live.hasTail = false
+end.
+
+export FlexionStream, flexionStreamCreate, flexionStreamPush, flexionStreamDrain
+export flexionStreamReset
+export FlexionLiveStream, flexionLiveCreate, flexionLiveLatencyFrames, flexionLiveProcessChunk, flexionLiveFlush, flexionLiveReset

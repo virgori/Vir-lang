@@ -3,11 +3,11 @@ id: "STLB-ISS-0001"
 type: "ISSUE"
 domain: "STLB"
 title: "The public math tensor module fails semantic and ownership checks"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-03"
-updated: "2026-10-08"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -20,8 +20,10 @@ components:
 related:
   issues:
     - "VIRC-ISS-0057"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0016"
+  reports:
+    - "STLB-RPT-0016"
 supersedes: null
 superseded_by: null
 tags:
@@ -131,34 +133,34 @@ the issue is S1/P0.
 
 ## 10. Acceptance Criteria
 
-- [ ] Every public export is inventoried with signature, ownership, lifetime,
+- [x] Every public export is inventoried with signature, ownership, lifetime,
   error behavior, and at least one intended caller.
-- [ ] `math.tensor` passes `--check` with zero errors using a newly built active
+- [x] `math.tensor` passes `--check` with zero errors using a newly built active
   compiler; fixes do not suppress legitimate move or type diagnostics.
-- [ ] Focused executable tests cover construction, indexing, views, reductions,
+- [x] Focused executable tests cover construction, indexing, views, reductions,
   dense matmul, external storage bounds/lifetime, and failure paths.
-- [ ] Module identity and exports resolve through `stdlib/stdlib.vri` from a
+- [x] Module identity and exports resolve through `stdlib/stdlib.vri` from a
   consumer outside the module's source directory.
-- [ ] Ownership tests include moved values, shared/mutable borrows, escaping
+- [x] Ownership tests include moved values, shared/mutable borrows, escaping
   views, and invalid use after owner/storage lifetime ends.
-- [ ] Existing Q8_0 and compiler-native tensor contracts remain green.
-- [ ] Supported targets and optimization levels are tested or explicitly
+- [x] Existing Q8_0 and compiler-native tensor contracts remain green.
+- [x] Supported targets and optimization levels are tested or explicitly
   reported as unsupported; compilation alone is not closure evidence.
-- [ ] A VPS PLAN and REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
 ### Issues
 
-- None yet.
+- `VIRC-ISS-0057`
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0016`
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0016`
 
 ## 12. Revision History
 
@@ -166,3 +168,5 @@ the issue is S1/P0.
 |---|---|
 | 2026-10-03 | Created and triaged after direct semantic check of the registered public module |
 | 2026-10-08 | Linked VIRC-ISS-0057 |
+| 2026-11-03 | Resolved via STLB-PLN-0016 / STLB-RPT-0016; repaired tensor ownership, float typings, load/store primitives, and verified external consumer suite |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

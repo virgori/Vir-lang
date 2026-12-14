@@ -1,0 +1,694 @@
+##
+ * stdlib/vir/flexion/parallel.vri — VIR-SPC-0028 Opt-In Parallel Flexion R3 Engine
+ * =================================================================================
+ * Multi-threaded R3 time-stretch and pitch-shift bound explicitly to an
+ * AudioExecutor (VIR-SPC-0028). Guarantees bit-exact parity with serial
+ * flexionStretch / flexionStretchLinked by dispatching scale jobs into isolated
+ * pre-allocated buffers (keeping per-worker thread arenas < 200 KB) and summing
+ * Long + Standard + Short in fixed deterministic order, followed by parallel
+ * polyphase Kaiser resampling.
+ ##
+module vir.flexion.parallel
+
+include audio.math
+include audio.model
+include audio.resample
+include audio.parallel
+include flexion.model
+include flexion.guide
+include flexion.formant
+include flexion.engine
+include flexion.stereo
+
+entity MonoScaleJob:
+    srcAddr: int,
+    ch: int,
+    stretchRatio: float,
+    fftSize: int,
+    scaleId: int,
+    phaseLockInt: int,
+    xoverAddr: int,
+    outFrames: int,
+    scAccum: ptr,
+    scNorm: ptr,
+    outBuf: ptr
+end.
+
+entity StereoScaleJob:
+    srcAddr: int,
+    stretchRatio: float,
+    fftSize: int,
+    scaleId: int,
+    phaseLockInt: int,
+    xoverAddr: int,
+    outFrames: int,
+    scAccumL: ptr,
+    scAccumR: ptr,
+    scNorm: ptr,
+    outL: ptr,
+    outR: ptr
+end.
+
+func scaleFromId(scaleId: int) -> WindowScale:
+    if scaleId == 1 do out WindowScale.Standard end
+    if scaleId == 2 do out WindowScale.Short end
+    out WindowScale.Long
+end.
+
+func monoScaleWorker(jobAddr: int) -> int:
+    let job = jobAddr as MonoScaleJob
+    let src = job.srcAddr as AudioBuffer
+    let xover = job.xoverAddr as BandCrossover
+    let sc = scaleFromId(job.scaleId)
+    let pl = job.phaseLockInt != 0
+    arena:
+        stretchSingleScaleWithScratch(
+            src,
+            job.ch,
+            job.stretchRatio,
+            job.fftSize,
+            sc,
+            pl,
+            xover,
+            job.outFrames,
+            job.scAccum,
+            job.scNorm,
+            job.outBuf
+        )
+    end
+    out 0
+end.
+
+func stereoScaleWorker(jobAddr: int) -> int:
+    let job = jobAddr as StereoScaleJob
+    let src = job.srcAddr as AudioBuffer
+    let xover = job.xoverAddr as BandCrossover
+    let sc = scaleFromId(job.scaleId)
+    let pl = job.phaseLockInt != 0
+    arena:
+        stretchStereoPhaseLockedWithScratch(
+            src,
+            job.stretchRatio,
+            job.fftSize,
+            sc,
+            pl,
+            xover,
+            job.outFrames,
+            job.scAccumL,
+            job.scAccumR,
+            job.scNorm,
+            job.outL,
+            job.outR
+        )
+    end
+    out 0
+end.
+
+func flexionStretchParallel:
+    ref exec: AudioExecutor
+    in  buf: &AudioBuffer
+        cfg: &StretchConfig
+    if !flexionConfigIsValid(cfg) do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || buf.frameCount <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    if buf.sampleRate != cfg.sampleRate || buf.channels != cfg.channels do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioExecutorIsParallel(exec) do
+        out flexionStretch(buf, cfg)
+    end
+
+    let timeRatio: float = cfg.timeRatio
+    let pitchScale: float = cfg.pitchScale
+    let kaiserBeta: float = cfg.kaiserBeta
+    let targetFrames = resampledFrameCountByRatio(buf.frameCount, timeRatio)
+    let effectiveRatio: float = timeRatio * pitchScale
+    let stretchedFrames = resampledFrameCountByRatio(buf.frameCount, effectiveRatio)
+    if targetFrames <= 0 || stretchedFrames <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidRatio)
+    end
+
+    let xover = defaultBandCrossover()
+    let chCount = buf.channels
+    let numJobs = chCount * 3
+    let maxFft = cfg.longFftSize
+    let workLen = stretchedFrames + maxFft
+    let needResample = mathAbs(pitchScale - 1.0) >= 1.0e-9
+    var plInt = 0
+    if cfg.phaseLocking do plInt = 1 end
+
+    var finalOut = audioBufferCreate(chCount, targetFrames, buf.sampleRate)
+    arena:
+        let outArrs = alloc(numJobs * 8) as ptr
+        let jobPtrs = alloc(numJobs * 8) as ptr
+        var ch = 0
+        when ch < chCount loop
+            var sIdx = 0
+            when sIdx < 3 loop
+                let jIdx = ch * 3 + sIdx
+                var fftSz = cfg.longFftSize
+                if sIdx == 1 do
+                    fftSz = cfg.standardFftSize
+                eif sIdx == 2 do
+                    fftSz = cfg.shortFftSize
+                end
+                let scAccum = allocFloatArray(workLen)
+                let scNorm = allocFloatArray(workLen)
+                let outBuf = allocFloatArray(stretchedFrames)
+                let job = MonoScaleJob(
+                    srcAddr: buf as int,
+                    ch: ch,
+                    stretchRatio: effectiveRatio,
+                    fftSize: fftSz,
+                    scaleId: sIdx,
+                    phaseLockInt: plInt,
+                    xoverAddr: xover as int,
+                    outFrames: stretchedFrames,
+                    scAccum: scAccum,
+                    scNorm: scNorm,
+                    outBuf: outBuf
+                )
+                native_write_i64(outArrs as int, jIdx * 8, outBuf as int)
+                native_write_i64(jobPtrs as int, jIdx * 8, job as int)
+                audioExecutorSubmit(exec, monoScaleWorker as int, job as int)
+                sIdx = sIdx + 1
+            end
+            ch = ch + 1
+        end
+        audioExecutorWait(exec)
+
+        if !needResample do
+            var cOut = 0
+            when cOut < chCount loop
+                let p0 = native_read_i64(outArrs as int, (cOut * 3 + 0) * 8) as ptr
+                let p1 = native_read_i64(outArrs as int, (cOut * 3 + 1) * 8) as ptr
+                let p2 = native_read_i64(outArrs as int, (cOut * 3 + 2) * 8) as ptr
+                let dstBase = cOut * finalOut.frameStride
+                let dstSamples = finalOut.samples
+                var i = 0
+                when i < stretchedFrames loop
+                    let v0: float = p0[i]
+                    let v1: float = p1[i]
+                    let v2: float = p2[i]
+                    dstSamples[dstBase + i] = (v0 + v1) + v2
+                    i = i + 1
+                end
+                cOut = cOut + 1
+            end
+        else
+            var stretched = audioBufferCreate(chCount, stretchedFrames, buf.sampleRate)
+            var cOut = 0
+            when cOut < chCount loop
+                let p0 = native_read_i64(outArrs as int, (cOut * 3 + 0) * 8) as ptr
+                let p1 = native_read_i64(outArrs as int, (cOut * 3 + 1) * 8) as ptr
+                let p2 = native_read_i64(outArrs as int, (cOut * 3 + 2) * 8) as ptr
+                let dstBase = cOut * stretched.frameStride
+                let dstSamples = stretched.samples
+                var i = 0
+                when i < stretchedFrames loop
+                    let v0: float = p0[i]
+                    let v1: float = p1[i]
+                    let v2: float = p2[i]
+                    dstSamples[dstBase + i] = (v0 + v1) + v2
+                    i = i + 1
+                end
+                cOut = cOut + 1
+            end
+            var shifted = polyphaseResampleParallel(exec, stretched, targetFrames, buf.sampleRate, 12, kaiserBeta, 0.94)
+            if cfg.formantMode == FormantMode.Preserved do
+                let lifterOrder = cfg.standardFftSize / 16
+                shifted = preserveFormantsBuffer(buf, shifted, cfg.standardFftSize, lifterOrder)
+            end
+            var cCopy = 0
+            when cCopy < chCount loop
+                var fCopy = 0
+                when fCopy < targetFrames & fCopy < shifted.frameCount loop
+                    audioBufferSet(finalOut, cCopy, fCopy, audioBufferGet(shifted, cCopy, fCopy))
+                    fCopy = fCopy + 1
+                end
+                cCopy = cCopy + 1
+            end
+        end
+    end
+    out FlexionResult(audio: finalOut, errorKind: FlexionErrorKind.None)
+end.
+
+func flexionStretchLinkedParallel:
+    ref exec: AudioExecutor
+    in  buf: &AudioBuffer
+        cfg: &StretchConfig
+        linkMode: ChannelLinkMode
+    if !flexionConfigIsValid(cfg) do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || buf.frameCount <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    if buf.sampleRate != cfg.sampleRate || buf.channels != cfg.channels do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioExecutorIsParallel(exec) do
+        out flexionStretchLinked(buf, cfg, linkMode)
+    end
+    if buf.channels != 2 || linkMode == ChannelLinkMode.Independent do
+        out flexionStretchParallel(exec, buf, cfg)
+    end
+
+    if linkMode == ChannelLinkMode.MidSide do
+        let trMs: float = cfg.timeRatio
+        let targetMs = resampledFrameCountByRatio(buf.frameCount, trMs)
+        if targetMs <= 0 do out flexionResultError(FlexionErrorKind.InvalidRatio) end
+        var lrOut = audioBufferCreate(2, targetMs, buf.sampleRate)
+        var errMs = FlexionErrorKind.None
+        arena:
+            let msIn = audioStereoToMidSide(buf)
+            let msOut = flexionStretchParallel(exec, msIn, cfg)
+            if !flexionResultIsOk(msOut) do
+                errMs = msOut.errorKind
+            else
+                let tmpLr = audioMidSideToStereo(msOut.audio)
+                var chMs = 0
+                when chMs < 2 loop
+                    var fMs = 0
+                    when fMs < targetMs & fMs < tmpLr.frameCount loop
+                        audioBufferSet(lrOut, chMs, fMs, audioBufferGet(tmpLr, chMs, fMs))
+                        fMs = fMs + 1
+                    end
+                    chMs = chMs + 1
+                end
+            end
+        end
+        if errMs != FlexionErrorKind.None do out flexionResultError(errMs) end
+        out FlexionResult(audio: lrOut, errorKind: FlexionErrorKind.None)
+    end
+
+    let timeRatio: float = cfg.timeRatio
+    let pitchScale: float = cfg.pitchScale
+    let kaiserBeta: float = cfg.kaiserBeta
+    let targetFrames = resampledFrameCountByRatio(buf.frameCount, timeRatio)
+    let effectiveRatio: float = timeRatio * pitchScale
+    let stretchedFrames = resampledFrameCountByRatio(buf.frameCount, effectiveRatio)
+    if targetFrames <= 0 || stretchedFrames <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidRatio)
+    end
+
+    let xover = defaultBandCrossover()
+    let workLen = stretchedFrames + cfg.longFftSize
+    let needResample = mathAbs(pitchScale - 1.0) >= 1.0e-9
+    var plInt = 0
+    if cfg.phaseLocking do plInt = 1 end
+
+    var finalOut = audioBufferCreate(2, targetFrames, buf.sampleRate)
+    arena:
+        let outLArr = alloc(24) as ptr
+        let outRArr = alloc(24) as ptr
+        let jobPtrs = alloc(24) as ptr
+        var sIdx = 0
+        when sIdx < 3 loop
+            var fftSz = cfg.longFftSize
+            if sIdx == 1 do
+                fftSz = cfg.standardFftSize
+            eif sIdx == 2 do
+                fftSz = cfg.shortFftSize
+            end
+            let scAccumL = allocFloatArray(workLen)
+            let scAccumR = allocFloatArray(workLen)
+            let scNorm = allocFloatArray(workLen)
+            let outL = allocFloatArray(stretchedFrames)
+            let outR = allocFloatArray(stretchedFrames)
+            let job = StereoScaleJob(
+                srcAddr: buf as int,
+                stretchRatio: effectiveRatio,
+                fftSize: fftSz,
+                scaleId: sIdx,
+                phaseLockInt: plInt,
+                xoverAddr: xover as int,
+                outFrames: stretchedFrames,
+                scAccumL: scAccumL,
+                scAccumR: scAccumR,
+                scNorm: scNorm,
+                outL: outL,
+                outR: outR
+            )
+            native_write_i64(outLArr as int, sIdx * 8, outL as int)
+            native_write_i64(outRArr as int, sIdx * 8, outR as int)
+            native_write_i64(jobPtrs as int, sIdx * 8, job as int)
+            audioExecutorSubmit(exec, stereoScaleWorker as int, job as int)
+            sIdx = sIdx + 1
+        end
+        audioExecutorWait(exec)
+
+        let pL0 = native_read_i64(outLArr as int, 0) as ptr
+        let pL1 = native_read_i64(outLArr as int, 8) as ptr
+        let pL2 = native_read_i64(outLArr as int, 16) as ptr
+        let pR0 = native_read_i64(outRArr as int, 0) as ptr
+        let pR1 = native_read_i64(outRArr as int, 8) as ptr
+        let pR2 = native_read_i64(outRArr as int, 16) as ptr
+
+        if !needResample do
+            let dstSamples = finalOut.samples
+            let stride = finalOut.frameStride
+            var i = 0
+            when i < stretchedFrames loop
+                let vL0: float = pL0[i]
+                let vL1: float = pL1[i]
+                let vL2: float = pL2[i]
+                let vR0: float = pR0[i]
+                let vR1: float = pR1[i]
+                let vR2: float = pR2[i]
+                dstSamples[i] = (vL0 + vL1) + vL2
+                dstSamples[stride + i] = (vR0 + vR1) + vR2
+                i = i + 1
+            end
+        else
+            var stretched = audioBufferCreate(2, stretchedFrames, buf.sampleRate)
+            let stSamples = stretched.samples
+            let stStride = stretched.frameStride
+            var i = 0
+            when i < stretchedFrames loop
+                let vL0: float = pL0[i]
+                let vL1: float = pL1[i]
+                let vL2: float = pL2[i]
+                let vR0: float = pR0[i]
+                let vR1: float = pR1[i]
+                let vR2: float = pR2[i]
+                stSamples[i] = (vL0 + vL1) + vL2
+                stSamples[stStride + i] = (vR0 + vR1) + vR2
+                i = i + 1
+            end
+            var shifted = polyphaseResampleParallel(exec, stretched, targetFrames, buf.sampleRate, 12, kaiserBeta, 0.94)
+            if cfg.formantMode == FormantMode.Preserved do
+                let lifterOrder = cfg.standardFftSize / 16
+                shifted = preserveFormantsBuffer(buf, shifted, cfg.standardFftSize, lifterOrder)
+            end
+            var cCopy = 0
+            when cCopy < 2 loop
+                var fCopy = 0
+                when fCopy < targetFrames & fCopy < shifted.frameCount loop
+                    audioBufferSet(finalOut, cCopy, fCopy, audioBufferGet(shifted, cCopy, fCopy))
+                    fCopy = fCopy + 1
+                end
+                cCopy = cCopy + 1
+            end
+        end
+    end
+    out FlexionResult(audio: finalOut, errorKind: FlexionErrorKind.None)
+end.
+
+entity FlexionBatchEntry:
+    srcAddr: int,
+    cfgAddr: int,
+    linkModeId: int,
+    stretchedFrames: int,
+    targetFrames: int,
+    outL0: ptr,
+    outL1: ptr,
+    outL2: ptr,
+    outR0: ptr,
+    outR1: ptr,
+    outR2: ptr,
+    resultAddr: int
+end.
+
+entity FlexionBatch:
+    entries: ptr,
+    count: int,
+    capacity: int
+end.
+
+func linkModeToId(m: ChannelLinkMode) -> int:
+    if m == ChannelLinkMode.MidSide do out 1 end
+    if m == ChannelLinkMode.PhaseLocked do out 2 end
+    out 0
+end.
+
+func linkModeFromId(id: int) -> ChannelLinkMode:
+    if id == 1 do out ChannelLinkMode.MidSide end
+    if id == 2 do out ChannelLinkMode.PhaseLocked end
+    out ChannelLinkMode.Independent
+end.
+
+func flexionBatchCreate(capacity: int) -> FlexionBatch:
+    var cap = capacity
+    if cap < 1 do cap = 1 end
+    let arr = alloc(cap * 8) as ptr
+    var i = 0
+    when i < cap loop
+        native_write_i64(arr as int, i * 8, 0)
+        i = i + 1
+    end
+    out FlexionBatch(entries: arr, count: 0, capacity: cap)
+end.
+
+func flexionBatchAdd:
+    ref batch: FlexionBatch
+    in  src: &AudioBuffer
+        cfg: &StretchConfig
+        linkMode: ChannelLinkMode
+    if batch.count >= batch.capacity do out -1 end
+    let idx = batch.count
+    let errRes = flexionResultError(FlexionErrorKind.InvalidInput)
+    let entry = FlexionBatchEntry(
+        srcAddr: src as int,
+        cfgAddr: cfg as int,
+        linkModeId: linkModeToId(linkMode),
+        stretchedFrames: 0,
+        targetFrames: 0,
+        outL0: 0 as ptr,
+        outL1: 0 as ptr,
+        outL2: 0 as ptr,
+        outR0: 0 as ptr,
+        outR1: 0 as ptr,
+        outR2: 0 as ptr,
+        resultAddr: errRes as int
+    )
+    native_write_i64(batch.entries as int, idx * 8, entry as int)
+    batch.count = idx + 1
+    out idx
+end.
+
+func flexionBatchRun:
+    ref exec: AudioExecutor
+    ref batch: FlexionBatch
+    if batch.count <= 0 do out 0 end
+    if !audioExecutorIsParallel(exec) do
+        var s = 0
+        when s < batch.count loop
+            let e = native_read_i64(batch.entries as int, s * 8) as FlexionBatchEntry
+            let src = e.srcAddr as AudioBuffer
+            let cfg = e.cfgAddr as StretchConfig
+            let res = flexionStretchLinked(src, cfg, linkModeFromId(e.linkModeId))
+            e.resultAddr = res as int
+            s = s + 1
+        end
+        out batch.count
+    end
+
+    let xover = defaultBandCrossover()
+    # Pre-allocate all final output AudioBuffers BEFORE the scratch arena!
+    var pre = 0
+    when pre < batch.count loop
+        let e = native_read_i64(batch.entries as int, pre * 8) as FlexionBatchEntry
+        let src = e.srcAddr as AudioBuffer
+        let cfg = e.cfgAddr as StretchConfig
+        if flexionConfigIsValid(cfg) & audioBufferIsValid(src) & audioBufferIsFinite(src) & src.frameCount > 0 & src.sampleRate == cfg.sampleRate & src.channels == cfg.channels do
+            let tr: float = cfg.timeRatio
+            let ps: float = cfg.pitchScale
+            let tFrames = resampledFrameCountByRatio(src.frameCount, tr)
+            let sFrames = resampledFrameCountByRatio(src.frameCount, tr * ps)
+            e.targetFrames = tFrames
+            e.stretchedFrames = sFrames
+            if tFrames > 0 & sFrames > 0 & src.channels == 2 & e.linkModeId == 2 do
+                let res = FlexionResult(
+                    audio: audioBufferCreate(2, tFrames, src.sampleRate),
+                    errorKind: FlexionErrorKind.None
+                )
+                e.resultAddr = res as int
+            end
+        end
+        pre = pre + 1
+    end
+
+    # Dispatch all PhaseLocked stereo stems x 3 scales simultaneously into exec!
+    arena:
+        let maxJobs = batch.count * 3
+        let jobHolder = alloc(maxJobs * 8) as ptr
+        var jobCount = 0
+        # LPT scheduling: sort stems descending by stretchedFrames & submit Short -> Standard -> Long
+        # so the heaviest job (e.g., +12st Short) is Job #0 on P-core 0 at t=0!
+        let orderIdx = allocIntArray(batch.count)
+        var oi = 0
+        when oi < batch.count loop
+            orderIdx[oi] = oi
+            oi = oi + 1
+        end
+        var si0 = 0
+        when si0 < batch.count loop
+            var si1 = si0 + 1
+            when si1 < batch.count loop
+                let ia: int = orderIdx[si0]
+                let ib: int = orderIdx[si1]
+                let ea = native_read_i64(batch.entries as int, ia * 8) as FlexionBatchEntry
+                let eb = native_read_i64(batch.entries as int, ib * 8) as FlexionBatchEntry
+                if eb.stretchedFrames > ea.stretchedFrames do
+                    orderIdx[si0] = ib
+                    orderIdx[si1] = ia
+                end
+                si1 = si1 + 1
+            end
+            si0 = si0 + 1
+        end
+        var sOrder = 2
+        when sOrder >= 0 loop
+            var bo = 0
+            when bo < batch.count loop
+                let b: int = orderIdx[bo]
+                let e = native_read_i64(batch.entries as int, b * 8) as FlexionBatchEntry
+                let src = e.srcAddr as AudioBuffer
+                let cfg = e.cfgAddr as StretchConfig
+                if src.channels == 2 & e.linkModeId == 2 & e.targetFrames > 0 & e.stretchedFrames > 0 do
+                    let effRatio = cfg.timeRatio * cfg.pitchScale
+                    let workLen = e.stretchedFrames + cfg.longFftSize
+                    var plInt = 0
+                    if cfg.phaseLocking do plInt = 1 end
+                    var fftSz = cfg.longFftSize
+                    if sOrder == 1 do
+                        fftSz = cfg.standardFftSize
+                    eif sOrder == 2 do
+                        fftSz = cfg.shortFftSize
+                    end
+                    let scAccumL = allocFloatArray(workLen)
+                    let scAccumR = allocFloatArray(workLen)
+                    let scNorm = allocFloatArray(workLen)
+                    let outL = allocFloatArray(e.stretchedFrames)
+                    let outR = allocFloatArray(e.stretchedFrames)
+                    if sOrder == 0 do
+                        e.outL0 = outL
+                        e.outR0 = outR
+                    eif sOrder == 1 do
+                        e.outL1 = outL
+                        e.outR1 = outR
+                    else
+                        e.outL2 = outL
+                        e.outR2 = outR
+                    end
+                    let job = StereoScaleJob(
+                        srcAddr: e.srcAddr,
+                        stretchRatio: effRatio,
+                        fftSize: fftSz,
+                        scaleId: sOrder,
+                        phaseLockInt: plInt,
+                        xoverAddr: xover as int,
+                        outFrames: e.stretchedFrames,
+                        scAccumL: scAccumL,
+                        scAccumR: scAccumR,
+                        scNorm: scNorm,
+                        outL: outL,
+                        outR: outR
+                    )
+                    native_write_i64(jobHolder as int, jobCount * 8, job as int)
+                    jobCount = jobCount + 1
+                    audioExecutorSubmit(exec, stereoScaleWorker as int, job as int)
+                end
+                bo = bo + 1
+            end
+            sOrder = sOrder - 1
+        end
+        audioExecutorWait(exec)
+
+        # Deterministic sum & parallel Kaiser resample per stem
+        var f = 0
+        when f < batch.count loop
+            let e = native_read_i64(batch.entries as int, f * 8) as FlexionBatchEntry
+            let src = e.srcAddr as AudioBuffer
+            let cfg = e.cfgAddr as StretchConfig
+            if src.channels == 2 & e.linkModeId == 2 & e.targetFrames > 0 & e.stretchedFrames > 0 do
+                let res = e.resultAddr as FlexionResult
+                let pL0 = e.outL0
+                let pL1 = e.outL1
+                let pL2 = e.outL2
+                let pR0 = e.outR0
+                let pR1 = e.outR1
+                let pR2 = e.outR2
+                let needResample = mathAbs(cfg.pitchScale - 1.0) >= 1.0e-9
+                if !needResample do
+                    let dstSamples = res.audio.samples
+                    let stride = res.audio.frameStride
+                    var i = 0
+                    when i < e.stretchedFrames loop
+                        let vL0: float = pL0[i]
+                        let vL1: float = pL1[i]
+                        let vL2: float = pL2[i]
+                        let vR0: float = pR0[i]
+                        let vR1: float = pR1[i]
+                        let vR2: float = pR2[i]
+                        dstSamples[i] = (vL0 + vL1) + vL2
+                        dstSamples[stride + i] = (vR0 + vR1) + vR2
+                        i = i + 1
+                    end
+                else
+                    var stretched = audioBufferCreate(2, e.stretchedFrames, src.sampleRate)
+                    let stSamples = stretched.samples
+                    let stStride = stretched.frameStride
+                    var i = 0
+                    when i < e.stretchedFrames loop
+                        let vL0: float = pL0[i]
+                        let vL1: float = pL1[i]
+                        let vL2: float = pL2[i]
+                        let vR0: float = pR0[i]
+                        let vR1: float = pR1[i]
+                        let vR2: float = pR2[i]
+                        stSamples[i] = (vL0 + vL1) + vL2
+                        stSamples[stStride + i] = (vR0 + vR1) + vR2
+                        i = i + 1
+                    end
+                    var shifted = polyphaseResampleParallel(exec, stretched, e.targetFrames, src.sampleRate, 12, cfg.kaiserBeta, 0.94)
+                    if cfg.formantMode == FormantMode.Preserved do
+                        let lifterOrder = cfg.standardFftSize / 16
+                        shifted = preserveFormantsBuffer(src, shifted, cfg.standardFftSize, lifterOrder)
+                    end
+                    var cCopy = 0
+                    when cCopy < 2 loop
+                        var fCopy = 0
+                        when fCopy < e.targetFrames & fCopy < shifted.frameCount loop
+                            audioBufferSet(res.audio, cCopy, fCopy, audioBufferGet(shifted, cCopy, fCopy))
+                            fCopy = fCopy + 1
+                        end
+                        cCopy = cCopy + 1
+                    end
+                end
+            end
+            f = f + 1
+        end
+    end
+
+    # Run any non-PhaseLocked or mono entries outside the scratch arena
+    var rem = 0
+    when rem < batch.count loop
+        let e = native_read_i64(batch.entries as int, rem * 8) as FlexionBatchEntry
+        let src = e.srcAddr as AudioBuffer
+        let cfg = e.cfgAddr as StretchConfig
+        if !(src.channels == 2 & e.linkModeId == 2 & e.targetFrames > 0 & e.stretchedFrames > 0) do
+            let res = flexionStretchLinkedParallel(exec, src, cfg, linkModeFromId(e.linkModeId))
+            e.resultAddr = res as int
+        end
+        rem = rem + 1
+    end
+    out batch.count
+end.
+
+func flexionBatchResult(batch: &FlexionBatch, index: int) -> FlexionResult:
+    if index < 0 || index >= batch.count do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    let e = native_read_i64(batch.entries as int, index * 8) as FlexionBatchEntry
+    let res = e.resultAddr as FlexionResult
+    out res
+end.
+
+export FlexionBatch
+export flexionStretchParallel, flexionStretchLinkedParallel
+export flexionBatchCreate, flexionBatchAdd, flexionBatchRun, flexionBatchResult

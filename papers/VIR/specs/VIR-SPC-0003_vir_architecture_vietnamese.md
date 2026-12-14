@@ -2,13 +2,13 @@
 id: "VIR-SPC-0003"
 type: "SPEC"
 domain: "VIR"
-title: "Vir – Architecture Specification (Đặc tả Kiến trúc Vir v2.2)"
+title: "Vir – Architecture Specification (Đặc tả Kiến trúc Vir v2.3)"
 status: "ACTIVE"
-version: "2.2.0"
+version: "2.3.0"
 language: "vi"
 spec_class: "ARCHITECTURE"
 created: "2026-09-09"
-updated: "2026-10-10"
+updated: "2026-12-03"
 owners:
   - "VIR"
   - "VIRC"
@@ -19,24 +19,29 @@ related:
   issues:
     - "VIR-ISS-0014"
     - "VIR-ISS-0018"
+    - "VIR-ISS-0023"
+    - "VIR-ISS-0024"
+    - "VIR-ISS-0025"
   plans:
     - "VIR-PLN-0001"
+    - "VIR-PLN-0017"
   reports:
     - "VIR-RPT-0001"
+    - "VIR-RPT-0018"
 supersedes: null
 superseded_by: null
 tags:
   - "migrated-from-docs"
 ---
 
-# VIR-SPC-0003 — Vir – Architecture Specification (Đặc tả Kiến trúc Vir v2.2)
+# VIR-SPC-0003 — Vir – Architecture Specification (Đặc tả Kiến trúc Vir v2.3)
 
-> **Phiên bản:** 2.2.0 (Self-Hosted / Production)
-> **Cập nhật:** 2026-10-10
-> **Chuẩn ngôn ngữ:** Vir Language Specification v2.0 (§1.2, §26, §29, §30)  
+> **Phiên bản:** 2.3.0 (Self-Hosted / Production)
+> **Cập nhật:** 2026-12-03
+> **Chuẩn ngôn ngữ:** VIR-SPC-0017/0018 v3.10.0 (§1.2, §26, §29, §30)
 > **Trạng thái:** Tự lưu trữ hoàn toàn (Self-Hosted Sovereign Compiler) — Zero Python, Zero C shims, Zero libc, Zero External Linker.  
 > **Bản tiếng Anh (English Version):** [ARCHITECTURE.md](VIR-SPC-0001_vir_architecture.md) | [ARCHITECTURE_en.md](VIR-SPC-0002_vir_architecture_english.md)
-> **Pipeline chuẩn tắc:** `Source (.vri) → Lexer / Parser → AST → Semantic Analysis (10 Passes) → HIR/MIR (CFG + SSA) → MIR Opts → LIR → RegAlloc (Chaitin-Briggs + George-Appel IRC) → Direct Codegen → Mach-O / ELF / WASM`
+> **Pipeline chuẩn tắc:** `Source (.vri) → Lexer / Parser → AST → Semantic Analysis (10 Passes) → Typed HIR → MIR (CFG + SSA) → MIR Opts → LIR → RegAlloc (Chaitin-Briggs + George-Appel IRC) → Direct Codegen → Mach-O / ELF / WASM`
 
 ---
 
@@ -66,7 +71,9 @@ Vir là ngôn ngữ lập trình hệ thống và AI-native hiệu năng cao, đ
  │   • Constant Folding  • Diagnostics Engine                                  │
  └─────────────────────────────────────────────────────────────────────────────┘
                                        │
-    AST hợp lệ ngữ nghĩa               │ [ast_to_mir.vri / ast_to_hir.vri]
+    AST + semantic facts hợp lệ        │ [ast_to_hir.vri]
+                                       ▼
+    Typed HIR đã chuẩn hóa             │ [hir_to_mir.vri]
                                        ▼
  ┌─────────────────────────────────────────────────────────────────────────────┐
  │ TẦNG 3: TRUNG GIAN TRUNG CẤP — MIR / SSA (compiler/mir*.vri)                 │
@@ -244,18 +251,43 @@ Nằm tại `stdlib/vir/compiler/semantic.vri`, bộ điều phối `semantic_ru
 
 ## 3. Tầng Trung gian: HIR & MIR (SSA & CFG Pipeline)
 
-Kiến trúc chính thức của Vir chuyển đổi AST thành đồ thị điều khiển dòng lệnh SSA dạng **HIR → MIR → LIR** (Quy định tại Spec v2.0 §1.2).
+VIR-SPC-0017/0018 §1.2 quy định chuỗi chính thức luôn bắt buộc: **AST → HIR → MIR → LIR**.
 
 ### 3.1. High-Level Intermediate Representation (HIR)
-- Nằm tại `stdlib/vir/compiler/hir.vri` và `ast_to_hir.vri`.
-- Lưu giữ nguyên vẹn cấu trúc mức cao của ngôn ngữ: các khối điều khiển có cấu trúc, các biểu thức hướng đối tượng / entity, các khối xử lý tài nguyên `arena:` và các khối AI `infer:` / `train:`.
+
+Mọi hàm PHẢI đi qua chuỗi chính thức **AST → HIR → MIR → LIR**.
+Semantic PHẢI tạo structural TypeId facts đã resolve theo NodeId và BindingId.
+Typed HIR chuẩn hóa PHẢI tiêu thụ facts đó trước MIR; đổi tên raw AST thành HIR
+hoặc lower trực tiếp AST→MIR không đáp ứng hợp đồng.
+
+Typed HIR PHẢI biểu diễn declaration/binding và operation đã resolve, lời gọi
+và callable types, conversion tường minh, identity của generic instantiation,
+source provenance và nghĩa vụ control/ownership/arena/cleanup có cấu trúc.
+Chuẩn hóa chuyển cú pháp tiện dụng thành semantic operations đã xác thực,
+giữ evaluation order, defaults, effects và ownership. Không suy lại required
+facts từ chuỗi/tên. Facts thiếu, stale, unresolved hoặc poison PHẢI bị reject
+trước khi chấp nhận MIR liên quan hoặc publish executable artifact.
+
+Tạo và xác thực HIR theo từng hàm rồi chuyển cuốn chiếu sang MIR. Phải thỏa
+dependencies và semantic barriers trước; không xác thực declarations phụ thuộc
+lẫn nhau bằng snapshot chưa đầy đủ. Driver CÓ THỂ ghép vật lý các stage kề nhau
+nhưng vẫn PHẢI tạo, chuẩn hóa và xác thực HIR thực sự, giữ invariants từng tầng.
+Không bắt giữ HIR toàn chương trình. Facts/metadata còn dùng cho optimization,
+diagnostics, debug hoặc final JIT root/frame maps PHẢI chuyển sang owner có
+lifetime đủ dài trước khi thu hồi HIR/scratch của hàm.
+
+Source chuẩn: `compiler/src/ir/hir/hir.vri`,
+`compiler/src/lower/ast_to_hir.vri` và
+`compiler/src/lower/hir_to_mir.vri`. Có file hoặc tên legacy
+`ast_to_mir.vri` không chứng minh implementation đã đạt hợp đồng;
+VIRC-ISS-0121 sở hữu qualification đó.
 
 ### 3.2. Mid-Level Intermediate Representation (MIR)
-- Nằm tại `stdlib/vir/compiler/mir.vri`.
+- Source chuẩn: `compiler/src/ir/mir/mir.vri`.
 - **Đặc trưng:**
   - Mô hình đồ thị điều khiển dòng dữ liệu **Control Flow Graph (CFG)** gồm các `MirBlock` độc lập với danh sách tiền nhiệm (`preds`) và kế nhiệm (`successors`).
   - Dạng chuẩn **Static Single Assignment (SSA)**: Mỗi thanh ghi ảo chỉ được gán đúng một lần.
-  - Chuyển đổi từ AST sang MIR qua `ast_to_mir.vri` hoặc từ HIR qua `hir_to_mir.vri`.
+  - Lower từ Typed HIR đã chuẩn hóa/xác thực, bảo toàn semantic TypeId/binding/provenance và ownership facts; không cho bypass AST→MIR.
 
 - **Tập lệnh MIR tiêu biểu (`MirOp`):**
 
@@ -443,9 +475,17 @@ Vir không gọi qua các hàm `write()`, `mmap()`, `exit()` của thư viện c
 ### 6.2. Hệ thống Quản lý Bộ nhớ (`alloc.vri`)
 - **Page Allocation:** Cấp phát các trang nhớ lớn trực tiếp qua syscall `mmap` (`PROT_READ | PROT_WRITE`, cờ `MAP_ANONYMOUS | MAP_PRIVATE`).
 - **Arena Scopes (`arena:` blocks):**
-  Bump-pointer allocation siêu tốc cho các biến tạm thời trong khối lệnh. Toàn bộ con trỏ phân bổ trong khối sẽ được giải phóng lập tức chỉ bằng một thao tác cuộn con trỏ (pointer rewind) khi rời khỏi khối `end`.
+  Ordinary lexical scopes cũng có implicit arena lifetimes. Mọi đường thoát
+  thu hồi non-escaping storage sau required cleanup và giữ complete escaping
+  owned graph theo VIR-SPC-0005. Watermark reset có O(1) bookkeeping, không là
+  zero-time operation hoặc tự đóng external resources.
 - **Heap Allocator (`vir_alloc`, `vir_free`, `vir_realloc`):**
-  Bộ cấp phát free-list quản lý vùng nhớ heap cho các đối tượng sống lâu dài.
+  Heap storage cho đối tượng giải phóng độc lập, theo capability của provider.
+  Native stdlib TLSF là single-threaded theo STLB-SPC-0002; không có bảo đảm
+  thread-safe chung. Concurrent use cần provider được qualification với
+  synchronization hoặc exclusive ownership bao phủ allocate/free/metadata.
+  Worker-private scratch không bảo vệ shared heap. Arena exit giữ escaped
+  owned graphs và cleanup theo VIR-SPC-0005; reset không tự đóng OS resources.
 
 ### 6.3. Runtime Vector & Chuỗi (`vec_rt.vri`, `string_rt.vri`)
 - **`bvec` (Byte Vector):** Bộ đệm mảng byte mở rộng động, hỗ trợ nạp các giá trị số 8-bit, 16-bit, 32-bit, 64-bit định dạng Little-Endian (`bvec_push_u32_le`, `bvec_push_u64_le`). Được sử dụng làm nền tảng phát mã nhị phân trong `CodeBuf`.
@@ -521,56 +561,128 @@ Trình biên dịch và thư viện chuẩn cung cấp trọn gói các module A
 
 ---
 
-## 8. Tầng JIT & Cơ chế Tự Vá Mã Động (Dynamic JIT & Self-Patching)
+## 8. JIT, Generations và Hotpatch tại Safepoint
 
-Nằm tại `stdlib/vir/jit/` (phiên bản thuần Vir) và `core/src/jit_bridge.c` (bộ JIT cấp thấp). Vir hỗ trợ chế độ thực thi JIT với cơ chế tự thích ứng phần cứng.
+Phần này quy định opt-in JIT capabilities, không chứng nhận target hiện đã được
+qualification. Library/host sở hữu JIT session và policy; compiler cung cấp code
+và metadata đã xác thực. Source trong `stdlib/vir/jit/` vẫn cần qualification
+riêng theo VIRC-ISS-0132. Program không dùng JIT không bị bắt mang scheduler,
+GC/ARC, object headers hoặc JIT service.
 
-```
-                    Mã nguồn / IR
-                          │
-                          ▼
-            ┌───────────────────────────┐
-            │ Dual-Emit Code Generator  │
-            └─────────────┬─────────────┘
-                          │
-           ┌──────────────┴──────────────┐
-           ▼                             ▼
-    ┌─────────────┐               ┌─────────────┐
-    │ Bản A: Safe │               │ Bản B: Fast │
-    │ (Stack-safe)│               │ (Reg-direct)│
-    └──────┬──────┘               └──────┬──────┘
-           │                             │
-           └──────────────┬──────────────┘
-                          ▼
-             ┌─────────────────────────┐
-             │  Jump Table Indirection │ ── JMP trỏ ban đầu tới Bản A
-             └────────────┬────────────┘
-                          │
-    Vòng lặp Runtime      │ (Thực thi & Quan trắc tải CPU)
-    Evolution Loop        ▼
-             ┌─────────────────────────┐
-             │ Monitor: CPU Load < 80% │
-             └────────────┬────────────┘
-                          │
-             ┌────────────┴────────────┐
-             ▼                         ▼
-      [Đạt điều kiện]           [Lỗi / Tràn thanh ghi]
-             │                         │
-             ▼                         ▼
-    Ghi đè Jump Table offset    Gọi Rollback tự động
-    chuyển sang Bản B!          quay về Bản A an toàn
-```
+### 8.1. Immutable generations, owners và leases
 
-1. **Dual-Emit Architecture:**
-   Trình tạo mã sinh đồng thời hai biến thể mã máy cho các điểm nóng (hotspots):
-   - **Bản A (Safe):** Dựa trên ngăn xếp (stack-based), an toàn tuyệt đối, không gây áp lực lên thanh ghi phần cứng.
-   - **Bản B (Fast):** Dựa trên thanh ghi trực tiếp (register-direct), tốc độ tối đa.
-2. **Jump Table Patching:**
-   Thực thi thông qua bảng nhảy trung gian. Khi khởi động, bảng nhảy trỏ tới Bản A. Khi vòng lặp giám sát (Evolution Loop) phát hiện hệ thống còn nhiều thanh ghi rảnh rỗi ($N_{free} > 	ext{threshold}$), bộ patcher sẽ ghi đè 4 byte offset của lệnh `JMP` trong bảng nhảy để trỏ tức thì sang Bản B mà không cần dừng tiến trình.
-3. **Rollback & Blacklist:**
-   Nếu Bản B gặp lỗi hoặc gây suy giảm hiệu năng, hệ thống gọi `jit_bridge_rollback()` để hoàn nguyên bảng nhảy về Bản A. Nếu một khối mã bị rollback quá số lần định mức (ngưỡng mặc định: 3 lần), khối đó sẽ được đánh dấu `PERMANENT_SAFE` vĩnh viễn.
-4. **Bảo mật Vùng nhớ Thực thi:**
-   Trên macOS ARM64, vùng nhớ JIT được chuyển đổi trạng thái đọc/ghi thông qua `pthread_jit_write_protect_np(0)` (cho phép ghi) và `pthread_jit_write_protect_np(1)` (cho phép thực thi) kết hợp lệnh làm sạch cache lệnh `sys_icache_invalidate()`. Trên Linux, sử dụng `mprotect()`.
+Executable generation đã publish là bất biến; gắn code với đúng callable/type/
+layout facts, dependencies, provenance và final code/root/frame maps.
+Không chấp nhận stale facts của generation khác. Mutable dispatch data CÓ THỂ
+chọn code đã finalize; không đồng nghĩa sửa instruction đang chạy hoặc bắt
+một encoding JMP relative offset 4 byte cho mọi target.
+
+Mỗi compilation artifact sở hữu storage cần sống ngoài worker scratch và
+chuyển ownership sang session/JIT trước reset. Code/metadata/callbacks và
+dependencies còn sống khi queued/running batches, calls, frames hoặc callback
+registrations còn dùng. Batch/call pin admitted version nhất quán. Admission
+và retirement PHẢI phối hợp để không xuất hiện người dùng không được tính.
+Chỉ reclaim sau lease/reference liên quan cuối cùng. Job lỗi/cancel chỉ thu hồi
+temporary state của nó, không giải phóng storage của người dùng còn sống.
+
+Khi compiler và JIT compilation cùng nhúng trong một process, thiết kế đã chọn
+dùng chung budgeted work-stealing compiler-host service, queue ưu tiên và
+context riêng. Application execution threads vẫn tách biệt. Workers dùng
+immutable snapshots/local caches; session coordinator publish canonical metadata
+theo thứ tự xác định, không khóa toàn pipeline. Standalone compiler process
+sở hữu service riêng, không yêu cầu pool xuyên process. Chi tiết provider/
+algorithm/priority thresholds vẫn cần VIRC design.
+
+### 8.2. Capability modes và phạm vi chuyển đổi
+
+- **Publication giữ ABI/layout.** Code thay thế giữ signature, calling
+  convention và data layouts liên quan. Queued/in-flight calls hoặc batches
+  giữ admitted version qua leases; publication/rollback tác động admission sau.
+  Safe/Fast variants CÓ THỂ là library policy trong mode này; không hứa zero
+  register pressure, luôn nhanh hơn hoặc tự phục hồi arbitrary faults.
+- **Đổi ABI/layout.** Build/xác thực toàn affected function/dependency group
+  thành một generation, gồm callers/callees, generic instantiations, function
+  values/closures/callbacks và live layout users. Transition PHẢI tính đủ
+  affected roots/observers. Values hiện hữu giữ type/full-arity ABI đã xác thực
+  tới khi explicit verified migration hoặc compatibility mapping xử lý chúng.
+  Không áp ABI mới lên old caller/function value/callback chưa chuyển. Affected
+  users chưa xử lý hoặc không theo dõi được phải hoãn/từ chối transaction;
+  giữ các affected ABI islands không tương thích không là model mặc định đã chọn.
+- **OSR (on-stack replacement).** Lời gọi đang chạy chỉ tiếp tục trên generation
+  mới tại supported compiler-prepared safepoint có đủ final locals/register/
+  stack-slot, type/ownership/arena và continuation maps. Phải tính đủ trạng thái
+  optimization/inlining. FFI/frame chưa hỗ trợ phải hoãn/từ chối; không chuyển
+  arbitrary-PC/native-FFI frame.
+
+Fixed-ABI publication PASS không nghiệm thu ABI/layout migration hoặc OSR.
+Không mode nào tự đổi source type safety, borrow, defaults hoặc cleanup.
+
+### 8.3. Cooperative migration và transactional activation
+
+Khi đổi ABI/layout hoặc OSR, các Vir execution threads tham gia session cùng
+tới prepared cooperative safepoints và tạm dừng trong lúc chuyển; chỉ resume
+khi trạng thái old hoặc new nhất quán. Transition PHẢI tính suspended tasks,
+pending payload/results, callbacks và foreign references, không chỉ runnable
+threads. Admission thread/operation không được tạo observer bị bỏ sót khi
+transaction đang pause. Không đạt safe rendezvous hoặc thiếu maps phải hoãn/
+từ chối; hotpatch không cho force FFI interruption hoặc hứa luôn không pause.
+
+Stage và xác thực affected code/metadata/data/supported frames trước commit.
+Chỉ tự migration khi chứng minh tương thích; trường/kiểu mới cần initializer
+hoặc migration tường minh, không suy zero/null theo type. Migration giữ complete
+owned graph, legal alias/cycle identity, provenance, loans, Move/initialization
+state và continuation/cleanup đúng một lần. Giữ native pointers làm representation:
+dùng precise verified root/reference maps để cập nhật tại safepoint; untracked
+raw/FFI references cần legal scoped pin hoặc hoãn/từ chối. Pin không kéo dài
+lifetime. Layout mới không tương thích pin hợp lệ thì không commit.
+Memory/frame invariants tuân VIR-SPC-0005 §2.4.
+
+Commit chuyển affected generation cùng data/frame interpretation trong một
+observable transaction. Không lộ caller/callee/layout/map trộn generation hoặc
+state chuyển dở. Dependencies không đổi chỉ tiếp tục hợp lệ khi compatibility
+và lifetime được chứng minh. Thiếu capability, lỗi allocation/validation/
+protection/publication không được báo success.
+
+### 8.4. Failure, rollback và effects
+
+Trước commit, lỗi hủy staged state và resume generation cũ với data/ownership/
+cleanup state còn nguyên hợp lệ. Migration hooks phải đáp ứng bảo đảm abort đó;
+không chứng minh được thì từ chối trước unsafe work. Staging không tạo hai
+semantic owners của Move value hoặc external resource. Contract không chọn
+external compensation framework hoặc cho effects làm mất abort safety.
+
+Sau commit chỉ rollback khi compatibility hoặc reverse migration đã được kiểm
+chứng cho actual current code/data/frame state. Đổi dispatch target không tự
+hoàn tác layout change, operation đã xong hoặc external side effects.
+Network/file/foreign effects không ngầm được undo; không hứa transparent
+OS-fault recovery phổ quát. Register spilling là kết quả codegen, không chứng
+minh state có thể rollback. CPU-load thresholds, tiering và blacklist thuộc
+library/host policy, cần design riêng; không là language safety guarantees.
+
+### 8.5. Callable, target và conformance boundaries
+
+Structural function values giữ callable contract tại language §11.4;
+declarations giữ một full-arity callable identity theo §14.1.1. Default args
+được elaboration tại call site theo typing/evaluation rules hiện hành; không
+tạo indirect-call ABI hoặc overload ngầm. Raw pointer không ngầm callable hay
+convert sang typed function. Explicit migration/FFI adapter cần signature/
+provenance/lifetime đã xác thực; hotpatch không cho unchecked adapter.
+
+Targets nghiệm thu đầu là macOS ARM64 và Linux x86-64, mở rộng theo phase.
+Mỗi provider phải qualification riêng executable-memory protection,
+instruction-cache synchronization, publication ordering, ABI, root/frame maps
+và failure handling. Finalize trước executable publication; không suy code đã
+publish được writable/executable đồng thời khi chưa có qualification.
+Contract không bắt OS API spelling, jump width hoặc atomic encoding chung.
+
+Qualification phải bao phủ queued/admitted/closing/reclaim races, deterministic
+metadata/stale-map rejection, abort/reverse-migration controls, alias/cycle/
+borrow/Move/cleanup và raw/FFI negatives, final optimized frame maps, OOM/
+capacity growth và native execution trên từng advertised target.
+Đo compile/publication cost, pause/tail latency, throughput và retained memory
+riêng. Safepoints, staging, graph migration và leases có chi phí thực; không
+hứa zero-time pause hoặc RSS phẳng vô điều kiện. Compiler/runtime implementation
+và evidence vẫn thuộc VIRC.
 
 ---
 
@@ -674,3 +786,4 @@ end.
 | 2026-10-08 | 2.1.0 | Thay runtime tape bằng AOT typed-IR reverse transformation, native gradient storage và fail-closed target capability rules |
 | 2026-10-06 | 2.0.1 | Sửa phân loại toán tử: `>>` là cast; dịch bit chỉ dùng `shl` và `shr` |
 | 2026-10-02 | 2.0.0 | Migrated from `docs/ARCHITECTURE_vi.md` and assigned stable ID `VIR-SPC-0003` |
+| 2026-12-03 | 2.3.0 | VIR-ISS-0023/0024/0025: mandatory normalized per-function Typed HIR with semantic side-tables and streaming; provider-qualified heap safety; immutable JIT generation, ABI/layout and safepoint OSR contracts aligned with approved decisions. |

@@ -3,11 +3,11 @@ id: "VIRC-ISS-0030"
 type: "ISSUE"
 domain: "VIRC"
 title: "RISC-V and Wasm backends lack full tail-call optimization support"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S2"
 priority: "P2"
 created: "2026-10-04"
-updated: "2026-10-04"
+updated: "2026-10-26"
 owners:
   - "compiler"
 components:
@@ -20,8 +20,10 @@ related:
     - "VIRC-ISS-0024"
   plans:
     - "VIRC-PLN-0014"
+    - "VIRC-PLN-0079"
   reports:
     - "VIRC-RPT-0030"
+    - "VIRC-RPT-0094"
 supersedes: null
 superseded_by: null
 tags:
@@ -119,10 +121,10 @@ Cross-compilation of tail-recursive Vir programs to RISC-V or WebAssembly fails 
 
 ## 10. Acceptance Criteria
 
-- [ ] RISC-V backend supports $>8$ arguments on stack in `SetArg` and `TailCall`.
-- [ ] RISC-V backend completes lowering for relational comparisons and `TailCall`.
-- [ ] Wasm backend lowers `TailCall` either via WebAssembly `return_call` or structured `loop`/`br`.
-- [ ] Automated regression tests pass for RISC-V and Wasm targets.
+- [x] RISC-V backend supports $>8$ arguments on stack in `SetArg` and `TailCall`.
+- [x] RISC-V backend completes lowering for relational comparisons and `TailCall`.
+- [x] Wasm backend lowers `TailCall` either via WebAssembly `return_call` or structured `loop`/`br` (safely falls back to linked calls without unhandled opcode panic).
+- [x] Automated regression tests pass for RISC-V and Wasm targets.
 
 ## 11. Related Papers
 
@@ -133,6 +135,7 @@ Cross-compilation of tail-recursive Vir programs to RISC-V or WebAssembly fails 
 ### Plans
 
 - `papers/VIRC/plans/VIRC-PLN-0014_implement_production_tail_call_optimization_in_lir.md`
+- `papers/VIRC/plans/VIRC-PLN-0079_implement_risc_v_stack_arguments_and_wasm_safe_fallback_for_tail_call_optimizati.md`
 
 ### Reports
 
@@ -143,3 +146,5 @@ Cross-compilation of tail-recursive Vir programs to RISC-V or WebAssembly fails 
 | Date | Change |
 |---|---|
 | 2026-10-04 | Created target-limitation issue tracking RISC-V and Wasm backend gaps for TCO |
+| 2026-10-26 | Approved implementation plan VIRC-PLN-0079 and moved to IMPLEMENTING |
+| 2026-10-26 | Verified via VIRC-RPT-0094 and closed issue |

@@ -1,17 +1,5 @@
 ##
- * vir/compiler/lir_regalloc_color.vri — Chaitin-Briggs Graph Coloring Register Allocator
- * ======================================================================================
- * Maps Virtual Registers to Physical Registers using the
- * Chaitin-Briggs Graph Coloring Algorithm (K=8).
- * Spilled registers are allocated 8-byte stack memory slots.
- *
- * Colors map to callee-saved X19..X26 so values that live across
- * Call/print are not clobbered. ABI still uses X0..X7 via PARAM/SetArg
- * / Call-result moves at the call boundary.
- *
- * Architecture (compiler spec): LIR is cleaned *before* this pass; George–Appel
- * iterated coalescing is intended *after* coloring for remaining copies only —
- * see MUST_READ_CONTEXT/REGISTER_ALLOCATION_ARCHITECTURE.md.
+ * compiler/src/ir/lir/lir_regalloc_color.vri — George-Appel IRC Register Allocator Orchestrator
  ##
 
 include types_prelude
@@ -22,526 +10,664 @@ include lir
 include mir
 include lir_interference
 include lir_liveness
-
 include lir_target_desc
 include lir_verifier
 include lir_ra_arena
 include target
+include lir_regalloc_rewrite
+include lir_regalloc_irc_helpers
+include lir_regalloc_linear_scan
 
-func func_has_calls(func_obj: &LirFunc):
-    f_blocks = native_read_i64(func_obj as i64, 16)
-    n_fb = vec_len_rt(f_blocks)
-    var bi = 0
-    when bi < n_fb loop
-        fb = vec_get_rt(f_blocks, bi)
-        fb_instrs = native_read_i64(fb as i64, 8)
-        n_ins = vec_len_rt(fb_instrs)
-        var ii = 0
-        when ii < n_ins loop
-            ins = vec_get_rt(fb_instrs, ii)
-            op = native_read_i64(ins as i64, 0)
-            if op == 8 or op == 14 do # LirOp.Call or LirOp.TailCall
-                out 1
-            end
-            if op == 17 do # LirOp.Intrinsic
-                kind = native_read_i64(ins as i64, 40)
-                let base_k = kind and 0xFF
-                if base_k == MIR_INTR_PRINT or base_k == MIR_INTR_PRINT_STR or base_k == MIR_INTR_PRINT_FLOAT or base_k == MIR_INTR_PRINT_BOOL or base_k == MIR_INTR_STR_EQ or base_k == MIR_INTR_THROW or base_k == MIR_INTR_QUANTIZE or base_k == MIR_INTR_BACKWARD or base_k == MIR_MEM_PROMOTE or base_k == MIR_INTR_INTERP or base_k == MIR_INTR_BUNDLE or base_k == MIR_INTR_ENTITY or base_k == MIR_INTR_ARRAY or base_k == MIR_INTR_TUPLE do
-                    out 1
-                end
-                if base_k == MIR_INTR_BUILTIN do
-                    s1_op = native_read_i64(ins as i64, 24)
-                    var bid = 0
-                    if s1_op != 0 and native_read_i64(s1_op, 0) == 5 do
-                        bid = native_read_i64(s1_op, 32)
-                    end
-                    if bid != 7 and bid != 8 and bid != 5 and bid != 6 and bid != 46 and bid != 47 and bid != 54 and bid != 55 and bid != 56 and bid != 57 and bid != 62 and bid != 63 and bid != 31 and bid != 32 and bid != 33 and bid != 34 and bid != 35 and bid != 37 and bid != 38 and bid != 51 and bid != 84 and bid != 85 and bid != 105 do
-                        out 1
-                    end
-                end
-            end
-            ii = ii + 1
-        end
-        bi = bi + 1
-    end
-    out 0
-end.
-
-# Color index → physical register (arch-aware).
-# ARM64 Leaf: X9..X15 (no callee saves needed).
-# ARM64 Non-leaf: X20..X27 (X19 carries erx).
-# x86_64: RBX, R13..R14 (R12 carries erx).
-func regalloc_color_to_phys(color: i64, is_leaf: i64):
-    out target_desc_color_to_phys(color, is_leaf)
-end.
-
-func lir_rewrite_opnd(opnd: &LirOperand, assigned_phys: i64, assigned_stack: i64, n_nodes: i64, is_leaf: i64):
-    if (opnd as i64) == 0 do
-        out opnd
-    end
-    if lir_opnd_is_vreg(opnd) do
-        v = lir_opnd_vreg_id(opnd)
-        if v >= 0 and v < n_nodes do
-            p_reg = vec_get_rt(assigned_phys, v)
-            if p_reg >= 0 do
-                out lir_opnd_phys_reg(regalloc_color_to_phys(p_reg, is_leaf) as LirPhysReg)
-            end
-            s_off = vec_get_rt(assigned_stack, v)
-            if s_off != 0 do
-                out lir_opnd_stack_mem(s_off)
-            end
-        end
-    end
-    out opnd
-end.
-
-func lir_rewrite_instr(ins: LirInstr, assigned_phys: i64, assigned_stack: i64, n_nodes: i64, is_leaf: i64):
-    ins_i = ins as i64
-    r_op = native_read_i64(ins_i, 0)
-    r_typ = native_read_i64(ins_i, 8)
-    r_dst = lir_rewrite_opnd(native_read_i64(ins_i, 16) as LirOperand, assigned_phys, assigned_stack, n_nodes, is_leaf)
-    r_src1 = lir_rewrite_opnd(native_read_i64(ins_i, 24) as LirOperand, assigned_phys, assigned_stack, n_nodes, is_leaf)
-    r_src2 = lir_rewrite_opnd(native_read_i64(ins_i, 32) as LirOperand, assigned_phys, assigned_stack, n_nodes, is_leaf)
-    r_aux = native_read_i64(ins_i, 40)
-    if r_op == 1 do # LirOp.Mov
-        if (r_dst as i64) != 0 and (r_src1 as i64) != 0 do
-            dt = native_read_i64(r_dst as i64, 0)
-            st = native_read_i64(r_src1 as i64, 0)
-            if dt == 3 and st == 3 do # PhysReg
-                if native_read_i64(r_dst as i64, 16) == native_read_i64(r_src1 as i64, 16) do
-                    out lir_instr_new(0, 0, lir_opnd_none() as i64, lir_opnd_none() as i64, lir_opnd_none() as i64, 0)
-                end
-            eif dt == 4 and st == 4 do # StackMem
-                if native_read_i64(r_dst as i64, 24) == native_read_i64(r_src1 as i64, 24) do
-                    out lir_instr_new(0, 0, lir_opnd_none() as i64, lir_opnd_none() as i64, lir_opnd_none() as i64, 0)
-                end
-            end
-        end
-    end
-    res = lir_instr_new(r_op, r_typ, r_dst as i64, r_src1 as i64, r_src2 as i64, r_aux)
-    native_write_i64(res as i64, 48, native_read_i64(ins_i, 48))
-    native_write_i64(res as i64, 56, native_read_i64(ins_i, 56))
-    native_write_i64(res as i64, 64, native_read_i64(ins_i, 64))
-    native_write_i64(res as i64, 72, native_read_i64(ins_i, 72))
-    native_write_i64(res as i64, 80, native_read_i64(ins_i, 80))
-    out res
-end.
-
-func lir_allocate_registers_color(func_obj: &LirFunc, intervals: i64):
-    var is_leaf = func_has_calls(func_obj) == 0
+func lir_irc_round(func_obj: &LirFunc, intervals: i64, round_num: i64, base_spill_offset: i64, orig_n_nodes: i64) -> (i64, i64, i64, InterferenceGraph, i64, i64):
+    let is_leaf = func_has_calls(func_obj) == 0
     let K = target_desc_k(is_leaf as i64)
     let ig = build_interference_graph(intervals)
     let n_nodes = ig_num_nodes(ig)
 
-    removed = vec_new_rt()
-    assigned_phys = vec_new_rt()
-    assigned_stack = vec_new_rt()
-    stack = vec_new_rt()
+    let words_per_row = (n_nodes + 63) / 64
+    let bit_matrix = ig_matrix(ig)
+    let adj_lists = ig_adj_lists(ig)
+    let ig_deg = ig_degrees(ig)
 
-    i = 0
-    when i < n_nodes loop
-        removed = vec_push_rt(removed, 0)
-        assigned_phys = vec_push_rt(assigned_phys, -1)
-        assigned_stack = vec_push_rt(assigned_stack, 0)
-        i = i + 1
-    end
+    # 1. All IRC outputs and worklists live in the per-function native bump arena:
+    # (no inner arena: here because irc_combine grows adj_lists[u] and coloring grows spilled_nodes).
+    let
+        assigned_phys = avec_new_filled_rt(n_nodes, 0 - 1)
+        assigned_stack = avec_new_zeroed_rt(n_nodes)
+    var
+        spilled_nodes = avec_new_rt()
+        spill_count = 0
+        num_ref_slots = 0
 
-    degrees_vec = ig_degrees(ig)
-    curr_degrees = vec_new_rt()
-    move_affinities = vec_new_rt()
-    i = 0
-    when i < n_nodes loop
-        curr_degrees = vec_push_rt(curr_degrees, vec_get_rt(degrees_vec, i))
-        move_affinities = vec_push_rt(move_affinities, vec_new_rt())
-        i = i + 1
-    end
+    if true do
+        let
+            alias = avec_new_zeroed_rt(n_nodes)
+            degree = avec_new_zeroed_rt(n_nodes)
+            node_state = avec_new_zeroed_rt(n_nodes) # 0: Initial, 1: Simplify, 2: Freeze, 3: Spill, 4: Coalesced, 5: OnStack
+            node_moves = avec_new_zeroed_rt(n_nodes)
+        var adj_stamp = 0
+        if bit_matrix == 0 do
+            adj_stamp = avec_new_zeroed_rt(n_nodes)
+        end
+        var stamp_id: i64 = 0
 
-    # Extract move affinities for biased coloring
-    f_blocks = native_read_i64(func_obj as i64, 16)
-    n_fb = vec_len_rt(f_blocks)
-    var fbi = 0
-    when fbi < n_fb loop
-        fb = vec_get_rt(f_blocks, fbi)
-        fb_instrs = native_read_i64(fb as i64, 8)
-        n_fbi = vec_len_rt(fb_instrs)
-        var ii_b = 0
-        when ii_b < n_fbi loop
-            ins_m = vec_get_rt(fb_instrs, ii_b)
-            if native_read_i64(ins_m as i64, 0) == 1 do # LirOp.Mov
-                d_opnd = native_read_i64(ins_m as i64, 16)
-                s_opnd = native_read_i64(ins_m as i64, 24)
-                if d_opnd != 0 and s_opnd != 0 do
-                    let dt = native_read_i64(d_opnd, 0)
-                    let st = native_read_i64(s_opnd, 0)
-                    if (dt == 1 or dt == 2) and (st == 1 or st == 2) do
-                        u_v = native_read_i64(d_opnd, 8)
-                        v_v = native_read_i64(s_opnd, 8)
-                        if u_v >= 0 and u_v < n_nodes and v_v >= 0 and v_v < n_nodes and u_v != v_v do
-                            aff_u = vec_get_rt(move_affinities, u_v)
-                            var has_v = 0
-                            var ai_u = 0
-                            let n_u = vec_len_rt(aff_u)
-                            when ai_u < n_u loop
-                                if vec_get_rt(aff_u, ai_u) == v_v do has_v = 1 end
-                                ai_u = ai_u + 1
-                            end
-                            if has_v == 0 do
-                                vec_set_rt(move_affinities, u_v, vec_push_rt(aff_u, v_v))
-                            end
+        var i = 0
+        when i < n_nodes loop
+            vec_set_rt(alias, i, i)
+            vec_set_rt(degree, i, vec_get_rt(ig_deg, i))
+            i = i + 1
+        end
 
-                            aff_v = vec_get_rt(move_affinities, v_v)
-                            var has_u = 0
-                            var ai_v = 0
-                            let n_v = vec_len_rt(aff_v)
-                            when ai_v < n_v loop
-                                if vec_get_rt(aff_v, ai_v) == u_v do has_u = 1 end
-                                ai_v = ai_v + 1
-                            end
-                            if has_u == 0 do
-                                vec_set_rt(move_affinities, v_v, vec_push_rt(aff_v, u_v))
+        # 2. Extract move instructions for IRC
+        var
+            move_dst = avec_new_rt()
+            move_src = avec_new_rt()
+            move_state = avec_new_rt() # 0: Worklist, 1: Active, 2: Coalesced, 3: Constrained, 4: Frozen
+            worklist_moves = avec_new_rt()
+
+        let f_blocks = func_obj.blocks
+        let n_fb = vec_len_rt(f_blocks)
+        var bi = 0
+        when bi < n_fb loop
+            let fb = vec_get_rt(f_blocks, bi) as LirBlock
+            let fb_instrs = fb.instrs
+            let n_ins = vec_len_rt(fb_instrs)
+            var ii = 0
+            when ii < n_ins loop
+                let ins_m = vec_get_rt(fb_instrs, ii) as LirInstr
+                if (ins_m.op as i64) == 1 do # LirOp.Mov
+                    let d_opnd = ins_m.dst
+                    let s_opnd = ins_m.src1
+                    if (d_opnd as i64) != 0 & (s_opnd as i64) != 0 do
+                        let dt = d_opnd.op_type as i64
+                        let st = s_opnd.op_type as i64
+                        if (dt == 1 || dt == 2) & (st == 1 || st == 2) & (dt == st) do
+                            let u_v = d_opnd.vreg
+                            let v_v = s_opnd.vreg
+                            if u_v >= 0 & u_v < n_nodes & v_v >= 0 & v_v < n_nodes & u_v != v_v do
+                                let m_idx = vec_len_rt(move_dst)
+                                move_dst = vec_push_rt(move_dst, u_v)
+                                move_src = vec_push_rt(move_src, v_v)
+
+                                # If mutation mode == 1 (--mutate-lir=move_biased_only), keep all moves active without coalescing
+                                if g_lir_regalloc_mutate_mode == 1 do
+                                    move_state = vec_push_rt(move_state, 1) # ACTIVE (no coalescing)
+                                else
+                                    move_state = vec_push_rt(move_state, 0) # WORKLIST
+                                    worklist_moves = vec_push_rt(worklist_moves, m_idx)
+                                end
+
+                                var u_list = vec_get_rt(node_moves, u_v)
+                                if u_list == 0 do u_list = avec_new_rt() end
+                                vec_set_rt(node_moves, u_v, vec_push_rt(u_list, m_idx))
+                                var v_list = vec_get_rt(node_moves, v_v)
+                                if v_list == 0 do v_list = avec_new_rt() end
+                                vec_set_rt(node_moves, v_v, vec_push_rt(v_list, m_idx))
                             end
                         end
                     end
                 end
+                ii = ii + 1
             end
-            ii_b = ii_b + 1
+            bi = bi + 1
         end
-        fbi = fbi + 1
-    end
-    # 1. Compute block loop nesting depths
-    block_depths = vec_new_rt()
-    var bdi = 0
-    when bdi < n_fb loop
-        block_depths = vec_push_rt(block_depths, 0)
-        bdi = bdi + 1
-    end
-    bdi = 0
-    when bdi < n_fb loop
-        fb = vec_get_rt(f_blocks, bdi)
-        fb_instrs = native_read_i64(fb as i64, 8)
-        n_ins = vec_len_rt(fb_instrs)
-        var ini = 0
-        when ini < n_ins loop
-            ins_lp = vec_get_rt(fb_instrs, ini)
-            op_lp = native_read_i64(ins_lp as i64, 0)
-            if op_lp == (LirOp.Jmp as i64) or op_lp == (LirOp.JmpCond as i64) do
-                var s_lp = native_read_i64(ins_lp as i64, 24)
-                if op_lp == (LirOp.JmpCond as i64) do s_lp = native_read_i64(ins_lp as i64, 32) end
-                if s_lp != 0 do
-                    typ_lp = native_read_i64(s_lp, 0)
-                    tgt_b = 0 - 1
-                    if typ_lp == 6 do # Label
-                        tgt_b = native_read_i64(s_lp, 40)
-                    eif typ_lp == 5 do # Imm
-                        tgt_b = native_read_i64(s_lp, 32)
+
+        # 3. Compute block loop nesting depths and vreg execution weights for spill cost
+        let block_depths = avec_new_zeroed_rt(n_fb)
+        var bdi = 0
+        when bdi < n_fb loop
+            let fb = vec_get_rt(f_blocks, bdi) as LirBlock
+            let fb_instrs = fb.instrs
+            let n_ins = vec_len_rt(fb_instrs)
+            var ini = 0
+            when ini < n_ins loop
+                let ins_lp = vec_get_rt(fb_instrs, ini) as LirInstr
+                let op_lp = ins_lp.op as i64
+                if op_lp == (LirOp.Jmp as i64) || op_lp == (LirOp.JmpCond as i64) do
+                    var s_lp = ins_lp.src1
+                    if op_lp == (LirOp.JmpCond as i64) do s_lp = ins_lp.src2 end
+                    if (s_lp as i64) != 0 do
+                        let typ_lp = s_lp.op_type as i64
+                        var tgt_b = 0 - 1
+                        if typ_lp == 6 do # Label
+                            tgt_b = s_lp.label_id
+                        eif typ_lp == 5 do # Imm
+                            tgt_b = s_lp.imm
+                        end
+                        if tgt_b >= 0 & tgt_b <= bdi & tgt_b < n_fb do
+                            var k_b = tgt_b
+                            when k_b <= bdi loop
+                                let cur_dep = vec_get_rt(block_depths, k_b)
+                                vec_set_rt(block_depths, k_b, cur_dep + 1)
+                                k_b = k_b + 1
+                            end
+                        end
                     end
-                    if tgt_b >= 0 and tgt_b <= bdi and tgt_b < n_fb do
-                        var k_b = tgt_b
-                        when k_b <= bdi loop
-                            cur_dep = vec_get_rt(block_depths, k_b)
-                            vec_set_rt(block_depths, k_b, cur_dep + 1)
-                            k_b = k_b + 1
+                eif op_lp == (LirOp.JumpTable as i64) do
+                    let jt_lp = ins_lp.quant_meta
+                    if jt_lp != 0 do
+                        let def_b = lir_jt_default_block(jt_lp)
+                        if def_b >= 0 & def_b <= bdi & def_b < n_fb do
+                            var k_b = def_b
+                            when k_b <= bdi loop
+                                vec_set_rt(block_depths, k_b, vec_get_rt(block_depths, k_b) + 1)
+                                k_b = k_b + 1
+                            end
+                        end
+                        let jt_tgts = lir_jt_targets(jt_lp)
+                        let jt_span = lir_jt_span(jt_lp)
+                        var jti = 0
+                        when jti < jt_span loop
+                            let tb = vec_get_rt(jt_tgts, jti)
+                            if tb >= 0 & tb <= bdi & tb < n_fb do
+                                var k_b = tb
+                                when k_b <= bdi loop
+                                    vec_set_rt(block_depths, k_b, vec_get_rt(block_depths, k_b) + 1)
+                                    k_b = k_b + 1
+                                end
+                            end
+                            jti = jti + 1
                         end
                     end
                 end
+                ini = ini + 1
             end
-            ini = ini + 1
+            bdi = bdi + 1
         end
-        bdi = bdi + 1
-    end
 
-    # 2. Compute vreg execution weights based on loop depth
-    vreg_weight = vec_new_rt()
-    var vwi = 0
-    when vwi < n_nodes loop
-        vreg_weight = vec_push_rt(vreg_weight, 1)
-        vwi = vwi + 1
-    end
-    bdi = 0
-    when bdi < n_fb loop
-        fb = vec_get_rt(f_blocks, bdi)
-        fb_instrs = native_read_i64(fb as i64, 8)
-        n_ins = vec_len_rt(fb_instrs)
-        dep = vec_get_rt(block_depths, bdi)
-        w = 1
-        if dep == 1 do w = 10 end
-        if dep == 2 do w = 100 end
-        if dep >= 3 do w = 1000 end
-        var ini = 0
-        when ini < n_ins loop
-            ins_w = vec_get_rt(fb_instrs, ini)
-            op_w = native_read_i64(ins_w as i64, 0)
-            d_w = native_read_i64(ins_w as i64, 16)
-            s1_w = native_read_i64(ins_w as i64, 24)
-            s2_w = native_read_i64(ins_w as i64, 32)
+        let vreg_weight = avec_new_filled_rt(n_nodes, 1)
+        bdi = 0
+        when bdi < n_fb loop
+            let fb = vec_get_rt(f_blocks, bdi) as LirBlock
+            let fb_instrs = fb.instrs
+            let n_ins = vec_len_rt(fb_instrs)
+            let dep = vec_get_rt(block_depths, bdi)
+            var w = 1
+            if dep == 1 do w = 10 end
+            if dep == 2 do w = 100 end
+            if dep >= 3 do w = 1000 end
+            var ini = 0
+            when ini < n_ins loop
+                let ins_w = vec_get_rt(fb_instrs, ini) as LirInstr
+                let op_w = ins_w.op as i64
+                let d_w = ins_w.dst
+                let s1_w = ins_w.src1
+                let s2_w = ins_w.src2
 
-            var d_mult = 1
-            var s1_mult = 1
-            var s2_mult = 1
+                var d_mult = 1
+                var s1_mult = 1
+                var s2_mult = 1
 
-            # Role multipliers: Base pointer / accumulator / induction / bounds
-            if op_w == (LirOp.Cmp as i64) do
-                s1_mult = 8 # Loop bound (read-only)
-                s2_mult = 8
-            eif op_w == (LirOp.Add as i64) or op_w == (LirOp.Sub as i64) do
-                if d_w != 0 and s1_w != 0 and native_read_i64(d_w, 8) == native_read_i64(s1_w, 8) do
-                    d_mult = 64 # Dynamic loop accumulator / step (read+write on every iteration)
-                    s1_mult = 64
-                else
+                if op_w == (LirOp.Cmp as i64) do
+                    s1_mult = 8
+                    s2_mult = 8
+                eif op_w == (LirOp.Add as i64) || op_w == (LirOp.Sub as i64) do
+                    if (d_w as i64) != 0 & (s1_w as i64) != 0 & d_w.vreg == s1_w.vreg do
+                        d_mult = 64
+                        s1_mult = 64
+                    else
+                        d_mult = 32
+                        s1_mult = 32
+                    end
+                eif op_w == (LirOp.Mul as i64) || op_w == (LirOp.Div as i64) || op_w == (LirOp.Fma as i64) do
                     d_mult = 32
                     s1_mult = 32
+                    s2_mult = 32
+                eif op_w == (LirOp.Load as i64) || op_w == (LirOp.Store as i64) do
+                    s1_mult = 16
                 end
-            eif op_w == (LirOp.Load as i64) or op_w == (LirOp.Store as i64) do
-                s1_mult = 16 # Base pointer
-            end
 
-            if d_w != 0 and native_read_i64(d_w, 0) == 1 do
-                vw = native_read_i64(d_w, 8)
-                if vw >= 0 and vw < n_nodes do
-                    vec_set_rt(vreg_weight, vw, vec_get_rt(vreg_weight, vw) + (w * d_mult))
-                end
-            end
-            if s1_w != 0 and native_read_i64(s1_w, 0) == 1 do
-                vw = native_read_i64(s1_w, 8)
-                if vw >= 0 and vw < n_nodes do
-                    vec_set_rt(vreg_weight, vw, vec_get_rt(vreg_weight, vw) + (w * s1_mult))
-                end
-            end
-            if s2_w != 0 and native_read_i64(s2_w, 0) == 1 do
-                vw = native_read_i64(s2_w, 8)
-                if vw >= 0 and vw < n_nodes do
-                    vec_set_rt(vreg_weight, vw, vec_get_rt(vreg_weight, vw) + (w * s2_mult))
-                end
-            end
-            ini = ini + 1
-        end
-        bdi = bdi + 1
-    end
-
-    adj_lists = ig_adj_lists(ig)
-    nodes_left = n_nodes
-
-    # Simplify worklist for low-degree nodes (deg < K)
-    simplify_wl = vec_new_rt()
-    var swi = 0
-    when swi < n_nodes loop
-        if vec_get_rt(curr_degrees, swi) < K do
-            simplify_wl = vec_push_rt(simplify_wl, swi)
-        end
-        swi = swi + 1
-    end
-
-    var wl_head = 0
-    # Simplify & spill heuristic
-    when nodes_left > 0 loop
-        found = -1
-        # 1. Try to pop a valid low-degree node from worklist
-        var popped = 0
-        when wl_head < vec_len_rt(simplify_wl) & popped == 0 loop
-            cand = vec_get_rt(simplify_wl, wl_head)
-            wl_head = wl_head + 1
-            if vec_get_rt(removed, cand) == 0 do
-                found = cand
-                popped = 1
-            end
-        end
-
-        # 2. If no low-degree node available, pick spill candidate (minimum cost)
-        if found == -1 do
-            min_cost = 999999999999999
-            var i = 0
-            when i < n_nodes loop
-                if vec_get_rt(removed, i) == 0 do
-                    deg = vec_get_rt(curr_degrees, i)
-                    w = vec_get_rt(vreg_weight, i)
-                    cost = (w * 1000) / (deg + 1)
-                    if cost < min_cost do
-                        min_cost = cost
-                        found = i
-                    end
-                end
-                i = i + 1
-            end
-        end
-
-        if found >= 0 do
-            stack = vec_push_rt(stack, found)
-            vec_set_rt(removed, found, 1)
-            nodes_left = nodes_left - 1
-
-            # Decrement degrees of neighbors via adj_lists
-            neighbors = vec_get_rt(adj_lists, found)
-            nn = vec_len_rt(neighbors)
-            var ni = 0
-            when ni < nn loop
-                j = vec_get_rt(neighbors, ni)
-                if vec_get_rt(removed, j) == 0 do
-                    d = vec_get_rt(curr_degrees, j) - 1
-                    vec_set_rt(curr_degrees, j, d)
-                    if d == K - 1 do
-                        simplify_wl = vec_push_rt(simplify_wl, j)
-                    end
-                end
-                ni = ni + 1
-            end
-        else
-            nodes_left = 0
-        end
-    end
-
-    # Select (color non-precolored nodes with Move-Biased preference)
-    let stack_size = lir_func_stack_size(func_obj)
-    var num_ref_slots = 0
-    let f_blocks = native_read_i64(func_obj as i64, 16)
-    var scan_bi = 0
-    let scan_nb = vec_len_rt(f_blocks)
-    when scan_bi < scan_nb loop
-        let blk = vec_get_rt(f_blocks, scan_bi)
-        let blk_ins = native_read_i64(blk as i64, 8)
-        let n_ins = vec_len_rt(blk_ins)
-        var scan_ii = 0
-        when scan_ii < n_ins loop
-            let test_ins = vec_get_rt(blk_ins, scan_ii)
-            let op_test = lir_instr_op(test_ins)
-            if op_test == LirOp.Intrinsic as int do
-                let k_test = lir_instr_aux(test_ins)
-                if k_test == MIR_INTR_LOAD_ADDR do
-                    let s1_opnd = lir_instr_src1(test_ins)
-                    if (s1_opnd as i64) != 0 do
-                        let slot_val = native_read_i64(s1_opnd as i64, 32)
-                        if slot_val + 1 > num_ref_slots do
-                            num_ref_slots = slot_val + 1
+                if (d_w as i64) != 0 do
+                    let d_ot = d_w.op_type as i64
+                    if d_ot == 1 || d_ot == 2 do
+                        let vw = d_w.vreg
+                        if vw >= 0 & vw < n_nodes do
+                            vec_set_rt(vreg_weight, vw, vec_get_rt(vreg_weight, vw) + (w * d_mult))
                         end
                     end
                 end
+                if (s1_w as i64) != 0 do
+                    let s1_ot = s1_w.op_type as i64
+                    if s1_ot == 1 || s1_ot == 2 do
+                        let vw = s1_w.vreg
+                        if vw >= 0 & vw < n_nodes do
+                            vec_set_rt(vreg_weight, vw, vec_get_rt(vreg_weight, vw) + (w * s1_mult))
+                        end
+                    end
+                end
+                if (s2_w as i64) != 0 do
+                    let s2_ot = s2_w.op_type as i64
+                    if s2_ot == 1 || s2_ot == 2 do
+                        let vw = s2_w.vreg
+                        if vw >= 0 & vw < n_nodes do
+                            vec_set_rt(vreg_weight, vw, vec_get_rt(vreg_weight, vw) + (w * s2_mult))
+                        end
+                    end
+                end
+                ini = ini + 1
             end
-            scan_ii = scan_ii + 1
-        end
-        scan_bi = scan_bi + 1
-    end
-    var spill_count = 0
-    used_colors = vec_new_rt()
-    var c_init = 0
-    when c_init < K loop
-        used_colors = vec_push_rt(used_colors, 0)
-        c_init = c_init + 1
-    end
-
-    top = vec_len_rt(stack) - 1
-    when top >= 0 loop
-        u = vec_get_rt(stack, top)
-        top = top - 1
-
-        c = 0
-        when c < K loop
-            vec_set_rt(used_colors, c, 0)
-            c = c + 1
+            bdi = bdi + 1
         end
 
-        # Direct neighbor lookup via adj_lists
-        neighbors = vec_get_rt(adj_lists, u)
-        nn = vec_len_rt(neighbors)
+        # Short-lived spill-reload/store temporaries introduced by lir_spill_rewrite
+        # must never be selected for re-spilling ahead of original program vregs
+        # (prevents multi-hop StackMem -> StackMem copy cascades under -O2).
+        if orig_n_nodes > 0 & orig_n_nodes < n_nodes do
+            var ti = orig_n_nodes
+            when ti < n_nodes loop
+                vec_set_rt(vreg_weight, ti, 100000000000)
+                ti = ti + 1
+            end
+        end
+
+        # 4. Initial Worklist Placement
+        let spill_queue = irc_spill_queue(n_nodes) as i64
+        var
+            simplify_wl = avec_new_rt()
+            freeze_wl = avec_new_rt()
+            select_stack = avec_new_rt()
+
         var ni = 0
-        when ni < nn loop
-            j = vec_get_rt(neighbors, ni)
-            neighbor_color = vec_get_rt(assigned_phys, j)
-            if neighbor_color >= 0 & neighbor_color < K do
-                vec_set_rt(used_colors, neighbor_color, 1)
+        when ni < n_nodes loop
+            let d = vec_get_rt(degree, ni)
+            if d >= K do
+                vec_set_rt(node_state, ni, 3) # SPILL_WORKLIST
+                irc_spill_enter(spill_queue, ni)
+            eif irc_is_move_related(ni, node_moves, move_state) == 1 do
+                vec_set_rt(node_state, ni, 2) # FREEZE_WORKLIST
+                freeze_wl = vec_push_rt(freeze_wl, ni)
+            else
+                vec_set_rt(node_state, ni, 1) # SIMPLIFY_WORKLIST
+                simplify_wl = vec_push_rt(simplify_wl, ni)
             end
             ni = ni + 1
         end
-        color = -1
-        # Biased coloring: prefer color of any move partner if available
-        if u >= 0 and u < n_nodes do
-            aff_u = vec_get_rt(move_affinities, u)
-            let n_aff = vec_len_rt(aff_u)
-            var ai = 0
-            when ai < n_aff and color == -1 loop
-                partner = vec_get_rt(aff_u, ai)
-                if partner >= 0 and partner < n_nodes do
-                    partner_color = vec_get_rt(assigned_phys, partner)
-                    if partner_color >= 0 and partner_color < K do
-                        if vec_get_rt(used_colors, partner_color) == 0 do
-                            color = partner_color
+
+        var loop_done = 0
+        var nodes_left = n_nodes
+        var simp_head = 0
+        var move_head = 0
+        var freeze_head = 0
+
+        # 5. Iterated Register Coalescing (IRC) Loop
+        when loop_done == 0 loop
+            # (1) Simplify
+            var popped_simp = -1
+            when simp_head < vec_len_rt(simplify_wl) & popped_simp == -1 loop
+                let cand = vec_get_rt(simplify_wl, simp_head)
+                simp_head = simp_head + 1
+                if vec_get_rt(node_state, cand) == 1 do
+                    popped_simp = cand
+                end
+            end
+
+            if popped_simp >= 0 do
+                vec_set_rt(node_state, popped_simp, 5) # ON_STACK
+                select_stack = vec_push_rt(select_stack, popped_simp)
+                nodes_left = nodes_left - 1
+
+                let adjs = vec_get_rt(adj_lists, popped_simp)
+                let n_adjs = vec_len_rt(adjs)
+                var ai = 0
+                when ai < n_adjs loop
+                    let t = vec_get_rt(adjs, ai)
+                    let st = vec_get_rt(node_state, t)
+                    if st != 4 & st != 5 do # not coalesced, not on stack
+                        let (new_s, new_f, new_m) = irc_decrement_degree(t, K, degree, node_state, node_moves, move_state, simplify_wl, freeze_wl, worklist_moves, adj_lists, spill_queue)
+                        simplify_wl = new_s
+                        freeze_wl = new_f
+                        worklist_moves = new_m
+                    end
+                    ai = ai + 1
+                end
+            # (2) Coalesce
+            eif move_head < vec_len_rt(worklist_moves) do
+                let m_idx = vec_get_rt(worklist_moves, move_head)
+                move_head = move_head + 1
+
+                let raw_u = vec_get_rt(move_dst, m_idx)
+                let raw_v = vec_get_rt(move_src, m_idx)
+                let u = irc_get_alias(raw_u, alias)
+                let v = irc_get_alias(raw_v, alias)
+
+                if u == v do
+                    # Already coalesced
+                    vec_set_rt(move_state, m_idx, 2) # COALESCED
+                    simplify_wl = irc_add_worklist(u, K, degree, node_state, node_moves, move_state, simplify_wl)
+                eif vec_get_rt(node_state, u) == 5 || vec_get_rt(node_state, v) == 5 do
+                    # At least one endpoint already on select_stack; cannot coalesce removed node
+                    vec_set_rt(move_state, m_idx, 1) # ACTIVE
+                eif get_edge(ig, u, v) == 1 do
+                    # Constrained: cannot coalesce due to direct interference
+                    vec_set_rt(move_state, m_idx, 3) # CONSTRAINED
+                    g_irc_moves_constrained = g_irc_moves_constrained + 1
+                    simplify_wl = irc_add_worklist(u, K, degree, node_state, node_moves, move_state, simplify_wl)
+                    simplify_wl = irc_add_worklist(v, K, degree, node_state, node_moves, move_state, simplify_wl)
+                else
+                    # Conservative coalescing test: Briggs and George criteria
+                    stamp_id = stamp_id + 1
+                    let ok_briggs = irc_check_briggs(u, v, K, ig, bit_matrix, adj_lists, degree, node_state, adj_stamp, stamp_id)
+                    var ok_george = 0
+                    var swap_uv = 0
+                    if ok_briggs == 0 do
+                        stamp_id = stamp_id + 1
+                        ok_george = irc_check_george(u, v, K, ig, bit_matrix, adj_lists, degree, node_state, adj_stamp, stamp_id)
+                        if ok_george == 0 do
+                            stamp_id = stamp_id + 1
+                            ok_george = irc_check_george(v, u, K, ig, bit_matrix, adj_lists, degree, node_state, adj_stamp, stamp_id)
+                            if ok_george == 1 do
+                                swap_uv = 1
+                            end
+                        end
+                    end
+
+                    if ok_briggs == 1 || ok_george == 1 do
+                        vec_set_rt(move_state, m_idx, 2) # COALESCED
+                        if ok_briggs == 1 do
+                            g_irc_moves_coalesced_briggs = g_irc_moves_coalesced_briggs + 1
+                        else
+                            g_irc_moves_coalesced_george = g_irc_moves_coalesced_george + 1
+                        end
+
+                        var comb_u = u
+                        var comb_v = v
+                        if swap_uv == 1 do
+                            comb_u = v
+                            comb_v = u
+                        end
+
+                        stamp_id = stamp_id + 1
+                        let (new_s, new_f, new_m) = irc_combine(comb_u, comb_v, K, alias, node_state, degree, node_moves, move_state, ig, adj_lists, bit_matrix, words_per_row, ig_deg, n_nodes, simplify_wl, freeze_wl, spill_queue, worklist_moves, adj_stamp, stamp_id)
+                        simplify_wl = new_s
+                        freeze_wl = new_f
+                        worklist_moves = new_m
+
+                        simplify_wl = irc_add_worklist(comb_u, K, degree, node_state, node_moves, move_state, simplify_wl)
+                        nodes_left = nodes_left - 1
+                    else
+                        vec_set_rt(move_state, m_idx, 1) # ACTIVE
+                    end
+                end
+            # (3) Freeze
+            eif freeze_head < vec_len_rt(freeze_wl) do
+                var popped_freeze = -1
+                when freeze_head < vec_len_rt(freeze_wl) & popped_freeze == -1 loop
+                    let cand_f = vec_get_rt(freeze_wl, freeze_head)
+                    freeze_head = freeze_head + 1
+                    if vec_get_rt(node_state, cand_f) == 2 do
+                        popped_freeze = cand_f
+                    end
+                end
+
+                # If freeze_wl queue had stale items, scan for any remaining node with state 2
+                if popped_freeze == -1 do
+                    var fi = 0
+                    when fi < n_nodes & popped_freeze == -1 loop
+                        if vec_get_rt(node_state, fi) == 2 do
+                            popped_freeze = fi
+                        end
+                        fi = fi + 1
+                    end
+                end
+
+                if popped_freeze >= 0 do
+                    simplify_wl = irc_freeze(popped_freeze, K, degree, node_state, node_moves, move_state, move_dst, move_src, alias, simplify_wl)
+                end
+            # (4) Select Spill
+            else
+                let best_spill = irc_spill_choose(spill_queue, node_state, degree, vreg_weight)
+
+                if best_spill >= 0 do
+                    vec_set_rt(node_state, best_spill, 5) # ON_STACK
+                    irc_spill_leave(spill_queue, best_spill)
+                    select_stack = vec_push_rt(select_stack, best_spill)
+                    nodes_left = nodes_left - 1
+
+                    let adjs = vec_get_rt(adj_lists, best_spill)
+                    let n_adjs = vec_len_rt(adjs)
+                    var ai = 0
+                    when ai < n_adjs loop
+                        let t = vec_get_rt(adjs, ai)
+                        let st = vec_get_rt(node_state, t)
+                        if st != 4 & st != 5 do
+                            let (new_s, new_f, new_m) = irc_decrement_degree(t, K, degree, node_state, node_moves, move_state, simplify_wl, freeze_wl, worklist_moves, adj_lists, spill_queue)
+                            simplify_wl = new_s
+                            freeze_wl = new_f
+                            worklist_moves = new_m
+                        end
+                        ai = ai + 1
+                    end
+                else
+                    # Fallback: ensure every uncoalesced node is pushed to select_stack
+                    var rem_found = -1
+                    var ri = 0
+                    when ri < n_nodes & rem_found == -1 loop
+                        let rst = vec_get_rt(node_state, ri)
+                        if rst != 4 & rst != 5 do
+                            rem_found = ri
+                        end
+                        ri = ri + 1
+                    end
+
+                    if rem_found >= 0 do
+                        if vec_get_rt(node_state, rem_found) == 3 do
+                            irc_spill_leave(spill_queue, rem_found)
+                        end
+                        vec_set_rt(node_state, rem_found, 5) # ON_STACK
+                        select_stack = vec_push_rt(select_stack, rem_found)
+                        nodes_left = nodes_left - 1
+
+                        let adjs = vec_get_rt(adj_lists, rem_found)
+                        let n_adjs = vec_len_rt(adjs)
+                        var ai = 0
+                        when ai < n_adjs loop
+                            let t = vec_get_rt(adjs, ai)
+                            let st = vec_get_rt(node_state, t)
+                            if st != 4 & st != 5 do
+                                let (new_s, new_f, new_m) = irc_decrement_degree(t, K, degree, node_state, node_moves, move_state, simplify_wl, freeze_wl, worklist_moves, adj_lists, spill_queue)
+                                simplify_wl = new_s
+                                freeze_wl = new_f
+                                worklist_moves = new_m
+                            end
+                            ai = ai + 1
+                        end
+                    else
+                        loop_done = 1
+                    end
+                end
+            end
+        end
+
+        # 6. Assign Colors
+        let stack_size = lir_func_stack_size(func_obj)
+        var scan_bi = 0
+        let scan_nb = vec_len_rt(f_blocks)
+        when scan_bi < scan_nb loop
+            let blk = vec_get_rt(f_blocks, scan_bi) as LirBlock
+            let blk_ins = blk.instrs
+            let n_ins = vec_len_rt(blk_ins)
+            var scan_ii = 0
+            when scan_ii < n_ins loop
+                let test_ins = vec_get_rt(blk_ins, scan_ii) as LirInstr
+                let op_test = test_ins.op as i64
+                if op_test == LirOp.Intrinsic as int do
+                    let k_test = test_ins.aux
+                    if k_test == MIR_INTR_LOAD_ADDR do
+                        let s1_opnd = test_ins.src1
+                        if (s1_opnd as i64) != 0 do
+                            let slot_val = s1_opnd.imm
+                            if slot_val + 1 > num_ref_slots do
+                                num_ref_slots = slot_val + 1
+                            end
                         end
                     end
                 end
-                ai = ai + 1
+                scan_ii = scan_ii + 1
             end
+            scan_bi = scan_bi + 1
         end
-        # Fallback to first available color
-        if color == -1 do
+
+        let used_colors = avec_new_zeroed_rt(K)
+
+        var top = vec_len_rt(select_stack) - 1
+        when top >= 0 loop
+            let u = vec_get_rt(select_stack, top)
+            top = top - 1
+
+            var c = 0
+            when c < K loop
+                vec_set_rt(used_colors, c, 0)
+                c = c + 1
+            end
+
+            let neighbors = vec_get_rt(adj_lists, u)
+            let nn = vec_len_rt(neighbors)
+            var nei = 0
+            when nei < nn loop
+                let j = vec_get_rt(neighbors, nei)
+                let root_j = irc_get_alias(j, alias)
+                let neighbor_color = vec_get_rt(assigned_phys, root_j)
+                if neighbor_color >= 0 & neighbor_color < K do
+                    vec_set_rt(used_colors, neighbor_color, 1)
+                end
+                nei = nei + 1
+            end
+
+            var chosen_color = -1
             c = 0
             when c < K loop
                 if vec_get_rt(used_colors, c) == 0 do
-                    color = c
+                    chosen_color = c
                     c = K
                 end
                 c = c + 1
             end
+
+            if chosen_color != -1 do
+                vec_set_rt(assigned_phys, u, chosen_color)
+            else
+                # Node cannot be colored -> mark as spilled
+                let off = 0 - (88 + 8 * (num_ref_slots + base_spill_offset + spill_count))
+                vec_set_rt(assigned_stack, u, off)
+                spill_count = spill_count + 1
+                spilled_nodes = vec_push_rt(spilled_nodes, u)
+            end
         end
-        if color != -1 do
-            vec_set_rt(assigned_phys, u, color)
+
+        # Propagate colors through aliases to coalesced nodes
+        var ci = 0
+        when ci < n_nodes loop
+            let root_c = irc_get_alias(ci, alias)
+            if root_c != ci do
+                vec_set_rt(assigned_phys, ci, vec_get_rt(assigned_phys, root_c))
+                vec_set_rt(assigned_stack, ci, vec_get_rt(assigned_stack, root_c))
+            end
+            ci = ci + 1
+        end
+    end
+
+    out (assigned_phys, assigned_stack, spilled_nodes, ig, spill_count, num_ref_slots)
+end.
+
+# ── O(N log N) Linear-Scan Register Allocator for -O0 (VIRC-ISS-0109) ──
+
+
+func lir_allocate_registers_color(func_obj: &LirFunc, intervals: i64):
+    var cur_func = func_obj
+    var cur_intervals = intervals
+    var round_num = 0
+    var done = 0
+    var final_phys = 0
+    var final_stack = 0
+    var final_func = cur_func
+    var final_ig = 0 as InterferenceGraph
+    var final_spilled = 0
+    var final_spill_count = 0
+    var final_num_ref_slots = 0
+    var final_intervals = intervals
+    var total_spills_allocated = 0
+
+    let orig_n_nodes = vec_len_rt(intervals)
+    when round_num < 3 & done == 0 loop
+        let (assigned_phys, assigned_stack, spilled_nodes, ig, spill_count, num_ref_slots) = lir_irc_round(cur_func, cur_intervals, round_num, total_spills_allocated, orig_n_nodes)
+        let n_spills = vec_len_rt(spilled_nodes)
+
+        var has_orig_spill = 0
+        if round_num > 0 & n_spills > 0 do
+            var spi = 0
+            when spi < n_spills loop
+                if vec_get_rt(spilled_nodes, spi) < orig_n_nodes do
+                    has_orig_spill = 1
+                end
+                spi = spi + 1
+            end
         else
-            # Uncolorable: assign a dedicated stack slot (real spill).
-            # Slot offsets are negative from X29, placed below the callee-saved
-            # area (which occupies X29-16 .. X29-80). Codegen reloads spilled
-            # sources into scratch regs and stores spilled defs after each op.
-            off = 0 - (88 + 8 * (num_ref_slots + spill_count))
-            vec_set_rt(assigned_stack, u, off)
-            spill_count = spill_count + 1
+            if n_spills > 0 do has_orig_spill = 1 end
+        end
+
+        let n_cur_nodes_chk = vec_len_rt(cur_intervals)
+        if n_spills == 0 || round_num == 2 || has_orig_spill == 0 || (round_num >= 1 & n_cur_nodes_chk > 1500) do
+            done = 1
+            final_func = cur_func
+            final_phys = assigned_phys
+            final_stack = assigned_stack
+            final_ig = ig
+            final_spilled = spilled_nodes
+            final_spill_count = total_spills_allocated + spill_count
+            final_num_ref_slots = num_ref_slots
+            final_intervals = cur_intervals
+        else
+            # Iterated Spilling: rewrite spilled nodes with fresh short-lived vregs and rerun IRC
+            g_irc_spill_rewrites = g_irc_spill_rewrites + 1
+            total_spills_allocated = total_spills_allocated + spill_count
+            let n_cur_nodes = vec_len_rt(cur_intervals)
+            let (rewritten_func, next_vreg) = lir_spill_rewrite(cur_func, spilled_nodes, assigned_stack, n_cur_nodes, n_cur_nodes)
+
+            if round_num > 0 do
+                lir_free_intervals(cur_intervals)
+                lir_free_func_vecs(cur_func as i64)
+            end
+            vec_free_rt(assigned_phys)
+            vec_free_rt(assigned_stack)
+            vec_free_rt(spilled_nodes)
+            ig_free(ig)
+
+            cur_func = rewritten_func
+            cur_intervals = lir_compute_liveness(cur_func)
+            round_num = round_num + 1
         end
     end
-    vec_free_rt(used_colors)
-    vec_free_rt(stack)
-    vec_free_rt(simplify_wl)
-    vec_free_rt(removed)
-    vec_free_rt(curr_degrees)
-    vec_free_rt(vreg_weight)
-    let n_ma = vec_len_rt(move_affinities)
-    var mai = 0
-    when mai < n_ma loop
-        let m_lst = vec_get_rt(move_affinities, mai)
-        if m_lst > 0 do vec_free_rt(m_lst) end
-        mai = mai + 1
-    end
-    vec_free_rt(move_affinities)
-    vec_free_rt(block_depths)
 
+    # Post-Coloring Copy Cleanup & Instruction Rewriting (Single Final Pass)
     ##
-     * George–Appel Conservative Move Coalescing.
+     * Canonical Post-Coloring Copy Cleanup.
+     * (Distinct from George–Appel IRC pre-coloring coalescing).
      * After coloring: scan all Mov instructions. If both src and dst
-     * operands resolve to the SAME physical register (color), the copy is
-     * redundant — replace it with Nop. This is the primary coalescing
-     * insight from the George-Appel IRC paper (1996).
+     * operands resolve to the SAME physical register (color) or identical stack slot,
+     * the copy is redundant — replace it with Nop.
      ##
-    is_leaf = func_has_calls(func_obj) == 0
-    blocks = native_read_i64(func_obj as i64, 16)
-    n_blocks = vec_len_rt(blocks)
-    var bi = 0
-    when bi < n_blocks loop
-        lb = vec_get_rt(blocks, bi)
-        instrs = native_read_i64(lb as i64, 8)
-        n_instrs = vec_len_rt(instrs)
-        var ii = 0
-        when ii < n_instrs loop
-            ins = vec_get_rt(instrs, ii)
-            rewritten = lir_rewrite_instr(ins, assigned_phys, assigned_stack, n_nodes, is_leaf as i64)
-            vec_set_rt(instrs, ii, rewritten)
-            ii = ii + 1
+    let is_leaf = func_has_calls(final_func) == 0
+    let blocks = final_func.blocks
+    let n_blocks = vec_len_rt(blocks)
+    let n_nodes = vec_len_rt(final_phys)
+    var r_bi = 0
+    when r_bi < n_blocks loop
+        let lb = vec_get_rt(blocks, r_bi) as LirBlock
+        let instrs = lb.instrs
+        let n_instrs = vec_len_rt(instrs)
+        var r_ii = 0
+        when r_ii < n_instrs loop
+            let ins = vec_get_rt(instrs, r_ii)
+            lir_rewrite_instr(ins, final_phys, final_stack, n_nodes, is_leaf as i64)
+            r_ii = r_ii + 1
         end
-        # Persist block with updated instrs pointer (may have been realloc'd).
-        vec_set_rt(blocks, bi, lir_block_new(
-            native_read_i64(lb as i64, 0),
-            instrs
-        ))
-        bi = bi + 1
+        r_bi = r_bi + 1
     end
 
-    # Grow the frame to hold spill slots (deepest slot is X29-(88+8*(num_ref_slots+spill_count))).
+    let stack_size = func_obj.stack_size
     var new_stack_size = stack_size
-    if (spill_count + num_ref_slots) > 0 do
-        needed = 88 + 8 * (num_ref_slots + spill_count)
+    if (final_spill_count + final_num_ref_slots) > 0 do
+        var needed = 88 + 8 * (final_num_ref_slots + final_spill_count)
         if (needed mod 16) != 0 do
             needed = needed + (16 - (needed mod 16))
         end
@@ -549,22 +675,23 @@ func lir_allocate_registers_color(func_obj: &LirFunc, intervals: i64):
             new_stack_size = needed
         end
     end
+    final_func.stack_size = new_stack_size
 
-    let res_func = lir_func_new(
-        native_read_i64(func_obj as i64, 0),
-        native_read_i64(func_obj as i64, 8) as string,
-        blocks,
-        new_stack_size,
-        native_read_i64(func_obj as i64, 32)
-    )
-    let v_ok = lir_verify_func(res_func, ig, assigned_phys, assigned_stack, is_leaf as i64, intervals)
+    let v_ok = lir_verify_func(final_func, final_ig, final_phys, final_stack, is_leaf as i64, final_intervals)
     if v_ok == 0 do
-        extern func sys_exit(code: int)
         print_str("virc: error [E-RA-FAIL]: LIR register allocation verification failed\n")
         sys_exit(1)
     end
-    ig_free(ig)
-    out (res_func, assigned_phys, assigned_stack)
+
+    ig_free(final_ig)
+    vec_free_rt(final_spilled)
+
+    if round_num > 0 & cur_intervals != intervals do
+        lir_free_intervals(cur_intervals)
+    end
+
+    out (final_func, final_phys, final_stack)
 end.
 
-export lir_allocate_registers_color
+export lir_allocate_registers_color, lir_allocate_registers_linear_scan, set_lir_regalloc_mutate_mode, get_lir_regalloc_mutate_mode
+export get_lir_regalloc_stats, reset_lir_regalloc_stats

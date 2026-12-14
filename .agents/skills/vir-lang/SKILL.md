@@ -23,6 +23,7 @@ may change.
 | Work in scope | Required companion |
 |---|---|
 | Any `.vri` creation, edit, refactor, or review | `vir-clean-code` and `vir-stdlib-modules` |
+| Stdlib or framework API design, naming, documentation, examples, exports, or wrappers | `vir-clean-code` and `vir-stdlib-modules`; read `VIR-SPC-0020` |
 | Grammar, operators, types, blocks, control flow, errors, async, or unfamiliar Vir syntax | `vir-syntax` |
 | Ownership, borrows, moves, lifetime, escape, allocation, `arena:`, cleanup, or memory-sensitive backend work | `vir-memory-management` |
 | `include`, `import`, `export`, stdlib APIs, module identity, or file moves | `vir-stdlib-modules` |
@@ -70,6 +71,11 @@ Before emitting or changing Vir code:
 
 ## Base anti-hallucination rules
 
+- New stdlib and framework APIs MUST NOT use `snake_case`, including public
+  parameters, fields, constants and module segments. Use `camelCase` (or one
+  complete lowercase word); types and enum variants use `PascalCase`. Apply
+  the mandatory naming gate in `vir-clean-code` to proposals and examples too.
+  Existing snake_case code is not a precedent or an automatic exception.
 - Source files use `.vri`.
 - Top-level definitions use `func`, `entity`, `enum`, and close with `end.`.
 - `method` is never a top-level declaration: it is lexically owned by an

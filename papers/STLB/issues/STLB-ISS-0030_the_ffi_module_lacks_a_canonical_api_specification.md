@@ -3,11 +3,11 @@ id: "STLB-ISS-0030"
 type: "ISSUE"
 domain: "STLB"
 title: "The FFI module lacks a canonical API specification"
-status: "OPEN"
+status: "CLOSED"
 severity: "S4"
 priority: "P2"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -19,8 +19,10 @@ components:
 related:
   issues:
     - "STLB-ISS-0018"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0041"
+  reports:
+    - "STLB-RPT-0041"
 supersedes: null
 superseded_by: null
 tags:
@@ -117,20 +119,20 @@ Native-boundary consumers cannot determine ABI, ownership, lifetime, safety, err
 
 ## 10. Acceptance Criteria
 
-- [ ] Decide and record whether `ffi` is public stable, public
+- [x] Decide and record whether `ffi` is public stable, public
   experimental, deferred, or internal.
-- [ ] If public, add a schema-conforming API document at the reviewed canonical
+- [x] If public, add a schema-conforming API document at the reviewed canonical
   namespace path and include a migration map from current module/source names.
-- [ ] Define exported types and functions, parameter/return contracts,
+- [x] Define exported types and functions, parameter/return contracts,
   ownership and lifetime behavior, error model, resource cleanup, concurrency,
   determinism, and platform constraints where applicable.
-- [ ] Align `stdlib/stdlib.vri`, source exports, registry documentation, and
+- [x] Align `stdlib/stdlib.vri`, source exports, registry documentation, and
   `STLB-SPC-0001`; remove or label misleading public aliases.
-- [ ] Add at least one external consumer contract test plus negative tests for
+- [x] Add at least one external consumer contract test plus negative tests for
   documented failures or invalid use.
-- [ ] Keep implementation buildability work independently traceable and do not
+- [x] Keep implementation buildability work independently traceable and do not
   mark this issue complete merely because the source compiles.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
@@ -152,3 +154,4 @@ Native-boundary consumers cannot determine ABI, ownership, lifetime, safety, err
 |---|---|
 | 2026-10-09 | Opened from the stdlib API-registry coverage audit |
 | 2026-10-09 | Linked STLB-ISS-0018 |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

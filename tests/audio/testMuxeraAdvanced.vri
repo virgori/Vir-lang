@@ -1,0 +1,141 @@
+##
+ * tests/audio/testMuxeraAdvanced.vri — Muxera Phase 2: Biquad, Loudness, FLAC & File I/O
+ * =========================================================================================
+ * Verifies RBJ LowPass/HighPass frequency selectivity, loudness & peak normalization,
+ * RFC 9639 lossless FLAC 16-bit & 24-bit round-trip, CONSTANT subframe compression,
+ * CRC-8/CRC-16 corruption rejection, and real disk WAV/FLAC file read/write round-trip.
+ ##
+include types
+include muxera
+
+func assertClose(actual: float, expected: float, tol: float, label: &string):
+    let diff = mathAbs(actual - expected)
+    if !mathIsFinite(actual) || !mathIsFinite(expected) || !mathIsFinite(tol) || tol < 0.0 || diff > tol do
+        print("FAIL ")
+        print(label)
+        print("\n")
+        panic(label)
+    end
+end.
+
+func assertTrue(cond: bool, label: &string):
+    if !cond do
+        print("FAIL ")
+        print(label)
+        print("\n")
+        panic(label)
+    end
+end.
+
+func rmsChannel(buf: &AudioBuffer, ch: int, startFrame: int) -> float:
+    var sumSq = 0.0
+    let count = buf.frameCount - startFrame
+    var f = startFrame
+    when f < buf.frameCount loop
+        let s = audioBufferGet(buf, ch, f)
+        sumSq = sumSq + s * s
+        f = f + 1
+    end
+    out mathSqrt(sumSq / (count as float))
+end.
+
+func main:
+    let sr = 16000
+    let len = 2048
+    # 1. Biquad LowPass & HighPass selectivity (200 Hz vs 4000 Hz at fc=1000 Hz)
+    var lowTone = audioBufferCreate(1, len, sr)
+    var highTone = audioBufferCreate(1, len, sr)
+    var i = 0
+    when i < len loop
+        let t = (i as float) / (sr as float)
+        audioBufferSet(lowTone, 0, i, 0.8 * mathSin(mathTwoPi * 200.0 * t))
+        audioBufferSet(highTone, 0, i, 0.8 * mathSin(mathTwoPi * 4000.0 * t))
+        i = i + 1
+    end
+
+    let lp = biquadDesign(BiquadKind.LowPass, sr, 1000.0, 0.70710678, 0.0)
+    let hp = biquadDesign(BiquadKind.HighPass, sr, 1000.0, 0.70710678, 0.0)
+    assertTrue(lp.valid & hp.valid, "biquad_valid")
+
+    var lpLow = applyBiquad(lowTone, lp)
+    var lpHigh = applyBiquad(highTone, lp)
+    var hpLow = applyBiquad(lowTone, hp)
+    var hpHigh = applyBiquad(highTone, hp)
+
+    assertTrue(rmsChannel(lpLow, 0, 256) > 0.50, "lp_passes_200hz")
+    assertTrue(rmsChannel(lpHigh, 0, 256) < 0.08, "lp_attenuates_4000hz")
+    assertTrue(rmsChannel(hpLow, 0, 256) < 0.08, "hp_attenuates_200hz")
+    assertTrue(rmsChannel(hpHigh, 0, 256) > 0.50, "hp_passes_4000hz")
+
+    # 2. Loudness measurement, fade, and peak normalization (-6 dBFS -> peak ~ 0.5012)
+    let meter = measureLoudness(lowTone)
+    assertClose(meter.peakLinear, 0.8, 0.01, "loudness_peak_0_8")
+    var norm = normalizePeakDb(lowTone, -6.0206)
+    let normMeter = measureLoudness(norm)
+    assertClose(normMeter.peakLinear, 0.5, 0.01, "normalize_minus6db")
+    var faded = applyFade(lowTone, 128, 128)
+    assertClose(audioBufferGet(faded, 0, 0), 0.0, 1.0e-9, "fade_in_zero")
+
+    # 3. Stereo FLAC lossless 16-bit & 24-bit encode/probe/decode (including CONSTANT silent ch1)
+    var stereo = audioBufferCreate(2, 1500, sr)
+    var j = 0
+    when j < 1500 loop
+        let t = (j as float) / (sr as float)
+        audioBufferSet(stereo, 0, j, 0.7 * mathSin(mathTwoPi * 440.0 * t))
+        audioBufferSet(stereo, 1, j, 0.0)
+        j = j + 1
+    end
+
+    var flac16 = flacEncode(stereo, 16)
+    assertTrue(flac16.length > 42, "flac16_nonempty")
+    let fProbe = flacProbe(flac16)
+    assertTrue(fProbe.errorKind == MediaErrorKind.None, "flac16_probe_ok")
+    assertTrue(fProbe.stream.sampleRate == sr & fProbe.stream.channels == 2 & fProbe.stream.bitsPerSample == 16 & fProbe.stream.frameCount == 1500, "flac16_streaminfo")
+
+    var flacFrame = flacDecode(flac16)
+    assertTrue(mediaFrameIsOk(flacFrame), "flac16_decode_ok")
+    assertTrue(flacFrame.audio.frameCount == 1500, "flac16_frame_count")
+    var maxFlacErr = 0.0
+    var k = 0
+    when k < 1500 loop
+        let e0 = mathAbs(audioBufferGet(stereo, 0, k) - audioBufferGet(flacFrame.audio, 0, k))
+        let e1 = mathAbs(audioBufferGet(stereo, 1, k) - audioBufferGet(flacFrame.audio, 1, k))
+        if e0 > maxFlacErr do maxFlacErr = e0 end
+        if e1 > maxFlacErr do maxFlacErr = e1 end
+        k = k + 1
+    end
+    assertClose(maxFlacErr, 0.0, 1.0e-4, "flac16_roundtrip_accuracy")
+
+    var flac24 = flacEncode(stereo, 24)
+    var flac24Frame = flacDecode(flac24)
+    assertTrue(mediaFrameIsOk(flac24Frame), "flac24_decode_ok")
+    assertClose(audioBufferGet(stereo, 0, 500) - audioBufferGet(flac24Frame.audio, 0, 500), 0.0, 1.0e-6, "flac24_accuracy")
+
+    # 4. Real disk I/O round-trip for WAV and FLAC
+    let wavPath = "/tmp/muxera_test_roundtrip.wav"
+    let flacPath = "/tmp/muxera_test_roundtrip.flac"
+    assertTrue(saveWavFile(wavPath, stereo, MediaCodec.PcmS16Le), "save_wav_disk")
+    assertTrue(saveFlacFile(flacPath, stereo, 16), "save_flac_disk")
+    var loadedWav = loadWavFile(wavPath)
+    var loadedFlac = loadFlacFile(flacPath)
+    assertTrue(mediaFrameIsOk(loadedWav) & loadedWav.audio.frameCount == 1500, "load_wav_disk")
+    assertTrue(mediaFrameIsOk(loadedFlac) & loadedFlac.audio.frameCount == 1500, "load_flac_disk")
+
+    # 5. Negative tests: invalid biquad freq >= Nyquist, corrupted FLAC CRC-16, missing disk file
+    let badFilter = biquadDesign(BiquadKind.LowPass, sr, 9000.0, 0.707, 0.0)
+    assertTrue(!badFilter.valid, "neg_biquad_above_nyquist")
+
+    var corruptFlac = flacEncode(stereo, 16)
+    # Flip a payload byte inside frame 0 -> CRC-16 mismatch must fail cleanly
+    let flipPos = 60
+    byteBufferWriteU8(corruptFlac, flipPos, byteBufferReadU8(corruptFlac, flipPos) bit_xor 255)
+    var corruptFrame = flacDecode(corruptFlac)
+    assertTrue(corruptFrame.errorKind == MediaErrorKind.MalformedHeader, "neg_flac_crc16_reject")
+
+    var missingFrame = loadWavFile("/tmp/definitely_missing_muxera_file_999.wav")
+    assertTrue(missingFrame.errorKind == MediaErrorKind.TruncatedData, "neg_missing_file")
+
+    # Cleanup
+    print("MUXERA_ADVANCED_PASS\n")
+    out 0
+end.

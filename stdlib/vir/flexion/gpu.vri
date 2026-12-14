@@ -1,0 +1,361 @@
+##
+ * stdlib/vir/flexion/gpu.vri — Opt-In Metal GPU Flexion R3 Time-Stretch & Pitch Engine
+ * =====================================================================================
+ * Executes ALL 3 scales (Long 4096 / Standard 2048 / Short 1024) + direct GPU f32->f64
+ * Kaiser polyphase pitch resampling in ONE SINGLE Metal command buffer per stem (zero
+ * intermediate stalls or host round-trips), plus overlapped multi-stem batch execution
+ * (`flexionGpuBatchRun`) so multiple stems run concurrently on Apple Silicon GPU.
+ ##
+module vir.flexion.gpu
+
+include types
+include audio.math
+include audio.model
+include audio.window
+include audio.resample
+include audio.gpu
+include flexion.model
+include flexion.guide
+include flexion.formant
+include flexion.engine
+include flexion.stereo
+import MetalBuffer, metal_alloc_buffer, metal_free_buffer from gpu.metal
+
+extern from "/usr/lib/libSystem.B.dylib" func memcpy(dst: ptr, src: ptr, n: int) -> ptr
+extern from "/usr/lib/libSystem.B.dylib" func memset(dst: ptr, c: int, n: int) -> ptr
+
+func encodeFlexionScaleOnGpu:
+    ref ctx: AudioGpuContext
+    in  enc: ptr
+        mbSrc: &MetalBuffer
+        srcFrames: int
+        srcStride: int
+        sampleRate: int
+        stretchRatio: float
+        fftSize: int
+        scale: WindowScale
+        phaseLocking: bool
+        xover: &BandCrossover
+        outFrames: int
+        mbAccumL: &MetalBuffer
+        mbAccumR: &MetalBuffer
+    let emptyMb = MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    var sc = FlexionScaleGpuScratch(mbWin: emptyMb, mbWeights: emptyMb, mbSpecIn: emptyMb, mbSynth: emptyMb, mbPrev: emptyMb, valid: true)
+    let bins = (fftSize / 2) + 1
+    arena:
+        let win = makeWindow(fftSize, WindowKind.Hann, true, 0.0)
+        let bandWeights = allocFloatArray(bins)
+        let binStep = (sampleRate as float) / (fftSize as float)
+        var minActive = bins
+        var maxActive = -1
+        var bwIdx = 0
+        when bwIdx < bins loop
+            let w = scaleBandWeight((bwIdx as float) * binStep, scale, xover)
+            bandWeights[bwIdx] = w
+            if w > 1.0e-9 do
+                if bwIdx < minActive do minActive = bwIdx end
+                if bwIdx > maxActive do maxActive = bwIdx end
+            end
+            bwIdx = bwIdx + 1
+        end
+        if minActive <= maxActive do
+            sc = audioFlexionScaleEncodeGpu(
+                ctx,
+                enc,
+                mbSrc,
+                srcFrames,
+                srcStride,
+                outFrames,
+                stretchRatio,
+                fftSize,
+                win,
+                bandWeights,
+                minActive,
+                maxActive,
+                phaseLocking,
+                scale == WindowScale.Short,
+                xover.transientThreshold,
+                mbAccumL,
+                mbAccumR
+            )
+        end
+    end
+    out sc
+end.
+
+entity FlexionGpuFlight:
+    cmdBuf: ptr,
+    mbSrc: MetalBuffer,
+    mbAccumL: MetalBuffer,
+    mbAccumR: MetalBuffer,
+    mbDstF64: MetalBuffer,
+    mbLut: MetalBuffer,
+    sc0: FlexionScaleGpuScratch,
+    sc1: FlexionScaleGpuScratch,
+    sc2: FlexionScaleGpuScratch,
+    finalAudio: AudioBuffer,
+    dstBytes: int,
+    preserveFormants: bool,
+    srcBufAddr: int,
+    stdFftSize: int,
+    active: bool
+end.
+
+func launchFlexionStemGpu:
+    ref ctx: AudioGpuContext
+    in  buf: &AudioBuffer
+        cfg: &StretchConfig
+    let emptyMb = MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    let emptySc = FlexionScaleGpuScratch(mbWin: emptyMb, mbWeights: emptyMb, mbSpecIn: emptyMb, mbSynth: emptyMb, mbPrev: emptyMb, valid: false)
+    let failFlight = FlexionGpuFlight(
+        cmdBuf: 0 as ptr, mbSrc: emptyMb, mbAccumL: emptyMb, mbAccumR: emptyMb,
+        mbDstF64: emptyMb, mbLut: emptyMb, sc0: emptySc, sc1: emptySc, sc2: emptySc,
+        finalAudio: audioBufferCreate(0, 0, 0), dstBytes: 0,
+        preserveFormants: false, srcBufAddr: 0, stdFftSize: 0, active: false
+    )
+
+    let timeRatio: float = cfg.timeRatio
+    let pitchScale: float = cfg.pitchScale
+    let kaiserBeta: float = cfg.kaiserBeta
+    let targetFrames = resampledFrameCountByRatio(buf.frameCount, timeRatio)
+    let effectiveRatio: float = timeRatio * pitchScale
+    let stretchedFrames = resampledFrameCountByRatio(buf.frameCount, effectiveRatio)
+    if targetFrames <= 0 || stretchedFrames <= 0 do out failFlight end
+
+    let finalAudio = audioBufferCreate(2, targetFrames, buf.sampleRate)
+    let srcBytes = buf.channels * buf.frameStride * 8
+    let dstBytes = 2 * finalAudio.frameStride * 8
+
+    let mbSrc = metal_alloc_buffer(&ctx.dev, srcBytes)
+    let mbAccumL = metal_alloc_buffer(&ctx.dev, stretchedFrames * 4)
+    let mbAccumR = metal_alloc_buffer(&ctx.dev, stretchedFrames * 4)
+    let mbDstF64 = metal_alloc_buffer(&ctx.dev, dstBytes)
+    if mbSrc.buf_ptr == (0 as ptr) || mbAccumL.buf_ptr == (0 as ptr) ||
+       mbAccumR.buf_ptr == (0 as ptr) || mbDstF64.buf_ptr == (0 as ptr) do
+        metal_free_buffer(mbSrc.buf_ptr)
+        metal_free_buffer(mbAccumL.buf_ptr)
+        metal_free_buffer(mbAccumR.buf_ptr)
+        metal_free_buffer(mbDstF64.buf_ptr)
+        out failFlight
+    end
+
+    memcpy(mbSrc.data_ptr, floatArrayDataPtr(buf.samples), srcBytes)
+    memset(mbAccumL.data_ptr, 0, stretchedFrames * 4)
+    memset(mbAccumR.data_ptr, 0, stretchedFrames * 4)
+
+    let cmdBuf = audioGpuBeginCommandBuffer(ctx)
+    let enc = audioGpuBeginEncoder(cmdBuf)
+    let xover = defaultBandCrossover()
+
+    var sc0 = encodeFlexionScaleOnGpu(ctx, enc, &mbSrc, buf.frameCount, buf.frameStride, buf.sampleRate, effectiveRatio, cfg.longFftSize, WindowScale.Long, cfg.phaseLocking, xover, stretchedFrames, &mbAccumL, &mbAccumR)
+    var sc1 = encodeFlexionScaleOnGpu(ctx, enc, &mbSrc, buf.frameCount, buf.frameStride, buf.sampleRate, effectiveRatio, cfg.standardFftSize, WindowScale.Standard, cfg.phaseLocking, xover, stretchedFrames, &mbAccumL, &mbAccumR)
+    var sc2 = encodeFlexionScaleOnGpu(ctx, enc, &mbSrc, buf.frameCount, buf.frameStride, buf.sampleRate, effectiveRatio, cfg.shortFftSize, WindowScale.Short, cfg.phaseLocking, xover, stretchedFrames, &mbAccumL, &mbAccumR)
+
+    var mbLut = emptyMb
+    if !sc0.valid || !sc1.valid || !sc2.valid do
+        audioGpuEndEncoderAndCommit(enc, cmdBuf)
+        audioGpuWaitCommandBuffer(cmdBuf)
+        flexionScaleGpuScratchFree(sc0)
+        flexionScaleGpuScratchFree(sc1)
+        flexionScaleGpuScratchFree(sc2)
+        metal_free_buffer(mbSrc.buf_ptr)
+        metal_free_buffer(mbAccumL.buf_ptr)
+        metal_free_buffer(mbAccumR.buf_ptr)
+        metal_free_buffer(mbDstF64.buf_ptr)
+        out failFlight
+    end
+
+    if mathAbs(pitchScale - 1.0) < 1.0e-9 do
+        audioEncodeF32ToF64OffsetGpu(ctx, enc, &mbAccumL, &mbDstF64, 0, stretchedFrames)
+        audioEncodeF32ToF64OffsetGpu(ctx, enc, &mbAccumR, &mbDstF64, finalAudio.frameStride * 8, stretchedFrames)
+    else
+        mbLut = audioEncodeResampleStereoF32ToF64Gpu(ctx, enc, &mbAccumL, &mbAccumR, stretchedFrames, &mbDstF64, targetFrames, finalAudio.frameStride, 12, kaiserBeta, 0.94)
+    end
+
+    audioGpuEndEncoderAndCommit(enc, cmdBuf)
+
+    out FlexionGpuFlight(
+        cmdBuf: cmdBuf,
+        mbSrc: mbSrc,
+        mbAccumL: mbAccumL,
+        mbAccumR: mbAccumR,
+        mbDstF64: mbDstF64,
+        mbLut: mbLut,
+        sc0: sc0,
+        sc1: sc1,
+        sc2: sc2,
+        finalAudio: finalAudio,
+        dstBytes: dstBytes,
+        preserveFormants: cfg.formantMode == FormantMode.Preserved,
+        srcBufAddr: buf as int,
+        stdFftSize: cfg.standardFftSize,
+        active: true
+    )
+end.
+
+func finishFlexionStemGpu(ref fl: FlexionGpuFlight) -> FlexionResult:
+    if !fl.active do
+        out flexionResultError(FlexionErrorKind.InvalidState)
+    end
+    audioGpuWaitCommandBuffer(fl.cmdBuf)
+    memcpy(floatArrayDataPtr(fl.finalAudio.samples), fl.mbDstF64.data_ptr, fl.dstBytes)
+
+    flexionScaleGpuScratchFree(fl.sc0)
+    flexionScaleGpuScratchFree(fl.sc1)
+    flexionScaleGpuScratchFree(fl.sc2)
+    metal_free_buffer(fl.mbLut.buf_ptr)
+    metal_free_buffer(fl.mbSrc.buf_ptr)
+    metal_free_buffer(fl.mbAccumL.buf_ptr)
+    metal_free_buffer(fl.mbAccumR.buf_ptr)
+    metal_free_buffer(fl.mbDstF64.buf_ptr)
+    fl.active = false
+
+    if fl.preserveFormants do
+        let srcBuf = fl.srcBufAddr as AudioBuffer
+        let lifterOrder = fl.stdFftSize / 16
+        let formOut = preserveFormantsBuffer(srcBuf, fl.finalAudio, fl.stdFftSize, lifterOrder)
+        out FlexionResult(audio: formOut, errorKind: FlexionErrorKind.None)
+    end
+    out FlexionResult(audio: fl.finalAudio, errorKind: FlexionErrorKind.None)
+end.
+
+func flexionStretchLinkedGpu:
+    ref ctx: AudioGpuContext
+    in  buf: &AudioBuffer
+        cfg: &StretchConfig
+        linkMode: ChannelLinkMode
+    if !flexionConfigIsValid(cfg) do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || buf.frameCount <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    if buf.sampleRate != cfg.sampleRate || buf.channels != cfg.channels do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioGpuIsReady(ctx) || buf.channels != 2 || linkMode != ChannelLinkMode.PhaseLocked ||
+       cfg.longFftSize > 4096 || cfg.standardFftSize > 4096 || cfg.shortFftSize > 4096 do
+        out flexionStretchLinked(buf, cfg, linkMode)
+    end
+
+    var fl = launchFlexionStemGpu(ctx, buf, cfg)
+    if !fl.active do
+        out flexionStretchLinked(buf, cfg, linkMode)
+    end
+    out finishFlexionStemGpu(fl)
+end.
+
+entity FlexionGpuBatchEntry:
+    srcAddr: int,
+    cfgAddr: int,
+    linkModeId: int,
+    flightAddr: int,
+    resultAddr: int
+end.
+
+entity FlexionGpuBatch:
+    entries: ptr,
+    count: int,
+    capacity: int
+end.
+
+func flexionGpuBatchCreate(capacity: int) -> FlexionGpuBatch:
+    var cap = capacity
+    if cap < 1 do cap = 1 end
+    let arr = alloc(cap * 8) as ptr
+    var i = 0
+    when i < cap loop
+        native_write_i64(arr as int, i * 8, 0)
+        i = i + 1
+    end
+    out FlexionGpuBatch(entries: arr, count: 0, capacity: cap)
+end.
+
+func flexionGpuBatchAdd:
+    ref batch: FlexionGpuBatch
+    in  src: &AudioBuffer
+        cfg: &StretchConfig
+        linkMode: ChannelLinkMode
+    if batch.count >= batch.capacity do out -1 end
+    let idx = batch.count
+    var modeId = 0
+    if linkMode == ChannelLinkMode.MidSide do modeId = 1 end
+    if linkMode == ChannelLinkMode.PhaseLocked do modeId = 2 end
+    let errRes = flexionResultError(FlexionErrorKind.InvalidInput)
+    let entry = FlexionGpuBatchEntry(
+        srcAddr: src as int,
+        cfgAddr: cfg as int,
+        linkModeId: modeId,
+        flightAddr: 0,
+        resultAddr: errRes as int
+    )
+    native_write_i64(batch.entries as int, idx * 8, entry as int)
+    batch.count = idx + 1
+    out idx
+end.
+
+func flexionGpuBatchRun:
+    ref ctx: AudioGpuContext
+    ref batch: FlexionGpuBatch
+    if batch.count <= 0 do out 0 end
+
+    # Phase 1: Launch & commit ALL eligible stems asynchronously onto Metal GPU!
+    var i = 0
+    when i < batch.count loop
+        let e = native_read_i64(batch.entries as int, i * 8) as FlexionGpuBatchEntry
+        let src = e.srcAddr as AudioBuffer
+        let cfg = e.cfgAddr as StretchConfig
+        let eligible = audioGpuIsReady(ctx) &
+                       flexionConfigIsValid(cfg) &
+                       audioBufferIsValid(src) &
+                       audioBufferIsFinite(src) &
+                       src.frameCount > 0 &
+                       src.sampleRate == cfg.sampleRate &
+                       src.channels == 2 &
+                       e.linkModeId == 2 &
+                       cfg.longFftSize <= 4096 &
+                       cfg.standardFftSize <= 4096 &
+                       cfg.shortFftSize <= 4096
+        if eligible do
+            let fl = launchFlexionStemGpu(ctx, src, cfg)
+            if fl.active do
+                e.flightAddr = fl as int
+            end
+        end
+        i = i + 1
+    end
+
+    # Phase 2: Wait for all in-flight GPU command buffers & finalize (or fallback CPU)
+    var j = 0
+    when j < batch.count loop
+        let e = native_read_i64(batch.entries as int, j * 8) as FlexionGpuBatchEntry
+        if e.flightAddr != 0 do
+            var fl = e.flightAddr as FlexionGpuFlight
+            let res = finishFlexionStemGpu(fl)
+            e.resultAddr = res as int
+        else
+            let src = e.srcAddr as AudioBuffer
+            let cfg = e.cfgAddr as StretchConfig
+            var lm = ChannelLinkMode.Independent
+            if e.linkModeId == 1 do lm = ChannelLinkMode.MidSide end
+            if e.linkModeId == 2 do lm = ChannelLinkMode.PhaseLocked end
+            let res = flexionStretchLinked(src, cfg, lm)
+            e.resultAddr = res as int
+        end
+        j = j + 1
+    end
+    out batch.count
+end.
+
+func flexionGpuBatchResult(batch: &FlexionGpuBatch, index: int) -> FlexionResult:
+    if index < 0 || index >= batch.count do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    let e = native_read_i64(batch.entries as int, index * 8) as FlexionGpuBatchEntry
+    let res = e.resultAddr as FlexionResult
+    out res
+end.
+
+export FlexionGpuBatch
+export flexionStretchLinkedGpu
+export flexionGpuBatchCreate, flexionGpuBatchAdd, flexionGpuBatchRun, flexionGpuBatchResult

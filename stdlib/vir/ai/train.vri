@@ -1,257 +1,474 @@
 ##
- * vir/ai/train.vri — Training Loop & Pipeline
- * ================================================
- * End-to-end neural network training infrastructure.
- * Handles forward/backward pass, gradient accumulation,
- * learning rate scheduling, and checkpointing.
+ * vir/ai/train.vri — Library Training Primitives & Explicit-Tape Linear Trainer
+ * =============================================================================
+ * Verified training utilities (learning-rate schedules, gradient clipping,
+ * losses, optimizer stepping) and a deterministic end-to-end linear training
+ * workflow built on explicit `math.grad.Tape` AD and `math.optim.Adam`.
  *
- * Key features
- *   - Epoch-based training with configurable batch size
- *   - Gradient clipping (norm-based and value-based)
- *   - Learning rate schedules: constant, step, cosine, warmup
- *   - Automatic loss scaling for mixed precision (future)
- *   - Checkpoint save/restore via serializer
+ * Differentiation & Capability Boundaries
+ *   - Native compiler AOT `train: ... end` / `.backward()` differentiates
+ *     static dense `tensor[f32; ...]` matmul graphs at compile time
+ *     (expansion tracked in VIRC-ISS-0108).
+ *   - This module uses explicit library `math.grad.Tape` reverse-mode AD over
+ *     contiguous `f64` heap buffers with zero hidden global tracing.
+ *   - Deferred / out of scope here: distributed training, mixed precision,
+ *     arbitrary computation-graph serialization/checkpointing, and GPU kernels.
  *
- * Usage
- *   include ai.train
- *   var cfg = train_config(epochs=100; lr=0.001; batch=32)
- *   var model = create_model()
- *   var opt = adam_new(model_params(model); 0.001)
- *   train(model; dataset; cfg; opt)
+ * Parameter, Gradient, Ownership, and Phase Contracts
+ *   - Dtype: contiguous IEEE-754 `f64` (`float`) buffers.
+ *   - Layout for `LinearModel(inputCount, outputCount)`:
+ *       parameterCount = outputCount * inputCount + outputCount
+ *       parameters[0 .. outputCount * inputCount - 1] = row-major weights
+ *       parameters[outputCount * inputCount .. parameterCount - 1] = biases
+ *       gradients[0 .. parameterCount - 1] = matching gradient accumulator
+ *   - Ownership: `createLinearModel` owns `parameters` and `gradients` (release
+ *     with `freeLinearModel`); `createLinearTrainer` owns `tape` and `optimizer`
+ *     (release with `freeLinearTrainer`).
+ *   - Explicit Phase Ownership:
+ *       Phase 0 (Reset): `zeroGradientBuffer` clears accumulated gradients.
+ *       Phase 1-3 (Forward + MSE Loss + Tape Backward + Accumulate):
+ *         `accumulateLinearMseBatch` evaluates yHat = W x + b on `trainer.tape`,
+ *         computes batch mean squared error, runs `backward`, and adds (`+=`)
+ *         exact partial derivatives into `model.gradients`.
+ *       Phase 4 (Clip + LR Schedule + Adam Update + Reset):
+ *         `stepLinearOptimizer` delegates to `applyOptimizerStep`, updates
+ *         `TrainState` loss/sample counters, and resets `model.gradients`.
+ *       Composed Step: `trainLinearMseStep` executes Phases 0-4 in order.
  ##
 
 include types
-include alloc
 import alloc, alloc_zeroed, free from alloc
-include basic
-import sqrt, abs_f, min_f, max_f from basic
-include math.tensor
-import Tensor, tensor_zeros, tensor_get, tensor_set, tensor_numel from tensor
-include math.grad
-import Tape, tape_new, tape_free, backward, grad from grad
-include math.optim
-import Adam, adam_new, adam_step from optim
+import sqrt, exp, log, cos from math
+import Tape, Scalar, createTape, freeTape, resetTape, leafScalar,
+       scalarValue, scalarGradient, scalarAdd, scalarMultiply, scalarDivide,
+       scalarMeanSquaredError, backward from math.grad
+import Adam, adam_new, adam_free, adam_step from math.optim
 
-# ═══════════════════════════════════════════════════════
-# Training Configuration
-# ═══════════════════════════════════════════════════════
+const scheduleConstant: int = 0
+const scheduleStep: int = 1
+const scheduleCosine: int = 2
+const scheduleWarmup: int = 3
+
+func _trainLoadFloat(buffer: ptr, index: int) -> float:
+    out native_load of (float)(buffer, index)
+end.
 
 entity TrainConfig:
-    epochs:       int,
-        batch_size:   int,
-        lr:           float,
-        clip_norm:    float;    # max gradient norm (0 = no clip),
-        clip_value:   float;    # max gradient value (0 = no clip),
-        log_interval: int;      # print loss every N batches,
-        save_interval: int;     # save checkpoint every N epochs,
-        warmup_steps: int;      # lr warmup steps,
-        schedule:     int;      # 0=constant, 1=step, 2=cosine, 3=warmup
+    epochs: int,
+    batchSize: int,
+    learningRate: float,
+    clipNorm: float,
+    clipValue: float,
+    logInterval: int,
+    warmupSteps: int,
+    schedule: int
 end.
-const SCHED_CONSTANT: 0
-const SCHED_STEP:     1
-const SCHED_COSINE:   2
-const SCHED_WARMUP:   3
 
-func train_config:
-    in  epochs: int
-        lr: float
-        batch_size: int
-    out TrainConfig (
-        epochs:       epochs,
-        batch_size:   batch_size,
-        lr:           lr,
-        clip_norm:    1.0,
-        clip_value:   0.0,
-        log_interval: 10,
-        save_interval: 1,
-        warmup_steps: 0,
-        schedule:     SCHED_CONSTANT
+entity TrainState:
+    epoch: int,
+    step: int,
+    lastLoss: float,
+    bestLoss: float,
+    runningLoss: float,
+    samplesSeen: int
+end.
+
+entity LinearModel:
+    inputCount: int,
+    outputCount: int,
+    parameterCount: int,
+    parameters: ptr,
+    gradients: ptr
+end.
+
+entity LinearTrainer:
+    tape: Tape,
+    optimizer: Adam,
+    config: TrainConfig,
+    state: TrainState,
+    totalSteps: int,
+    accumulatedSamples: int
+end.
+
+func createTrainConfig(epochs: int, learningRate: float, batchSize: int) -> TrainConfig:
+    if epochs <= 0 do
+        panic("ai.train: epochs must be positive")
+    end
+    if learningRate <= 0.0 do
+        panic("ai.train: learningRate must be positive")
+    end
+    if batchSize <= 0 do
+        panic("ai.train: batchSize must be positive")
+    end
+    out TrainConfig(
+        epochs: epochs,
+        batchSize: batchSize,
+        learningRate: learningRate,
+        clipNorm: 0.0,
+        clipValue: 0.0,
+        logInterval: 10,
+        warmupSteps: 0,
+        schedule: scheduleConstant
     )
 end.
-# ═══════════════════════════════════════════════════════
-# Learning Rate Scheduling
-# ═══════════════════════════════════════════════════════
 
-func lr_schedule:
-    in  cfg: TrainConfig
-        step: int
-        total_steps: int
-    case cfg.schedule
-        SCHED_CONSTANT
-            out cfg.lr
-        SCHED_STEP
-            # Decay by 0.1 every 30% of total steps
-            var decay_every = total_steps / 3
-            var decays = step / decay_every
-            var factor = 1.0
-            var d = 0
-            when d < decays loop
-                factor = factor * 0.1
-                d = d + 1
-            end
-            out cfg.lr * factor
-        SCHED_COSINE
-            # Cosine annealing to 0
-            var PI = 3.14159265358979
-            var ratio = step >> float / total_steps >> float
-            out cfg.lr * 0.5 * (1.0 + native_cos(PI * ratio))
-        SCHED_WARMUP
-            if step < cfg.warmup_steps do
-                out cfg.lr * (step >> float / cfg.warmup_steps >> float)
-            else
-                out cfg.lr
-            end
-    else
-        out cfg.lr
-    end
+func createTrainState() -> TrainState:
+    out TrainState(
+        epoch: 0,
+        step: 0,
+        lastLoss: 0.0,
+        bestLoss: 1e308,
+        runningLoss: 0.0,
+        samplesSeen: 0
+    )
 end.
-# ═══════════════════════════════════════════════════════
-# Gradient Clipping
-# ═══════════════════════════════════════════════════════
 
-# Clip gradients by global norm
-func clip_grad_norm:
-    in  grads: ptr
-        n: int
-        max_norm: float
-    var total_norm = 0.0
+func scheduledLearningRate(config: &TrainConfig, step: int, totalSteps: int) -> float:
+    if step < 0 || totalSteps <= 0 do
+        panic("ai.train: scheduledLearningRate requires step >= 0 and totalSteps > 0")
+    end
+    if config.schedule == scheduleConstant do
+        out config.learningRate
+    eif config.schedule == scheduleStep do
+        var decayEvery = totalSteps / 3
+        if decayEvery < 1 do
+            decayEvery = 1
+        end
+        let decays = step / decayEvery
+        var
+            factor = 1.0
+            d = 0
+        when d < decays loop
+            factor = factor * 0.1
+            d = d + 1
+        end
+        out config.learningRate * factor
+    eif config.schedule == scheduleCosine do
+        if step >= totalSteps do
+            out 0.0
+        end
+        let
+            piValue = 3.14159265358979323846
+            ratio = (step as float) / (totalSteps as float)
+        out config.learningRate * 0.5 * (1.0 + cos(piValue * ratio))
+    eif config.schedule == scheduleWarmup do
+        if config.warmupSteps > 0 & step < config.warmupSteps do
+            out config.learningRate * ((step + 1) as float) / (config.warmupSteps as float)
+        end
+        out config.learningRate
+    end
+    out config.learningRate
+end.
+
+func zeroGradientBuffer(gradients: ptr, count: int):
+    if count < 0 || (count > 0 & gradients == null) do
+        panic("ai.train: zeroGradientBuffer requires valid buffer and count >= 0")
+    end
     var i = 0
-    when i < n loop
-        var g = native_load of (float)(grads; i)
-        total_norm = total_norm + g * g
+    when i < count loop
+        native_store of (float)(gradients, i, 0.0)
         i = i + 1
     end
-    total_norm = sqrt(total_norm)
-    if total_norm > max_norm do
-        var scale = max_norm / total_norm
+end.
+
+func clipGradientNorm(gradients: ptr, count: int, maxNorm: float) -> float:
+    if count < 0 || maxNorm <= 0.0 || (count > 0 & gradients == null) do
+        panic("ai.train: clipGradientNorm requires valid buffer, count >= 0, and maxNorm > 0")
+    end
+    var
+        totalNorm = 0.0
         i = 0
-        when i < n loop
-            var g = native_load of (float)(grads; i)
-            native_store of (float)(grads; i; g * scale)
+    when i < count loop
+        let g = _trainLoadFloat(gradients, i)
+        totalNorm = totalNorm + g * g
+        i = i + 1
+    end
+    totalNorm = sqrt(totalNorm)
+    if totalNorm > maxNorm do
+        let scale = maxNorm / totalNorm
+        i = 0
+        when i < count loop
+            let g = _trainLoadFloat(gradients, i)
+            native_store of (float)(gradients, i, g * scale)
             i = i + 1
         end
     end
-    out total_norm
+    out totalNorm
 end.
-# Clip gradients by value
-func clip_grad_value:
-    in  grads: ptr
-        n: int
-        max_val: float
+
+func clipGradientValue(gradients: ptr, count: int, maxValue: float):
+    if count < 0 || maxValue <= 0.0 || (count > 0 & gradients == null) do
+        panic("ai.train: clipGradientValue requires valid buffer, count >= 0, and maxValue > 0")
+    end
     var i = 0
-    when i < n loop
-        var g = native_load of (float)(grads; i)
-        if g > max_val do
-            native_store of (float)(grads; i; max_val)
-        eif g < (0.0 - max_val) do
-            native_store of (float)(grads; i; 0.0 - max_val)
+    when i < count loop
+        let g = _trainLoadFloat(gradients, i)
+        if g > maxValue do
+            native_store of (float)(gradients, i, maxValue)
+        eif g < (0.0 - maxValue) do
+            native_store of (float)(gradients, i, 0.0 - maxValue)
         end
         i = i + 1
     end
 end.
-# ═══════════════════════════════════════════════════════
-# Loss Functions
-# ═══════════════════════════════════════════════════════
 
-# Mean Squared Error
-func mse_loss:
-    in  pred: ptr
-        target: ptr
-        n: int
-    var total = 0.0
-    var i = 0
-    when i < n loop
-        var diff = native_load of (float)(pred; i) - native_load of (float)(target; i)
+func meanSquaredErrorLoss(predictions: ptr, targets: ptr, count: int) -> float:
+    if count <= 0 || predictions == null || targets == null do
+        panic("ai.train: meanSquaredErrorLoss requires positive count and non-null buffers")
+    end
+    var
+        total = 0.0
+        i = 0
+    when i < count loop
+        let diff = _trainLoadFloat(predictions, i) - _trainLoadFloat(targets, i)
         total = total + diff * diff
         i = i + 1
     end
-    out total / n >> float
+    out total / (count as float)
 end.
-# Cross-Entropy Loss (for classification)
-func cross_entropy_loss:
-    in  logits: ptr
-        targets: ptr
-        n: int
-        num_classes: int
-    var total = 0.0
-    var i = 0
-    when i < n loop
-        # Find max for numerical stability
-        var max_val = native_load of (float)(logits; i * num_classes)
-        var c = 1
-        when c < num_classes loop
-            var v = native_load of (float)(logits; i * num_classes + c)
-            if v > max_val do
-                max_val = v
+
+func crossEntropyLoss(logits: ptr, targets: ptr, sampleCount: int, classCount: int) -> float:
+    if sampleCount <= 0 || classCount <= 0 || logits == null || targets == null do
+        panic("ai.train: crossEntropyLoss requires positive counts and non-null buffers")
+    end
+    var
+        total = 0.0
+        i = 0
+    when i < sampleCount loop
+        let rowBase = i * classCount
+        var
+            maxVal = _trainLoadFloat(logits, rowBase)
+            c = 1
+        when c < classCount loop
+            let v = _trainLoadFloat(logits, rowBase + c)
+            if v > maxVal do
+                maxVal = v
             end
             c = c + 1
         end
-        # Compute log-sum-exp
-        var sum_exp = 0.0
+
+        var sumExp = 0.0
         c = 0
-        when c < num_classes loop
-            sum_exp = sum_exp + native_exp(native_load of (float)(logits; i * num_classes + c) - max_val)
+        when c < classCount loop
+            sumExp = sumExp + exp(_trainLoadFloat(logits, rowBase + c) - maxVal)
             c = c + 1
         end
-        var log_sum = native_log(sum_exp) + max_val
-        var target_class = native_load of (int)(targets; i)
-        total = total - native_load of (float)(logits; i * num_classes + target_class) + log_sum
+        let
+            logSum = log(sumExp) + maxVal
+            targetClass = native_read_i64(targets as int, i * 8)
+        if targetClass < 0 || targetClass >= classCount do
+            panic("ai.train: crossEntropyLoss target class out of range")
+        end
+        total = total - _trainLoadFloat(logits, rowBase + targetClass) + logSum
         i = i + 1
     end
-    out total / n >> float
+    out total / (sampleCount as float)
 end.
-# ═══════════════════════════════════════════════════════
-# Training Loop
-# ═══════════════════════════════════════════════════════
 
-entity TrainState:
-    epoch:         int,
-        step:          int,
-        total_loss:    float,
-        best_loss:     float,
-        running_loss:  float,
-        samples_seen:  int
+func applyOptimizerStep(ref optimizer: Adam, ref state: TrainState, parameters: ptr, gradients: ptr, parameterCount: int, config: &TrainConfig, totalSteps: int):
+    if parameterCount <= 0 || parameterCount != optimizer.n || parameters == null || gradients == null || totalSteps <= 0 do
+        panic("ai.train: applyOptimizerStep requires valid parameter/gradient buffers matching optimizer size")
+    end
+    if config.clipNorm > 0.0 do
+        clipGradientNorm(gradients, parameterCount, config.clipNorm)
+    end
+    if config.clipValue > 0.0 do
+        clipGradientValue(gradients, parameterCount, config.clipValue)
+    end
+    optimizer.lr = scheduledLearningRate(config, state.step, totalSteps)
+    adam_step(optimizer, parameters, gradients)
+    state.step = state.step + 1
 end.
-func train_state_new:
-    out TrainState (
-        epoch:         0,
-        step:          0,
-        total_loss:    0.0,
-        best_loss:     999999.0,
-        running_loss:  0.0,
-        samples_seen:  0
+
+func createLinearModel(inputCount: int, outputCount: int) -> LinearModel:
+    if inputCount <= 0 || outputCount <= 0 do
+        panic("ai.train: createLinearModel requires positive inputCount and outputCount")
+    end
+    let
+        parameterCount = outputCount * inputCount + outputCount
+        parameters = alloc_zeroed(parameterCount * 8)
+        gradients = alloc_zeroed(parameterCount * 8)
+    out LinearModel(
+        inputCount: inputCount,
+        outputCount: outputCount,
+        parameterCount: parameterCount,
+        parameters: parameters,
+        gradients: gradients
     )
 end.
-# Single training step: forward + backward + optimizer update
-func train_step:
-    in  tape: Tape
-        params: ptr
-        grads: ptr
-        n_params: int
-        opt: Adam
-        cfg: TrainConfig
-        state: TrainState
 
-    # Gradient clipping
-    if cfg.clip_norm > 0.0 do
-        clip_grad_norm(grads; n_params; cfg.clip_norm)
-    end
-    if cfg.clip_value > 0.0 do
-        clip_grad_value(grads; n_params; cfg.clip_value)
-    end
-
-    # LR scheduling
-    var current_lr = lr_schedule(cfg; state.step; cfg.epochs * 1000)
-    opt.lr = current_lr
-
-    # Optimizer step
-    adam_step(opt; params; grads; n_params)
-
-    state.step = state.step + 1
-    out state
+func freeLinearModel(ref model: LinearModel):
+    if model.parameters != null do free(model.parameters) end
+    if model.gradients != null do free(model.gradients) end
+    model.parameters = null
+    model.gradients = null
+    model.inputCount = 0
+    model.outputCount = 0
+    model.parameterCount = 0
 end.
-export TrainConfig, TrainState
-export train_config, train_state_new, train_step
-export lr_schedule, clip_grad_norm, clip_grad_value
-export mse_loss, cross_entropy_loss
-export SCHED_CONSTANT, SCHED_STEP, SCHED_COSINE, SCHED_WARMUP
+
+func createLinearTrainer(parameterCount: int, config: &TrainConfig, totalSteps: int) -> LinearTrainer:
+    if parameterCount <= 0 || totalSteps <= 0 do
+        panic("ai.train: createLinearTrainer requires positive parameterCount and totalSteps")
+    end
+    if config.learningRate <= 0.0 do
+        panic("ai.train: createLinearTrainer requires positive learningRate")
+    end
+    let
+        tape = createTape(parameterCount * 8 + 64)
+        optimizer = adam_new(parameterCount, config.learningRate, 0.9, 0.999, 1e-8, 0.0, false)
+        ownedConfig = TrainConfig(
+            epochs: config.epochs,
+            batchSize: config.batchSize,
+            learningRate: config.learningRate,
+            clipNorm: config.clipNorm,
+            clipValue: config.clipValue,
+            logInterval: config.logInterval,
+            warmupSteps: config.warmupSteps,
+            schedule: config.schedule
+        )
+        state = createTrainState()
+    out LinearTrainer(
+        tape: tape,
+        optimizer: optimizer,
+        config: ownedConfig,
+        state: state,
+        totalSteps: totalSteps,
+        accumulatedSamples: 0
+    )
+end.
+
+func freeLinearTrainer(ref trainer: LinearTrainer):
+    var
+        tape = trainer.tape
+        optimizer = trainer.optimizer
+    freeTape(tape)
+    adam_free(optimizer)
+    trainer.tape = tape
+    trainer.optimizer = optimizer
+    trainer.totalSteps = 0
+    trainer.accumulatedSamples = 0
+end.
+
+func accumulateLinearMseBatch(ref trainer: LinearTrainer, ref model: LinearModel, inputs: ptr, targets: ptr, sampleCount: int) -> float:
+    if sampleCount <= 0 || inputs == null || targets == null do
+        panic("ai.train: accumulateLinearMseBatch requires positive sampleCount and non-null buffers")
+    end
+    if model.parameters == null || model.gradients == null || model.parameterCount <= 0 do
+        panic("ai.train: accumulateLinearMseBatch requires initialized LinearModel")
+    end
+    if model.parameterCount != trainer.optimizer.n do
+        panic("ai.train: model parameterCount does not match trainer optimizer size")
+    end
+
+    var tape = trainer.tape
+    resetTape(tape)
+
+    let
+        inputCount = model.inputCount
+        outputCount = model.outputCount
+        weightCount = outputCount * inputCount
+        paramCount = model.parameterCount
+        paramSlots = alloc(paramCount * 8)
+
+    var p = 0
+    when p < paramCount loop
+        let paramNode = leafScalar(tape, _trainLoadFloat(model.parameters, p))
+        native_write_i64(paramSlots as int, p * 8, paramNode.index)
+        p = p + 1
+    end
+
+    var
+        lossSum = leafScalar(tape, 0.0)
+        sample = 0
+    when sample < sampleCount loop
+        let
+            inputBase = sample * inputCount
+            targetBase = sample * outputCount
+        var outIndex = 0
+        when outIndex < outputCount loop
+            let biasSlot = native_read_i64(paramSlots as int, (weightCount + outIndex) * 8)
+            var pred = Scalar(index: biasSlot)
+            var inIndex = 0
+            when inIndex < inputCount loop
+                let
+                    weightSlot = native_read_i64(paramSlots as int, (outIndex * inputCount + inIndex) * 8)
+                    weightNode = Scalar(index: weightSlot)
+                    xNode = leafScalar(tape, _trainLoadFloat(inputs, inputBase + inIndex))
+                    term = scalarMultiply(tape, weightNode, xNode)
+                pred = scalarAdd(tape, pred, term)
+                inIndex = inIndex + 1
+            end
+            let
+                targetNode = leafScalar(tape, _trainLoadFloat(targets, targetBase + outIndex))
+                sqErr = scalarMeanSquaredError(tape, pred, targetNode)
+            lossSum = scalarAdd(tape, lossSum, sqErr)
+            outIndex = outIndex + 1
+        end
+        sample = sample + 1
+    end
+
+    let
+        denomNode = leafScalar(tape, (sampleCount * outputCount) as float)
+        batchLossNode = scalarDivide(tape, lossSum, denomNode)
+    backward(tape, batchLossNode)
+
+    let batchLoss = scalarValue(&tape, batchLossNode)
+    p = 0
+    when p < paramCount loop
+        let
+            slot = native_read_i64(paramSlots as int, p * 8)
+            pNode = Scalar(index: slot)
+            gradVal = scalarGradient(&tape, pNode)
+            prev = _trainLoadFloat(model.gradients, p)
+        native_store of (float)(model.gradients, p, prev + gradVal)
+        p = p + 1
+    end
+
+    free(paramSlots)
+    trainer.tape = tape
+    trainer.accumulatedSamples = trainer.accumulatedSamples + sampleCount
+    out batchLoss
+end.
+
+func stepLinearOptimizer(ref trainer: LinearTrainer, ref model: LinearModel, batchLoss: float):
+    if model.parameters == null || model.gradients == null || model.parameterCount <= 0 do
+        panic("ai.train: stepLinearOptimizer requires initialized LinearModel")
+    end
+    var
+        optimizer = trainer.optimizer
+        state = trainer.state
+    let cfg = trainer.config
+    applyOptimizerStep(optimizer, state, model.parameters, model.gradients, model.parameterCount, &cfg, trainer.totalSteps)
+    state.lastLoss = batchLoss
+    if batchLoss < state.bestLoss do
+        state.bestLoss = batchLoss
+    end
+    if state.step == 1 do
+        state.runningLoss = batchLoss
+    else
+        state.runningLoss = 0.9 * state.runningLoss + 0.1 * batchLoss
+    end
+    state.samplesSeen = state.samplesSeen + trainer.accumulatedSamples
+    trainer.optimizer = optimizer
+    trainer.state = state
+    trainer.accumulatedSamples = 0
+    zeroGradientBuffer(model.gradients, model.parameterCount)
+end.
+
+func trainLinearMseStep(ref trainer: LinearTrainer, ref model: LinearModel, inputs: ptr, targets: ptr, sampleCount: int) -> float:
+    zeroGradientBuffer(model.gradients, model.parameterCount)
+    let loss = accumulateLinearMseBatch(trainer, model, inputs, targets, sampleCount)
+    stepLinearOptimizer(trainer, model, loss)
+    out loss
+end.
+
+export TrainConfig, TrainState, LinearModel, LinearTrainer
+export scheduleConstant, scheduleStep, scheduleCosine, scheduleWarmup
+export createTrainConfig, createTrainState, scheduledLearningRate
+export zeroGradientBuffer, clipGradientNorm, clipGradientValue
+export meanSquaredErrorLoss, crossEntropyLoss
+export applyOptimizerStep
+export createLinearModel, freeLinearModel
+export createLinearTrainer, freeLinearTrainer
+export accumulateLinearMseBatch, stepLinearOptimizer, trainLinearMseStep

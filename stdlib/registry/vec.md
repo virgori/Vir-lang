@@ -38,6 +38,12 @@ methods: `self.remove(i)` preserves order, while
 `self.swapRemove(i)` performs O(1) unordered removal. Neither default arguments,
 overloading, nor typed operation selectors are part of this Vec contract.
 
+Implementation note (2026-10-18): `self.try` is not executable under the active
+parser's reserved-name rule. Use the exported `vec_try of (T)(values, index)`
+compatibility function (or its retained `vec_try_get` alias). STLB-ISS-0033 is
+reopened to reconcile that public spelling with the language grammar; this
+note does not rename the intended API or authorize a parser exception.
+
 ## Boundary
 
 | In `vec` | Not in `vec` |

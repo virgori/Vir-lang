@@ -1,0 +1,614 @@
+##
+ * vir/async/executor.vri — Replaceable Executor Protocol & Reference Serial Executor
+ * ===================================================================================
+ * Implements VIRC-SPC-0010 (ACTIVE v1.0.0) and VIR-SPC-0028 (ACTIVE v1.2.0):
+ *   - Executor-neutral 128-byte CoroFrame & 96-byte ExecutorHeader vtable ABI
+ *   - Explicit executor binding with zero global scheduler default
+ *   - Reference FIFO SerialExecutor with dynamic queue growth (> 64 / 1024),
+ *     exclusive-poll CAS, lost-wakeup repoll guard, stale-generation rejection,
+ *     monotonic/virtual timers, cooperative cancel, and quiet shutdown/observation
+ ##
+
+include types
+include alloc
+include string_rt
+include syscall
+
+func _coro_mono_ns() -> int:
+    let plat = vir_get_platform()
+    var clk_id = 1
+    if plat == Platform.MacOS_ARM64 || plat == Platform.MacOS_x86_64 do
+        clk_id = 6
+    end
+    let buf = alloc(16)
+    let rc = sys_clock_gettime(clk_id, buf)
+    if rc != 0 do
+        out 0
+    end
+    let sec = native_read_i64(buf, 0)
+    let nsec = native_read_i64(buf, 8)
+    out sec * 1000000000 + nsec
+end.
+
+# ═══════════════════════════════════════════════════════
+# Canonical ABI Constants (VIRC-SPC-0010)
+# ═══════════════════════════════════════════════════════
+
+const CORO_ABI_MAGIC: int = 6217593840562356225
+const EXEC_ABI_MAGIC: int = 6217593870626669313
+
+const CORO_OFF_MAGIC: int     = 0
+const CORO_OFF_POLL_FN: int   = 8
+const CORO_OFF_STATE: int     = 16
+const CORO_OFF_STATUS: int    = 24
+const CORO_OFF_FLAGS: int     = 32
+const CORO_OFF_RESULT: int    = 40
+const CORO_OFF_ERROR: int     = 48
+const CORO_OFF_EXECUTOR: int  = 56
+const CORO_OFF_EXEC_ID: int   = 64
+const CORO_OFF_GEN: int       = 72
+const CORO_OFF_CHILD: int     = 80
+const CORO_OFF_WAITER: int    = 88
+const CORO_OFF_WAIT_CTX: int  = 96
+const CORO_OFF_DEADLINE: int  = 104
+
+const CORO_STATUS_READY: int     = 0
+const CORO_STATUS_RUNNING: int   = 1
+const CORO_STATUS_SUSPENDED: int = 2
+const CORO_STATUS_COMPLETED: int = 3
+const CORO_STATUS_FAILED: int    = 4
+const CORO_STATUS_CANCELLED: int = 5
+
+const CORO_FLAG_CANCEL: int       = 1
+const CORO_FLAG_IS_QUIET: int     = 2
+const CORO_FLAG_CLEANUP_DONE: int = 4
+const CORO_FLAG_RESULT_TAKEN: int = 8
+const CORO_FLAG_REPOLL: int       = 16
+const CORO_FLAG_DETACHED: int     = 32
+const CORO_FLAG_SPAWNED: int      = 64
+
+const POLL_PENDING: int   = 0
+const POLL_READY: int     = 1
+const POLL_FAILED: int    = 2
+const POLL_CANCELLED: int = 3
+
+const EXEC_OFF_MAGIC: int     = 0
+const EXEC_OFF_ID: int        = 8
+const EXEC_OFF_CAPS: int      = 16
+const EXEC_OFF_SPAWN: int     = 24
+const EXEC_OFF_WAKE: int      = 32
+const EXEC_OFF_WAIT: int      = 40
+const EXEC_OFF_CANCEL: int    = 48
+const EXEC_OFF_STEP: int      = 56
+const EXEC_OFF_NOW_NS: int    = 64
+const EXEC_OFF_SHUTDOWN: int  = 72
+const EXEC_OFF_QUIET_ERR: int = 80
+const EXEC_OFF_STATE: int     = 88
+
+const EXEC_CAP_SERIAL: int       = 1
+const EXEC_CAP_MULTI_THREAD: int = 2
+const EXEC_CAP_TIMERS: int       = 4
+const EXEC_CAP_CROSS_WAKE: int   = 8
+
+const EXEC_ERR_INVALID: int        = -1
+const EXEC_ERR_SHUTDOWN: int       = -2
+const EXEC_ERR_UNBOUND: int        = -3
+const EXEC_ERR_CROSS_EXECUTOR: int = -4
+const EXEC_ERR_RESULT_TAKEN: int   = -5
+const EXEC_ERR_FAILED: int         = -6
+const EXEC_ERR_CANCELLED: int      = -7
+
+# ═══════════════════════════════════════════════════════
+# Monotonic Instance ID Generator (Lock-Free Atomic)
+# ═══════════════════════════════════════════════════════
+
+var g_exec_id_counter_ptr: int = 0
+
+func nextExecutorId() -> int:
+    if g_exec_id_counter_ptr == 0 do
+        let p = alloc(8)
+        native_write_i64(p, 0, 1)
+        g_exec_id_counter_ptr = p
+    end
+    out atomic_add(g_exec_id_counter_ptr, 1)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Generic Executor Dispatch & Task Inspection API (camelCase)
+# ═══════════════════════════════════════════════════════
+
+func executorIsValid(exec: int) -> bool:
+    if exec == 0 do out false end
+    out native_read_i64(exec, EXEC_OFF_MAGIC) == EXEC_ABI_MAGIC
+end.
+
+func executorId(exec: int) -> int:
+    if not executorIsValid(exec) do out 0 end
+    out native_read_i64(exec, EXEC_OFF_ID)
+end.
+
+func executorCaps(exec: int) -> int:
+    if not executorIsValid(exec) do out 0 end
+    out native_read_i64(exec, EXEC_OFF_CAPS)
+end.
+
+func taskIsValid(frame: int) -> bool:
+    if frame == 0 do out false end
+    out native_read_i64(frame, CORO_OFF_MAGIC) == CORO_ABI_MAGIC
+end.
+
+func taskStatus(frame: int) -> int:
+    if not taskIsValid(frame) do out EXEC_ERR_INVALID end
+    out atomic_load(frame + CORO_OFF_STATUS)
+end.
+
+func taskResult(frame: int) -> int:
+    if not taskIsValid(frame) do out 0 end
+    out native_read_i64(frame, CORO_OFF_RESULT)
+end.
+
+func taskError(frame: int) -> int:
+    if not taskIsValid(frame) do out EXEC_ERR_INVALID end
+    out native_read_i64(frame, CORO_OFF_ERROR)
+end.
+
+func taskExecutorId(frame: int) -> int:
+    if not taskIsValid(frame) do out 0 end
+    out native_read_i64(frame, CORO_OFF_EXEC_ID)
+end.
+
+func _invalidate_task_frame(frame: int):
+    if not taskIsValid(frame) do out end
+    # Bump generation & clear magic so any late stale waker cannot dereference
+    let old_gen = native_read_i64(frame, CORO_OFF_GEN)
+    atomic_store(frame + CORO_OFF_GEN, old_gen + 1)
+    atomic_store(frame + CORO_OFF_MAGIC, 0)
+end.
+
+func spawnOnExecutor(exec: int, frame: int) -> int:
+    if not executorIsValid(exec) || not taskIsValid(frame) do out EXEC_ERR_INVALID end
+    let fn = native_read_i64(exec, EXEC_OFF_SPAWN)
+    out fn(exec, frame, 0)
+end.
+
+func spawnQuietOnExecutor(exec: int, frame: int) -> int:
+    if not executorIsValid(exec) || not taskIsValid(frame) do out EXEC_ERR_INVALID end
+    let fn = native_read_i64(exec, EXEC_OFF_SPAWN)
+    out fn(exec, frame, 1)
+end.
+
+func wakeOnExecutor(exec: int, frame: int, generation: int) -> int:
+    if not executorIsValid(exec) || not taskIsValid(frame) do out EXEC_ERR_INVALID end
+    let fn = native_read_i64(exec, EXEC_OFF_WAKE)
+    out fn(exec, frame, generation)
+end.
+
+func waitOnExecutor(exec: int, frame: int) -> int:
+    if not executorIsValid(exec) || not taskIsValid(frame) do out EXEC_ERR_INVALID end
+    let fn = native_read_i64(exec, EXEC_OFF_WAIT)
+    out fn(exec, frame)
+end.
+
+func runOnExecutor(exec: int, frame: int) -> int:
+    let spawned = spawnOnExecutor(exec, frame)
+    if spawned < 0 do out spawned end
+    out waitOnExecutor(exec, frame)
+end.
+
+func cancelOnExecutor(exec: int, frame: int) -> int:
+    if not executorIsValid(exec) || not taskIsValid(frame) do out EXEC_ERR_INVALID end
+    let fn = native_read_i64(exec, EXEC_OFF_CANCEL)
+    out fn(exec, frame)
+end.
+
+func stepExecutor(exec: int) -> int:
+    if not executorIsValid(exec) do out EXEC_ERR_INVALID end
+    let fn = native_read_i64(exec, EXEC_OFF_STEP)
+    out fn(exec)
+end.
+
+func shutdownExecutor(exec: int) -> int:
+    if not executorIsValid(exec) do out EXEC_ERR_INVALID end
+    let fn = native_read_i64(exec, EXEC_OFF_SHUTDOWN)
+    out fn(exec)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Reference Serial FIFO Executor State Layout (128 Bytes)
+# ═══════════════════════════════════════════════════════
+# +0   ready_buf   (ptr to dynamic i64 ring)
+# +8   ready_cap   (starts at 64, doubles dynamically > 1024)
+# +16  ready_head
+# +24  ready_tail
+# +32  ready_len
+# +40  all_buf     (tracked active/timer/quiet frames)
+# +48  all_cap
+# +56  all_len
+# +64  is_shutdown (0=open, 1=draining/closed)
+# +72  use_vclock  (0=real mono_ns, 1=virtual clock)
+# +80  vclock_ns
+# +88  quiet_err_cb
+# +96  quiet_err_ctx
+# +104 quiet_err_count
+# +112 quiet_last_err
+# +120 quiet_drained_count
+
+const S_OFF_RBUF: int    = 0
+const S_OFF_RCAP: int    = 8
+const S_OFF_RHEAD: int   = 16
+const S_OFF_RTAIL: int   = 24
+const S_OFF_RLEN: int    = 32
+const S_OFF_ABUF: int    = 40
+const S_OFF_ACAP: int    = 48
+const S_OFF_ALEN: int    = 56
+const S_OFF_SHUT: int    = 64
+const S_OFF_VCLK: int    = 72
+const S_OFF_VNOW: int    = 80
+const S_OFF_QCB: int     = 88
+const S_OFF_QCTX: int    = 96
+const S_OFF_QECNT: int   = 104
+const S_OFF_QLERR: int   = 112
+const S_OFF_QDRAIN: int  = 120
+
+func _serial_push_ready(st: int, frame: int):
+    var cap = native_read_i64(st, S_OFF_RCAP)
+    var len = native_read_i64(st, S_OFF_RLEN)
+    var head = native_read_i64(st, S_OFF_RHEAD)
+    var tail = native_read_i64(st, S_OFF_RTAIL)
+    var buf = native_read_i64(st, S_OFF_RBUF)
+    if len >= cap do
+        let new_cap = cap * 2
+        let new_buf = alloc(new_cap * 8)
+        var i = 0
+        when i < len loop
+            let idx = (head + i) mod cap
+            native_write_i64(new_buf, i * 8, native_read_i64(buf, idx * 8))
+            i = i + 1
+        end
+        buf = new_buf
+        cap = new_cap
+        head = 0
+        tail = len
+        native_write_i64(st, S_OFF_RBUF, buf)
+        native_write_i64(st, S_OFF_RCAP, cap)
+        native_write_i64(st, S_OFF_RHEAD, head)
+        native_write_i64(st, S_OFF_RTAIL, tail)
+    end
+    native_write_i64(buf, tail * 8, frame)
+    native_write_i64(st, S_OFF_RTAIL, (tail + 1) mod cap)
+    native_write_i64(st, S_OFF_RLEN, len + 1)
+end.
+
+func _serial_pop_ready(st: int) -> int:
+    let len = native_read_i64(st, S_OFF_RLEN)
+    if len <= 0 do out 0 end
+    let cap = native_read_i64(st, S_OFF_RCAP)
+    let head = native_read_i64(st, S_OFF_RHEAD)
+    let buf = native_read_i64(st, S_OFF_RBUF)
+    let frame = native_read_i64(buf, head * 8)
+    native_write_i64(st, S_OFF_RHEAD, (head + 1) mod cap)
+    native_write_i64(st, S_OFF_RLEN, len - 1)
+    out frame
+end.
+
+func _serial_track_frame(st: int, frame: int):
+    var len = native_read_i64(st, S_OFF_ALEN)
+    var cap = native_read_i64(st, S_OFF_ACAP)
+    var buf = native_read_i64(st, S_OFF_ABUF)
+    if len >= cap do
+        let new_cap = cap * 2
+        let new_buf = alloc(new_cap * 8)
+        var i = 0
+        when i < len loop
+            native_write_i64(new_buf, i * 8, native_read_i64(buf, i * 8))
+            i = i + 1
+        end
+        buf = new_buf
+        cap = new_cap
+        native_write_i64(st, S_OFF_ABUF, buf)
+        native_write_i64(st, S_OFF_ACAP, cap)
+    end
+    native_write_i64(buf, len * 8, frame)
+    native_write_i64(st, S_OFF_ALEN, len + 1)
+end.
+
+func _serial_now_ns(exec: int) -> int:
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    if native_read_i64(st, S_OFF_VCLK) != 0 do
+        out native_read_i64(st, S_OFF_VNOW)
+    end
+    out _coro_mono_ns()
+end.
+
+func _serial_wake(exec: int, frame: int, gen: int) -> int:
+    if not taskIsValid(frame) do out 0 end
+    if atomic_load(frame + CORO_OFF_GEN) != gen do out 0 end
+    if native_read_i64(frame, CORO_OFF_EXEC_ID) != native_read_i64(exec, EXEC_OFF_ID) do out EXEC_ERR_CROSS_EXECUTOR end
+    var target = frame
+    when (atomic_load(target + CORO_OFF_FLAGS) and CORO_FLAG_SPAWNED) == 0 loop
+        let parent = atomic_load(target + CORO_OFF_WAITER)
+        if parent == 0 || not taskIsValid(parent) do break end
+        target = parent
+    end
+    let status = atomic_load(target + CORO_OFF_STATUS)
+    if status >= CORO_STATUS_COMPLETED do out 0 end
+    if status == CORO_STATUS_RUNNING do
+        let flg = atomic_load(target + CORO_OFF_FLAGS)
+        atomic_store(target + CORO_OFF_FLAGS, flg or CORO_FLAG_REPOLL)
+        out 1
+    end
+    if status == CORO_STATUS_SUSPENDED do
+        if atomic_cas(target + CORO_OFF_STATUS, CORO_STATUS_SUSPENDED, CORO_STATUS_READY) == 1 do
+            let st = native_read_i64(exec, EXEC_OFF_STATE)
+            _serial_push_ready(st, target)
+            out 1
+        end
+    end
+    out 0
+end.
+
+func _serial_spawn(exec: int, frame: int, is_quiet: int) -> int:
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    if native_read_i64(st, S_OFF_SHUT) != 0 do out EXEC_ERR_SHUTDOWN end
+    let eid = native_read_i64(exec, EXEC_OFF_ID)
+    let cur_eid = native_read_i64(frame, CORO_OFF_EXEC_ID)
+    if cur_eid != 0 & cur_eid != eid do out EXEC_ERR_CROSS_EXECUTOR end
+
+    native_write_i64(frame, CORO_OFF_EXECUTOR, exec)
+    native_write_i64(frame, CORO_OFF_EXEC_ID, eid)
+    var flg = atomic_load(frame + CORO_OFF_FLAGS) or CORO_FLAG_SPAWNED
+    if is_quiet != 0 do
+        flg = flg or CORO_FLAG_IS_QUIET or CORO_FLAG_DETACHED
+    end
+    atomic_store(frame + CORO_OFF_FLAGS, flg)
+    atomic_store(frame + CORO_OFF_STATUS, CORO_STATUS_READY)
+    _serial_track_frame(st, frame)
+    _serial_push_ready(st, frame)
+    out frame
+end.
+
+func _serial_wake_expired_timers(exec: int, st: int) -> int:
+    let now = _serial_now_ns(exec)
+    let alen = native_read_i64(st, S_OFF_ALEN)
+    let abuf = native_read_i64(st, S_OFF_ABUF)
+    var woken = 0
+    var i = 0
+    when i < alen loop
+        let f = native_read_i64(abuf, i * 8)
+        if f != 0 & taskIsValid(f) do
+            let status = atomic_load(f + CORO_OFF_STATUS)
+            if status == CORO_STATUS_SUSPENDED do
+                let dl = native_read_i64(f, CORO_OFF_DEADLINE)
+                if dl > 0 & now >= dl do
+                    if atomic_cas(f + CORO_OFF_STATUS, CORO_STATUS_SUSPENDED, CORO_STATUS_READY) == 1 do
+                        _serial_push_ready(st, f)
+                        woken = woken + 1
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    out woken
+end.
+
+func _serial_step(exec: int) -> int:
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    _serial_wake_expired_timers(exec, st)
+    let frame = _serial_pop_ready(st)
+    if frame == 0 do out 0 end
+    if not taskIsValid(frame) do out 1 end
+    # Exclusive poll guard: CAS READY -> RUNNING
+    if atomic_cas(frame + CORO_OFF_STATUS, CORO_STATUS_READY, CORO_STATUS_RUNNING) == 0 do
+        out 1
+    end
+    let poll_fn = native_read_i64(frame, CORO_OFF_POLL_FN)
+    let rc = poll_fn(frame, exec)
+    if rc == POLL_PENDING do
+        let flg = atomic_load(frame + CORO_OFF_FLAGS)
+        if (flg and (CORO_FLAG_REPOLL or CORO_FLAG_CANCEL)) != 0 do
+            let cleared = flg and (0 - 1 - CORO_FLAG_REPOLL)
+            atomic_store(frame + CORO_OFF_FLAGS, cleared)
+            atomic_store(frame + CORO_OFF_STATUS, CORO_STATUS_READY)
+            _serial_push_ready(st, frame)
+        else
+            atomic_store(frame + CORO_OFF_STATUS, CORO_STATUS_SUSPENDED)
+        end
+    else
+        let flg2 = atomic_load(frame + CORO_OFF_FLAGS)
+        if (flg2 and CORO_FLAG_IS_QUIET) != 0 do
+            let d = native_read_i64(st, S_OFF_QDRAIN)
+            native_write_i64(st, S_OFF_QDRAIN, d + 1)
+        end
+    end
+    out 1
+end.
+
+func _serial_wait(exec: int, frame: int) -> int:
+    let eid = native_read_i64(exec, EXEC_OFF_ID)
+    let feid = native_read_i64(frame, CORO_OFF_EXEC_ID)
+    if feid == 0 do out EXEC_ERR_UNBOUND end
+    if feid != eid do out EXEC_ERR_CROSS_EXECUTOR end
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    when atomic_load(frame + CORO_OFF_STATUS) < CORO_STATUS_COMPLETED loop
+        let stepped = _serial_step(exec)
+        if stepped == 0 do
+            if _serial_wake_expired_timers(exec, st) == 0 do
+                # Check if any suspended timer exists; if virtual clock, break to avoid hang
+                if native_read_i64(st, S_OFF_VCLK) != 0 do
+                    break
+                end
+            end
+        end
+    end
+    let final_st = atomic_load(frame + CORO_OFF_STATUS)
+    if final_st == CORO_STATUS_FAILED do out EXEC_ERR_FAILED end
+    if final_st == CORO_STATUS_CANCELLED do out EXEC_ERR_CANCELLED end
+    if final_st != CORO_STATUS_COMPLETED do out EXEC_ERR_INVALID end
+    let flg = atomic_load(frame + CORO_OFF_FLAGS)
+    if (flg and CORO_FLAG_RESULT_TAKEN) != 0 do out EXEC_ERR_RESULT_TAKEN end
+    atomic_store(frame + CORO_OFF_FLAGS, flg or CORO_FLAG_RESULT_TAKEN)
+    out native_read_i64(frame, CORO_OFF_RESULT)
+end.
+
+func _serial_cancel(exec: int, frame: int) -> int:
+    if not taskIsValid(frame) do out EXEC_ERR_INVALID end
+    let st_cur = atomic_load(frame + CORO_OFF_STATUS)
+    if st_cur >= CORO_STATUS_COMPLETED do out 0 end
+    let flg = atomic_load(frame + CORO_OFF_FLAGS)
+    atomic_store(frame + CORO_OFF_FLAGS, flg or CORO_FLAG_CANCEL)
+    let gen = atomic_load(frame + CORO_OFF_GEN)
+    _serial_wake(exec, frame, gen)
+    out 1
+end.
+
+func _serial_quiet_err(exec: int, frame: int, err_code: int) -> int:
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    let cnt = native_read_i64(st, S_OFF_QECNT)
+    native_write_i64(st, S_OFF_QECNT, cnt + 1)
+    native_write_i64(st, S_OFF_QLERR, err_code)
+    let cb = native_read_i64(st, S_OFF_QCB)
+    if cb != 0 do
+        let ctx = native_read_i64(st, S_OFF_QCTX)
+        cb(ctx, frame, err_code)
+    end
+    out 0
+end.
+
+func _serial_shutdown(exec: int) -> int:
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    native_write_i64(st, S_OFF_SHUT, 1)
+    # Drain all ready & active quiet tasks cleanly so ensure/revert run exactly once
+    var guard = 0
+    when guard < 1000000 loop
+        let stepped = _serial_step(exec)
+        if stepped == 0 do
+            break
+        end
+        guard = guard + 1
+    end
+    # Cancel any still-suspended detached quiet tasks and drain their cleanup
+    let alen = native_read_i64(st, S_OFF_ALEN)
+    let abuf = native_read_i64(st, S_OFF_ABUF)
+    var i = 0
+    when i < alen loop
+        let f = native_read_i64(abuf, i * 8)
+        if f != 0 & taskIsValid(f) do
+            let flg = atomic_load(f + CORO_OFF_FLAGS)
+            let fst = atomic_load(f + CORO_OFF_STATUS)
+            if (flg and CORO_FLAG_IS_QUIET) != 0 & fst < CORO_STATUS_COMPLETED do
+                _serial_cancel(exec, f)
+            end
+        end
+        i = i + 1
+    end
+    guard = 0
+    when guard < 1000000 loop
+        if _serial_step(exec) == 0 do break end
+        guard = guard + 1
+    end
+    # Invalidate detached quiet frames after terminal cleanup & drain (arena reclaims memory)
+    i = 0
+    when i < alen loop
+        let f = native_read_i64(abuf, i * 8)
+        if f != 0 & taskIsValid(f) do
+            let flg = atomic_load(f + CORO_OFF_FLAGS)
+            if (flg and CORO_FLAG_DETACHED) != 0 do
+                _invalidate_task_frame(f)
+                native_write_i64(abuf, i * 8, 0)
+            end
+        end
+        i = i + 1
+    end
+    out native_read_i64(st, S_OFF_QDRAIN)
+end.
+
+func createSerialExecutor() -> int:
+    let exec = alloc(96)
+    let st = alloc(128)
+    native_write_i64(st, S_OFF_RBUF, alloc(64 * 8))
+    native_write_i64(st, S_OFF_RCAP, 64)
+    native_write_i64(st, S_OFF_RHEAD, 0)
+    native_write_i64(st, S_OFF_RTAIL, 0)
+    native_write_i64(st, S_OFF_RLEN, 0)
+    native_write_i64(st, S_OFF_ABUF, alloc(64 * 8))
+    native_write_i64(st, S_OFF_ACAP, 64)
+    native_write_i64(st, S_OFF_ALEN, 0)
+    native_write_i64(st, S_OFF_SHUT, 0)
+    native_write_i64(st, S_OFF_VCLK, 0)
+    native_write_i64(st, S_OFF_VNOW, 0)
+    native_write_i64(st, S_OFF_QCB, 0)
+    native_write_i64(st, S_OFF_QCTX, 0)
+    native_write_i64(st, S_OFF_QECNT, 0)
+    native_write_i64(st, S_OFF_QLERR, 0)
+    native_write_i64(st, S_OFF_QDRAIN, 0)
+
+    native_write_i64(exec, EXEC_OFF_MAGIC, EXEC_ABI_MAGIC)
+    native_write_i64(exec, EXEC_OFF_ID, nextExecutorId())
+    native_write_i64(exec, EXEC_OFF_CAPS, EXEC_CAP_SERIAL or EXEC_CAP_TIMERS)
+    native_write_i64(exec, EXEC_OFF_SPAWN, _serial_spawn as int)
+    native_write_i64(exec, EXEC_OFF_WAKE, _serial_wake as int)
+    native_write_i64(exec, EXEC_OFF_WAIT, _serial_wait as int)
+    native_write_i64(exec, EXEC_OFF_CANCEL, _serial_cancel as int)
+    native_write_i64(exec, EXEC_OFF_STEP, _serial_step as int)
+    native_write_i64(exec, EXEC_OFF_NOW_NS, _serial_now_ns as int)
+    native_write_i64(exec, EXEC_OFF_SHUTDOWN, _serial_shutdown as int)
+    native_write_i64(exec, EXEC_OFF_QUIET_ERR, _serial_quiet_err as int)
+    native_write_i64(exec, EXEC_OFF_STATE, st)
+    out exec
+end.
+
+func setQuietErrorObserver(exec: int, callbackFn: int, context: int):
+    if not executorIsValid(exec) do out end
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    native_write_i64(st, S_OFF_QCB, callbackFn)
+    native_write_i64(st, S_OFF_QCTX, context)
+end.
+
+func quietErrorCount(exec: int) -> int:
+    if not executorIsValid(exec) do out 0 end
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    out native_read_i64(st, S_OFF_QECNT)
+end.
+
+func lastQuietError(exec: int) -> int:
+    if not executorIsValid(exec) do out 0 end
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    out native_read_i64(st, S_OFF_QLERR)
+end.
+
+func quietDrainedCount(exec: int) -> int:
+    if not executorIsValid(exec) do out 0 end
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    out native_read_i64(st, S_OFF_QDRAIN)
+end.
+
+func setSerialClockNs(exec: int, nowNs: int):
+    if not executorIsValid(exec) do out end
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    native_write_i64(st, S_OFF_VCLK, 1)
+    native_write_i64(st, S_OFF_VNOW, nowNs)
+end.
+
+func advanceSerialClockNs(exec: int, deltaNs: int):
+    if not executorIsValid(exec) do out end
+    let st = native_read_i64(exec, EXEC_OFF_STATE)
+    native_write_i64(st, S_OFF_VCLK, 1)
+    let cur = native_read_i64(st, S_OFF_VNOW)
+    native_write_i64(st, S_OFF_VNOW, cur + deltaNs)
+end.
+
+export CORO_ABI_MAGIC, EXEC_ABI_MAGIC, CORO_STATUS_READY, CORO_STATUS_RUNNING,
+    CORO_STATUS_SUSPENDED, CORO_STATUS_COMPLETED, CORO_STATUS_FAILED, CORO_STATUS_CANCELLED,
+    CORO_FLAG_CANCEL, CORO_FLAG_IS_QUIET, CORO_FLAG_CLEANUP_DONE, CORO_FLAG_RESULT_TAKEN,
+    CORO_FLAG_REPOLL, CORO_FLAG_DETACHED, CORO_FLAG_SPAWNED,
+    POLL_PENDING, POLL_READY, POLL_FAILED, POLL_CANCELLED,
+    EXEC_CAP_SERIAL, EXEC_CAP_MULTI_THREAD, EXEC_CAP_TIMERS, EXEC_CAP_CROSS_WAKE,
+    EXEC_ERR_INVALID, EXEC_ERR_SHUTDOWN, EXEC_ERR_UNBOUND, EXEC_ERR_CROSS_EXECUTOR,
+    EXEC_ERR_RESULT_TAKEN, EXEC_ERR_FAILED, EXEC_ERR_CANCELLED,
+    nextExecutorId, executorIsValid, executorId, executorCaps,
+    taskIsValid, taskStatus, taskResult, taskError, taskExecutorId,
+    spawnOnExecutor, spawnQuietOnExecutor, wakeOnExecutor, waitOnExecutor,
+    runOnExecutor, cancelOnExecutor, stepExecutor, shutdownExecutor,
+    createSerialExecutor, setQuietErrorObserver, quietErrorCount, lastQuietError,
+    quietDrainedCount, setSerialClockNs, advanceSerialClockNs

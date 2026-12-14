@@ -1,0 +1,408 @@
+# STLB-ISS-0047: Streaming multipart uploads, incremental parsing, limits, cancellation and cleanup contract.
+# EXPECT_START
+# PASS_BOUNDARY_EXTRACTION_OK: 1
+# PASS_CHUNK_SPLIT_OK: 1
+# PASS_BINARY_AND_NUL_OK: 1
+# PASS_MORE_THAN_16_PARTS_OK: 1
+# PASS_LIMITS_ENFORCEMENT_OK: 1
+# PASS_DISK_SPILL_AND_CLEANUP_OK: 1
+# PASS_LEGACY_ADAPTER_OK: 1
+# MULTIPART_MODULE_CONTRACT_OK
+# EXPECT_END
+
+import MultipartLimits, MultipartPart, MultipartParser,
+       multipartDefaultLimits, multipartExtractBoundary, multipartAllocParser,
+       multipartFeedChunk, multipartFinish, multipartCancel, multipartCleanup,
+       multipartParse, multipartPartCount, multipartIsFinished, multipartIsCancelled, multipartHasError,
+       multipart_parse, multipart_get_part,
+       MULTIPART_OK, MULTIPART_ERR_PART_COUNT, MULTIPART_ERR_PART_SIZE,
+       MULTIPART_ERR_HEADER_SIZE, MULTIPART_ERR_TOTAL_SIZE,
+       MULTIPART_ERR_MALFORMED, MULTIPART_ERR_CANCELLED, MULTIPART_ERR_IO from net.multipart
+import str_eq, str_from_bytes from string.legacy
+import sys_open, sys_read, sys_close, sys_unlink, sys_exit, VIR_O_RDONLY from vir.rt.syscall
+import alloc, free from alloc
+import print from io
+
+func _str_byte_len(data: int) -> int:
+    if data == 0 do out 0 end
+    var n = 0
+    when native_read_u8(data, n) != 0 loop
+        n = n + 1
+    end
+    out n
+end.
+
+# Helper to feed buffer in small chunk slices
+func feed_buf_in_chunks(ref parser: MultipartParser, data: int, total: int, chunk_size: int) -> bool:
+    var pos = 0
+    when pos < total loop
+        var cur = chunk_size
+        if pos + cur > total do
+            cur = total - pos
+        end
+        let ok = multipartFeedChunk(parser, (data + pos) as ptr, cur)
+        if !ok do out false end
+        pos = pos + cur
+    end
+    out true
+end.
+
+func test_boundary_extraction() -> int:
+    # 1. Unquoted boundary
+    let h1 = "multipart/form-data; boundary=---------------------------974767299852498929531610575"
+    let b1 = multipartExtractBoundary(h1)
+    if !str_eq(b1, "---------------------------974767299852498929531610575") do out 0 end
+
+    # 2. Quoted boundary
+    let h2 = "multipart/form-data; boundary=\"my_custom_boundary_123\"; charset=utf-8"
+    let b2 = multipartExtractBoundary(h2)
+    if !str_eq(b2, "my_custom_boundary_123") do out 0 end
+
+    out 1
+end.
+
+func test_chunk_split_boundary() -> int:
+    let boundary = "----WebKitFormBoundaryX"
+    let body = "------WebKitFormBoundaryX\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nalice_smith\r\n------WebKitFormBoundaryX\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello world from chunked multipart stream\r\n------WebKitFormBoundaryX--\r\n"
+
+    var limits = multipartDefaultLimits()
+    var parser = multipartAllocParser(boundary, limits, false, "")
+
+    let b_data = (body as ptr) as int
+    let b_len = _str_byte_len(b_data)
+
+    # Feed in tiny 7-byte chunks to force boundaries across chunk edges!
+    if !feed_buf_in_chunks(parser, b_data, b_len, 7) do
+        multipartCleanup(parser)
+        out 0
+    end
+    if !multipartFinish(parser) do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    if multipartPartCount(parser) != 2 do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    let p0: MultipartPart = parser.parts[0]
+    if !str_eq(p0.name, "username") || p0.isFile do
+        multipartCleanup(parser)
+        out 0
+    end
+    let p0_text = str_from_bytes(p0.dataPtr as ptr, p0.dataLength)
+    if !str_eq(p0_text, "alice_smith") do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    let p1: MultipartPart = parser.parts[1]
+    if !str_eq(p1.name, "upload") || !str_eq(p1.filename, "note.txt") || !p1.isFile do
+        multipartCleanup(parser)
+        out 0
+    end
+    let p1_text = str_from_bytes(p1.dataPtr as ptr, p1.dataLength)
+    if !str_eq(p1_text, "hello world from chunked multipart stream") do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    multipartCleanup(parser)
+    out 1
+end.
+
+func test_binary_and_nul_bytes() -> int:
+    let boundary = "----BinaryBoundary"
+    let head = "------BinaryBoundary\r\nContent-Disposition: form-data; name=\"binary_file\"; filename=\"data.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    let tail = "\r\n------BinaryBoundary--\r\n"
+
+    let hd = (head as ptr) as int
+    let td = (tail as ptr) as int
+    let hlen = _str_byte_len(hd)
+    let tlen = _str_byte_len(td)
+    let bin_len = 10
+    let total_len = hlen + bin_len + tlen
+
+    let buf = alloc(total_len + 1)
+    var i = 0
+    when i < hlen loop
+        native_write_u8(buf, i, native_read_u8(hd, i))
+        i = i + 1
+    end
+
+    # Write 10 binary bytes containing NUL: [65, 0, 66, 0, 67, 255, 128, 0, 1, 2]
+    native_write_u8(buf, hlen + 0, 65)
+    native_write_u8(buf, hlen + 1, 0) # NUL
+    native_write_u8(buf, hlen + 2, 66)
+    native_write_u8(buf, hlen + 3, 0) # NUL
+    native_write_u8(buf, hlen + 4, 67)
+    native_write_u8(buf, hlen + 5, 255)
+    native_write_u8(buf, hlen + 6, 128)
+    native_write_u8(buf, hlen + 7, 0) # NUL
+    native_write_u8(buf, hlen + 8, 1)
+    native_write_u8(buf, hlen + 9, 2)
+
+    var j = 0
+    when j < tlen loop
+        native_write_u8(buf, hlen + bin_len + j, native_read_u8(td, j))
+        j = j + 1
+    end
+
+    var limits = multipartDefaultLimits()
+    var parser = multipartAllocParser(boundary, limits, false, "")
+    let ok = multipartFeedChunk(parser, buf as ptr, total_len)
+    if !ok do
+        free(buf)
+        multipartCleanup(parser)
+        out 0
+    end
+    multipartFinish(parser)
+    free(buf)
+
+    if multipartPartCount(parser) != 1 do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    let part: MultipartPart = parser.parts[0]
+    if part.dataLength != 10 do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    if native_read_u8(part.dataPtr, 0) != 65 || native_read_u8(part.dataPtr, 1) != 0 ||
+       native_read_u8(part.dataPtr, 2) != 66 || native_read_u8(part.dataPtr, 3) != 0 ||
+       native_read_u8(part.dataPtr, 4) != 67 || native_read_u8(part.dataPtr, 5) != 255 ||
+       native_read_u8(part.dataPtr, 6) != 128 || native_read_u8(part.dataPtr, 7) != 0 ||
+       native_read_u8(part.dataPtr, 8) != 1 || native_read_u8(part.dataPtr, 9) != 2 do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    multipartCleanup(parser)
+    out 1
+end.
+
+func test_more_than_16_parts() -> int:
+    let boundary = "----Parts20Boundary"
+    var limits = multipartDefaultLimits()
+    limits.maxParts = 50
+
+    var parser = multipartAllocParser(boundary, limits, false, "")
+
+    let chunk = "------Parts20Boundary\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nval\r\n"
+    let cd = (chunk as ptr) as int
+    let clen = _str_byte_len(cd)
+
+    var k = 0
+    when k < 20 loop
+        let ok = multipartFeedChunk(parser, cd as ptr, clen)
+        if !ok do
+            multipartCleanup(parser)
+            out 0
+        end
+        k = k + 1
+    end
+
+    let final_chunk = "------Parts20Boundary--\r\n"
+    let fd = (final_chunk as ptr) as int
+    let flen = _str_byte_len(fd)
+    multipartFeedChunk(parser, fd as ptr, flen)
+    multipartFinish(parser)
+
+    if multipartPartCount(parser) != 20 do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    multipartCleanup(parser)
+    out 1
+end.
+
+func test_limits_enforcement() -> int:
+    # 1. Part count limit
+    var limits_count = multipartDefaultLimits()
+    limits_count.maxParts = 2
+
+    var p_count = multipartAllocParser("----LimitsBoundary", limits_count, false, "")
+    let payload_3 = "------LimitsBoundary\r\nContent-Disposition: form-data; name=\"f1\"\r\n\r\nv1\r\n------LimitsBoundary\r\nContent-Disposition: form-data; name=\"f2\"\r\n\r\nv2\r\n------LimitsBoundary\r\nContent-Disposition: form-data; name=\"f3\"\r\n\r\nv3\r\n------LimitsBoundary--\r\n"
+    let p3_d = (payload_3 as ptr) as int
+    let p3_len = _str_byte_len(p3_d)
+    multipartFeedChunk(p_count, p3_d as ptr, p3_len)
+    if !multipartHasError(p_count) || p_count.errorCode != MULTIPART_ERR_PART_COUNT do
+        multipartCleanup(p_count)
+        out 0
+    end
+    multipartCleanup(p_count)
+
+    # 2. Part size limit
+    var limits_part_size = multipartDefaultLimits()
+    limits_part_size.maxPartSize = 10
+
+    var p_part_size = multipartAllocParser("----LimitsBoundary", limits_part_size, false, "")
+    let payload_big_part = "------LimitsBoundary\r\nContent-Disposition: form-data; name=\"large\"\r\n\r\nthis_value_is_way_longer_than_ten_bytes\r\n------LimitsBoundary--\r\n"
+    let pbp_d = (payload_big_part as ptr) as int
+    let pbp_len = _str_byte_len(pbp_d)
+    multipartFeedChunk(p_part_size, pbp_d as ptr, pbp_len)
+    if !multipartHasError(p_part_size) || p_part_size.errorCode != MULTIPART_ERR_PART_SIZE do
+        multipartCleanup(p_part_size)
+        out 0
+    end
+    multipartCleanup(p_part_size)
+
+    # 3. Total size limit
+    var limits_total = multipartDefaultLimits()
+    limits_total.maxTotalSize = 50
+
+    var p_total = multipartAllocParser("----LimitsBoundary", limits_total, false, "")
+    let payload_oversized = "------LimitsBoundary\r\nContent-Disposition: form-data; name=\"f1\"\r\n\r\nthis_string_causes_total_size_to_exceed_fifty_bytes\r\n------LimitsBoundary--\r\n"
+    let po_d = (payload_oversized as ptr) as int
+    let po_len = _str_byte_len(po_d)
+    multipartFeedChunk(p_total, po_d as ptr, po_len)
+    if !multipartHasError(p_total) || p_total.errorCode != MULTIPART_ERR_TOTAL_SIZE do
+        multipartCleanup(p_total)
+        out 0
+    end
+    multipartCleanup(p_total)
+
+    out 1
+end.
+
+func test_disk_spill_and_cleanup() -> int:
+    let boundary = "----SpillBoundary"
+    var limits = multipartDefaultLimits()
+
+    # 1. Successful upload with spillToDisk = true
+    var parser = multipartAllocParser(boundary, limits, true, "/tmp")
+    let payload = "------SpillBoundary\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"photo.png\"\r\nContent-Type: image/png\r\n\r\nPNG_RAW_IMAGE_DATA_1234567890\r\n------SpillBoundary--\r\n"
+    let pay_d = (payload as ptr) as int
+    let pay_len = _str_byte_len(pay_d)
+
+    let ok = multipartFeedChunk(parser, pay_d as ptr, pay_len)
+    if !ok do
+        multipartCleanup(parser)
+        out 0
+    end
+    multipartFinish(parser)
+
+    if multipartPartCount(parser) != 1 do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    let part: MultipartPart = parser.parts[0]
+    let path_d = (part.tempFilePath as ptr) as int
+    let path_len = _str_byte_len(path_d)
+    if !part.isFile || path_len == 0 do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    # Verify file exists on disk and can be read
+    let fd = sys_open(path_d, VIR_O_RDONLY, 0)
+    if fd < 0 do
+        multipartCleanup(parser)
+        out 0
+    end
+    let r_buf = alloc(64)
+    let bytes_read = sys_read(fd, r_buf, 64)
+    sys_close(fd)
+    if bytes_read != 29 do
+        free(r_buf)
+        multipartCleanup(parser)
+        out 0
+    end
+    let content_read = str_from_bytes(r_buf as ptr, bytes_read)
+    free(r_buf)
+    if !str_eq(content_read, "PNG_RAW_IMAGE_DATA_1234567890") do
+        multipartCleanup(parser)
+        out 0
+    end
+
+    # Test explicit cancellation & cleanup unlinks the file
+    let path_to_verify = part.tempFilePath
+    let v_d = (path_to_verify as ptr) as int
+    multipartCancel(parser)
+    multipartCleanup(parser)
+
+    # Confirm file no longer exists
+    let fd_after = sys_open(v_d, VIR_O_RDONLY, 0)
+    if fd_after >= 0 do
+        sys_close(fd_after)
+        sys_unlink(v_d)
+        out 0
+    end
+
+    out 1
+end.
+
+func test_legacy_adapter() -> int:
+    let boundary = "---------------------------974767299852498929531610575"
+    let body = "-----------------------------974767299852498929531610575\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\nsecret_xyz\r\n-----------------------------974767299852498929531610575--\r\n"
+
+    let b_d = (body as ptr) as int
+    let b_len = _str_byte_len(b_d)
+    let bnd_d = (boundary as ptr) as int
+
+    let max_parts = 16
+    let parts_arr = alloc(max_parts * 48)
+
+    let count = multipart_parse(b_d as ptr, b_len, bnd_d as ptr, parts_arr as ptr, max_parts)
+    if count != 1 do
+        free(parts_arr)
+        out 0
+    end
+
+    let tok = "token"
+    let tok_d = (tok as ptr) as int
+    let slot = multipart_get_part(parts_arr as ptr, count, tok_d as ptr)
+    if slot == 0 as ptr do
+        free(parts_arr)
+        out 0
+    end
+
+    let name_p = native_read_i64(slot as int, 0)
+    let name_str = str_from_bytes(name_p as ptr, _str_byte_len(name_p))
+    if !str_eq(name_str, "token") do
+        free(parts_arr)
+        out 0
+    end
+
+    let data_p = native_read_i64(slot as int, 24)
+    let data_len = native_read_i64(slot as int, 32)
+    let val_str = str_from_bytes(data_p as ptr, data_len)
+    if !str_eq(val_str, "secret_xyz") do
+        free(parts_arr)
+        out 0
+    end
+
+    free(data_p)
+    free(parts_arr)
+    out 1
+end.
+
+func main:
+    let r1 = test_boundary_extraction()
+    if r1 == 1 do print("PASS_BOUNDARY_EXTRACTION_OK: 1") else sys_exit(1) end
+
+    let r2 = test_chunk_split_boundary()
+    if r2 == 1 do print("PASS_CHUNK_SPLIT_OK: 1") else sys_exit(1) end
+
+    let r3 = test_binary_and_nul_bytes()
+    if r3 == 1 do print("PASS_BINARY_AND_NUL_OK: 1") else sys_exit(1) end
+
+    let r4 = test_more_than_16_parts()
+    if r4 == 1 do print("PASS_MORE_THAN_16_PARTS_OK: 1") else sys_exit(1) end
+
+    let r5 = test_limits_enforcement()
+    if r5 == 1 do print("PASS_LIMITS_ENFORCEMENT_OK: 1") else sys_exit(1) end
+
+    let r6 = test_disk_spill_and_cleanup()
+    if r6 == 1 do print("PASS_DISK_SPILL_AND_CLEANUP_OK: 1") else sys_exit(1) end
+
+    let r7 = test_legacy_adapter()
+    if r7 == 1 do print("PASS_LEGACY_ADAPTER_OK: 1") else sys_exit(1) end
+
+    print("MULTIPART_MODULE_CONTRACT_OK")
+end.

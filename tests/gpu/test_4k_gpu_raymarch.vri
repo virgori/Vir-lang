@@ -1,0 +1,377 @@
+##
+ * tests/gpu/test_4k_gpu_raymarch.vri — 4K GPU Compute Raymarching & Framebuffer on Apple Metal
+ ##
+
+include types
+import Result, isSuccess, isFailure, unwrap from result
+import alloc, free from alloc
+import PixelFormat, Color, rgba, Image, newImage, freeImage from image
+import drawLine, drawAALine, drawRectangle, fillRectangle, drawCircle, fillCircle from image.draw
+import savePng from image.png
+import Font, loadFont, freeFont from font
+import drawText from font.layout
+import MetalDevice, MetalBuffer, MetalPipeline, MetalSize from gpu.metal
+import metal_init, metal_alloc_buffer, metal_free_buffer, metal_compile_library, metal_create_pipeline, metalDispatchKernel2d from gpu.metal
+
+func get_4k_raymarch_msl() -> ptr:
+    out "
+#include <metal_stdlib>
+using namespace metal;
+
+// Signed distance functions
+static float sdOctahedron(float3 p, float s) {
+    p = abs(p);
+    return (p.x + p.y + p.z - s) * 0.57735027f;
+}
+
+static float sdTorus(float3 p, float2 t) {
+    float2 q = float2(length(p.xz) - t.x, p.y);
+    return length(q) - t.y;
+}
+
+static float3 rotateY(float3 p, float a) {
+    float c = cos(a), s = sin(a);
+    return float3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+}
+
+static float3 rotateX(float3 p, float a) {
+    float c = cos(a), s = sin(a);
+    return float3(p.x, c * p.y - s * p.z, s * p.y + c * p.z);
+}
+
+static float2 mapScene(float3 p, thread float& objId) {
+    // 1. Reflective Floor at y = -1.0
+    float dFloor = p.y + 1.0f;
+    float dMin = dFloor;
+    objId = 1.0f; // Floor
+
+    // 2. Central Monolith Gem
+    float3 pCore = p - float3(0.0f, 0.4f, 0.0f);
+    pCore = rotateY(pCore, 0.65f);
+    pCore = rotateX(pCore, 0.42f);
+    float dOct = sdOctahedron(pCore, 1.35f);
+    if (dOct < dMin) {
+        dMin = dOct;
+        objId = 2.0f; // Gem
+    }
+
+    // 3. Orbital Energy Rings
+    float3 pRing1 = p - float3(0.0f, 0.4f, 0.0f);
+    pRing1 = rotateX(pRing1, 0.38f);
+    float dRing1 = sdTorus(pRing1, float2(2.1f, 0.045f));
+    if (dRing1 < dMin) {
+        dMin = dRing1;
+        objId = 3.0f; // Ring 1
+    }
+
+    float3 pRing2 = p - float3(0.0f, 0.4f, 0.0f);
+    pRing2 = rotateY(pRing2, 1.25f);
+    pRing2 = rotateX(pRing2, -0.65f);
+    float dRing2 = sdTorus(pRing2, float2(2.55f, 0.038f));
+    if (dRing2 < dMin) {
+        dMin = dRing2;
+        objId = 4.0f; // Ring 2
+    }
+
+    return float2(dMin, objId);
+}
+
+static float3 calcNormal(float3 p) {
+    float eps = 0.0015f;
+    float dummy = 0.0f;
+    float2 h = float2(eps, 0.0f);
+    float3 n = float3(
+        mapScene(p + h.xyy, dummy).x - mapScene(p - h.xyy, dummy).x,
+        mapScene(p + h.yxy, dummy).x - mapScene(p - h.yxy, dummy).x,
+        mapScene(p + h.yyx, dummy).x - mapScene(p - h.yyx, dummy).x
+    );
+    return normalize(n);
+}
+
+kernel void render_4k_scene(
+    device uchar4* framebuffer [[buffer(0)]],
+    constant uint& width       [[buffer(1)]],
+    constant uint& height      [[buffer(2)]],
+    uint2 gid                  [[thread_position_in_grid]]
+) {
+    if (gid.x >= width || gid.y >= height) return;
+    uint idx = gid.y * width + gid.x;
+
+    // Coordinate normalization (-1 to 1, aspect corrected)
+    float2 uv = float2(float(gid.x) / float(width), float(gid.y) / float(height));
+    float aspect = float(width) / float(height);
+    float2 p = (uv - 0.5f) * 2.0f;
+    p.y = -p.y; // Flip Y for image coordinates
+    p.x *= aspect;
+
+    // Camera setup
+    float3 ro = float3(0.0f, 1.35f, -4.6f);
+    float3 ta = float3(0.0f, 0.35f, 0.0f);
+    float3 ww = normalize(ta - ro);
+    float3 uu = normalize(cross(ww, float3(0.0f, 1.0f, 0.0f)));
+    float3 vv = normalize(cross(uu, ww));
+    float3 rd = normalize(p.x * uu + p.y * vv + 1.85f * ww);
+
+    // Cosmic Sky Background with Stars & Nebula
+    float3 col = mix(float3(0.015f, 0.025f, 0.06f), float3(0.07f, 0.035f, 0.13f), uv.y);
+    float starSeed = fract(sin(dot(floor(rd.xy * 700.0f), float2(12.9898f, 78.233f))) * 43758.5453f);
+    if (starSeed > 0.993f) {
+        float starIntensity = pow((starSeed - 0.993f) / 0.007f, 2.2f);
+        col += float3(0.85f, 0.92f, 1.0f) * starIntensity;
+    }
+
+    // Volumetric Glow accumulator
+    float3 glow = float3(0.0f);
+
+    // Raymarching
+    float t = 0.2f;
+    float tMax = 38.0f;
+    float hitObj = 0.0f;
+    bool hit = false;
+
+    for (int i = 0; i < 96; ++i) {
+        float3 pos = ro + t * rd;
+        float curObj = 0.0f;
+        float2 res = mapScene(pos, curObj);
+        float d = res.x;
+
+        // Energy glow accumulation around gem & rings
+        float dCore = length(pos - float3(0.0f, 0.4f, 0.0f));
+        glow += float3(0.018f, 0.07f, 0.14f) / (1.0f + dCore * dCore * 3.2f);
+
+        if (d < 0.0008f) {
+            hit = true;
+            hitObj = curObj;
+            break;
+        }
+        if (t > tMax) break;
+        t += d;
+    }
+
+    if (hit) {
+        float3 pos = ro + t * rd;
+        float3 n = calcNormal(pos);
+
+        // Lights
+        float3 lKey = normalize(float3(2.5f, 4.0f, -2.0f));
+        float3 lFill = normalize(float3(-3.0f, 2.0f, -1.0f));
+
+        float diffKey = max(dot(n, lKey), 0.0f);
+        float diffFill = max(dot(n, lFill), 0.0f);
+        float fresnel = pow(1.0f - max(dot(n, -rd), 0.0f), 3.0f);
+
+        float3 baseCol = float3(0.1f);
+
+        if (hitObj == 1.0f) {
+            // Reflective Cyber-Grid Floor
+            float2 grid = abs(fract(pos.xz * 1.5f) - 0.5f);
+            float gridLine = min(grid.x, grid.y);
+            float lineIntensity = smoothstep(0.065f, 0.01f, gridLine);
+
+            baseCol = float3(0.025f, 0.035f, 0.07f);
+            baseCol += float3(0.0f, 0.88f, 1.0f) * lineIntensity * 2.0f;
+
+            // Concentric pulse circles on floor
+            float distCenter = length(pos.xz);
+            float pulse = sin(distCenter * 3.5f - 1.2f);
+            if (pulse > 0.82f) {
+                baseCol += float3(0.85f, 0.2f, 1.0f) * (pulse - 0.82f) * 2.2f;
+            }
+
+            // Floor reflection of sky
+            baseCol += float3(0.02f, 0.04f, 0.08f) * fresnel;
+        } else if (hitObj == 2.0f) {
+            // Central Crystal Monolith Gem
+            baseCol = float3(0.04f, 0.08f, 0.18f);
+            float spec = pow(max(dot(reflect(-lKey, n), -rd), 0.0f), 36.0f);
+            baseCol += float3(1.0f, 0.88f, 0.45f) * spec * 1.8f;
+            baseCol += float3(0.0f, 0.78f, 1.0f) * fresnel * 2.4f;
+
+            // Internal luminous facets
+            float facet = abs(sin(pos.x * 6.5f) * cos(pos.y * 6.5f));
+            baseCol += float3(0.25f, 0.45f, 0.95f) * facet * 0.7f;
+        } else if (hitObj == 3.0f) {
+            // Golden Energy Ring
+            baseCol = float3(1.3f, 0.85f, 0.22f);
+        } else if (hitObj == 4.0f) {
+            // Cyan Energy Ring
+            baseCol = float3(0.1f, 1.15f, 1.35f);
+        }
+
+        col = baseCol * (diffKey * float3(1.0f, 0.92f, 0.85f) + diffFill * float3(0.2f, 0.5f, 0.9f) + 0.15f);
+        col += fresnel * float3(0.4f, 0.75f, 1.0f) * 0.55f;
+
+        // Distance fog
+        col = mix(col, float3(0.015f, 0.025f, 0.06f), 1.0f - exp(-0.055f * t));
+    }
+
+    // Add accumulated volumetric glow
+    col += glow;
+
+    // ACES Tone Mapping
+    float3 a = col * (col * 2.51f + 0.03f);
+    float3 b = col * (col * 2.43f + 0.59f) + 0.14f;
+    col = a / b;
+
+    // Gamma correction
+    col = pow(col, float3(1.0f / 2.2f));
+
+    // Vignette
+    col *= 1.0f - 0.22f * length(p);
+
+    uint r = uint(clamp(col.r * 255.0f, 0.0f, 255.0f));
+    uint g = uint(clamp(col.g * 255.0f, 0.0f, 255.0f));
+    uint b_c = uint(clamp(col.b * 255.0f, 0.0f, 255.0f));
+
+    framebuffer[idx] = uchar4(r, g, b_c, 255);
+}
+\0" as ptr
+end.
+
+func main -> int:
+    let width = 3840
+    let height = 2160
+    let fb_bytes = width * height * 4 # 33,177,600 bytes
+
+    print("=== Vir 3.0 4K GPU Compute Raymarching Pipeline ===\n")
+    print("1. Initializing Apple Metal GPU Device...\n")
+    let dev = metal_init()
+    if dev.device_ptr == (0 as ptr) do
+        print("FAIL: Metal device unavailable\n")
+        out 1
+    end
+    print("Metal Device: ")
+    print(dev.name)
+    print("\n")
+
+    print("2. Allocating 4K Unified Memory Framebuffer (33.18 MB)...\n")
+    var fb_buf = metal_alloc_buffer(dev, fb_bytes)
+    if fb_buf.buf_ptr == (0 as ptr) || fb_buf.data_ptr == (0 as ptr) do
+        print("FAIL: Failed to allocate GPU framebuffer\n")
+        out 1
+    end
+    print("Framebuffer allocated at data_ptr: ")
+    print(fb_buf.data_ptr as int)
+    print("\n")
+
+    print("3. Compiling Metal Shading Language (MSL) Compute Shader...\n")
+    let msl_src = get_4k_raymarch_msl()
+    let lib = metal_compile_library(dev, msl_src)
+    if lib == (0 as ptr) do
+        print("FAIL: MSL shader compilation failed\n")
+        out 1
+    end
+    print("MSL Library compiled successfully\n")
+
+    let pipe = metal_create_pipeline(dev, lib, "render_4k_scene\0" as ptr)
+    if pipe.pipeline_ptr == (0 as ptr) do
+        print("FAIL: Failed to create compute pipeline\n")
+        out 1
+    end
+    print("Compute Pipeline created: render_4k_scene\n")
+
+    print("4. Dispatching 4K Compute Grid (3840x2160 = 8,294,400 threads) on Metal GPU...\n")
+    let disp_ok = metalDispatchKernel2d(dev, &pipe, &fb_buf, width, height)
+    if disp_ok == 0 do
+        print("FAIL: metalDispatchKernel2d failed\n")
+        out 1
+    end
+    print("GPU Raymarch Complete! Framebuffer populated with 8.3M computed pixels.\n")
+
+    # 5. Map Framebuffer into Vir Image Entity (Zero-Copy UMA)
+    var fb_image = Image (
+        width: width,
+        height: height,
+        format: PixelFormat.Rgba8,
+        stride: width * 4,
+        byteCount: fb_bytes,
+        data: fb_buf.data_ptr
+    )
+
+    print("5. Rendering High-DPI 4K Typography & Technical HUD Overlay...\n")
+    # 4K HUD Overlay Elements
+    let hudCyan = rgba(56, 189, 248, 220)
+    let hudGold = rgba(245, 158, 11, 240)
+    let hudWhite = rgba(255, 255, 255, 255)
+    let hudDim = rgba(148, 163, 184, 230)
+    let hudBg = rgba(15, 23, 42, 210)
+    let hudBorder = rgba(56, 189, 248, 180)
+
+    # Top-Left HUD Badge & Header Frame
+    fillRectangle(&fb_image, 100, 80, 1050, 130, &hudBg)
+    drawRectangle(&fb_image, 100, 80, 1050, 130, &hudBorder)
+    fillRectangle(&fb_image, 101, 81, 1048, 5, &hudCyan)
+
+    # Top-Right 4K Telemetry Badge
+    fillRectangle(&fb_image, 2740, 80, 1000, 130, &hudBg)
+    drawRectangle(&fb_image, 2740, 80, 1000, 130, &hudBorder)
+    fillRectangle(&fb_image, 2741, 81, 998, 5, &hudGold)
+
+    # Bottom Telemetry Panel
+    fillRectangle(&fb_image, 100, 1920, 3640, 160, &hudBg)
+    drawRectangle(&fb_image, 100, 1920, 3640, 160, &hudBorder)
+    fillRectangle(&fb_image, 101, 1921, 3638, 4, &hudCyan)
+
+    # Corner brackets (4 corners of 4K display)
+    let cornerLen = 80
+    # Top-left corner
+    drawAALine(&fb_image, 50, 50, 50 + cornerLen, 50, &hudCyan)
+    drawAALine(&fb_image, 50, 50, 50, 50 + cornerLen, &hudCyan)
+    # Top-right corner
+    drawAALine(&fb_image, width - 50, 50, width - 50 - cornerLen, 50, &hudCyan)
+    drawAALine(&fb_image, width - 50, 50, width - 50, 50 + cornerLen, &hudCyan)
+    # Bottom-left corner
+    drawAALine(&fb_image, 50, height - 50, 50 + cornerLen, height - 50, &hudCyan)
+    drawAALine(&fb_image, 50, height - 50, 50, height - 50 - cornerLen, &hudCyan)
+    # Bottom-right corner
+    drawAALine(&fb_image, width - 50, height - 50, width - 50 - cornerLen, height - 50, &hudCyan)
+    drawAALine(&fb_image, width - 50, height - 50, width - 50, height - 50 - cornerLen, &hudCyan)
+
+    # Decorative target reticle around center
+    drawCircle(&fb_image, width / 2, height / 2 - 80, 24, &hudCyan)
+    drawCircle(&fb_image, width / 2, height / 2 - 80, 60, &hudCyan)
+    drawAALine(&fb_image, width / 2 - 90, height / 2 - 80, width / 2 + 90, height / 2 - 80, &hudCyan)
+    drawAALine(&fb_image, width / 2, height / 2 - 170, width / 2, height / 2 + 10, &hudCyan)
+
+    # 4K TrueType Typography Overlay
+    var fontRes = loadFont("/System/Library/Fonts/Supplemental/Arial.ttf")
+    if isFailure(fontRes) do
+        fontRes = loadFont("/System/Library/Fonts/Geneva.ttf")
+    end
+
+    if isSuccess(fontRes) do
+        var f: Font = unwrap(fontRes)
+
+        # Top-Left Header
+        drawText(&fb_image, &f, "VIR 3.0 GRAPHICS ENGINE", 130, 138, 44, &hudWhite)
+        drawText(&fb_image, &f, "Apple Silicon Metal 4 GPU Compute • Raymarched Framebuffer", 130, 182, 24, &hudCyan)
+
+        # Top-Right Telemetry
+        drawText(&fb_image, &f, "4K ULTRA-HD FRAMEBUFFER", 2770, 138, 36, &hudGold)
+        drawText(&fb_image, &f, "3840 x 2160 • 8,294,400 Pixels • Zero-Copy UMA", 2770, 182, 24, &hudWhite)
+
+        # Bottom Panel: Vietnamese text proof & specs
+        drawText(&fb_image, &f, "Bộ đệm khung hình 4K (33.18 MB) kết xuất hoàn toàn qua Metal GPU của Vir 3.0", 140, 1970, 32, &hudGold)
+        drawText(&fb_image, &f, "Hà Nội - Sài Gòn - Đà Nẵng: Tiếng Việt 4K sắc nét trên nền đồ họa Raymarching GPU", 140, 2018, 28, &hudWhite)
+        drawText(&fb_image, &f, "Pipeline: Metal 4 Non-Uniform 2D Grid (16x16) | Memory: 33,177,600 Bytes UMA | Dependencies: ZERO C / PYTHON", 140, 2058, 20, &hudDim)
+
+        freeFont(&f)
+    end
+
+    # 6. Save 4K PNG file
+    let outArtifact = "/Users/gengyang/.gemini/antigravity/brain/afe068fd-d0c6-4366-9ac6-1e82ddb9a9fc/vir_4k_gpu_raymarch.png"
+    print("6. Saving 4K PNG Framebuffer to: ")
+    print(outArtifact)
+    print("\n")
+
+    let saveRes = savePng(&fb_image, outArtifact)
+    let saveLocal = savePng(&fb_image, "bin/vir_4k_gpu_raymarch.png")
+
+    if isSuccess(saveRes) & isSuccess(saveLocal) do
+        print("PASS: 4K GPU Raymarched Image Generated & Saved Successfully!\n")
+        out 0
+    else
+        print("FAIL: Failed to save 4K PNG\n")
+        out 1
+    end
+end.

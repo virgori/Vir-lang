@@ -7,7 +7,7 @@ status: "REJECTED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-08"
-updated: "2026-10-08"
+updated: "2026-11-12"
 owners:
   - "compiler"
   - "runtime"
@@ -24,6 +24,7 @@ related:
     - "VIR-ISS-0012"
     - "VIRC-ISS-0055"
     - "VIRC-ISS-0058"
+    - "VIRC-ISS-0105"
   plans: []
   reports: []
 supersedes: null
@@ -196,3 +197,4 @@ boundary cần chốt trước khi hoàn thiện async backend.
 | 2026-10-08 | Linked VIRC-ISS-0055 |
 | 2026-10-08 | Linked VIRC-ISS-0058 |
 | 2026-10-08 | Linked VIR-ISS-0012 |
+| 2026-11-12 | Linked VIRC-ISS-0105 |

@@ -8,7 +8,7 @@ source:
   - name: hashmap
     path: vir/collections/hashmap.vri
     notes: merge / retire as duplicate public role
-status: closed
+status: stable
 notes: >-
   Design closed for CRUD/ctors/hash/eq/invalidation. get stable only for safely
   copyable V. No deep-free; no map.new() without hash/eq. keys/values/entries/

@@ -5,12 +5,11 @@ summary: Environment variables, argv, and path helpers — namespace-only; no ex
 source:
   - name: env
     path: vir/env.vri
-  - name: env.env
-    path: vir/env/env.vri
-status: closed
+status: draft
 notes: >-
   Dot-style only via global `env`. exit/abort moved to process.* (see process.md).
   Free-function aliases removed from public API. Typed helpers target Option.
+  The duplicate `env.env` Module ID has been retired; import `env`.
 ---
 
 # Env

@@ -1,283 +1,1216 @@
 ##
- * vir/image/png.vri — PNG Encoder / Decoder
- * ============================================
- * Inspired by C: libpng, stb_image_write
- * Inspired by Python: Pillow PNG
- * Inspired by Rust: png crate
- *
- * PNG (Portable Network Graphics) read/write.
- * Supports RGBA, RGB, Grayscale. Uses Deflate compression.
+ * vir/image/png.vri — Native PNG Encoder / Decoder
+ * ===================================================
+ * Pure Vir implementation with zero C wrappers.
+ * Supports:
+ *   - Formats: Gray8 (type 0), Rgb8 (type 2), Rgba8 (type 6) at 8-bit depth
+ *   - Compression: RFC 1950 (zlib) and RFC 1951 (DEFLATE stored, fixed, dynamic)
+ *   - Filtering: all 5 PNG filter types (None, Sub, Up, Average, Paeth)
+ *   - Validation: Full 8-byte signature, CRC32 per chunk, Adler32, bounds checks
  ##
 
 include types
-include result
-import Result, Success, Failure from result
-include string
-import String, str_new from string
-include vec
-import Vec, vec_new, vec_push, vec_len, vec_get from vec
-include image
-import Image, image_new, PixelFormat, Rgba from image
-include compress
-import zlib_deflate, zlib_inflate from compress
+import Result, Success, Failure, isFailure, unwrap from result
+import alloc, alloc_zeroed, free from alloc
+import mem_copy, mem_set from copy
+import abs, min, max, clamp from math
+import Buffer, buffer_new, buffer_push, buffer_push_u16, buffer_push_u32, buffer_write_bytes, buffer_free, buffer_as_slice from buffer
+import Image, PixelFormat, Color, rgba, rgb, gray, createImage, bytesPerPixel, getPixel, setPixel, freeImage from image
+import sys_open, sys_read, sys_write, sys_close, sys_lseek from vir.rt.syscall
 
 # ═══════════════════════════════════════════════════════
 # PNG Constants
 # ═══════════════════════════════════════════════════════
 
-# PNG magic bytes: 137 80 78 71 13 10 26 10
-const PNG_MAGIC_0: 0x89
-const PNG_MAGIC_1: 0x50;   # P
-const PNG_MAGIC_2: 0x4E;   # N
-const PNG_MAGIC_3: 0x47;   # G
-const PNG_MAGIC_4: 0x0D
-const PNG_MAGIC_5: 0x0A
-const PNG_MAGIC_6: 0x1A
-const PNG_MAGIC_7: 0x0A
-
-# Color types
-const PNG_GRAYSCALE:       0
-const PNG_RGB:             2
-const PNG_PALETTE:         3
-const PNG_GRAYSCALE_ALPHA: 4
-const PNG_RGBA:            6
+const COLOR_GRAYSCALE: 0
+const COLOR_RGB:       2
+const COLOR_RGBA:      6
 
 # ═══════════════════════════════════════════════════════
-# CRC32 (for chunk verification)
+# CRC32 (ISO 3309 / RFC 1952)
 # ═══════════════════════════════════════════════════════
 
-var _crc32_table: [int; 256]
-var _crc32_init: bool = false
+var _crcTable: ptr = null as ptr
+var _crcInit: bool = false
 
-func _crc32_ensure_table:
-    if _crc32_init do out end
-    i = 0
+func _initCrcTable:
+    if _crcInit do out end
+    _crcTable = alloc(256 * 8) as ptr
+    var i = 0
     when i < 256 loop
-        c = i
-        j = 0
+        var c = i
+        var j = 0
         when j < 8 loop
-            if (c & 1) != 0 do
-                c = 0xEDB88320  xor  (c  shr  1)
+            if (c bit_and 1) != 0 do
+                c = 0xEDB88320 bit_xor (c shr 1)
             else
-                c = c  shr  1
+                c = c shr 1
             end
             j = j + 1
         end
-        _crc32_table[i] = c & 0xFFFFFFFF
+        native_write_i64(_crcTable as int, i * 8, c)
         i = i + 1
     end
-    _crc32_init = true
+    _crcInit = true
 end.
-func _crc32(data: Vec of (int)):
-    _crc32_ensure_table()
-    crc = 0xFFFFFFFF
+
+func crc32Update(crc: int, data: ptr, len: int) -> int:
+    _initCrcTable()
+    let d = data as int
+    let t = _crcTable as int
+    var c = crc
+    var i = 0
+    when i < len loop
+        let b = native_read_u8(d, i)
+        let idx = (c bit_xor b) bit_and 255
+        let tableVal = native_read_i64(t, idx * 8)
+        c = tableVal bit_xor (c shr 8)
+        i = i + 1
+    end
+    out c
+end.
+
+func crc32(data: ptr, len: int) -> int:
+    out (crc32Update(0xFFFFFFFF, data, len) bit_xor 0xFFFFFFFF) bit_and 0xFFFFFFFF
+end.
+
+func crc32Chunk(chunkType: string, data: ptr, len: int) -> int:
+    _initCrcTable()
+    var crc = 0xFFFFFFFF
+    let ct = chunkType as int
+    var i = 0
+    when i < 4 loop
+        let b = native_read_u8(ct, i)
+        let idx = (crc bit_xor b) bit_and 255
+        crc = native_read_i64(_crcTable as int, idx * 8) bit_xor (crc shr 8)
+        i = i + 1
+    end
+    if len > 0 & (data as int) != 0 do
+        crc = crc32Update(crc, data, len)
+    end
+    out (crc bit_xor 0xFFFFFFFF) bit_and 0xFFFFFFFF
+end.
+
+# ═══════════════════════════════════════════════════════
+# Adler-32 (RFC 1950)
+# ═══════════════════════════════════════════════════════
+
+func adler32(data: ptr, len: int) -> int:
+    var s1 = 1
+    var s2 = 0
+    let d = data as int
+    var i = 0
+    when i < len loop
+        s1 = (s1 + native_read_u8(d, i)) mod 65521
+        s2 = (s2 + s1) mod 65521
+        i = i + 1
+    end
+    out ((s2 shl 16) bit_or s1) bit_and 0xFFFFFFFF
+end.
+
+# ═══════════════════════════════════════════════════════
+# Paeth Predictor
+# ═══════════════════════════════════════════════════════
+
+func paethPredictor(a: int, b: int, c: int) -> int:
+    let p = a + b - c
+    let pa = abs(p - a)
+    let pb = abs(p - b)
+    let pc = abs(p - c)
+    if pa <= pb & pa <= pc do out a end
+    if pb <= pc do out b end
+    out c
+end.
+
+# ═══════════════════════════════════════════════════════
+# BitReader for DEFLATE
+# ═══════════════════════════════════════════════════════
+
+entity BitReader:
+    data:     ptr,
+    len:      int,
+    bytePos:  int,
+    bitBuf:   int,
+    bitCount: int
+end.
+
+func bitReaderInit(data: ptr, len: int) -> BitReader:
+    out BitReader (
+        data: data,
+        len: len,
+        bytePos: 0,
+        bitBuf: 0,
+        bitCount: 0
+    )
+end.
+
+func readBits(br: &BitReader, n: int) -> int:
+    if n == 0 do out 0 end
+    let d = br.data as int
+    when br.bitCount < n loop
+        if br.bytePos >= br.len do
+            out -1
+        end
+        let b = native_read_u8(d, br.bytePos)
+        br.bytePos = br.bytePos + 1
+        br.bitBuf = br.bitBuf bit_or (b shl br.bitCount)
+        br.bitCount = br.bitCount + 8
+    end
+    let mask = (1 shl n) - 1
+    let val = br.bitBuf bit_and mask
+    br.bitBuf = br.bitBuf shr n
+    br.bitCount = br.bitCount - n
+    out val
+end.
+
+func alignToByte(br: &BitReader):
+    let drop = br.bitCount bit_and 7
+    br.bitBuf = br.bitBuf shr drop
+    br.bitCount = br.bitCount - drop
+end.
+
+# ═══════════════════════════════════════════════════════
+# Huffman Tree for DEFLATE Decompression
+# ═══════════════════════════════════════════════════════
+
+entity HuffmanTree:
+    nodes: ptr,
+    count: int
+end.
+
+func huffmanTreeNew(cap: int) -> HuffmanTree:
+    # 2 integers per node: left, right
+    let p = alloc_zeroed(cap * 16) as ptr
+    out HuffmanTree ( nodes: p, count: 1 )
+end.
+
+func huffmanTreeFree(ht: &HuffmanTree):
+    if (ht.nodes as int) != 0 do
+        free(ht.nodes)
+        ht.nodes = null as ptr
+        ht.count = 0
+    end
+end.
+
+func huffmanInsert(ht: &HuffmanTree, code: int, len: int, symbol: int):
+    if len <= 0 do out end
+    var node = 0
+    let nPtr = ht.nodes as int
+    var bitIdx = len - 1
+    when bitIdx >= 0 loop
+        let bit = (code shr bitIdx) bit_and 1
+        if bit == 0 do
+            var left = native_read_i64(nPtr, node * 16)
+            if left == 0 do
+                left = ht.count
+                ht.count = ht.count + 1
+                native_write_i64(nPtr, node * 16, left)
+            end
+            node = left
+        else
+            var right = native_read_i64(nPtr, node * 16 + 8)
+            if right == 0 do
+                right = ht.count
+                ht.count = ht.count + 1
+                native_write_i64(nPtr, node * 16 + 8, right)
+            end
+            node = right
+        end
+        bitIdx = bitIdx - 1
+    end
+    # Leaf node stores symbol as negative: -(symbol + 1)
+    native_write_i64(nPtr, node * 16, -(symbol + 1))
+end.
+
+func huffmanDecode(br: &BitReader, ht: &HuffmanTree) -> int:
+    var node = 0
+    let nPtr = ht.nodes as int
+    var depth = 0
+    when depth < 20 loop
+        let val = native_read_i64(nPtr, node * 16)
+        if val < 0 do
+            # Leaf reached!
+            out -(val + 1)
+        end
+        let b = readBits(br, 1)
+        if b < 0 do out -1 end
+        if b == 0 do
+            node = native_read_i64(nPtr, node * 16)
+        else
+            node = native_read_i64(nPtr, node * 16 + 8)
+        end
+        if node <= 0 & depth > 0 do
+            # Invalid code
+            out -1
+        end
+        depth = depth + 1
+    end
+    out -1
+end.
+
+func buildCanonicalHuffman(lengths: ptr, count: int) -> HuffmanTree:
+    var maxLen = 0
+    var i = 0
+    let lPtr = lengths as int
+    when i < count loop
+        let l = native_read_i64(lPtr, i * 8)
+        if l > maxLen do maxLen = l end
+        i = i + 1
+    end
+    if maxLen == 0 do
+        out huffmanTreeNew(4)
+    end
+
+    # Count codes of each length
+    let blCount = alloc_zeroed((maxLen + 2) * 8) as ptr
+    let blPtr = blCount as int
     i = 0
-    when i < vec_len of (int)(data) loop
-        b = vec_get of (int)(data, i)
-        crc = _crc32_table[(crc  xor  b) & 0xFF]  xor  (crc  shr  8)
+    when i < count loop
+        let l = native_read_i64(lPtr, i * 8)
+        if l > 0 do
+            let cur = native_read_i64(blPtr, l * 8)
+            native_write_i64(blPtr, l * 8, cur + 1)
+        end
         i = i + 1
     end
-    out (crc  xor  0xFFFFFFFF) & 0xFFFFFFFF
+
+    # Find starting numerical code for each length
+    let nextCode = alloc_zeroed((maxLen + 2) * 8) as ptr
+    let ncPtr = nextCode as int
+    var code = 0
+    var bits = 1
+    when bits <= maxLen loop
+        code = (code + native_read_i64(blPtr, (bits - 1) * 8)) shl 1
+        native_write_i64(ncPtr, bits * 8, code)
+        bits = bits + 1
+    end
+
+    # Build tree
+    var ht = huffmanTreeNew((count + 4) * 4)
+    i = 0
+    when i < count loop
+        let l = native_read_i64(lPtr, i * 8)
+        if l > 0 do
+            let c = native_read_i64(ncPtr, l * 8)
+            huffmanInsert(&ht, c, l, i)
+            native_write_i64(ncPtr, l * 8, c + 1)
+        end
+        i = i + 1
+    end
+
+    free(blCount)
+    free(nextCode)
+    out ht
 end.
+
+# ═══════════════════════════════════════════════════════
+# DEFLATE Lookup Tables (Lengths & Distances)
+# ═══════════════════════════════════════════════════════
+
+func getLengthBase(code: int) -> int:
+    if code < 257 || code > 285 do out 0 end
+    if code <= 264 do out code - 257 + 3 end
+    if code == 265 do out 11 end
+    if code == 266 do out 13 end
+    if code == 267 do out 15 end
+    if code == 268 do out 17 end
+    if code == 269 do out 19 end
+    if code == 270 do out 23 end
+    if code == 271 do out 27 end
+    if code == 272 do out 31 end
+    if code == 273 do out 35 end
+    if code == 274 do out 43 end
+    if code == 275 do out 51 end
+    if code == 276 do out 59 end
+    if code == 277 do out 67 end
+    if code == 278 do out 83 end
+    if code == 279 do out 99 end
+    if code == 280 do out 115 end
+    if code == 281 do out 131 end
+    if code == 282 do out 163 end
+    if code == 283 do out 195 end
+    if code == 284 do out 227 end
+    out 258
+end.
+
+func getLengthExtraBits(code: int) -> int:
+    if code < 265 || code > 284 do out 0 end
+    out (code - 261) / 4
+end.
+
+func getDistBase(code: int) -> int:
+    if code < 0 || code > 29 do out 0 end
+    if code <= 3 do out code + 1 end
+    if code == 4  do out 5 end
+    if code == 5  do out 7 end
+    if code == 6  do out 9 end
+    if code == 7  do out 13 end
+    if code == 8  do out 17 end
+    if code == 9  do out 25 end
+    if code == 10 do out 33 end
+    if code == 11 do out 49 end
+    if code == 12 do out 65 end
+    if code == 13 do out 97 end
+    if code == 14 do out 129 end
+    if code == 15 do out 193 end
+    if code == 16 do out 257 end
+    if code == 17 do out 385 end
+    if code == 18 do out 513 end
+    if code == 19 do out 769 end
+    if code == 20 do out 1025 end
+    if code == 21 do out 1537 end
+    if code == 22 do out 2049 end
+    if code == 23 do out 3073 end
+    if code == 24 do out 4097 end
+    if code == 25 do out 6145 end
+    if code == 26 do out 8193 end
+    if code == 27 do out 12289 end
+    if code == 28 do out 16385 end
+    out 24577
+end.
+
+func getDistExtraBits(code: int) -> int:
+    if code < 4 || code > 29 do out 0 end
+    out (code - 2) / 2
+end.
+
+# ═══════════════════════════════════════════════════════
+# DEFLATE Inflate (Decompressor)
+# ═══════════════════════════════════════════════════════
+
+func inflateZlib(src: ptr, srcLen: int, maxOutput: int) -> Result:
+    if srcLen < 6 do
+        out Failure("zlib stream too short")
+    end
+    let s = src as int
+    let cmf = native_read_u8(s, 0)
+    let flg = native_read_u8(s, 1)
+
+    if (cmf bit_and 0x0F) != 8 do
+        out Failure("unsupported compression method (only DEFLATE supported)")
+    end
+    if ((cmf * 256 + flg) mod 31) != 0 do
+        out Failure("zlib header check failed")
+    end
+    if (flg bit_and 0x20) != 0 do
+        out Failure("preset dictionary not supported in PNG")
+    end
+
+    # Strip 2 bytes header and 4 bytes Adler32 trailer
+    let defLen = srcLen - 6
+    var br = bitReaderInit((s + 2) as ptr, defLen)
+    var outBuf = buffer_new(maxOutput)
+
+    var isLast = 0
+    var errorMsg = ""
+    when isLast == 0 loop
+        let bfinal = readBits(&br, 1)
+        let btype  = readBits(&br, 2)
+        if bfinal < 0 || btype < 0 do
+            errorMsg = "unexpected end of bitstream"
+            isLast = 1
+            skip
+        end
+        if bfinal == 1 do isLast = 1 end
+
+        if btype == 0 do
+            # Stored block
+            alignToByte(&br)
+            let b0 = readBits(&br, 8)
+            let b1 = readBits(&br, 8)
+            let len = b0 bit_or (b1 shl 8)
+            let n0 = readBits(&br, 8)
+            let n1 = readBits(&br, 8)
+            let nlen = n0 bit_or (n1 shl 8)
+            if b0 < 0 || b1 < 0 || n0 < 0 || n1 < 0 do
+                errorMsg = "unexpected EOF in stored block header"
+                isLast = 1
+                skip
+            end
+            if ((len bit_xor 0xFFFF) bit_and 0xFFFF) != nlen do
+                errorMsg = "stored block length mismatch"
+                isLast = 1
+                skip
+            end
+            if outBuf.len + len > maxOutput do
+                errorMsg = "decompressed size exceeds limit"
+                isLast = 1
+                skip
+            end
+            var bi = 0
+            when bi < len loop
+                let byteVal = readBits(&br, 8)
+                if byteVal < 0 do
+                    errorMsg = "unexpected EOF in stored block"
+                    isLast = 1
+                    bi = len
+                else
+                    buffer_push(outBuf, byteVal)
+                    bi = bi + 1
+                end
+            end
+        eif btype == 1 do
+            # Fixed Huffman block
+            let litLengths = alloc_zeroed(288 * 8) as ptr
+            let llPtr = litLengths as int
+            var sym = 0
+            when sym <= 143 loop
+                native_write_i64(llPtr, sym * 8, 8)
+                sym = sym + 1
+            end
+            when sym <= 255 loop
+                native_write_i64(llPtr, sym * 8, 9)
+                sym = sym + 1
+            end
+            when sym <= 279 loop
+                native_write_i64(llPtr, sym * 8, 7)
+                sym = sym + 1
+            end
+            when sym <= 287 loop
+                native_write_i64(llPtr, sym * 8, 8)
+                sym = sym + 1
+            end
+            var litTree = buildCanonicalHuffman(litLengths, 288)
+
+            let distLengths = alloc_zeroed(32 * 8) as ptr
+            let dlPtr = distLengths as int
+            var dsym = 0
+            when dsym < 32 loop
+                native_write_i64(dlPtr, dsym * 8, 5)
+                dsym = dsym + 1
+            end
+            var distTree = buildCanonicalHuffman(distLengths, 32)
+
+            var blockDone = 0
+            when blockDone == 0 loop
+                let lit = huffmanDecode(&br, &litTree)
+                if lit < 0 || lit > 285 do
+                    errorMsg = "invalid literal/length code"
+                    blockDone = 1
+                    isLast = 1
+                eif lit < 256 do
+                    buffer_push(outBuf, lit)
+                eif lit == 256 do
+                    blockDone = 1
+                else
+                    # Length code 257..285
+                    let baseLen = getLengthBase(lit)
+                    let extraBits = getLengthExtraBits(lit)
+                    let extraLen = readBits(&br, extraBits)
+                    let matchLen = baseLen + extraLen
+
+                    let distCode = huffmanDecode(&br, &distTree)
+                    if distCode < 0 || distCode > 29 do
+                        errorMsg = "invalid distance code"
+                        blockDone = 1
+                        isLast = 1
+                    else
+                        let baseDist = getDistBase(distCode)
+                        let distExtra = getDistExtraBits(distCode)
+                        let extraD = readBits(&br, distExtra)
+                        let matchDist = baseDist + extraD
+
+                        if matchDist > outBuf.len do
+                            errorMsg = "distance extends before output start"
+                            blockDone = 1
+                            isLast = 1
+                        eif outBuf.len + matchLen > maxOutput do
+                            errorMsg = "decompressed size exceeds limit"
+                            blockDone = 1
+                            isLast = 1
+                        else
+                            var cpyIdx = 0
+                            let startPos = outBuf.len - matchDist
+                            when cpyIdx < matchLen loop
+                                let byteVal = native_read_u8(outBuf.data as int, startPos + cpyIdx)
+                                buffer_push(outBuf, byteVal)
+                                cpyIdx = cpyIdx + 1
+                            end
+                        end
+                    end
+                end
+                if outBuf.len > maxOutput do
+                    errorMsg = "decompressed size exceeds limit"
+                    blockDone = 1
+                    isLast = 1
+                end
+            end
+            huffmanTreeFree(&litTree)
+            huffmanTreeFree(&distTree)
+            free(litLengths)
+            free(distLengths)
+        eif btype == 2 do
+            # Dynamic Huffman block
+            let hlit  = readBits(&br, 5) + 257
+            let hdist = readBits(&br, 5) + 1
+            let hclen = readBits(&br, 4) + 4
+            if hlit < 0 || hdist < 0 || hclen < 0 do
+                errorMsg = "corrupted dynamic header"
+                isLast = 1
+                skip
+            end
+
+            # Code length alphabet order
+            let clOrder = alloc_zeroed(19 * 8) as ptr
+            let cloPtr = clOrder as int
+            native_write_i64(cloPtr, 0 * 8, 16);  native_write_i64(cloPtr, 1 * 8, 17)
+            native_write_i64(cloPtr, 2 * 8, 18);  native_write_i64(cloPtr, 3 * 8, 0)
+            native_write_i64(cloPtr, 4 * 8, 8);   native_write_i64(cloPtr, 5 * 8, 7)
+            native_write_i64(cloPtr, 6 * 8, 9);   native_write_i64(cloPtr, 7 * 8, 6)
+            native_write_i64(cloPtr, 8 * 8, 10);  native_write_i64(cloPtr, 9 * 8, 5)
+            native_write_i64(cloPtr, 10 * 8, 11); native_write_i64(cloPtr, 11 * 8, 4)
+            native_write_i64(cloPtr, 12 * 8, 12); native_write_i64(cloPtr, 13 * 8, 3)
+            native_write_i64(cloPtr, 14 * 8, 13); native_write_i64(cloPtr, 15 * 8, 2)
+            native_write_i64(cloPtr, 16 * 8, 14); native_write_i64(cloPtr, 17 * 8, 1)
+            native_write_i64(cloPtr, 18 * 8, 15)
+
+            let clLengths = alloc_zeroed(19 * 8) as ptr
+            let cllPtr = clLengths as int
+            var ci = 0
+            when ci < hclen loop
+                let l = readBits(&br, 3)
+                let symIdx = native_read_i64(cloPtr, ci * 8)
+                native_write_i64(cllPtr, symIdx * 8, l)
+                ci = ci + 1
+            end
+            free(clOrder)
+            var clTree = buildCanonicalHuffman(clLengths, 19)
+            free(clLengths)
+
+            # Decode code lengths for literal/length and distance trees
+            let totalCodes = hlit + hdist
+            let codeLengths = alloc_zeroed(totalCodes * 8) as ptr
+            let clPtr = codeLengths as int
+            var codeIdx = 0
+            when codeIdx < totalCodes loop
+                let sym = huffmanDecode(&br, &clTree)
+                if sym < 0 do
+                    errorMsg = "invalid code length symbol"
+                    codeIdx = totalCodes
+                    isLast = 1
+                eif sym <= 15 do
+                    native_write_i64(clPtr, codeIdx * 8, sym)
+                    codeIdx = codeIdx + 1
+                eif sym == 16 do
+                    if codeIdx == 0 do
+                        errorMsg = "repeat previous with no previous"
+                        codeIdx = totalCodes
+                        isLast = 1
+                    else
+                        let prev = native_read_i64(clPtr, (codeIdx - 1) * 8)
+                        let rep = readBits(&br, 2) + 3
+                        var ri = 0
+                        when ri < rep & codeIdx < totalCodes loop
+                            native_write_i64(clPtr, codeIdx * 8, prev)
+                            codeIdx = codeIdx + 1
+                            ri = ri + 1
+                        end
+                    end
+                eif sym == 17 do
+                    let rep = readBits(&br, 3) + 3
+                    var ri = 0
+                    when ri < rep & codeIdx < totalCodes loop
+                        native_write_i64(clPtr, codeIdx * 8, 0)
+                        codeIdx = codeIdx + 1
+                        ri = ri + 1
+                    end
+                eif sym == 18 do
+                    let rep = readBits(&br, 7) + 11
+                    var ri = 0
+                    when ri < rep & codeIdx < totalCodes loop
+                        native_write_i64(clPtr, codeIdx * 8, 0)
+                        codeIdx = codeIdx + 1
+                        ri = ri + 1
+                    end
+                end
+            end
+            huffmanTreeFree(&clTree)
+
+            if errorMsg != "" do
+                free(codeLengths)
+                isLast = 1
+                skip
+            end
+
+            # Build lit/len and dist trees
+            let distOffset = hlit * 8
+            var dynLitTree = buildCanonicalHuffman(codeLengths, hlit)
+            var dynDistTree = buildCanonicalHuffman((clPtr + distOffset) as ptr, hdist)
+            free(codeLengths)
+
+            var dynDone = 0
+            when dynDone == 0 loop
+                let lit = huffmanDecode(&br, &dynLitTree)
+                if lit < 0 || lit > 285 do
+                    errorMsg = "invalid dynamic lit/len code"
+                    dynDone = 1
+                    isLast = 1
+                eif lit < 256 do
+                    buffer_push(outBuf, lit)
+                eif lit == 256 do
+                    dynDone = 1
+                else
+                    let baseLen = getLengthBase(lit)
+                    let extraBits = getLengthExtraBits(lit)
+                    let extraLen = readBits(&br, extraBits)
+                    let matchLen = baseLen + extraLen
+
+                    let distCode = huffmanDecode(&br, &dynDistTree)
+                    if distCode < 0 || distCode > 29 do
+                        errorMsg = "invalid dynamic distance code"
+                        dynDone = 1
+                        isLast = 1
+                    else
+                        let baseDist = getDistBase(distCode)
+                        let distExtra = getDistExtraBits(distCode)
+                        let extraD = readBits(&br, distExtra)
+                        let matchDist = baseDist + extraD
+
+                        if matchDist > outBuf.len do
+                            errorMsg = "distance extends before output start"
+                            dynDone = 1
+                            isLast = 1
+                        eif outBuf.len + matchLen > maxOutput do
+                            errorMsg = "decompressed size exceeds limit"
+                            dynDone = 1
+                            isLast = 1
+                        else
+                            var cpyIdx = 0
+                            let startPos = outBuf.len - matchDist
+                            when cpyIdx < matchLen loop
+                                let byteVal = native_read_u8(outBuf.data as int, startPos + cpyIdx)
+                                buffer_push(outBuf, byteVal)
+                                cpyIdx = cpyIdx + 1
+                            end
+                        end
+                    end
+                end
+                if outBuf.len > maxOutput do
+                    errorMsg = "decompressed size exceeds limit"
+                    dynDone = 1
+                    isLast = 1
+                end
+            end
+            huffmanTreeFree(&dynLitTree)
+            huffmanTreeFree(&dynDistTree)
+        else
+            errorMsg = "reserved DEFLATE block type (3)"
+            isLast = 1
+        end
+    end
+
+    if errorMsg != "" do
+        buffer_free(outBuf)
+        out Failure(errorMsg)
+    end
+
+    # Verify Adler-32
+    let adlerExpected = (native_read_u8(s, srcLen - 4) shl 24) bit_or
+                        (native_read_u8(s, srcLen - 3) shl 16) bit_or
+                        (native_read_u8(s, srcLen - 2) shl 8)  bit_or
+                        native_read_u8(s, srcLen - 1)
+    let adlerCalc = adler32(outBuf.data, outBuf.len)
+    if (adlerCalc bit_and 0xFFFFFFFF) != (adlerExpected bit_and 0xFFFFFFFF) do
+        buffer_free(outBuf)
+        out Failure("Adler-32 checksum mismatch in zlib stream")
+    end
+
+    out Success(outBuf)
+end.
+
 # ═══════════════════════════════════════════════════════
 # PNG Encoder
 # ═══════════════════════════════════════════════════════
 
-## Encode an Image as PNG bytes.
-func png_encode(img: Image):
-    buf = vec_new of (int)()
+func encodePng(img: &Image) -> Result:
+    if (img.data as int) == 0 || img.width <= 0 || img.height <= 0 do
+        out Failure("cannot encode empty or unallocated image")
+    end
+    let bpp = bytesPerPixel(img.format)
+    if bpp <= 0 do
+        out Failure("unsupported image format")
+    end
 
-    # PNG signature
-    vec_push of (int)(&buf, PNG_MAGIC_0)
-    vec_push of (int)(&buf, PNG_MAGIC_1)
-    vec_push of (int)(&buf, PNG_MAGIC_2)
-    vec_push of (int)(&buf, PNG_MAGIC_3)
-    vec_push of (int)(&buf, PNG_MAGIC_4)
-    vec_push of (int)(&buf, PNG_MAGIC_5)
-    vec_push of (int)(&buf, PNG_MAGIC_6)
-    vec_push of (int)(&buf, PNG_MAGIC_7)
+    var colorType = COLOR_RGBA
+    if img.format == PixelFormat.Gray8 do colorType = COLOR_GRAYSCALE end
+    if img.format == PixelFormat.Rgb8  do colorType = COLOR_RGB end
 
-    # IHDR chunk
-    color_type = if img.format == PixelFormat.FormatRgba do PNG_RGBA
-                 eif img.format == PixelFormat.FormatRgb do PNG_RGB
-                 else PNG_GRAYSCALE
-                 end
-    ihdr = _png_build_ihdr(img.width, img.height, 8, color_type)
-    _png_write_chunk(&buf, str_new("IHDR"), ihdr)
+    var outBuf = buffer_new(img.byteCount + 1024)
 
-    # IDAT chunk — raw pixel data with filter byte per row
-    raw = _png_build_raw_data(img)
-    compressed = zlib_deflate(raw)
-    _png_write_chunk(&buf, str_new("IDAT"), compressed)
+    # 1. 8-byte PNG signature: 137 80 78 71 13 10 26 10
+    buffer_push(outBuf, 0x89)
+    buffer_push(outBuf, 0x50)
+    buffer_push(outBuf, 0x4E)
+    buffer_push(outBuf, 0x47)
+    buffer_push(outBuf, 0x0D)
+    buffer_push(outBuf, 0x0A)
+    buffer_push(outBuf, 0x1A)
+    buffer_push(outBuf, 0x0A)
 
-    # IEND chunk
-    _png_write_chunk(&buf, str_new("IEND"), vec_new of (int)())
+    # 2. IHDR Chunk (13 bytes)
+    let ihdrData = alloc(13) as ptr
+    let id = ihdrData as int
+    # Width (big endian)
+    native_write_u8(id, 0, (img.width shr 24) bit_and 255)
+    native_write_u8(id, 1, (img.width shr 16) bit_and 255)
+    native_write_u8(id, 2, (img.width shr 8) bit_and 255)
+    native_write_u8(id, 3, img.width bit_and 255)
+    # Height (big endian)
+    native_write_u8(id, 4, (img.height shr 24) bit_and 255)
+    native_write_u8(id, 5, (img.height shr 16) bit_and 255)
+    native_write_u8(id, 6, (img.height shr 8) bit_and 255)
+    native_write_u8(id, 7, img.height bit_and 255)
+    # Bit depth (8), Color type, Comp (0), Filter (0), Interlace (0)
+    native_write_u8(id, 8, 8)
+    native_write_u8(id, 9, colorType)
+    native_write_u8(id, 10, 0)
+    native_write_u8(id, 11, 0)
+    native_write_u8(id, 12, 0)
 
-    out buf
-end.
-func _png_build_ihdr:
-    in  width: int
-        height: int
-        bit_depth: int
-        color_type: int
-    ihdr = vec_new of (int)()
-    # Width (4 bytes big-endian)
-    vec_push of (int)(&ihdr, (width  shr  24) & 0xFF)
-    vec_push of (int)(&ihdr, (width  shr  16) & 0xFF)
-    vec_push of (int)(&ihdr, (width  shr  8) & 0xFF)
-    vec_push of (int)(&ihdr, width & 0xFF)
-    # Height (4 bytes big-endian)
-    vec_push of (int)(&ihdr, (height  shr  24) & 0xFF)
-    vec_push of (int)(&ihdr, (height  shr  16) & 0xFF)
-    vec_push of (int)(&ihdr, (height  shr  8) & 0xFF)
-    vec_push of (int)(&ihdr, height & 0xFF)
-    # Bit depth
-    vec_push of (int)(&ihdr, bit_depth)
-    # Color type
-    vec_push of (int)(&ihdr, color_type)
-    # Compression, Filter, Interlace (all 0)
-    vec_push of (int)(&ihdr, 0)
-    vec_push of (int)(&ihdr, 0)
-    vec_push of (int)(&ihdr, 0)
-    out ihdr
-end.
-func _png_build_raw_data(img: Image):
-    raw = vec_new of (int)()
-    bpp = img.format
-    y = 0
+    # Write IHDR length (13)
+    buffer_push(outBuf, 0); buffer_push(outBuf, 0); buffer_push(outBuf, 0); buffer_push(outBuf, 13)
+    # Write IHDR chunk name
+    buffer_push(outBuf, 0x49); buffer_push(outBuf, 0x48); buffer_push(outBuf, 0x44); buffer_push(outBuf, 0x52)
+    # Write IHDR payload
+    buffer_write_bytes(outBuf, ihdrData, 13)
+    # Write IHDR CRC
+    let ihdrCrc = crc32Chunk("IHDR", ihdrData, 13)
+    buffer_push(outBuf, (ihdrCrc shr 24) bit_and 255)
+    buffer_push(outBuf, (ihdrCrc shr 16) bit_and 255)
+    buffer_push(outBuf, (ihdrCrc shr 8) bit_and 255)
+    buffer_push(outBuf, ihdrCrc bit_and 255)
+    free(ihdrData)
+
+    # 3. Filter scanlines (Filter 0: None for simplicity & stability)
+    let rawScanlineBytes = img.height * (img.stride + 1)
+    let rawData = alloc_zeroed(rawScanlineBytes) as ptr
+    let rd = rawData as int
+    let srcD = img.data as int
+
+    var y = 0
     when y < img.height loop
-        vec_push of (int)(&raw, 0);  # filter byte: None
-        x = 0
-        when x < img.width loop
-            offset = (y * img.width + x) * bpp
-            k = 0
-            when k < bpp loop
-                vec_push of (int)(&raw, vec_get of (int)(img.data, offset + k))
-                k = k + 1
-            end
-            x = x + 1
-        end
+        let dstOffset = y * (img.stride + 1)
+        # Filter byte 0 (None)
+        native_write_u8(rd, dstOffset, 0)
+        # Copy scanline
+        mem_copy((rd + dstOffset + 1) as ptr, (srcD + y * img.stride) as ptr, img.stride)
         y = y + 1
     end
-    out raw
-end.
-func _png_write_chunk:
-    in  buf: ptr
-        name: string
-        data: Vec of (int)
-    dlen = vec_len of (int)(data)
-    # Length (4 bytes big-endian)
-    vec_push of (int)(buf, (dlen  shr  24) & 0xFF)
-    vec_push of (int)(buf, (dlen  shr  16) & 0xFF)
-    vec_push of (int)(buf, (dlen  shr  8) & 0xFF)
-    vec_push of (int)(buf, dlen & 0xFF)
-    # Chunk type (4 bytes)
-    i = 0
-    crc_data = vec_new of (int)()
-    when i < 4 loop
-        b = native_load_u8(ptr_add(str_ptr(name), i))
-        vec_push of (int)(buf, b)
-        vec_push of (int)(&crc_data, b)
-        i = i + 1
+
+    # 4. Create DEFLATE stored-blocks zlib stream
+    var zlibBuf = buffer_new(rawScanlineBytes + 512)
+    # CMF = 0x78 (Deflate, 32K window), FLG = 0x01 (No dict, default)
+    buffer_push(zlibBuf, 0x78)
+    buffer_push(zlibBuf, 0x01)
+
+    let maxBlockSize = 32768
+    var curOffset = 0
+    when curOffset < rawScanlineBytes loop
+        let rem = rawScanlineBytes - curOffset
+        var blkSize = maxBlockSize
+        if blkSize > rem do blkSize = rem end
+        let isFinal = (curOffset + blkSize >= rawScanlineBytes)
+
+        var headerByte = 0
+        if isFinal do headerByte = 1 end
+        buffer_push(zlibBuf, headerByte)
+
+        # LEN (uint16 little endian)
+        buffer_push(zlibBuf, blkSize bit_and 255)
+        buffer_push(zlibBuf, (blkSize shr 8) bit_and 255)
+        # NLEN (ones complement of LEN)
+        let nlen = (blkSize bit_xor 0xFFFF) bit_and 0xFFFF
+        buffer_push(zlibBuf, nlen bit_and 255)
+        buffer_push(zlibBuf, (nlen shr 8) bit_and 255)
+
+        # Raw bytes
+        buffer_write_bytes(zlibBuf, (rd + curOffset) as ptr, blkSize)
+        curOffset = curOffset + blkSize
     end
-    # Chunk data
-    j = 0
-    when j < dlen loop
-        b = vec_get of (int)(data, j)
-        vec_push of (int)(buf, b)
-        vec_push of (int)(&crc_data, b)
-        j = j + 1
-    end
-    # CRC32
-    crc = _crc32(crc_data)
-    vec_push of (int)(buf, (crc  shr  24) & 0xFF)
-    vec_push of (int)(buf, (crc  shr  16) & 0xFF)
-    vec_push of (int)(buf, (crc  shr  8) & 0xFF)
-    vec_push of (int)(buf, crc & 0xFF)
+
+    # Adler-32 checksum of raw scanlines
+    let adler = adler32(rawData, rawScanlineBytes)
+    free(rawData)
+
+    buffer_push(zlibBuf, (adler shr 24) bit_and 255)
+    buffer_push(zlibBuf, (adler shr 16) bit_and 255)
+    buffer_push(zlibBuf, (adler shr 8) bit_and 255)
+    buffer_push(zlibBuf, adler bit_and 255)
+
+    # 5. IDAT Chunk
+    let idatLen = zlibBuf.len
+    buffer_push(outBuf, (idatLen shr 24) bit_and 255)
+    buffer_push(outBuf, (idatLen shr 16) bit_and 255)
+    buffer_push(outBuf, (idatLen shr 8) bit_and 255)
+    buffer_push(outBuf, idatLen bit_and 255)
+
+    buffer_push(outBuf, 0x49); buffer_push(outBuf, 0x44); buffer_push(outBuf, 0x41); buffer_push(outBuf, 0x54)
+    buffer_write_bytes(outBuf, zlibBuf.data, idatLen)
+
+    let idatCrc = crc32Chunk("IDAT", zlibBuf.data, idatLen)
+    buffer_free(zlibBuf)
+
+    buffer_push(outBuf, (idatCrc shr 24) bit_and 255)
+    buffer_push(outBuf, (idatCrc shr 16) bit_and 255)
+    buffer_push(outBuf, (idatCrc shr 8) bit_and 255)
+    buffer_push(outBuf, idatCrc bit_and 255)
+
+    # 6. IEND Chunk
+    buffer_push(outBuf, 0); buffer_push(outBuf, 0); buffer_push(outBuf, 0); buffer_push(outBuf, 0)
+    buffer_push(outBuf, 0x49); buffer_push(outBuf, 0x45); buffer_push(outBuf, 0x4E); buffer_push(outBuf, 0x44)
+    let iendCrc = 0xAE426082
+    buffer_push(outBuf, (iendCrc shr 24) bit_and 255)
+    buffer_push(outBuf, (iendCrc shr 16) bit_and 255)
+    buffer_push(outBuf, (iendCrc shr 8) bit_and 255)
+    buffer_push(outBuf, iendCrc bit_and 255)
+
+    out Success(outBuf)
 end.
+
 # ═══════════════════════════════════════════════════════
 # PNG Decoder
 # ═══════════════════════════════════════════════════════
 
-## Decode PNG bytes into an Image.
-func png_decode(data: Vec of (int)):
-    dlen = vec_len of (int)(data)
-    if dlen < 8 do
-        out Failure(str_new("PNG: too short"))
+func decodePng(data: ptr, len: int) -> Result:
+    if (data as int) == 0 || len < 8 do
+        out Failure("PNG data buffer too small or null")
     end
-    # Verify magic
-    if vec_get of (int)(data, 0) != PNG_MAGIC_0 or vec_get of (int)(data, 1) != PNG_MAGIC_1 do
-        out Failure(str_new("PNG: invalid magic"))
+    let d = data as int
+
+    # Validate 8-byte PNG signature
+    if native_read_u8(d, 0) != 0x89 || native_read_u8(d, 1) != 0x50 ||
+       native_read_u8(d, 2) != 0x4E || native_read_u8(d, 3) != 0x47 ||
+       native_read_u8(d, 4) != 0x0D || native_read_u8(d, 5) != 0x0A ||
+       native_read_u8(d, 6) != 0x1A || native_read_u8(d, 7) != 0x0A do
+        out Failure("invalid PNG signature")
     end
 
-    # Parse chunks
-    pos = 8
-    width = 0; height = 0; color_type = 0; bit_depth = 0
-    idat_data = vec_new of (int)()
+    var pos = 8
+    var width = 0
+    var height = 0
+    var bitDepth = 0
+    var colorType = -1
+    var format = PixelFormat.Rgba8
+    var bpp = 4
+    var hasIhdr = false
+    var hasIend = false
 
-    when pos + 8 <= dlen loop
-        chunk_len = (vec_get of (int)(data, pos)  shl  24) or (vec_get of (int)(data, pos+1)  shl  16)
-                  or (vec_get of (int)(data, pos+2)  shl  8) or vec_get of (int)(data, pos+3)
+    var idatBuf = buffer_new(len)
+
+    when pos + 12 <= len & !hasIend loop
+        let chunkLen = (native_read_u8(d, pos) shl 24) bit_or
+                       (native_read_u8(d, pos + 1) shl 16) bit_or
+                       (native_read_u8(d, pos + 2) shl 8) bit_or
+                       native_read_u8(d, pos + 3)
         pos = pos + 4
 
-        # Chunk type
-        t0 = vec_get of (int)(data, pos)
-        t1 = vec_get of (int)(data, pos+1)
-        t2 = vec_get of (int)(data, pos+2)
-        t3 = vec_get of (int)(data, pos+3)
+        let t0 = native_read_u8(d, pos)
+        let t1 = native_read_u8(d, pos + 1)
+        let t2 = native_read_u8(d, pos + 2)
+        let t3 = native_read_u8(d, pos + 3)
         pos = pos + 4
 
-        # IHDR
-        if t0 == 0x49 & t1 == 0x48 & t2 == 0x44 & t3 == 0x52 do
-            width = (vec_get of (int)(data, pos)  shl  24) or (vec_get of (int)(data, pos+1)  shl  16)
-                  or (vec_get of (int)(data, pos+2)  shl  8) or vec_get of (int)(data, pos+3)
-            height = (vec_get of (int)(data, pos+4)  shl  24) or (vec_get of (int)(data, pos+5)  shl  16)
-                   or (vec_get of (int)(data, pos+6)  shl  8) or vec_get of (int)(data, pos+7)
-            bit_depth = vec_get of (int)(data, pos+8)
-            color_type = vec_get of (int)(data, pos+9)
+        if chunkLen < 0 || pos + chunkLen + 4 > len do
+            buffer_free(idatBuf)
+            out Failure("corrupted or truncated PNG chunk length")
         end
 
-        # IDAT — accumulate compressed data
-        if t0 == 0x49 & t1 == 0x44 & t2 == 0x41 & t3 == 0x54 do
-            k = 0
-            when k < chunk_len loop
-                vec_push of (int)(&idat_data, vec_get of (int)(data, pos + k))
-                k = k + 1
+        let chunkDataPtr = (d + pos) as ptr
+        pos = pos + chunkLen
+
+        let expectedCrc = (native_read_u8(d, pos) shl 24) bit_or
+                          (native_read_u8(d, pos + 1) shl 16) bit_or
+                          (native_read_u8(d, pos + 2) shl 8) bit_or
+                          native_read_u8(d, pos + 3)
+        pos = pos + 4
+
+        # Verify CRC
+        let fullChunkForCrc = (d + pos - 4 - chunkLen - 4) as ptr
+        let calcCrc = crc32(fullChunkForCrc, chunkLen + 4)
+        if (calcCrc bit_and 0xFFFFFFFF) != (expectedCrc bit_and 0xFFFFFFFF) do
+            buffer_free(idatBuf)
+            out Failure("CRC mismatch in PNG chunk")
+        end
+
+        # Check chunk type
+        if !hasIhdr do
+            if !(t0 == 0x49 & t1 == 0x48 & t2 == 0x44 & t3 == 0x52) do
+                buffer_free(idatBuf)
+                out Failure("first chunk in PNG stream must be IHDR")
             end
         end
 
-        # IEND
-        if t0 == 0x49 & t1 == 0x45 & t2 == 0x4E & t3 == 0x44 do
-            break
-        end
+        if t0 == 0x49 & t1 == 0x48 & t2 == 0x44 & t3 == 0x52 do
+            # IHDR
+            if hasIhdr do
+                buffer_free(idatBuf)
+                out Failure("duplicate IHDR chunk")
+            end
+            if chunkLen != 13 do
+                buffer_free(idatBuf)
+                out Failure("invalid IHDR chunk length")
+            end
+            let cdp = chunkDataPtr as int
+            width = (native_read_u8(cdp, 0) shl 24) bit_or
+                    (native_read_u8(cdp, 1) shl 16) bit_or
+                    (native_read_u8(cdp, 2) shl 8) bit_or
+                    native_read_u8(cdp, 3)
+            height = (native_read_u8(cdp, 4) shl 24) bit_or
+                     (native_read_u8(cdp, 5) shl 16) bit_or
+                     (native_read_u8(cdp, 6) shl 8) bit_or
+                     native_read_u8(cdp, 7)
+            bitDepth = native_read_u8(cdp, 8)
+            colorType = native_read_u8(cdp, 9)
+            let compMethod = native_read_u8(cdp, 10)
+            let filterMethod = native_read_u8(cdp, 11)
+            let interlaceMethod = native_read_u8(cdp, 12)
 
-        pos = pos + chunk_len + 4;  # skip data + CRC
+            if width <= 0 || height <= 0 do
+                buffer_free(idatBuf)
+                out Failure("PNG dimensions must be strictly positive")
+            end
+            if bitDepth != 8 do
+                buffer_free(idatBuf)
+                out Failure("unsupported bit depth: only 8-bit PNG is supported in this profile")
+            end
+            if compMethod != 0 do
+                buffer_free(idatBuf)
+                out Failure("unsupported compression method")
+            end
+            if filterMethod != 0 do
+                buffer_free(idatBuf)
+                out Failure("unsupported filter method")
+            end
+            if interlaceMethod != 0 do
+                buffer_free(idatBuf)
+                out Failure("interlaced PNG is not supported in this profile")
+            end
+
+            if colorType == COLOR_GRAYSCALE do
+                format = PixelFormat.Gray8
+                bpp = 1
+            eif colorType == COLOR_RGB do
+                format = PixelFormat.Rgb8
+                bpp = 3
+            eif colorType == COLOR_RGBA do
+                format = PixelFormat.Rgba8
+                bpp = 4
+            else
+                buffer_free(idatBuf)
+                out Failure("unsupported color type: only Grayscale (0), RGB (2), and RGBA (6) are supported")
+            end
+            hasIhdr = true
+        eif t0 == 0x49 & t1 == 0x44 & t2 == 0x41 & t3 == 0x54 do
+            # IDAT
+            if !hasIhdr do
+                buffer_free(idatBuf)
+                out Failure("IDAT chunk appeared before IHDR")
+            end
+            buffer_write_bytes(idatBuf, chunkDataPtr, chunkLen)
+        eif t0 == 0x49 & t1 == 0x45 & t2 == 0x4E & t3 == 0x44 do
+            # IEND
+            if chunkLen != 0 do
+                buffer_free(idatBuf)
+                out Failure("IEND chunk must have 0 length")
+            end
+            hasIend = true
+        else
+            # Check if critical (first letter uppercase, 65..90)
+            if t0 >= 65 & t0 <= 90 do
+                buffer_free(idatBuf)
+                out Failure("unsupported critical chunk in PNG")
+            end
+        end
     end
 
-    # Decompress IDAT
-    raw = zlib_inflate(idat_data)
+    if !hasIhdr do
+        buffer_free(idatBuf)
+        out Failure("missing IHDR chunk")
+    end
+    if !hasIend do
+        buffer_free(idatBuf)
+        out Failure("truncated PNG stream: missing IEND chunk")
+    end
+    if idatBuf.len <= 0 do
+        buffer_free(idatBuf)
+        out Failure("PNG contains no IDAT data")
+    end
 
-    # Determine format
-    fmt = if color_type == PNG_RGBA do PixelFormat.FormatRgba
-          eif color_type == PNG_RGB do PixelFormat.FormatRgb
-          else PixelFormat.FormatGray
-          end
-    bpp = fmt
+    # Decompress zlib stream
+    let stride = width * bpp
+    let expectedScanlines = height * (stride + 1)
+    let inflateRes = inflateZlib(idatBuf.data, idatBuf.len, expectedScanlines + 1024)
+    buffer_free(idatBuf)
 
-    img = image_new(width, height, fmt)
-    src_pos = 0
-    y = 0
-    when y < height loop
-        filter_byte = vec_get of (int)(raw, src_pos)
-        src_pos = src_pos + 1
-        x = 0
-        when x < width * bpp loop
-            img.data[y * width * bpp + x] = vec_get of (int)(raw, src_pos)
-            src_pos = src_pos + 1
-            x = x + 1
+    if isFailure(inflateRes) do
+        out inflateRes
+    end
+    var scanlineBuf: Buffer = unwrap(inflateRes)
+    if scanlineBuf.len < expectedScanlines do
+        buffer_free(scanlineBuf)
+        out Failure("decompressed data shorter than expected scanlines")
+    end
+
+    # Create destination image
+    let imgRes = createImage(width, height, format)
+    if isFailure(imgRes) do
+        buffer_free(scanlineBuf)
+        out imgRes
+    end
+    var img: Image = unwrap(imgRes)
+
+    # Reconstruct scanlines with all 5 filters
+    let sbd = scanlineBuf.data as int
+    let dstD = img.data as int
+    let priorRow = alloc_zeroed(stride) as ptr
+    let pr = priorRow as int
+
+    var y = 0
+    var errorFilter = false
+    when y < height & !errorFilter loop
+        let rowStart = y * (stride + 1)
+        let filterType = native_read_u8(sbd, rowStart)
+        let rowDataStart = rowStart + 1
+        let curDstOffset = y * stride
+
+        if filterType == 0 do
+            # None
+            var x = 0
+            when x < stride loop
+                let val = native_read_u8(sbd, rowDataStart + x)
+                native_write_u8(dstD, curDstOffset + x, val)
+                native_write_u8(pr, x, val)
+                x = x + 1
+            end
+        eif filterType == 1 do
+            # Sub
+            var x = 0
+            when x < stride loop
+                let filt = native_read_u8(sbd, rowDataStart + x)
+                var left = 0
+                if x >= bpp do
+                    left = native_read_u8(dstD, curDstOffset + x - bpp)
+                end
+                let val = (filt + left) bit_and 255
+                native_write_u8(dstD, curDstOffset + x, val)
+                native_write_u8(pr, x, val)
+                x = x + 1
+            end
+        eif filterType == 2 do
+            # Up
+            var x = 0
+            when x < stride loop
+                let filt = native_read_u8(sbd, rowDataStart + x)
+                let up = native_read_u8(pr, x)
+                let val = (filt + up) bit_and 255
+                native_write_u8(dstD, curDstOffset + x, val)
+                native_write_u8(pr, x, val)
+                x = x + 1
+            end
+        eif filterType == 3 do
+            # Average
+            var x = 0
+            when x < stride loop
+                let filt = native_read_u8(sbd, rowDataStart + x)
+                var left = 0
+                if x >= bpp do
+                    left = native_read_u8(dstD, curDstOffset + x - bpp)
+                end
+                let up = native_read_u8(pr, x)
+                let val = (filt + ((left + up) / 2)) bit_and 255
+                native_write_u8(dstD, curDstOffset + x, val)
+                native_write_u8(pr, x, val)
+                x = x + 1
+            end
+        eif filterType == 4 do
+            # Paeth
+            var x = 0
+            when x < stride loop
+                let filt = native_read_u8(sbd, rowDataStart + x)
+                var left = 0
+                var leftUp = 0
+                if x >= bpp do
+                    left = native_read_u8(dstD, curDstOffset + x - bpp)
+                    leftUp = native_read_u8(pr, x - bpp)
+                end
+                let up = native_read_u8(pr, x)
+                let pred = paethPredictor(left, up, leftUp)
+                let val = (filt + pred) bit_and 255
+                native_write_u8(dstD, curDstOffset + x, val)
+                native_write_u8(pr, x, val)
+                x = x + 1
+            end
+        else
+            errorFilter = true
         end
         y = y + 1
     end
 
+    free(priorRow)
+    buffer_free(scanlineBuf)
+
+    if errorFilter do
+        freeImage(img)
+        out Failure("invalid scanline filter type (must be 0..4)")
+    end
+
     out Success(img)
 end.
+
+# ═══════════════════════════════════════════════════════
+# File I/O Helpers
+# ═══════════════════════════════════════════════════════
+
+func savePng(img: &Image, path: string) -> Result:
+    let encRes = encodePng(img)
+    if isFailure(encRes) do out encRes end
+    var buf: Buffer = unwrap(encRes)
+
+    let p = path as int
+    # O_WRONLY | O_CREAT | O_TRUNC = 0x601 (macOS/BSD) or 0x241 (Linux)
+    # Use standard open modes
+    let fd = sys_open(p, 0x601, 420)
+    if fd < 0 do
+        buffer_free(buf)
+        out Failure("cannot open file for writing: " + path)
+    end
+    let written = sys_write(fd, buf.data as int, buf.len)
+    sys_close(fd)
+    buffer_free(buf)
+
+    if written < 0 do
+        out Failure("failed to write PNG data to file: " + path)
+    end
+    out Success(true)
+end.
+
+func loadPng(path: string) -> Result:
+    let p = path as int
+    let fd = sys_open(p, 0, 0)
+    if fd < 0 do
+        out Failure("cannot open file for reading: " + path)
+    end
+    let sz = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+
+    if sz <= 0 || sz > 1073741824 do
+        sys_close(fd)
+        out Failure("invalid file size")
+    end
+
+    let fileBuf = alloc(sz) as ptr
+    let bytesRead = sys_read(fd, fileBuf as int, sz)
+    sys_close(fd)
+
+    if bytesRead < sz do
+        free(fileBuf)
+        out Failure("failed to read full file content")
+    end
+
+    let decRes = decodePng(fileBuf, sz)
+    free(fileBuf)
+    out decRes
+end.
+
+export encodePng, decodePng, savePng, loadPng
+export crc32, crc32Update, crc32Chunk, adler32

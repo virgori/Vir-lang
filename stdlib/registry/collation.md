@@ -3,14 +3,13 @@ module: collation
 title: Collation
 summary: Unicode collation compare + sort key — namespace collation.*.
 source:
-  - name: collation
+  - name: str.collation
     path: vir/str/collation.vri
-status: closed
+status: draft
 notes: >-
-  Thin surface: compare + key → Buffer. Full UCA/data for pinned Unicode version
-  promised; Latin subset = debt. No compareCi. Sort keys built with Buffer not
-  StringBuilder. Locale tailoring later. Shared Unicode version pin (pre-UCD;
-  see unicode.md). No .vri until map.
+  Thin surface: compare + key → Buffer. Complete Unicode 17.0.0 DUCET,
+  non-ignorable tertiary ordering. No compareCi or locale tailoring.
+  Sort keys use Buffer. Shared pin and provenance in unicode.md.
 ---
 
 # Collation
@@ -22,14 +21,19 @@ collation.compare(a, b) -> int     # <0 / 0 / >0
 collation.key(s) -> Buffer         # binary sort key
 ```
 
-Target: conform to the collation algorithm and data for the **stdlib Unicode
-version**. Current Latin/DUCET **subset** = **non-conforming implementation
-debt** — do not lower the public contract to “Latin only.”
+Default ordering is **non-ignorable tertiary UCA**, with canonical NFD,
+contractions (including discontiguous matching), expansions and implicit weights.
+The generated table contains all 39,749 DUCET entries. Native verification
+checks 208,039 adjacent valid sequences in the official non-ignorable short
+ordering corpus; 30 ill-formed surrogate rows are rejected by the strict UTF-8
+input contract. Shifted alternate weighting is not exposed. Keys are binary,
+version-dependent values and must not be persisted across Unicode upgrades.
 
 Locale-specific tailoring is **out** of this pass.
 
 Shares the **stdlib Unicode data version** with [`unicode`](unicode.md)
-(pin: **`pre-UCD`**) and sibling text modules.
+(pin: **`17.0.0`**) and sibling text modules. Public string inputs inherit
+VIRC-ISS-0089; Slice/Buffer internals remain length-bearing.
 
 ## Boundary
 

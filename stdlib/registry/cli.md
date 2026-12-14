@@ -233,12 +233,12 @@ Empty `options`: must not complete (exact signal TBD: panic / `throw` / loop —
 ### Example
 
 ```vir
-var colors = vec_new()
-vec_push(colors, "Red")
-vec_push(colors, "Green")
-vec_push(colors, "Blue")
+var colors = vec.new()
+vec.push(colors, "Red")
+vec.push(colors, "Green")
+vec.push(colors, "Blue")
 let selected = cli.choose("Color?", colors)
-io.println(vec_get(colors, selected))
+io.println(vec.get(colors, selected))
 ```
 
 ### See also
@@ -275,8 +275,8 @@ Shows `prompt` and reads a secret from the terminal.
 - Prefer Vir cleanup:
 
 ```vir
-disable_echo()
-ensure restore_echo()
+terminal.disableEcho()
+ensure terminal.restoreEcho()
 ```
 
 - Line ending is not part of the returned string (same strip rules as `io.readln`).
@@ -362,15 +362,15 @@ None as `Result` in the basic contract.
 ### Example
 
 ```vir
-var tags = vec_new()
-vec_push(tags, "Vir")
-vec_push(tags, "Compiler")
-vec_push(tags, "Runtime")
+var tags = vec.new()
+vec.push(tags, "Vir")
+vec.push(tags, "Compiler")
+vec.push(tags, "Runtime")
 let selected = cli.multi("Tags?", tags)
 var i = 0
-when i < vec_len(selected) loop
-    let idx = vec_get(selected, i)
-    io.println(vec_get(tags, idx))
+when i < vec.len(selected) loop
+    let idx = vec.get(selected, i)
+    io.println(vec.get(tags, idx))
     i = i + 1
 end
 ```

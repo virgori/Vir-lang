@@ -1,0 +1,245 @@
+# SQL value ownership and shared growable storage. No database driver dependency.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import alloc, free from alloc
+import str_byte_len, str_from_bytes, str_free, i64_to_str from string.legacy
+import utf8_is_valid from str.unicode
+import Result from result
+
+enum SqlDialect:
+    Postgres = 1
+    SQLite = 2
+    MySQL = 3
+end.
+
+enum SqlType:
+    Null = 0
+    Integer = 1
+    Real = 2
+    Text = 3
+    Blob = 4
+    Boolean = 5
+end.
+
+enum SqlErrorCode:
+    Encoding = 1
+    Syntax = 2
+    Unsupported = 3
+    MultipleStatements = 4
+    Parameter = 5
+    Identifier = 6
+    State = 7
+    Dialect = 8
+end.
+
+entity SqlError:
+    code: SqlErrorCode
+    offset: int
+    message: string
+end.
+
+# Heap-owned typed payload. The fixed layout is storage, not a capacity limit.
+entity SqlPayload:
+    tag: int
+    integral: int
+    fractional: float
+    content: string
+end.
+
+entity SqlValue:
+    storage: int
+
+    method kind() -> SqlType:
+        out sqlPayload(this.storage).tag as SqlType
+    end
+    method asInt() -> int:
+        let item = sqlPayload(this.storage)
+        if item.tag != 1 & item.tag != 5 do panic("sql: parameter is not integer/boolean") end
+        out item.integral
+    end
+    method asReal() -> float:
+        let item = sqlPayload(this.storage)
+        if item.tag != 2 do panic("sql: parameter is not real") end
+        out item.fractional
+    end
+    method asText() -> string:
+        let item = sqlPayload(this.storage)
+        if item.tag != 3 do panic("sql: parameter is not text") end
+        out sqlCopy(item.content)
+    end
+    method asBytes() -> Buffer:
+        let item = sqlPayload(this.storage); address = (item.content as ptr) as int
+        if item.tag != 3 & item.tag != 4 do panic("sql: parameter is not text/blob") end
+        var bytes = buffer_new(str_byte_len(address as string))
+        buffer_write_bytes(bytes, address as ptr, str_byte_len(address as string))
+        out bytes
+    end
+    method asBool() -> bool:
+        let item = sqlPayload(this.storage)
+        if item.tag != 5 do panic("sql: parameter is not boolean") end
+        out item.integral != 0
+    end
+    method byteLength() -> int:
+        out str_byte_len(sqlPayload(this.storage).content)
+    end
+    method clone() -> SqlValue:
+        out SqlValue(storage: sqlCloneValue(this.storage))
+    end
+    method free():
+        sqlReleaseValue(this.storage)
+        this.storage = 0
+    end
+end.
+
+entity SqlStatement:
+    text: string
+    parameters: Buffer
+
+    method sqlText() -> string:
+        out sqlCopy(this.text)
+    end
+    method parameterCount() -> int:
+        out this.parameters.len / 8
+    end
+    method parameter(index: int) -> SqlValue:
+        if index < 0 || index >= this.parameters.len / 8 do panic("sql: parameter index out of bounds") end
+        out SqlValue(storage: sqlCloneValue(native_read_i64(this.parameters.data, index * 8)))
+    end
+    method free():
+        sqlReleaseParameters(this.parameters)
+        str_free(this.text)
+        this.text = 0 as string
+    end
+end.
+
+func sqlPayload(address: int) -> SqlPayload:
+    if address == 0 do panic("sql: value already freed") end
+    out address as SqlPayload
+end.
+
+func sqlCopy(text: string) -> string:
+    out str_from_bytes(text as ptr, str_byte_len(text))
+end.
+
+func sqlAppend(ref target: Buffer, text: string):
+    buffer_write_bytes(target, text as ptr, str_byte_len(text))
+end.
+
+func sqlTake(ref target: Buffer) -> string:
+    let text = str_from_bytes(target.data, target.len)
+    buffer_free(target)
+    out text
+end.
+
+func sqlIntegerText(ref target: Buffer, value: int):
+    let text = (i64_to_str(value) as ptr) as int
+    sqlAppend(target, text as string)
+    str_free(text as string)
+end.
+
+func sqlNewValue(tag: int) -> int:
+    let address = (alloc(32) as ptr) as int
+    if address == 0 do panic("sql: value allocation failed") end
+    let item = address as SqlPayload
+    item.tag = tag
+    item.integral = 0
+    item.fractional = 0.0
+    item.content = sqlCopy("")
+    out address
+end.
+
+func sqlValueText(text: string, tag: int) -> SqlValue:
+    let address = sqlNewValue(tag); item = address as SqlPayload
+    str_free(item.content)
+    item.content = sqlCopy(text)
+    out SqlValue(storage: address)
+end.
+
+func sqlCloneValue(address: int) -> int:
+    let source = sqlPayload(address); result = sqlNewValue(source.tag)
+        target = result as SqlPayload
+    target.integral = source.integral
+    target.fractional = source.fractional
+    str_free(target.content)
+    target.content = sqlCopy(source.content)
+    out result
+end.
+
+func sqlReleaseValue(address: int):
+    if address == 0 do out end
+    let item = address as SqlPayload
+    str_free(item.content)
+    free(address as ptr)
+end.
+
+func sqlReleaseParameters(ref parameters: Buffer):
+    var index = 0
+    when index < parameters.len loop
+        sqlReleaseValue(native_read_i64(parameters.data, index))
+        index = index + 8
+    end
+    buffer_free(parameters)
+end.
+
+func sqlAlpha(byte: int) -> bool:
+    out (byte >= 65 & byte <= 90) || (byte >= 97 & byte <= 122) || byte == 95 || byte >= 128
+end.
+
+func sqlDigit(byte: int) -> bool:
+    out byte >= 48 & byte <= 57
+end.
+
+func sqlSpace(byte: int) -> bool:
+    out byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 12
+end.
+
+func sqlUpper(byte: int) -> int:
+    if byte >= 97 & byte <= 122 do out byte - 32 end
+    out byte
+end.
+
+func sqlIdentifier(name: string) -> bool:
+    let
+        source = (name as ptr) as int
+        count = str_byte_len(name)
+    if count == 0 || !utf8_is_valid(source as ptr, count) do out false end
+    var
+        index = 0
+        first = true
+    when index < count loop
+        let byte = native_read_u8(source, index)
+        if byte == 46 do
+            if first do out false end
+            first = true
+        else
+            if !sqlAlpha(byte) & (first || !sqlDigit(byte)) do out false end
+            first = false
+        end
+        index = index + 1
+    end
+    out !first
+end.
+
+func sqlQuoteIdentifier(name: string) -> Result of (string, SqlError):
+    let
+        source = (name as ptr) as int
+        size = str_byte_len(name)
+    if !sqlIdentifier(source as string) do out Result.Failure(SqlError(code: SqlErrorCode.Identifier, offset: 0, message: "invalid identifier path")) end
+    var
+        target = buffer_new(size + 8)
+        index = 0
+    buffer_push(target, 34)
+    when index < size loop
+        let byte = native_read_u8(source, index)
+        if byte == 46 do sqlAppend(target, "\".\"")
+        else buffer_push(target, byte) end
+        index = index + 1
+    end
+    buffer_push(target, 34)
+    out Result.Success(sqlTake(target))
+end.
+
+export SqlDialect, SqlType, SqlErrorCode, SqlError, SqlValue, SqlStatement
+export sqlCopy, sqlAppend, sqlTake, sqlIntegerText, sqlNewValue, sqlValueText
+export sqlPayload, sqlCloneValue, sqlReleaseValue, sqlReleaseParameters
+export sqlAlpha, sqlDigit, sqlSpace, sqlUpper, sqlIdentifier, sqlQuoteIdentifier

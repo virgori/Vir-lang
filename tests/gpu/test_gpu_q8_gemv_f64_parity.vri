@@ -1,0 +1,369 @@
+##
+ * tests/gpu/test_gpu_q8_gemv_f64_parity.vri — Q8_0 Metal GPU Float64 Precision & Zero-Copy Suite
+ * ==============================================================================================
+ * Validates:
+ * 1. Zero-copy host memory wrapping via gpu_buffer_from_host_ptr
+ * 2. Multi-shape double-precision Q8_0 GEMV numerical parity (gpu_q8_gemv_f64 and gpu_q8_gemv_f64_ext)
+ * 3. Robust fail-closed bounds checking for f64 activations and output buffers
+ * 4. Clean GPU lifecycle teardown without traps
+ *
+ * Resolves VIRC-ISS-0102.
+ ##
+
+include types
+import gpu_init, gpu_shutdown, gpu_alloc, gpu_buffer_from_host_ptr, gpu_free,
+       gpu_q8_gemv_f64, gpu_q8_gemv_f64_ext, GpuBuffer from gpu
+
+func f64_scale_bits(scale_id: int) -> int:
+    if scale_id == 0 do out 0x3FE0000000000000 end # 0.5
+    if scale_id == 1 do out 0x3FD0000000000000 end # 0.25
+    if scale_id == 2 do out 0x3FC0000000000000 end # 0.125
+    out 0x3FF0000000000000 # 1.0
+end.
+
+func f64_scale_float(scale_id: int) -> float:
+    if scale_id == 0 do out 0.5 end
+    if scale_id == 1 do out 0.25 end
+    if scale_id == 2 do out 0.125 end
+    out 1.0
+end.
+
+# Allocates page-aligned memory on macOS ARM64 using sys_mmap
+func alloc_page_aligned(bytes: int) -> int:
+    # Darwin sys_mmap syscall: SYS_MMAP = 0x20000c5 (197)
+    # prot = PROT_READ (0x1) | PROT_WRITE (0x2) = 0x3
+    # flags = MAP_PRIVATE (0x2) | MAP_ANON (0x1000) = 0x1002
+    out syscall6(0x20000c5, 0, bytes, 0x3, 0x1002, -1, 0)
+end.
+
+func free_page_aligned(addr: int, bytes: int):
+    # Darwin sys_munmap syscall: SYS_MUNMAP = 0x2000049 (73)
+    syscall2(0x2000049, addr, bytes)
+end.
+
+# Exact IEEE-754 binary64 encode of a small integer (|n| < 2^52), integer ops only.
+func encode_f64_from_int(n: int) -> int:
+    if n == 0 do out 0 end
+    var neg = 0
+    var m = n
+    if n < 0 do
+        neg = 1
+        m = 0 - n
+    end
+    var p = 0
+    var pw = 1
+    when (pw * 2) <= m loop
+        pw = pw * 2
+        p = p + 1
+    end
+    let frac = (m - pw) shl (52 - p)
+    let exp_field = p + 1023
+    out (neg shl 63) or (exp_field shl 52) or frac
+end.
+
+# Exact decode of an IEEE-754 binary64 value into (value * 8) as an integer.
+# Returns INEXACT_SENTINEL when value*8 is not an exact integer (precision loss visible to test).
+func decode_f64_times8(bits: int) -> int:
+    let sentinel = 4611686018427387904
+    if (bits and 0x7FFFFFFFFFFFFFFF) == 0 do out 0 end
+    let sign = (bits shr 63) and 1
+    let e = (bits shr 52) and 0x7FF
+    if e == 0x7FF do out sentinel end
+    let frac = bits and 0xFFFFFFFFFFFFF
+    let mant = frac or (1 shl 52)
+    let sh = e - 1023 - 52 + 3
+    var v = 0
+    if sh >= 0 do
+        v = mant shl sh
+    else
+        let rs = 0 - sh
+        if rs > 62 do out sentinel end
+        let low_mask = (1 shl rs) - 1
+        if (mant and low_mask) != 0 do out sentinel end
+        v = mant shr rs
+    end
+    if sign == 1 do out 0 - v end
+    out v
+end.
+
+func scale_times8(scale_id: int) -> int:
+    if scale_id == 0 do out 4 end   # 0.5
+    if scale_id == 1 do out 2 end   # 0.25
+    if scale_id == 2 do out 1 end   # 0.125
+    out 8                           # 1.0
+end.
+
+func act_value(c: int) -> int:
+    out (c mod 7) - 3
+end.
+
+# Fills a Q8_0 matrix region (rows x cols, 40-byte blocks) at base+offset and returns nothing.
+# Quants q=((r+b+e) mod 31)-15, scales in {0.5,0.25,0.125,1.0}; padded tail quants are zero.
+func fill_matrix(base: int, offset_bytes: int, rows: int, cols: int, row_stride: int):
+    let blocks_per_row = (cols + 31) / 32
+    var r = 0
+    when r < rows loop
+        var b = 0
+        when b < blocks_per_row loop
+            let blk_addr = base + offset_bytes + r * row_stride + b * 40
+            let scale_id = (r + b) mod 3
+            native_write_i64(blk_addr, 0, f64_scale_bits(scale_id))
+            var e = 0
+            when e < 32 loop
+                var q_val = 0
+                if (b * 32 + e) < cols do q_val = ((r + b + e) mod 31) - 15 end
+                var q_u8 = q_val
+                if q_val < 0 do q_u8 = 256 + q_val end
+                native_write_u8(blk_addr, 8 + e, q_u8)
+                e = e + 1
+            end
+            b = b + 1
+        end
+        r = r + 1
+    end
+end.
+
+# Exact integer reference: returns (sum_c scale*q*act) * 8 for one row.
+func reference_row_times8(r: int, cols: int) -> int:
+    let blocks_per_row = (cols + 31) / 32
+    var total = 0
+    var b = 0
+    when b < blocks_per_row loop
+        var bsum = 0
+        var e = 0
+        when e < 32 loop
+            let c = b * 32 + e
+            if c < cols do
+                let q_val = ((r + b + e) mod 31) - 15
+                bsum = bsum + q_val * act_value(c)
+            end
+            e = e + 1
+        end
+        total = total + bsum * scale_times8((r + b) mod 3)
+        b = b + 1
+    end
+    out total
+end.
+
+# Compares each GPU f64 output (decoded exactly) against the exact reference. Returns mismatch count.
+func compare_outputs(out_base: int, rows: int, cols: int) -> int:
+    var bad = 0
+    var r = 0
+    when r < rows loop
+        let got = decode_f64_times8(native_read_i64(out_base, r * 8))
+        let want = reference_row_times8(r, cols)
+        if got != want do
+            print("  MISMATCH row=")
+            print(r)
+            print("  got*8=")
+            print(got)
+            print("  want*8=")
+            print(want)
+            bad = bad + 1
+        end
+        r = r + 1
+    end
+    out bad
+end.
+
+func verify_f64_shape(rows: int, cols: int, offset_bytes: int, label: string) -> int:
+    print("--------------------------------------------------")
+    print("Testing F64 Shape: ")
+    print(label)
+
+    let blocks_per_row = (cols + 31) / 32
+    let row_stride = blocks_per_row * 40
+    let total_matrix_bytes = offset_bytes + rows * row_stride
+
+    var matrix_buf = gpu_alloc(total_matrix_bytes)
+    var act_buf = gpu_alloc(cols * 8)
+    var out_buf = gpu_alloc(rows * 8)
+
+    var ci = 0
+    when ci < cols loop
+        native_write_i64(act_buf.device_ptr, ci * 8, encode_f64_from_int(act_value(ci)))
+        ci = ci + 1
+    end
+    fill_matrix(matrix_buf.device_ptr, offset_bytes, rows, cols, row_stride)
+
+    # Poison output so an un-executed kernel cannot pass
+    var r = 0
+    when r < rows loop
+        native_write_i64(out_buf.device_ptr, r * 8, 0x7FF8DEADBEEF0001)
+        r = r + 1
+    end
+
+    let res = gpu_q8_gemv_f64_ext(&matrix_buf, offset_bytes, &act_buf, &out_buf, rows, cols, row_stride)
+    var bad = 0
+    if res == 0 do
+        print("FAIL: gpu_q8_gemv_f64_ext returned 0")
+        bad = 1
+    else
+        bad = compare_outputs(out_buf.device_ptr, rows, cols)
+    end
+
+    gpu_free(&matrix_buf)
+    gpu_free(&act_buf)
+    gpu_free(&out_buf)
+
+    if bad > 0 do
+        print("FAIL: numerical divergence detected")
+        out 0
+    end
+    print("PASS: shape verified (exact bitwise value match)")
+    out 1
+end.
+
+# GPU must read weights from, and write results to, host-owned page-aligned memory (zero-copy).
+func verify_zero_copy_gemv(rows: int, cols: int) -> int:
+    print("--------------------------------------------------")
+    print("Testing Zero-Copy GEMV (GPU reads/writes host-owned mmap pages)")
+    let page = 16384
+    let blocks_per_row = (cols + 31) / 32
+    let row_stride = blocks_per_row * 40
+    let mat_host = alloc_page_aligned(page)
+    let out_host = alloc_page_aligned(page)
+    if mat_host <= 0 || out_host <= 0 do
+        print("FAIL: alloc_page_aligned failed")
+        out 0
+    end
+    fill_matrix(mat_host, 0, rows, cols, row_stride)
+    var r = 0
+    when r < rows loop
+        native_write_i64(out_host, r * 8, 0x7FF8DEADBEEF0001)
+        r = r + 1
+    end
+
+    var mat_w = gpu_buffer_from_host_ptr(mat_host as ptr, page)
+    var out_w = gpu_buffer_from_host_ptr(out_host as ptr, page)
+    var act_buf = gpu_alloc(cols * 8)
+    if mat_w.raw_buffer == (0 as ptr) || out_w.raw_buffer == (0 as ptr) do
+        print("FAIL: wrap returned null")
+        out 0
+    end
+    var ci = 0
+    when ci < cols loop
+        native_write_i64(act_buf.device_ptr, ci * 8, encode_f64_from_int(act_value(ci)))
+        ci = ci + 1
+    end
+
+    let res = gpu_q8_gemv_f64(&mat_w, &act_buf, &out_w, rows, cols, row_stride)
+    var bad = 0
+    if res == 0 do
+        print("FAIL: dispatch on wrapped buffers returned 0")
+        bad = 1
+    else
+        # Read results through the ORIGINAL host pointer, not through the Metal buffer.
+        bad = compare_outputs(out_host, rows, cols)
+    end
+
+    gpu_free(&mat_w)
+    gpu_free(&out_w)
+    gpu_free(&act_buf)
+    free_page_aligned(mat_host, page)
+    free_page_aligned(out_host, page)
+    if bad > 0 do
+        print("FAIL: zero-copy GEMV mismatch")
+        out 0
+    end
+    print("PASS: zero-copy GEMV exact match")
+    out 1
+end.
+
+func main:
+    print("=== Test 1: Subsystem Initialization ===")
+    let init_ok = gpu_init()
+    if not init_ok do
+        print("FAIL: gpu_init returned false")
+        out 1
+    end
+    print("GPU Init: PASS")
+
+    print("=== Test 2: Zero-Copy Host Memory Buffer Wrapping ===")
+    let page_size = 16384 # 16KB Apple Silicon page size
+    let page_ptr = alloc_page_aligned(page_size)
+    if page_ptr <= 0 do
+        print("FAIL: alloc_page_aligned failed")
+        out 1
+    end
+
+    # Write signature to host memory
+    native_write_i64(page_ptr, 0, 0x123456789ABCDEF0)
+
+    var wrapped = gpu_buffer_from_host_ptr(page_ptr as ptr, page_size)
+    if wrapped.device_ptr == 0 || wrapped.raw_buffer == (0 as ptr) do
+        print("FAIL: gpu_buffer_from_host_ptr returned null buffer")
+        out 1
+    end
+    if wrapped.size != page_size do
+        print("FAIL: wrapped buffer size mismatch")
+        out 1
+    end
+
+    # Verify device_ptr points to the same underlying contents
+    let read_sig = native_read_i64(wrapped.device_ptr, 0)
+    if read_sig != 0x123456789ABCDEF0 do
+        print("FAIL: zero-copy data mismatch")
+        out 1
+    end
+    print("Zero-Copy Wrapping: PASS")
+    gpu_free(&wrapped)
+    free_page_aligned(page_ptr, page_size)
+
+    print("=== Test 3: Multi-Shape F64 Q8_0 Parity Verification ===")
+    if verify_f64_shape(1, 32, 0, "1x32 single block") == 0 do out 1 end
+    if verify_f64_shape(4, 64, 0, "4x64 multi-block") == 0 do out 1 end
+    if verify_f64_shape(7, 50, 0, "7x50 unaligned tail") == 0 do out 1 end
+    if verify_f64_shape(8, 128, 128, "8x128 offset=128") == 0 do out 1 end
+    if verify_f64_shape(67, 100, 0, "67x100 row+col tail") == 0 do out 1 end
+    if verify_f64_shape(256, 2048, 0, "256x2048 Gemma-width") == 0 do out 1 end
+
+    print("=== Test 3b: Zero-Copy GEMV through wrapped host pages ===")
+    if verify_zero_copy_gemv(8, 128) == 0 do out 1 end
+
+    print("=== Test 3c: Misaligned host pointer is rejected (fail-closed) ===")
+    let mis_page = alloc_page_aligned(32768)
+    var mis = gpu_buffer_from_host_ptr((mis_page + 64) as ptr, 16384)
+    if mis.raw_buffer != (0 as ptr) || mis.device_ptr != 0 || mis.size != 0 do
+        print("FAIL: misaligned host pointer was accepted")
+        out 1
+    end
+    # Non-page-multiple length must also be rejected
+    var short_len = gpu_buffer_from_host_ptr(mis_page as ptr, 4096)
+    if short_len.raw_buffer != (0 as ptr) do
+        print("FAIL: non-page-multiple length was accepted")
+        out 1
+    end
+    free_page_aligned(mis_page, 32768)
+    print("Misaligned Rejection: PASS")
+
+    print("=== Test 4: Fail-Closed Bounds Checking ===")
+    var dummy_mat = gpu_alloc(128)
+    var dummy_act = gpu_alloc(32)
+    var dummy_out = gpu_alloc(32)
+
+    # Negative dimensions
+    if gpu_q8_gemv_f64_ext(&dummy_mat, 0, &dummy_act, &dummy_out, -1, 32, 40) != 0 do
+        print("FAIL: negative rows accepted")
+        out 1
+    end
+    # Buffer under-allocated for f64 activations (needs cols * 8 = 256 bytes, only has 32)
+    if gpu_q8_gemv_f64_ext(&dummy_mat, 0, &dummy_act, &dummy_out, 1, 32, 40) != 0 do
+        print("FAIL: undersized activation buffer accepted")
+        out 1
+    end
+    # Offset exceeding buffer size
+    if gpu_q8_gemv_f64_ext(&dummy_mat, 200, &dummy_act, &dummy_out, 1, 32, 40) != 0 do
+        print("FAIL: out-of-bounds offset accepted")
+        out 1
+    end
+    gpu_free(&dummy_mat)
+    gpu_free(&dummy_act)
+    gpu_free(&dummy_out)
+    print("Fail-Closed Gates: PASS")
+
+    print("=== Test 5: Clean GPU Subsystem Shutdown ===")
+    gpu_shutdown()
+    print("GPU Shutdown: PASS (exit 0)")
+    out 0
+end.

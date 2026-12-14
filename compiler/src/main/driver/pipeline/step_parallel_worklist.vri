@@ -1,0 +1,280 @@
+##
+ * compiler/src/main/driver/pipeline/step_parallel_worklist.vri — Parallel AST Worklist & Leaf Inline Filter
+ * ========================================================================================================
+ * VIRC-ISS-0153: Builds a deterministic SoA AST worklist before sys_fork so parallel workers stream
+ * AST -> Typed HIR -> MIR -> SSA -> Opt -> LIR -> RegAlloc -> MC -> ARM64 inside per-function native
+ * arena: scopes without upfront whole-program MIR materialization.
+ ##
+
+# Work item kinds for parallel streaming lowering:
+const VIRC_WORK_FUNC: int        = 0
+const VIRC_WORK_GLOBAL_INIT: int = 1
+const VIRC_WORK_ASYNC_CTOR: int  = 2
+const VIRC_WORK_ASYNC_POLL: int  = 3
+const VIRC_WORK_METHOD: int      = 4
+
+# Sound superset filter for tiny straight-line leaf functions that can pass mir_callee_straight_line_blocks.
+func vircAstNodeMayInline(node: &AstNode) -> int:
+    if (node as i64) == 0 do out 1 end
+    let nt = ast_node_type_of(node)
+    if nt == AstType.IfStmt || nt == AstType.WhileStmt || nt == AstType.WhenStmt ||
+       nt == AstType.LoopStmt || nt == AstType.ForRange || nt == AstType.CaseExpr ||
+       nt == AstType.Call || nt == AstType.BuiltinCall || nt == AstType.MethodCall ||
+       nt == AstType.TryStmt || nt == AstType.ThrowStmt || nt == AstType.ArenaBlock ||
+       nt == AstType.EnsureBlock || nt == AstType.RevertBlock || nt == AstType.LiteralStr ||
+       nt == AstType.InterpExpr || nt == AstType.ArrayLiteral || nt == AstType.EntityLiteral ||
+       nt == AstType.DictLiteral || nt == AstType.TupleExpr || nt == AstType.EnumConstruct ||
+       nt == AstType.PrintStmt || nt == AstType.InputExpr || nt == AstType.AwaitExpr ||
+       nt == AstType.TaskExpr || nt == AstType.WaitExpr || nt == AstType.SendStmt ||
+       nt == AstType.RecvExpr || nt == AstType.SelectStmt || nt == AstType.AddrOf ||
+       nt == AstType.MapExpr || nt == AstType.BundleExpr || nt == AstType.PatternExpr ||
+       nt == AstType.QuantizeExpr || nt == AstType.InferBlock || nt == AstType.TrainBlock do
+        out 0
+    end
+    let nc = ast_node_child_count(node)
+    var i = 0
+    when i < nc loop
+        if vircAstNodeMayInline(ast_node_child(node, i)) == 0 do
+            out 0
+        end
+        i = i + 1
+    end
+    out 1
+end.
+
+func vircAstMayBeInlineLeaf(fn_ast: &AstNode) -> int:
+    if (fn_ast as i64) == 0 do out 0 end
+    if (fn_ast.int_val and AST_FUNC_ASYNC) != 0 do out 0 end
+    let nc = ast_node_child_count(fn_ast)
+    var body = 0 as AstNode
+    var i = 0
+    when i < nc loop
+        let ch = ast_node_child(fn_ast, i)
+        let ct = ast_node_type_of(ch)
+        if ct == AstType.EnsureBlock || ct == AstType.RevertBlock || ct == AstType.RefParam || ct == AstType.OutParam do
+            out 0
+        end
+        if ct == AstType.ParamDef & ch.int_val != 0 do
+            out 0
+        end
+        if ct == AstType.Block do
+            body = ch
+        end
+        i = i + 1
+    end
+    if (body as i64) == 0 do out 0 end
+    if ast_node_child_count(body) > 10 do out 0 end
+    out vircAstNodeMayInline(body)
+end.
+
+func vircAstCountNodes(node: &AstNode, cap: int) -> int:
+    if (node as i64) == 0 || cap <= 0 do out 0 end
+    var total = 1
+    let nc = ast_node_child_count(node)
+    var i = 0
+    when i < nc & total < cap loop
+        total = total + vircAstCountNodes(ast_node_child(node, i), cap - total)
+        i = i + 1
+    end
+    out total
+end.
+
+func vircParallelWorkWeight(kind: int, ast_node: i64) -> int:
+    if kind == VIRC_WORK_GLOBAL_INIT || ast_node == 0 do out 8 end
+    let n_ast = vircAstCountNodes(ast_node as AstNode, 4096)
+    out 4 + n_ast + ((n_ast * n_ast) / 64)
+end.
+
+func vircParallelRegisterSymbol(mc_mod: &MCModule, raw_name: i64, target_arch: int, target_fmt: int):
+    if raw_name != 0 do
+        mc_verify_register_symbol(raw_name as string)
+    end
+    let f_name = fat_str_to_cstr(raw_name)
+    if vircParallelIsElfForeign(target_fmt, target_arch, f_name) == 0 do
+        mc_module_add_symbol(mc_mod, mc_symbol_new(f_name as string, 1, 1, 0, 0))
+    end
+end.
+
+func vircParallelBuildWorklist(mc_mod: &MCModule, ast: &AstNode, target_arch: int, target_fmt: int, opt_level: int) -> (i64, i64, i64, i64, i64, i64, i64, int):
+    mc_verify_ensure_init()
+    var w_fids = vec_new_rt()
+    var w_nodes = vec_new_rt()
+    var w_kinds = vec_new_rt()
+    var w_names = vec_new_rt()
+    var w_mods = vec_new_rt()
+    var w_ents = vec_new_rt()
+    var inline_mir_funcs = vec_new_rt()
+
+    let ginit_name = fat_str_new("__vir_global_init")
+    w_fids = vec_push_rt(w_fids, 0)
+    w_nodes = vec_push_rt(w_nodes, 0)
+    w_kinds = vec_push_rt(w_kinds, VIRC_WORK_GLOBAL_INIT)
+    w_names = vec_push_rt(w_names, ginit_name as i64)
+    w_mods = vec_push_rt(w_mods, fat_str_new("") as i64)
+    w_ents = vec_push_rt(w_ents, 0)
+    vircParallelRegisterSymbol(mc_mod, ginit_name as i64, target_arch, target_fmt)
+
+    var fid = 1
+    var has_main = 0
+    var has_custom = 0
+    var cur_mod = fat_str_new("")
+    var emitted_method_names = vec_new_rt()
+    let emitted_method_hash = hash_table_new()
+    let child_count = ast_node_child_count(ast)
+    var i = 0
+    when i < child_count loop
+        var child = ast_node_child(ast, i)
+        var nt = ast_node_type_of(child)
+        if nt == AstType.ModuleStmt do
+            if fat_str_len(ast_node_name(child)) > 0 do
+                cur_mod = ast_node_name(child)
+            end
+        end
+        var is_entry_attr = 0
+        var is_no_opt_attr = 0
+        if nt == AstType.BindAttr || nt == AstType.ExposeAttr do
+            if nt == AstType.BindAttr & fat_cstr_eq(ast_node_name(child), "entry") == 1 do
+                is_entry_attr = 1
+            end
+            if nt == AstType.BindAttr & fat_cstr_eq(ast_node_name2(child), "asm") == 1 do
+                is_no_opt_attr = 1
+            end
+            if ast_node_child_count(child) > 0 do
+                child = ast_node_child(child, 0)
+                nt = ast_node_type_of(child)
+            end
+        end
+        var is_func = 0
+        if nt == AstType.FuncDef do
+            if fat_cstr_eq(ast_node_name2(child), "precomp") == 0 do
+                if g_disable_specialization == 1 || child.builtin_id == 0 do
+                    is_func = 1
+                end
+            end
+        end
+        if is_func == 1 do
+            let old_name = child.name
+            var qual_name = old_name
+            if is_entry_attr == 1 do
+                g_has_custom_entry = 1
+                g_entry_function_name = old_name
+                has_custom = 1
+            end
+            if fat_cstr_eq(old_name, "main") == 1 do
+                has_main = 1
+            end
+            if is_isolated_module(cur_mod) == 1 & fat_cstr_eq(old_name, "main") == 0 & is_entry_attr == 0 do
+                qual_name = fat_str_concat(fat_str_concat(cur_mod, fat_str_new(".")), old_name)
+            end
+            if is_no_opt_attr == 1 do
+                bind_no_opt_register(qual_name)
+            end
+            if (child.int_val and AST_FUNC_ASYNC) != 0 do
+                w_fids = vec_push_rt(w_fids, fid)
+                w_nodes = vec_push_rt(w_nodes, child as i64)
+                w_kinds = vec_push_rt(w_kinds, VIRC_WORK_ASYNC_CTOR)
+                w_names = vec_push_rt(w_names, qual_name as i64)
+                w_mods = vec_push_rt(w_mods, cur_mod as i64)
+                w_ents = vec_push_rt(w_ents, 0)
+                vircParallelRegisterSymbol(mc_mod, qual_name as i64, target_arch, target_fmt)
+                fid = fid + 1
+
+                let poll_name = fat_str_concat(fat_str_new("__vir_poll_"), qual_name)
+                w_fids = vec_push_rt(w_fids, fid)
+                w_nodes = vec_push_rt(w_nodes, child as i64)
+                w_kinds = vec_push_rt(w_kinds, VIRC_WORK_ASYNC_POLL)
+                w_names = vec_push_rt(w_names, qual_name as i64)
+                w_mods = vec_push_rt(w_mods, cur_mod as i64)
+                w_ents = vec_push_rt(w_ents, 0)
+                vircParallelRegisterSymbol(mc_mod, poll_name as i64, target_arch, target_fmt)
+                fid = fid + 1
+            else
+                w_fids = vec_push_rt(w_fids, fid)
+                w_nodes = vec_push_rt(w_nodes, child as i64)
+                w_kinds = vec_push_rt(w_kinds, VIRC_WORK_FUNC)
+                w_names = vec_push_rt(w_names, qual_name as i64)
+                w_mods = vec_push_rt(w_mods, cur_mod as i64)
+                w_ents = vec_push_rt(w_ents, 0)
+                vircParallelRegisterSymbol(mc_mod, qual_name as i64, target_arch, target_fmt)
+                if opt_level >= 2 & is_no_opt_attr == 0 & vircAstMayBeInlineLeaf(child) == 1 do
+                    g_ast_to_mir_cur_module = cur_mod
+                    child.name = qual_name
+                    let leaf_mf = ast_lower_func(fid, child)
+                    child.name = old_name
+                    inline_mir_funcs = vec_push_rt(inline_mir_funcs, leaf_mf)
+                end
+                fid = fid + 1
+            end
+        end
+        if (nt == AstType.EntityDef || nt == AstType.PackedDef) & fat_cstr_eq(ast_node_name2(child), "interface") == 0 & child.builtin_id == 0 do
+            let ent_name = ast_node_name(child)
+            let n_ech = ast_node_child_count(child)
+            var j = 0
+            when j < n_ech loop
+                let m_node = ast_node_child(child, j)
+                if ast_node_type_of(m_node) == AstType.FuncDef do
+                    let old_mname = ast_node_name(m_node)
+                    let old_mmeta = ast_node_name2(m_node)
+                    let qual_mname = qualified_member_name(ent_name, old_mname)
+                    if hash_table_lookup(emitted_method_hash, emitted_method_names, qual_mname) < 0 do
+                        let em_idx = vec_len_rt(emitted_method_names)
+                        emitted_method_names = vec_push_rt(emitted_method_names, qual_mname as i64)
+                        hash_table_insert(emitted_method_hash, emitted_method_names, qual_mname, em_idx)
+                        w_fids = vec_push_rt(w_fids, fid)
+                        w_nodes = vec_push_rt(w_nodes, m_node as i64)
+                        w_kinds = vec_push_rt(w_kinds, VIRC_WORK_METHOD)
+                        w_names = vec_push_rt(w_names, qual_mname as i64)
+                        w_mods = vec_push_rt(w_mods, cur_mod as i64)
+                        w_ents = vec_push_rt(w_ents, ent_name as i64)
+                        vircParallelRegisterSymbol(mc_mod, qual_mname as i64, target_arch, target_fmt)
+                        if opt_level >= 2 & vircAstMayBeInlineLeaf(m_node) == 1 do
+                            g_ast_to_mir_cur_module = cur_mod
+                            g_current_entity_name = ent_name as i64
+                            m_node.name = qual_mname
+                            m_node.name2 = fat_str_new("method")
+                            let leaf_mf = ast_lower_func(fid, m_node)
+                            m_node.name = old_mname
+                            m_node.name2 = old_mmeta
+                            g_current_entity_name = 0
+                            inline_mir_funcs = vec_push_rt(inline_mir_funcs, leaf_mf)
+                        end
+                        fid = fid + 1
+                    end
+                end
+                j = j + 1
+            end
+        end
+        i = i + 1
+    end
+    vec_free_rt(emitted_method_names)
+    let nh_em = vec_len_rt(emitted_method_hash)
+    var hi_em = 0
+    when hi_em < nh_em loop
+        let b_em = vec_get_rt(emitted_method_hash, hi_em)
+        if b_em > 0 do vec_free_rt(b_em) end
+        hi_em = hi_em + 1
+    end
+    vec_free_rt(emitted_method_hash)
+
+    let n_ffi = ffi_import_count()
+    var ffi_i = 0
+    when ffi_i < n_ffi loop
+        let ffi_raw = ffi_import_name(ffi_i)
+        if (ffi_raw as int) != 0 do
+            mc_verify_register_symbol(ffi_raw)
+        end
+        let ffi_name = fat_str_to_cstr(ffi_raw as int)
+        mc_module_add_symbol(mc_mod, mc_symbol_new(ffi_name as string, 0, 1, 0, 0))
+        ffi_i = ffi_i + 1
+    end
+
+    var entry_sym = "main" as string
+    var entry_ok = has_main
+    if g_has_custom_entry == 1 & fat_str_len(g_entry_function_name) > 0 do
+        entry_sym = fat_str_to_cstr(g_entry_function_name as int) as string
+        entry_ok = has_custom
+    end
+    mc_module_set_entry(mc_mod, entry_sym)
+    mc_module_set_standalone_runtime(mc_mod, 1)
+    out (w_fids, w_nodes, w_kinds, w_names, w_mods, w_ents, inline_mir_funcs, entry_ok)
+end.

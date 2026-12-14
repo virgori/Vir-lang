@@ -1,0 +1,295 @@
+##
+ * tests/gpu/test_gpu_vulkan_gemv_comprehensive_matrix.vri — Q8_0 Vulkan GPU Comprehensive Suite
+ * ==============================================================================================
+ * Rigorous multi-shape, column/row tail, non-zero offset, and invalid input validation
+ * for the native Vulkan Q8_0 GEMV runtime kernel and physical GPU dispatch.
+ *
+ * Implements verification requirements of VIRC-ISS-0098 and VIRC-PLN-0085.
+ ##
+
+include types
+import String, str_new, i64_to_str, str_free from string.legacy
+import VulkanDevice, VulkanBuffer, VulkanPipeline, VulkanSize,
+       vulkanProbeLibrary, vulkanIsAvailable, vulkanInit, vulkanShutdown,
+       vulkanAllocBuffer, vulkanFreeBuffer, vulkanFreeBufferRaw,
+       vulkanCopyTo, vulkanCopyFrom, vulkanDispatchQ8Gemv, vulkanDispatchQ8GemvExt from gpu.vulkan
+
+func print_bool_val(b: bool):
+    if b do
+        print("true\n")
+    else
+        print("false\n")
+    end
+end.
+
+func print_int_val(n: int):
+    let s = i64_to_str(n)
+    print(s)
+    print("\n")
+    str_free(s)
+end.
+
+func scale_to_f64_bits(scale_id: int) -> int:
+    if scale_id == 0 do out 0x3FE0000000000000 end # 0.5
+    if scale_id == 1 do out 0x3FD0000000000000 end # 0.25
+    if scale_id == 2 do out 0x3FC0000000000000 end # 0.125
+    out 0x3FF0000000000000 # 1.0
+end.
+
+func scale_to_f32(scale_id: int) -> float:
+    if scale_id == 0 do out 0.5 end
+    if scale_id == 1 do out 0.25 end
+    if scale_id == 2 do out 0.125 end
+    out 1.0
+end.
+
+func verify_vulkan_shape_parity(dev: &VulkanDevice, rows: int, cols: int, offset_bytes: int, label: string) -> int:
+    print("--------------------------------------------------\n")
+    print("Testing Vulkan Shape: ")
+    print(label)
+    print("\n  rows=")
+    print_int_val(rows)
+    print("  cols=")
+    print_int_val(cols)
+    print("  offset=")
+    print_int_val(offset_bytes)
+
+    let blocks_per_row = (cols + 31) / 32
+    let row_stride = blocks_per_row * 40
+    let total_matrix_bytes = offset_bytes + rows * row_stride
+
+    var matrix_buf = vulkanAllocBuffer(dev, total_matrix_bytes)
+    var act_buf = vulkanAllocBuffer(dev, cols * 4)
+    var out_buf = vulkanAllocBuffer(dev, rows * 4)
+    let cpu_ref = alloc(rows * 8)
+    print("  Buffers allocated successfully\n")
+
+    let ptr_matrix = matrix_buf.data_ptr as int
+    let ptr_act = act_buf.data_ptr as int
+    let ptr_out = out_buf.data_ptr as int
+
+    # Activations: act[ci] = 1.0f (0x3F800000)
+    var ci = 0
+    when ci < cols loop
+        native_write_u8(ptr_act, ci * 4 + 0, 0x00)
+        native_write_u8(ptr_act, ci * 4 + 1, 0x00)
+        native_write_u8(ptr_act, ci * 4 + 2, 0x80)
+        native_write_u8(ptr_act, ci * 4 + 3, 0x3F)
+        ci = ci + 1
+    end
+
+    print("  Activations initialized\n")
+    # Matrix setup + CPU reference calculation
+    var r = 0
+    when r < rows loop
+        var cpu_total: float = 0.0
+        var b = 0
+        when b < blocks_per_row loop
+            let blk_addr = ptr_matrix + offset_bytes + r * row_stride + b * 40
+            let scale_id = (r + b) mod 3
+            let scale_bits = scale_to_f64_bits(scale_id)
+            native_write_i64(blk_addr, 0, scale_bits)
+            let scale_val = scale_to_f32(scale_id)
+
+            var bsum: float = 0.0
+            var e = 0
+            var elems_in_block = 32
+            let rem_cols = cols - b * 32
+            if rem_cols < 32 do elems_in_block = rem_cols end
+            when e < elems_in_block loop
+                let q_val = ((r + b + e) mod 31) - 15
+                var q_u8 = q_val
+                if q_val < 0 do q_u8 = 256 + q_val end
+                native_write_u8(blk_addr, 8 + e, q_u8)
+                bsum = bsum + (q_val as float) * 1.0
+                e = e + 1
+            end
+            cpu_total = cpu_total + bsum * scale_val
+            b = b + 1
+        end
+        native_write_i64(cpu_ref, r * 8, (cpu_total * 1000.0) as int)
+        r = r + 1
+    end
+
+    print("  Matrix initialized\n")
+    # Clear output buffer
+    r = 0
+    when r < rows loop
+        native_write_u8(ptr_out, r * 4 + 0, 0)
+        native_write_u8(ptr_out, r * 4 + 1, 0)
+        native_write_u8(ptr_out, r * 4 + 2, 0)
+        native_write_u8(ptr_out, r * 4 + 3, 0)
+        r = r + 1
+    end
+
+    print("  Output cleared, dispatching kernel\n")
+    # Dispatch Vulkan GPU kernel
+    let dispatch_ok = vulkanDispatchQ8GemvExt(dev, &matrix_buf, offset_bytes, &act_buf, &out_buf, rows, cols, row_stride)
+    if dispatch_ok == 0 do
+        print("FAIL: vulkanDispatchQ8GemvExt dispatch failed for shape\n")
+        vulkanFreeBuffer(dev, matrix_buf)
+        vulkanFreeBuffer(dev, act_buf)
+        vulkanFreeBuffer(dev, out_buf)
+        free(cpu_ref)
+        out 0
+    end
+
+    print("  Kernel returned, verifying parity\n")
+    # Verify parity
+    var match_count = 0
+    var mismatch_count = 0
+
+    r = 0
+    when r < rows loop
+        let b0 = native_read_u8(ptr_out, r * 4 + 0)
+        let b1 = native_read_u8(ptr_out, r * 4 + 1)
+        let b2 = native_read_u8(ptr_out, r * 4 + 2)
+        let b3 = native_read_u8(ptr_out, r * 4 + 3)
+        let u32_bits = b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+
+        let sign = (u32_bits shr 31) and 1
+        let exp = ((u32_bits shr 23) and 0xFF) - 127
+        let frac = u32_bits and 0x7FFFFF
+        var gpu_val_x1000 = 0
+        if exp >= -20 & exp <= 20 do
+            let mant = 0x800000 or frac
+            if exp >= 0 do
+                gpu_val_x1000 = ((mant * 1000) shl exp) shr 23
+            else
+                let shift = 0 - exp
+                gpu_val_x1000 = ((mant * 1000) shr shift) shr 23
+            end
+            if sign == 1 do gpu_val_x1000 = 0 - gpu_val_x1000 end
+        end
+
+        let cpu_val_x1000 = native_read_i64(cpu_ref, r * 8)
+        let diff = gpu_val_x1000 - cpu_val_x1000
+        var abs_diff = diff
+        if abs_diff < 0 do abs_diff = 0 - abs_diff end
+
+        if abs_diff <= 2 do
+            match_count = match_count + 1
+        else
+            mismatch_count = mismatch_count + 1
+        end
+        r = r + 1
+    end
+
+    print("  Match: ")
+    print_int_val(match_count)
+    print("  Mismatch: ")
+    print_int_val(mismatch_count)
+
+    vulkanFreeBuffer(dev, matrix_buf)
+    vulkanFreeBuffer(dev, act_buf)
+    vulkanFreeBuffer(dev, out_buf)
+    free(cpu_ref)
+
+    if match_count == rows & mismatch_count == 0 do
+        print("  RESULT: PASS\n")
+        out 1
+    else
+        print("  RESULT: FAIL\n")
+        out 0
+    end
+end.
+
+func main() -> int:
+    print("=== Vulkan GPU Q8_0 Comprehensive Matrix & Tail Suite ===\n")
+    let lib_found = vulkanProbeLibrary()
+    print("Vulkan Library Found: ")
+    print_bool_val((lib_found as int) != 0)
+
+    let is_avail = vulkanIsAvailable()
+    print("Vulkan Runtime Available: ")
+    print_bool_val(is_avail)
+
+    if not is_avail do
+        print("Vulkan not available on this host: safe fail-closed exit 0\n")
+        out 0
+    end
+
+    var dev = vulkanInit()
+    if (dev.device_ptr as int) == 0 do
+        print("FAIL: vulkanInit returned null device pointer\n")
+        out 1
+    end
+    print("Vulkan Physical Device: ")
+    print(dev.name)
+    print("\n")
+
+    var all_pass = 1
+
+    # Case 1: Standard aligned shape (64 x 128)
+    if verify_vulkan_shape_parity(&dev, 64, 128, 0, "Aligned 64x128") == 0 do all_pass = 0 end
+
+    # Case 2: Medium aligned shape (128 x 256)
+    if verify_vulkan_shape_parity(&dev, 128, 256, 0, "Aligned 128x256") == 0 do all_pass = 0 end
+
+    # Case 3: Larger aligned shape (256 x 512)
+    if verify_vulkan_shape_parity(&dev, 256, 512, 0, "Aligned 256x512") == 0 do all_pass = 0 end
+
+    # Case 4: Row tail (67 rows, not a multiple of 64 or 4)
+    if verify_vulkan_shape_parity(&dev, 67, 128, 0, "Row Tail 67x128") == 0 do all_pass = 0 end
+
+    # Case 5: Column tail (100 columns = 3 blocks of 32 + 4 elements)
+    if verify_vulkan_shape_parity(&dev, 64, 100, 0, "Col Tail 64x100") == 0 do all_pass = 0 end
+
+    # Case 6: Both Row & Column tail (67 x 100)
+    if verify_vulkan_shape_parity(&dev, 67, 100, 0, "Row+Col Tail 67x100") == 0 do all_pass = 0 end
+
+    # Case 7: Non-zero matrix offset (160 bytes offset into buffer)
+    if verify_vulkan_shape_parity(&dev, 64, 128, 160, "Offset 160B 64x128") == 0 do all_pass = 0 end
+
+    # Case 8: Invalid inputs fail-closed validation
+    print("--------------------------------------------------\n")
+    print("Testing Invalid Inputs (Fail-Closed Gate)\n")
+    var dummy_buf = vulkanAllocBuffer(&dev, 64)
+    var null_buf = VulkanBuffer(buf_ptr: 0 as ptr, mem_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0, is_mapped: false)
+
+    let inv1 = vulkanDispatchQ8GemvExt(&dev, &dummy_buf, 0, &dummy_buf, &dummy_buf, 0, 128, 160) # rows = 0
+    let inv2 = vulkanDispatchQ8GemvExt(&dev, &dummy_buf, 0, &dummy_buf, &dummy_buf, 64, 0, 160) # cols = 0
+    let inv3 = vulkanDispatchQ8GemvExt(&dev, &dummy_buf, -1, &dummy_buf, &dummy_buf, 64, 128, 160) # neg offset
+    let inv4 = vulkanDispatchQ8GemvExt(&dev, &null_buf, 0, &dummy_buf, &dummy_buf, 64, 128, 160) # null matrix
+    let inv5 = vulkanDispatchQ8GemvExt(&dev, &dummy_buf, 0, &null_buf, &dummy_buf, 64, 128, 160) # null act
+    let inv6 = vulkanDispatchQ8GemvExt(&dev, &dummy_buf, 0, &dummy_buf, &null_buf, 64, 128, 160) # null out
+    let inv7 = vulkanDispatchQ8GemvExt(&dev, &dummy_buf, 0, &dummy_buf, &dummy_buf, 64, 128, 40) # stride 40 < min_stride 160
+    let inv8 = vulkanDispatchQ8GemvExt(&dev, &dummy_buf, 0, &dummy_buf, &dummy_buf, 64, 128, 160) # matrix size 64 < 10240
+
+    vulkanFreeBuffer(&dev, dummy_buf)
+
+    print("  Invalid Rows 0: ")
+    print_int_val(inv1)
+    print("  Invalid Cols 0: ")
+    print_int_val(inv2)
+    print("  Invalid Offset -1: ")
+    print_int_val(inv3)
+    print("  Null Matrix: ")
+    print_int_val(inv4)
+    print("  Null Activations: ")
+    print_int_val(inv5)
+    print("  Null Output: ")
+    print_int_val(inv6)
+    print("  Underflow Stride: ")
+    print_int_val(inv7)
+    print("  Insufficient Extent: ")
+    print_int_val(inv8)
+
+    if inv1 == 0 & inv2 == 0 & inv3 == 0 & inv4 == 0 &
+       inv5 == 0 & inv6 == 0 & inv7 == 0 & inv8 == 0 do
+        print("  Invalid Inputs Validation: PASS\n")
+    else
+        print("  FAIL: One or more invalid inputs did not fail closed\n")
+        all_pass = 0
+    end
+
+    vulkanShutdown()
+
+    if all_pass == 1 do
+        print("ALL VULKAN COMPREHENSIVE MATRIX TESTS PASS (exit 0)\n")
+        out 0
+    else
+        print("FAIL: One or more matrix tests failed\n")
+        out 1
+    end
+end.

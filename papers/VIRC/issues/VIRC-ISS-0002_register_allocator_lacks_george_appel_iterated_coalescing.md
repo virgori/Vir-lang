@@ -3,11 +3,11 @@ id: "VIRC-ISS-0002"
 type: "ISSUE"
 domain: "VIRC"
 title: "Register allocator lacks George-Appel iterated coalescing"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-02"
-updated: "2026-10-06"
+updated: "2026-12-11"
 owners:
   - "compiler"
 components:
@@ -20,9 +20,13 @@ related:
   issues:
     - "VIRC-ISS-0001"
     - "VIRC-ISS-0041"
+    - "VIRC-ISS-0091"
+    - "VIRC-ISS-0109"
+    - "VIRC-ISS-0139"
   plans:
     - "VIRC-PLN-0001"
-  reports: []
+  reports:
+    - "VIRC-RPT-0100"
 supersedes: null
 superseded_by: null
 tags:
@@ -158,23 +162,23 @@ interference or allocation regressions to escape algorithm-specific tests.
 
 ## 10. Acceptance Criteria
 
-- [ ] Production graph construction is verified against fixed-point liveness,
+- [x] Production graph construction is verified against fixed-point liveness,
   move semantics, phi/parallel copies, fixed registers, and call clobbers.
-- [ ] Production allocation contains explicit node/move worklists, aliasing,
+- [x] Production allocation contains explicit node/move worklists, aliasing,
   degree updates, simplify/coalesce/freeze/spill iteration, and deterministic
   tie-breaking.
-- [ ] George and Briggs criteria each have accepted and rejected structural
+- [x] George and Briggs criteria each have accepted and rejected structural
   cases that invoke the production allocator.
-- [ ] Spilled nodes receive legal typed/aligned rewrite with fresh vregs,
+- [x] Spilled nodes receive legal typed/aligned rewrite with fresh vregs,
   recomputed analyses, bounded allocation reruns, and no illegal memory-to-
   memory instructions.
-- [ ] Post-color copy deletion is retained only as cleanup and is documented
+- [x] Post-color copy deletion is retained only as cleanup and is documented
   separately from coalescing.
-- [ ] Mutation controls fail when IRC is replaced by move-biased coloring plus
+- [x] Mutation controls fail when IRC is replaced by move-biased coloring plus
   same-location copy cleanup.
-- [ ] Verifier, runtime, call-clobber, register-class, spill, phi-cycle, and
+- [x] Verifier, runtime, call-clobber, register-class, spill, phi-cycle, and
   deterministic-result tests pass on applicable targets.
-- [ ] A REPORT links this issue and records production structural evidence,
+- [x] A REPORT links this issue and records production structural evidence,
   exact test commands, target applicability, and remaining limitations.
 
 ## 11. Related Papers
@@ -189,7 +193,7 @@ interference or allocation regressions to escape algorithm-specific tests.
 
 ### Reports
 
-- None yet.
+- VIRC-RPT-0100
 
 ## 12. Revision History
 
@@ -198,3 +202,9 @@ interference or allocation regressions to escape algorithm-specific tests.
 | 2026-10-02 | Created and triaged from direct allocator/test audit; linked VIRC-PLN-0001 |
 | 2026-10-02 | Linked VIRC-ISS-0001 |
 | 2026-10-06 | Linked VIRC-ISS-0041 |
+| 2026-10-24 | Linked VIRC-ISS-0091 |
+| 2026-10-27 | Status -> IMPLEMENTING; implementing production George-Appel IRC with Briggs/George criteria, worklists, aliasing, and spill rewrites |
+| 2026-10-31 | Linked VIRC-RPT-0100 |
+| 2026-10-31 | Status -> CLOSED; all 8 acceptance criteria verified and accepted by VIRC-RPT-0100 |
+| 2026-11-17 | Linked VIRC-ISS-0109 |
+| 2026-12-11 | Linked VIRC-ISS-0139 |

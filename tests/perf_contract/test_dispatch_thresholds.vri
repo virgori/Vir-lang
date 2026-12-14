@@ -1,0 +1,222 @@
+##
+ * tests/perf_contract/test_dispatch_thresholds.vri
+ * Verified dispatch threshold evaluation for small Q8_0 GEMV workloads.
+ * Governed by VIRC-ISS-0097 and VIRC-PLN-0081.
+ ##
+
+import Platform, syscall3, sys_clock_gettime, sys_platform from rt.syscall
+import alloc, free from alloc
+import ThreadPool, thread_pool_new, thread_pool_shutdown from thread.pool
+import Q80_OWNERSHIP_BORROWED, q80CreateView, q80ValidateView,
+       q80GemvScalar, q80GemvSimd, q80Gemv, q80GemvParallel from math.tensor_q8_0
+
+const SAMPLE_COUNT = 21
+const BENCH_COLS = 2048
+const BLOCK_SIZE = 32
+
+func now_ns() -> int:
+    let buffer = alloc(32)
+    var ns = 0
+    let platform = sys_platform()
+    if platform == Platform.MacOS_ARM64 || platform == Platform.MacOS_x86_64 do
+        if syscall3(0x2000074, buffer, 0, 0) == 0 do
+            let
+                seconds = read_word(buffer, 0)
+                microseconds = read_word(buffer, 8) bit_and 0xFFFFFFFF
+            ns = seconds * 1000000000 + microseconds * 1000
+        end
+    else
+        if sys_clock_gettime(1, buffer) == 0 do
+            let
+                seconds = read_word(buffer, 0)
+                nanoseconds = read_word(buffer, 8)
+            ns = seconds * 1000000000 + nanoseconds
+        end
+    end
+    free(buffer)
+    out ns
+end.
+
+func sort_samples(samples: ptr, count: int):
+    var outer = 1
+    when outer < count loop
+        let value = native_load of (int)(samples, outer)
+        var inner = outer - 1
+        when inner >= 0 & native_load of (int)(samples, inner) > value loop
+            native_store of (int)(samples, inner + 1, native_load of (int)(samples, inner))
+            inner = inner - 1
+        end
+        native_store of (int)(samples, inner + 1, value)
+        outer = outer + 1
+    end
+end.
+
+func setup_weights(weights: ptr, rows: int, cols: int):
+    let blocks_per_row = cols / BLOCK_SIZE
+    var r = 0
+    when r < rows loop
+        let row_offset = r * blocks_per_row * 40
+        var b = 0
+        when b < blocks_per_row loop
+            let blk_ptr = ((weights as int) + row_offset + b * 40) as ptr
+            let scale_val: f64 = 0.125
+            native_store of (f64)(blk_ptr, 0, scale_val)
+            var e = 0
+            when e < 32 loop
+                let raw_val = ((r * 7 + b * 3 + e) mod 31) - 15
+                let byte_val = raw_val bit_and 255
+                native_write_u8(blk_ptr as int, 8 + e, byte_val)
+                e = e + 1
+            end
+            b = b + 1
+        end
+        r = r + 1
+    end
+end.
+
+func setup_activations(activations: ptr, cols: int):
+    var i = 0
+    when i < cols loop
+        let num = ((i * 17 + 5) mod 29) - 14
+        let val: f64 = (num as float) * 0.1
+        native_store of (f64)(activations, i, val)
+        i = i + 1
+    end
+end.
+
+func verify_bitwise_parity(ref_out: ptr, test_out: ptr, rows: int) -> int:
+    var r = 0
+    when r < rows loop
+        let w_ref = native_read_i64(ref_out as int, r * 8)
+        let w_test = native_read_i64(test_out as int, r * 8)
+        if w_ref != w_test do
+            out 0
+        end
+        r = r + 1
+    end
+    out 1
+end.
+
+func benchmark_shape(rows: int, ref pool: ThreadPool, samples: ptr, activations: ptr) -> int:
+    let
+        blocks_per_row = BENCH_COLS / BLOCK_SIZE
+        weight_bytes = rows * blocks_per_row * 40
+        weights = alloc(weight_bytes)
+        out_simd = alloc(rows * 8)
+        out_par = alloc(rows * 8)
+        gen = alloc(8)
+
+    native_write_i64(gen, 0, 1)
+    setup_weights(weights as ptr, rows, BENCH_COLS)
+
+    let view = q80CreateView(
+        weights as ptr,
+        weight_bytes,
+        0,
+        weight_bytes,
+        rows,
+        BENCH_COLS,
+        blocks_per_row * 40,
+        8,
+        true,
+        Q80_OWNERSHIP_BORROWED,
+        gen as ptr,
+        1
+    )
+
+    # Warmup
+    q80GemvSimd(&view, activations, BENCH_COLS, out_simd as ptr, rows)
+    q80GemvParallel(&view, activations, BENCH_COLS, out_par as ptr, rows, pool)
+
+    # Measure SIMD
+    var s = 0
+    when s < SAMPLE_COUNT loop
+        let t0 = now_ns()
+        q80GemvSimd(&view, activations, BENCH_COLS, out_simd as ptr, rows)
+        let t1 = now_ns()
+        native_store of (int)(samples, s, t1 - t0)
+        s = s + 1
+    end
+    sort_samples(samples, SAMPLE_COUNT)
+    let simd_median_ns = native_load of (int)(samples, SAMPLE_COUNT / 2)
+
+    # Measure Parallel Dispatch
+    s = 0
+    when s < SAMPLE_COUNT loop
+        let t0 = now_ns()
+        q80GemvParallel(&view, activations, BENCH_COLS, out_par as ptr, rows, pool)
+        let t1 = now_ns()
+        native_store of (int)(samples, s, t1 - t0)
+        s = s + 1
+    end
+    sort_samples(samples, SAMPLE_COUNT)
+    let par_median_ns = native_load of (int)(samples, SAMPLE_COUNT / 2)
+
+    let parity = verify_bitwise_parity(out_simd as ptr, out_par as ptr, rows)
+
+    print_str("Shape rows=")
+    print(rows)
+    print_str(" (threshold=64): SIMD_median_ns=")
+    print(simd_median_ns)
+    print_str(" Par_median_ns=")
+    print(par_median_ns)
+    print_str(" parity=")
+    print(parity)
+
+    var ok = 1
+    if parity == 0 do
+        print_str(" -> FAIL: Bitwise mismatch!\n")
+        ok = 0
+    else
+        # For rows < 64 (fast-path expected): parallel dispatch should not have regression > 5%
+        if rows < 64 do
+            let allowed_ns = (simd_median_ns * 105) / 100
+            if par_median_ns > allowed_ns do
+                print_str(" -> FAIL: Small shape regression > 5%!\n")
+                ok = 0
+            else
+                print_str(" -> PASS: Fast-path within 5% overhead threshold.\n")
+            end
+        else
+            print_str(" -> PASS: Parallel partition active.\n")
+        end
+    end
+
+    free(gen)
+    free(out_par)
+    free(out_simd)
+    free(weights)
+    out ok
+end.
+
+func main() -> int:
+    print_str("=== Q8_0 Dispatch Policy & Small Workload Benchmark ===\n")
+    let
+        activations = alloc(BENCH_COLS * 8)
+        samples = alloc(SAMPLE_COUNT * 8) as ptr
+    setup_activations(activations as ptr, BENCH_COLS)
+
+    var pool = thread_pool_new(4)
+    var all_passed = 1
+
+    # Shapes below threshold (16, 32, 48 < 64)
+    if benchmark_shape(16, pool, samples, activations as ptr) == 0 do all_passed = 0 end
+    if benchmark_shape(32, pool, samples, activations as ptr) == 0 do all_passed = 0 end
+    if benchmark_shape(48, pool, samples, activations as ptr) == 0 do all_passed = 0 end
+
+    # Shapes at / above threshold (64, 128)
+    if benchmark_shape(64, pool, samples, activations as ptr) == 0 do all_passed = 0 end
+    if benchmark_shape(128, pool, samples, activations as ptr) == 0 do all_passed = 0 end
+
+    thread_pool_shutdown(pool)
+    free(samples as int)
+    free(activations)
+
+    if all_passed == 1 do
+        print_str("ALL DISPATCH THRESHOLD GATES PASSED!\n")
+        out 0
+    else
+        print_str("SOME DISPATCH THRESHOLD GATES FAILED!\n")
+        out 1
+    end
+end.

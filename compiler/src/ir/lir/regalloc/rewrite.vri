@@ -1,0 +1,324 @@
+##
+ * vir/compiler/lir_regalloc_color.vri — George–Appel Iterated Register Coalescing Allocator
+ * ========================================================================================
+ * Maps Virtual Registers to Physical Registers using the
+ * George–Appel Iterated Register Coalescing (IRC) Algorithm (1996) with Briggs
+ * and George conservative criteria, explicit worklists, degree maintenance,
+ * alias union-find, optimistic/heuristic spill selection, typed spill rewrite,
+ * and post-coloring copy cleanup.
+ *
+ * Implements the contract specified in VIRC-ISS-0002 / VIRC-PLN-0001 Phase 3.
+ ##
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include context
+include lir
+include mir
+include lir_interference
+include lir_liveness
+
+include lir_target_desc
+include lir_verifier
+include lir_ra_arena
+include target
+
+# ── Global IRC state and mutation control ──
+var g_lir_regalloc_mutate_mode: int = 0
+var g_irc_moves_coalesced_briggs: int = 0
+var g_irc_moves_coalesced_george: int = 0
+var g_irc_moves_constrained: int = 0
+var g_irc_moves_frozen: int = 0
+var g_irc_spill_rewrites: int = 0
+
+func set_lir_regalloc_mutate_mode(mode: int):
+    g_lir_regalloc_mutate_mode = mode
+end.
+
+func get_lir_regalloc_mutate_mode -> int:
+    out g_lir_regalloc_mutate_mode
+end.
+
+func get_lir_regalloc_stats -> (int, int, int, int, int):
+    out (g_irc_moves_coalesced_briggs, g_irc_moves_coalesced_george, g_irc_moves_constrained, g_irc_moves_frozen, g_irc_spill_rewrites)
+end.
+
+func reset_lir_regalloc_stats:
+    g_irc_moves_coalesced_briggs = 0
+    g_irc_moves_coalesced_george = 0
+    g_irc_moves_constrained = 0
+    g_irc_moves_frozen = 0
+    g_irc_spill_rewrites = 0
+end.
+
+func func_has_calls(func_obj: &LirFunc):
+    let f_blocks = func_obj.blocks
+    let n_fb = vec_len_rt(f_blocks)
+    var bi = 0
+    when bi < n_fb loop
+        let fb = vec_get_rt(f_blocks, bi) as LirBlock
+        let fb_instrs = fb.instrs
+        let n_ins = vec_len_rt(fb_instrs)
+        var ii = 0
+        when ii < n_ins loop
+            let ins = vec_get_rt(fb_instrs, ii) as LirInstr
+            let op = ins.op as i64
+            if op == 8 || op == 27 || op == 16 do # LirOp.Call, TailCall, or SetArg
+                out 1
+            end
+            if op == 17 do # LirOp.Intrinsic
+                let kind = ins.aux
+                let base_k = kind and 0xFF
+                if base_k == MIR_INTR_PRINT || base_k == MIR_INTR_PRINT_STR || base_k == MIR_INTR_PRINT_FLOAT || base_k == MIR_INTR_PRINT_BOOL || base_k == MIR_INTR_STR_EQ || base_k == MIR_INTR_THROW || base_k == MIR_INTR_QUANTIZE || base_k == MIR_INTR_BACKWARD || base_k == MIR_MEM_PROMOTE || base_k == MIR_INTR_INTERP || base_k == MIR_INTR_BUNDLE || base_k == MIR_INTR_ENTITY || base_k == MIR_INTR_ARRAY || base_k == MIR_INTR_TUPLE do
+                    out 1
+                end
+                if base_k == MIR_INTR_BUILTIN do
+                    let s1_op = ins.src1
+                    var bid = 0
+                    if (s1_op as i64) != 0 & (s1_op.op_type as i64) == 5 do
+                        bid = s1_op.imm
+                    end
+                    if bid != 7 & bid != 8 & bid != 5 & bid != 6 & bid != 46 & bid != 47 & bid != 54 & bid != 55 & bid != 56 & bid != 57 & bid != 62 & bid != 63 & bid != 31 & bid != 32 & bid != 33 & bid != 34 & bid != 35 & bid != 37 & bid != 38 & bid != 51 & bid != 84 & bid != 85 & bid != 105 do
+                        out 1
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    out 0
+end.
+
+# Color index → physical register (arch-aware).
+# ARM64 Leaf: X9..X15 (no callee saves needed).
+# ARM64 Non-leaf: X20..X27 (X19 carries erx).
+# x86_64: RBX, R13..R14 (R12 carries erx).
+func regalloc_color_to_phys(color: i64, is_leaf: i64):
+    out target_desc_color_to_phys(color, is_leaf)
+end.
+
+func lir_rewrite_opnd(opnd: &LirOperand, assigned_phys: i64, assigned_stack: i64, n_nodes: i64, is_leaf: i64):
+    if (opnd as i64) == 0 do
+        out opnd
+    end
+    if lir_opnd_is_vreg(opnd) do
+        let v = lir_opnd_vreg_id(opnd)
+        if v >= 0 & v < n_nodes do
+            let p_reg = vec_get_rt(assigned_phys, v)
+            if p_reg >= 0 do
+                out lir_opnd_phys_reg(regalloc_color_to_phys(p_reg, is_leaf) as LirPhysReg)
+            end
+            let s_off = vec_get_rt(assigned_stack, v)
+            if s_off != 0 do
+                out lir_opnd_stack_mem(s_off)
+            end
+        end
+    end
+    out opnd
+end.
+
+func lir_rewrite_instr(ins: LirInstr, assigned_phys: i64, assigned_stack: i64, n_nodes: i64, is_leaf: i64):
+    let r_op = ins.op as i64
+    let r_dst = lir_rewrite_opnd(ins.dst, assigned_phys, assigned_stack, n_nodes, is_leaf) as LirOperand
+    let r_src1 = lir_rewrite_opnd(ins.src1, assigned_phys, assigned_stack, n_nodes, is_leaf) as LirOperand
+    let r_src2 = lir_rewrite_opnd(ins.src2, assigned_phys, assigned_stack, n_nodes, is_leaf) as LirOperand
+    if r_op == 1 do # LirOp.Mov
+        if (r_dst as i64) != 0 & (r_src1 as i64) != 0 do
+            let dt = r_dst.op_type as i64
+            let st = r_src1.op_type as i64
+            if (dt == 3 & st == 3 & r_dst.phys_reg == r_src1.phys_reg) ||
+               (dt == 4 & st == 4 & r_dst.stack_offset == r_src1.stack_offset) do
+                let none_op = lir_opnd_none() as i64
+                ins.op = 0 as LirOp
+                ins.typ = 0 as LirType
+                ins.dst = none_op as LirOperand
+                ins.src1 = none_op as LirOperand
+                ins.src2 = none_op as LirOperand
+                ins.aux = 0
+                out ins as i64
+            end
+        end
+    end
+    ins.dst = r_dst
+    ins.src1 = r_src1
+    ins.src2 = r_src2
+    if r_op == (LirOp.Select as int) do
+        ins.aux = lir_rewrite_opnd(lirSelectCondition(ins), assigned_phys, assigned_stack, n_nodes, is_leaf) as int
+    end
+    out ins as i64
+end.
+
+# ── George–Appel IRC Helper Functions ──
+
+
+func lir_spill_rewrite(func_obj: &LirFunc, spilled_nodes: i64, assigned_stack: i64, next_vreg: i64, n_nodes: i64) -> (LirFunc, i64):
+    var cur_next_vreg = next_vreg
+    let f_blocks = func_obj.blocks
+    let n_fb = vec_len_rt(f_blocks)
+    var new_blocks = avec_new_rt()
+
+    # Pre-mark spilled nodes for fast lookup
+    let is_spilled = avec_new_zeroed_rt(n_nodes)
+    let n_spills = vec_len_rt(spilled_nodes)
+    var si = 0
+    when si < n_spills loop
+        let s_node = vec_get_rt(spilled_nodes, si)
+        if s_node >= 0 & s_node < n_nodes do
+            vec_set_rt(is_spilled, s_node, 1)
+        end
+        si = si + 1
+    end
+
+    var bi = 0
+    when bi < n_fb loop
+        let fb = vec_get_rt(f_blocks, bi) as LirBlock
+        let fb_id = fb.id
+        let fb_instrs = fb.instrs
+        let n_ins = vec_len_rt(fb_instrs)
+        var new_instrs = avec_new_rt()
+
+        var ii = 0
+        when ii < n_ins loop
+            let ins = vec_get_rt(fb_instrs, ii) as LirInstr
+            let op = ins.op as i64
+            let typ = ins.typ as i64
+            var d = ins.dst
+            var s1 = ins.src1
+            var s2 = ins.src2
+            var aux = ins.aux
+
+            # Check source 1 reload
+            if lir_opnd_is_vreg(s1) do
+                let s1_id = lir_opnd_vreg_id(s1)
+                if s1_id >= 0 & s1_id < n_nodes & vec_get_rt(is_spilled, s1_id) == 1 do
+                    let off1 = vec_get_rt(assigned_stack, s1_id)
+                    let v_rel1 = cur_next_vreg
+                    cur_next_vreg = cur_next_vreg + 1
+                    var rel_opnd = lir_opnd_vreg_int(v_rel1) as LirOperand
+                    if (s1.op_type as i64) == 2 do # Float
+                        rel_opnd = lir_opnd_vreg_float(v_rel1) as LirOperand
+                    end
+                    let reload1 = lir_instr_new(LirOp.Mov as i64, typ, rel_opnd as i64, lir_opnd_stack_mem(off1) as i64, lir_opnd_none() as i64, 0)
+                    new_instrs = vec_push_rt(new_instrs, reload1)
+                    s1 = rel_opnd
+                end
+            end
+
+            # Check source 2 reload
+            if lir_opnd_is_vreg(s2) do
+                let s2_id = lir_opnd_vreg_id(s2)
+                if s2_id >= 0 & s2_id < n_nodes & vec_get_rt(is_spilled, s2_id) == 1 do
+                    let off2 = vec_get_rt(assigned_stack, s2_id)
+                    let v_rel2 = cur_next_vreg
+                    cur_next_vreg = cur_next_vreg + 1
+                    var rel_opnd2 = lir_opnd_vreg_int(v_rel2) as LirOperand
+                    if (s2.op_type as i64) == 2 do # Float
+                        rel_opnd2 = lir_opnd_vreg_float(v_rel2) as LirOperand
+                    end
+                    let reload2 = lir_instr_new(LirOp.Mov as i64, typ, rel_opnd2 as i64, lir_opnd_stack_mem(off2) as i64, lir_opnd_none() as i64, 0)
+                    new_instrs = vec_push_rt(new_instrs, reload2)
+                    s2 = rel_opnd2
+                end
+            end
+
+            # Check destination spill
+            let condition = lirSelectCondition(ins)
+            if lir_opnd_is_vreg(condition) do
+                let id = lir_opnd_vreg_id(condition)
+                if id >= 0 & id < n_nodes & vec_get_rt(is_spilled, id) == 1 do
+                    let reloaded = lir_opnd_vreg_int(cur_next_vreg)
+                    cur_next_vreg = cur_next_vreg + 1
+                    let source = lir_opnd_stack_mem(vec_get_rt(assigned_stack, id))
+                    let reload = lir_instr_new(LirOp.Mov, LirType.Int64, reloaded, source, lir_opnd_none(), 0)
+                    new_instrs = vec_push_rt(new_instrs, reload)
+                    aux = reloaded
+                end
+            end
+
+            var needs_spill_store = 0
+            var spill_off = 0
+            var orig_d_typ = 1
+            let is_vec_op = (op >= 28 & op <= 35) || op == 14
+            if is_vec_op do
+                # In vector ops and Store, d is an input base pointer buffer!
+                # It must be reloaded if spilled, not overwritten as a fresh def!
+                if lir_opnd_is_vreg(d) do
+                    let d_id = lir_opnd_vreg_id(d)
+                    if d_id >= 0 & d_id < n_nodes & vec_get_rt(is_spilled, d_id) == 1 do
+                        let off_d = vec_get_rt(assigned_stack, d_id)
+                        let v_rel_d = cur_next_vreg
+                        cur_next_vreg = cur_next_vreg + 1
+                        let rel_opnd_d = lir_opnd_vreg_int(v_rel_d) as LirOperand
+                        let reload_d = lir_instr_new(LirOp.Mov as i64, typ, rel_opnd_d as i64, lir_opnd_stack_mem(off_d) as i64, lir_opnd_none() as i64, 0)
+                        new_instrs = vec_push_rt(new_instrs, reload_d)
+                        d = rel_opnd_d
+                    end
+                end
+            else
+                if lir_opnd_is_vreg(d) do
+                    let d_id = lir_opnd_vreg_id(d)
+                    if d_id >= 0 & d_id < n_nodes & vec_get_rt(is_spilled, d_id) == 1 do
+                        needs_spill_store = 1
+                        spill_off = vec_get_rt(assigned_stack, d_id)
+                        orig_d_typ = d.op_type as i64
+                        let v_def = cur_next_vreg
+                        cur_next_vreg = cur_next_vreg + 1
+                        var def_opnd = lir_opnd_vreg_int(v_def) as LirOperand
+                        if orig_d_typ == 2 do # Float
+                            def_opnd = lir_opnd_vreg_float(v_def) as LirOperand
+                        end
+                        d = def_opnd
+                    end
+                end
+            end
+
+            let updated_ins = lir_instr_new(op, typ, d as i64, s1 as i64, s2 as i64, aux)
+            lir_instr_copy_meta(updated_ins as LirInstr, ins)
+            new_instrs = vec_push_rt(new_instrs, updated_ins)
+
+            if needs_spill_store == 1 do
+                let store_ins = lir_instr_new(LirOp.Mov as i64, typ, lir_opnd_stack_mem(spill_off) as i64, d as i64, lir_opnd_none() as i64, 0)
+                new_instrs = vec_push_rt(new_instrs, store_ins)
+            end
+
+            ii = ii + 1
+        end
+
+        new_blocks = vec_push_rt(new_blocks, lir_block_new(fb_id, new_instrs))
+        bi = bi + 1
+    end
+
+    let rewritten_func = lir_func_new(
+        func_obj.id,
+        func_obj.name,
+        new_blocks,
+        func_obj.stack_size,
+        func_obj.strings
+    )
+    out (rewritten_func, cur_next_vreg)
+end.
+
+# ── One round of George–Appel Iterated Register Coalescing ──
+
+func lir_free_func_vecs(f_ptr: i64):
+    if f_ptr == 0 do out end
+    let f = f_ptr as LirFunc
+    let blks = f.blocks
+    if blks > 0 do
+        let nb = vec_len_rt(blks)
+        var bi = 0
+        when bi < nb loop
+            let b = vec_get_rt(blks, bi) as LirBlock
+            if (b as i64) != 0 & b.instrs > 0 do
+                vec_free_rt(b.instrs)
+            end
+            bi = bi + 1
+        end
+        vec_free_rt(blks)
+    end
+end.
+
+# Production LIR Register Allocator Entrypoint:
+# Runs George–Appel Iterated Register Coalescing with bounded spill rewrite iterations.

@@ -1,0 +1,502 @@
+##
+ * compiler/src/lower/hir_build.vri — Normalized Per-Function Typed HIR Builder & Verifier
+ * =========================================================================================
+ * VIRC-ISS-0121: Constructs an actual normalized Typed HIR per function inside the
+ * function's streaming arena from verified semantic TypeId / BindingId side-tables,
+ * verifies provenance and fail-closed type completeness before MIR lowering, and
+ * supplies O(1) verified TypeId/OpMode queries to MIR lowering.
+ ##
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include parser_ast
+include type_table
+include binding_identity
+include sem_facts
+include sem_types_intern
+include hir
+import print_str, print_ln from compiler.context
+
+# ═══════════════════════════════════════════════════════
+# Per-Session Telemetry, Fault Injection & Active HIR State
+# ═══════════════════════════════════════════════════════
+
+var g_hir_active_func: i64 = 0
+    g_hir_total_funcs_lowered: int = 0
+    g_hir_peak_func_nodes: int = 0
+    g_hir_total_nodes_built: int = 0
+    g_hir_mutate_mode: int = 0
+    g_hir_dump_stats: int = 0
+    # Per-function generic specialization binding TypeId overrides (BindingId -> TypeId)
+    g_hir_bind_override: i64 = 0
+    g_hir_bind_override_dirty: i64 = 0
+
+func hir_session_reset():
+    g_hir_active_func = 0
+    g_hir_total_funcs_lowered = 0
+    g_hir_peak_func_nodes = 0
+    g_hir_total_nodes_built = 0
+    if g_hir_bind_override != 0 do vec_free_rt(g_hir_bind_override); g_hir_bind_override = 0 end
+    if g_hir_bind_override_dirty != 0 do vec_free_rt(g_hir_bind_override_dirty); g_hir_bind_override_dirty = 0 end
+end.
+
+func hir_set_mutate_mode(mode: int):
+    g_hir_mutate_mode = mode
+end.
+
+func hir_set_dump_stats(mode: int):
+    g_hir_dump_stats = mode
+end.
+
+func hir_print_stats_if_enabled():
+    if g_hir_dump_stats == 0 do out end
+    arena:
+        var sb = sb_new_arena()
+        sb = sb_append(sb, "HIR_STATS: funcs=")
+        sb = sb_append_int(sb, g_hir_total_funcs_lowered)
+        sb = sb_append(sb, " peak_live_nodes=")
+        sb = sb_append_int(sb, g_hir_peak_func_nodes)
+        sb = sb_append(sb, " total_nodes=")
+        sb = sb_append_int(sb, g_hir_total_nodes_built)
+        sb = sb_append(sb, " sem_types=")
+        sb = sb_append_int(sb, sem_facts_type_count() as int)
+        sb = sb_append(sb, " sem_nodes=")
+        sb = sb_append_int(sb, sem_facts_node_count())
+        print_ln(sb_to_string(sb))
+    end
+end.
+
+func hir_clear_binding_overrides():
+    if g_hir_bind_override == 0 do g_hir_bind_override = vec_new_rt() end
+    if g_hir_bind_override_dirty == 0 do
+        g_hir_bind_override_dirty = vec_new_rt()
+        out
+    end
+    let nd = vec_len_rt(g_hir_bind_override_dirty)
+    var i = 0
+    when i < nd loop
+        let bid = vec_get_rt(g_hir_bind_override_dirty, i)
+        if bid >= 0 & bid < vec_len_rt(g_hir_bind_override) do
+            vec_set_rt(g_hir_bind_override, bid, SEM_TID_UNRESOLVED)
+        end
+        i = i + 1
+    end
+    vec_clear_rt(g_hir_bind_override_dirty)
+end.
+
+func hir_set_binding_tid_override(decl: &AstNode, tid: i64):
+    if (decl as i64) == 0 || tid <= 0 do out end
+    let bid = decl.binding_id
+    if bid <= 0 do out end
+    if g_hir_bind_override == 0 do g_hir_bind_override = vec_new_rt() end
+    if g_hir_bind_override_dirty == 0 do g_hir_bind_override_dirty = vec_new_rt() end
+    when vec_len_rt(g_hir_bind_override) <= bid loop
+        g_hir_bind_override = vec_push_rt(g_hir_bind_override, SEM_TID_UNRESOLVED)
+    end
+    if vec_get_rt(g_hir_bind_override, bid) == SEM_TID_UNRESOLVED do
+        g_hir_bind_override_dirty = vec_push_rt(g_hir_bind_override_dirty, bid as i64)
+    end
+    vec_set_rt(g_hir_bind_override, bid, tid)
+end.
+
+func hir_binding_tid(ref_or_decl: &AstNode) -> i64:
+    if (ref_or_decl as i64) == 0 do out SEM_TID_UNRESOLVED end
+    let bid = ref_or_decl.binding_id
+    if bid > 0 & ref_or_decl.binding_generation == sem_facts_generation() do
+        if g_hir_bind_override != 0 do
+            if bid < vec_len_rt(g_hir_bind_override) do
+                let ov = vec_get_rt(g_hir_bind_override, bid)
+                if ov > 0 do out ov end
+            end
+        end
+        let btid = sem_binding_tid_by_id(bid)
+        if btid > 0 do out btid end
+    end
+    out sem_node_tid(ref_or_decl)
+end.
+
+# ═══════════════════════════════════════════════════════
+# AST -> Normalized Typed HIR Construction (Per-Function)
+# ═══════════════════════════════════════════════════════
+
+func hir_kind_for_ast(nt: AstType) -> HirKind:
+    if nt == AstType.LiteralInt || nt == AstType.LiteralFloat || nt == AstType.LiteralBool || nt == AstType.LiteralNone || nt == AstType.SizeofExpr || nt == AstType.PercentExpr do out HirKind.Const end
+    if nt == AstType.LiteralStr do out HirKind.StrLit end
+    if nt == AstType.Identifier do out HirKind.Load end
+    if nt == AstType.Assign do out HirKind.Store end
+    if nt == AstType.VarDecl || nt == AstType.ConstDecl || nt == AstType.AtomicVarDecl do out HirKind.VarDecl end
+    if nt == AstType.BinOp || nt == AstType.Compare do out HirKind.BinOp end
+    if nt == AstType.UnaryMinus || nt == AstType.UnaryNot do out HirKind.UnaryOp end
+    if nt == AstType.Call || nt == AstType.MethodCall do out HirKind.Call end
+    if nt == AstType.BuiltinCall do out HirKind.BuiltinCall end
+    if nt == AstType.IfStmt do out HirKind.If end
+    if nt == AstType.WhenStmt || nt == AstType.WhileStmt || nt == AstType.LoopStmt || nt == AstType.ForRange do out HirKind.Loop end
+    if nt == AstType.Block || nt == AstType.VarDeclGroup do out HirKind.Block end
+    if nt == AstType.ReturnStmt do out HirKind.Return end
+    if nt == AstType.BreakStmt do out HirKind.Break end
+    if nt == AstType.ContinueStmt do out HirKind.Continue end
+    if nt == AstType.PrintStmt do out HirKind.Print end
+    if nt == AstType.FieldAccess || nt == AstType.SafeAccessExpr do out HirKind.FieldAccess end
+    if nt == AstType.FieldAssign || nt == AstType.SwizzleAssign do out HirKind.FieldStore end
+    if nt == AstType.IndexAccess || nt == AstType.ExprIndex do out HirKind.IndexAccess end
+    if nt == AstType.IndexAssign do out HirKind.IndexStore end
+    if nt == AstType.ArrayLiteral || nt == AstType.EntityLiteral || nt == AstType.BundleExpr do out HirKind.Aggregate end
+    if nt == AstType.ParamDef || nt == AstType.RefParam || nt == AstType.OutParam do out HirKind.Param end
+    if nt == AstType.EnumConstruct || nt == AstType.EnumAccess do out HirKind.EnumConstruct end
+    if nt == AstType.CaseExpr do out HirKind.Case end
+    if nt == AstType.CastExpr do out HirKind.Cast end
+    if nt == AstType.AddrOf do out HirKind.AddrOf end
+    if nt == AstType.InterpExpr do out HirKind.Interp end
+    if nt == AstType.QuantizeExpr do out HirKind.Quantize end
+    if nt == AstType.SwizzleExpr do out HirKind.Swizzle end
+    if nt == AstType.ArenaBlock do out HirKind.Arena end
+    if nt == AstType.TryStmt do out HirKind.Try end
+    if nt == AstType.ThrowStmt do out HirKind.Throw end
+    if nt == AstType.EnsureBlock do out HirKind.Ensure end
+    if nt == AstType.RevertBlock do out HirKind.Revert end
+    if nt == AstType.AwaitExpr || nt == AstType.AwaitPass do out HirKind.Await end
+    if nt == AstType.TaskExpr || nt == AstType.WaitExpr do out HirKind.Task end
+    if nt == AstType.SendStmt || nt == AstType.RecvExpr || nt == AstType.SelectStmt do out HirKind.ChannelOp end
+    if nt == AstType.MapExpr do out HirKind.Map end
+    if nt == AstType.DictLiteral do out HirKind.Dict end
+    if nt == AstType.TupleExpr do out HirKind.Tuple end
+    out HirKind.OtherStmt
+end.
+
+func hir_is_value_kind(k: HirKind) -> bool:
+    out k == HirKind.Const || k == HirKind.StrLit || k == HirKind.Load ||
+        k == HirKind.BinOp || k == HirKind.UnaryOp || k == HirKind.Cast ||
+        k == HirKind.AddrOf || k == HirKind.Interp || k == HirKind.Quantize ||
+        k == HirKind.Swizzle || k == HirKind.FieldAccess || k == HirKind.IndexAccess ||
+        k == HirKind.Aggregate || k == HirKind.EnumConstruct || k == HirKind.Dict ||
+        k == HirKind.Tuple
+end.
+
+func hir_build_node(hf: &HirFunc, node: &AstNode) -> HirNode:
+    if (node as i64) == 0 do out 0 as HirNode end
+    let nt = node.node_type
+        hk = hir_kind_for_ast(nt)
+        nc = vec_len_rt(node.children)
+
+    # First normalize all child subtrees into HirNodes (post-order)
+    var child_hnodes: i64 = 0
+    if nc > 0 do
+        child_hnodes = avec_new_cap_rt(nc)
+        var ci = 0
+        when ci < nc loop
+            let ch_ast = vec_get_rt(node.children, ci) as AstNode
+            let ch_h = hir_build_node(hf, ch_ast)
+            child_hnodes = vec_push_rt(child_hnodes, ch_h as i64)
+            ci = ci + 1
+        end
+    end
+
+    # Obtain canonical TypeId strictly from semantic side-tables (never name-guessing!)
+    var tid = sem_node_tid(node)
+    if nt == AstType.Identifier do
+        let btid = hir_binding_tid(node)
+        if btid > 0 do tid = btid end
+    eif nt == AstType.VarDecl || nt == AstType.ConstDecl || nt == AstType.ParamDef || nt == AstType.RefParam || nt == AstType.OutParam do
+        if tid > 0 & node.binding_id > 0 do
+            hir_set_binding_tid_override(node, tid)
+        else
+            let btid = hir_binding_tid(node)
+            if btid > 0 do tid = btid end
+        end
+    end
+
+    # Synthetic/normalized AST literals & casts without a Pass-6 entry
+    if tid == SEM_TID_UNRESOLVED do
+        if nt == AstType.LiteralInt || nt == AstType.SizeofExpr do tid = SEM_TID_INT end
+        if nt == AstType.LiteralFloat || nt == AstType.PercentExpr do tid = SEM_TID_F64 end
+        if nt == AstType.LiteralBool do tid = SEM_TID_BOOL end
+        if nt == AstType.LiteralStr || nt == AstType.InterpExpr do tid = SEM_TID_STRING end
+        if nt == AstType.LiteralNone do tid = SEM_TID_NONE end
+        if nt == AstType.DictLiteral do tid = SEM_TID_DICT end
+        if nt == AstType.CastExpr & fat_str_len(node.name) > 0 do
+            tid = sem_type_intern_str(node.name, TypeKind.Void)
+        end
+        if nt == AstType.NamedArg & nc >= 1 do
+            let ch0 = vec_get_rt(child_hnodes, 0) as HirNode
+            if (ch0 as i64) != 0 do tid = ch0.type_id end
+        end
+    end
+
+    var op_mode = sem_node_op_mode(node)
+    if hk == HirKind.BinOp do
+        var l_tid: i64 = SEM_TID_INT
+            r_tid: i64 = SEM_TID_INT
+        if nc >= 2 do
+            let lh = vec_get_rt(child_hnodes, 0) as HirNode
+                rh = vec_get_rt(child_hnodes, 1) as HirNode
+            if (lh as i64) != 0 do
+                if lh.type_id > 0 do l_tid = lh.type_id end
+            end
+            if (rh as i64) != 0 do
+                if rh.type_id > 0 do r_tid = rh.type_id end
+            end
+        end
+        if op_mode == SEM_OP_NONE do
+            op_mode = sem_resolve_binop_mode(node.op, l_tid, r_tid)
+        end
+        if tid == SEM_TID_UNRESOLVED do
+            if nt == AstType.Compare || node.op == OpType.Eq || node.op == OpType.Ne ||
+               node.op == OpType.Gt || node.op == OpType.Lt || node.op == OpType.Ge ||
+               node.op == OpType.Le || node.op == OpType.SafeEq || node.op == OpType.SafeNe ||
+               node.op == OpType.Land || node.op == OpType.Lor do
+                tid = SEM_TID_BOOL
+            eif op_mode == SEM_OP_STRING do tid = SEM_TID_STRING
+            eif op_mode == SEM_OP_F32 do tid = SEM_TID_F32
+            eif op_mode == SEM_OP_FLOAT do tid = SEM_TID_F64
+            eif op_mode == SEM_OP_FLUX || op_mode == SEM_OP_TENSOR || op_mode == SEM_OP_UNSIGNED do tid = l_tid
+            else tid = SEM_TID_INT end
+        end
+    end
+
+    let td = sem_type_tdesc(tid)
+        qm = sem_type_quant_meta(tid)
+    var hn = hir_new_arena(hk, tid, node.binding_id as i64, op_mode, td, qm, node as i64, node.line as i64)
+    hn.aux_type_id = sem_node_aux(node)
+    hn.op = node.op as i64
+    hn.imm_val = node.int_val as i64
+    if (node.name as i64) != 0 do hn.name = node.name end
+    if (node.name2 as i64) != 0 do hn.name2 = node.name2 end
+    hn.body = child_hnodes
+    if hk == HirKind.BinOp & nc >= 2 do
+        hn.left_node = vec_get_rt(child_hnodes, 0)
+        hn.right_node = vec_get_rt(child_hnodes, 1)
+    eif (hk == HirKind.UnaryOp || hk == HirKind.AddrOf || hk == HirKind.Cast || hk == HirKind.FieldAccess) & nc >= 1 do
+        hn.left_node = vec_get_rt(child_hnodes, 0)
+    end
+
+    hf.node_count = hf.node_count + 1
+    hir_func_map_put(hf, node as i64, hn as i64)
+    out hn
+end.
+
+func hir_build_func_from_ast(fid: int, ast_fn: &AstNode) -> HirFunc:
+    hir_clear_binding_overrides()
+    var ret_tid = sem_binding_tid(ast_fn)
+    if ret_tid <= 0 do ret_tid = SEM_TID_VOID end
+    var is_async = 0
+    if (ast_fn.int_val bit_and AST_FUNC_ASYNC) != 0 do is_async = 1 end
+    var hf = hir_func_new_typed(fid as i64, ast_fn.name, ret_tid, sem_facts_generation(), is_async)
+    let nc = vec_len_rt(ast_fn.children)
+    var i = 0
+    when i < nc loop
+        let ch = vec_get_rt(ast_fn.children, i) as AstNode
+        let hch = hir_build_node(hf, ch)
+        if ch.node_type == AstType.Block do
+            hf.body = hch
+        else
+            hf.params = vec_push_rt(hf.params, hch as i64)
+        end
+        i = i + 1
+    end
+    g_hir_total_funcs_lowered = g_hir_total_funcs_lowered + 1
+    g_hir_total_nodes_built = g_hir_total_nodes_built + hf.node_count
+    if hf.node_count > g_hir_peak_func_nodes do
+        g_hir_peak_func_nodes = hf.node_count
+    end
+    out hf
+end.
+
+func hir_build_global_init_from_ast(prog_ast: &AstNode) -> HirFunc:
+    hir_clear_binding_overrides()
+    var hf = hir_func_new_typed(0, fat_str_new("__vir_global_init"), SEM_TID_VOID, sem_facts_generation(), 0)
+    var root_blk = hir_new_arena(HirKind.Block, SEM_TID_VOID, 0, SEM_OP_NONE, 0, 0, prog_ast as i64, 0)
+    root_blk.body = avec_new_rt()
+    if (prog_ast as i64) != 0 do
+        let nc = vec_len_rt(prog_ast.children)
+        var i = 0
+        when i < nc loop
+            let ch = vec_get_rt(prog_ast.children, i) as AstNode
+            let nt = ch.node_type
+            if nt == AstType.VarDecl || nt == AstType.ConstDecl || nt == AstType.VarDeclGroup || nt == AstType.AtomicVarDecl do
+                let hch = hir_build_node(hf, ch)
+                root_blk.body = vec_push_rt(root_blk.body, hch as i64)
+            end
+            i = i + 1
+        end
+    end
+    hf.body = root_blk
+    hf.node_count = hf.node_count + 1
+    g_hir_total_funcs_lowered = g_hir_total_funcs_lowered + 1
+    g_hir_total_nodes_built = g_hir_total_nodes_built + hf.node_count
+    if hf.node_count > g_hir_peak_func_nodes do
+        g_hir_peak_func_nodes = hf.node_count
+    end
+    out hf
+end.
+
+# ═══════════════════════════════════════════════════════
+# Fail-Closed Typed HIR Verifier & Fault Injection
+# ═══════════════════════════════════════════════════════
+
+func hir_inject_mutation_node(node: &HirNode, mode: int) -> int:
+    if (node as i64) == 0 do out 0 end
+    if mode == 1 & hir_is_value_kind(node.kind) do
+        node.type_id = SEM_TID_UNRESOLVED
+        out 1
+    end
+    if mode == 2 & hir_is_value_kind(node.kind) do
+        node.type_id = SEM_TID_POISON
+        out 1
+    end
+    if mode == 4 & node.kind == HirKind.BinOp do
+        node.op_mode = SEM_OP_NONE
+        out 1
+    end
+    if node.body != 0 do
+        let n = vec_len_rt(node.body)
+        var i = 0
+        when i < n loop
+            if hir_inject_mutation_node(vec_get_rt(node.body, i) as HirNode, mode) == 1 do out 1 end
+            i = i + 1
+        end
+    end
+    out 0
+end.
+
+func hir_print_diag(prefix: string, hf: &HirFunc, node: &HirNode):
+    var sb = sb_new()
+    sb = sb_append(sb, prefix)
+    if (hf as i64) != 0 do
+        if (hf.name as i64) != 0 do
+            sb = sb_append(sb, fat_str_data(hf.name))
+        end
+    end
+    if (node as i64) != 0 do
+        sb = sb_append(sb, " (line=")
+        sb = sb_append_int(sb, node.line)
+        sb = sb_append(sb, ", hir_kind=")
+        sb = sb_append_int(sb, node.kind as i64)
+        if node.origin_ast != 0 do
+            let orig = node.origin_ast as AstNode
+            sb = sb_append(sb, ", ast_type=")
+            sb = sb_append_int(sb, orig.node_type as i64)
+            if (orig.name as i64) != 0 do
+                if fat_str_len(orig.name) > 0 do
+                    sb = sb_append(sb, ", name=")
+                    sb = sb_append(sb, fat_str_data(orig.name))
+                end
+            end
+        end
+        sb = sb_append(sb, ")")
+    end
+    print_ln(sb_to_string(sb))
+    sb_free(sb)
+end.
+
+func hir_verify_node(hf: &HirFunc, node: &HirNode) -> int:
+    if (node as i64) == 0 do out 1 end
+    if sem_type_is_poison(node.type_id) do
+        hir_print_diag("virc: error [E6102]: poisoned TypeId reached Typed HIR lowering boundary in ", hf, node)
+        out 0
+    end
+    if hir_is_value_kind(node.kind) & node.type_id == SEM_TID_UNRESOLVED do
+        hir_print_diag("virc: error [E6101]: unresolved TypeId at Typed HIR lowering boundary in ", hf, node)
+        out 0
+    end
+    if node.kind == HirKind.BinOp & node.op_mode == SEM_OP_NONE do
+        hir_print_diag("virc: error [E6103]: missing semantic operator dispatch mode at Typed HIR boundary in ", hf, node)
+        out 0
+    end
+    if node.body != 0 do
+        let n = vec_len_rt(node.body)
+        var i = 0
+        when i < n loop
+            if hir_verify_node(hf, vec_get_rt(node.body, i) as HirNode) == 0 do out 0 end
+            i = i + 1
+        end
+    end
+    out 1
+end.
+
+func hir_verify_func(hf: &HirFunc) -> int:
+    if (hf as i64) == 0 do out 0 end
+    if g_hir_mutate_mode == 3 do
+        hf.provenance_gen = hf.provenance_gen - 1
+    eif g_hir_mutate_mode == 1 || g_hir_mutate_mode == 2 || g_hir_mutate_mode == 4 do
+        hir_inject_mutation_node(hf.body, g_hir_mutate_mode)
+    end
+    if sem_facts_is_ready() == 0 || hf.provenance_gen != sem_facts_generation() do
+        hir_print_diag("virc: error [E6101]: stale or unverified semantic provenance at Typed HIR boundary in ", hf, 0 as HirNode)
+        out 0
+    end
+    if sem_type_is_poison(hf.return_type_id) do
+        hir_print_diag("virc: error [E6102]: poisoned function return TypeId in ", hf, 0 as HirNode)
+        out 0
+    end
+    if hf.params != 0 do
+        let np = vec_len_rt(hf.params)
+        var i = 0
+        when i < np loop
+            if hir_verify_node(hf, vec_get_rt(hf.params, i) as HirNode) == 0 do out 0 end
+            i = i + 1
+        end
+    end
+    out hir_verify_node(hf, hf.body)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Active Verified HIR Query API for MIR Lowering
+# ═══════════════════════════════════════════════════════
+
+func hir_enter_func(hf: &HirFunc):
+    g_hir_active_func = hf as i64
+end.
+
+func hir_leave_func():
+    g_hir_active_func = 0
+end.
+
+func hir_lookup_node(ast_node: &AstNode) -> HirNode:
+    if g_hir_active_func == 0 || (ast_node as i64) == 0 do out 0 as HirNode end
+    out hir_func_map_get(g_hir_active_func as HirFunc, ast_node as i64)
+end.
+
+func hir_expr_tid(ast_node: &AstNode) -> i64:
+    if (ast_node as i64) == 0 do out SEM_TID_UNRESOLVED end
+    let hn = hir_lookup_node(ast_node)
+    if (hn as i64) != 0 do
+        if hn.type_id > 0 do out hn.type_id end
+    end
+    if ast_node.node_type == AstType.Identifier do
+        let btid = hir_binding_tid(ast_node)
+        if btid > 0 do out btid end
+    end
+    let stid = sem_node_tid(ast_node)
+    if stid > 0 do out stid end
+    out SEM_TID_UNRESOLVED
+end.
+
+func hir_expr_op_mode(ast_node: &AstNode) -> int:
+    if (ast_node as i64) == 0 do out SEM_OP_NONE end
+    let hn = hir_lookup_node(ast_node)
+    if (hn as i64) != 0 do
+        if hn.op_mode != SEM_OP_NONE do out hn.op_mode end
+    end
+    out sem_node_op_mode(ast_node)
+end.
+
+func hir_expr_aux_tid(ast_node: &AstNode) -> i64:
+    if (ast_node as i64) == 0 do out SEM_TID_UNRESOLVED end
+    let hn = hir_lookup_node(ast_node)
+    if (hn as i64) != 0 do
+        if hn.aux_type_id > 0 do out hn.aux_type_id end
+    end
+    out sem_node_aux(ast_node)
+end.
+
+func hir_expr_type_name(ast_node: &AstNode) -> string:
+    let tid = hir_expr_tid(ast_node)
+    if tid <= 0 do out fat_str_new("") end
+    out sem_type_name(tid)
+end.
+
+export hir_session_reset, hir_set_mutate_mode, hir_set_dump_stats, hir_print_stats_if_enabled,
+       hir_clear_binding_overrides, hir_set_binding_tid_override, hir_binding_tid,
+       hir_build_func_from_ast, hir_build_global_init_from_ast, hir_verify_func,
+       hir_enter_func, hir_leave_func, hir_lookup_node, hir_expr_tid, hir_expr_aux_tid, hir_expr_op_mode, hir_expr_type_name

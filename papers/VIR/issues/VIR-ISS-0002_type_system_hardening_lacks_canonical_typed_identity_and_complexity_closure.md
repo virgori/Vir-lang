@@ -3,11 +3,11 @@ id: "VIR-ISS-0002"
 type: "ISSUE"
 domain: "VIR"
 title: "Type system hardening lacks canonical typed identity and complexity closure"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-02"
-updated: "2026-10-04"
+updated: "2026-12-07"
 owners:
   - "language"
   - "compiler"
@@ -25,8 +25,15 @@ related:
     - "VIRC-ISS-0022"
     - "VIRC-ISS-0023"
     - "VIRC-ISS-0026"
-  plans: []
-  reports: []
+    - "VIRC-ISS-0118"
+    - "VIRC-ISS-0133"
+  plans:
+    - "VIR-PLN-0016"
+    - "VIRC-PLN-0115"
+  reports:
+    - "VIR-RPT-0016"
+    - "VIR-RPT-0017"
+    - "VIRC-RPT-0133"
 supersedes: null
 superseded_by: null
 tags:
@@ -120,6 +127,26 @@ gate.
   no complexity work has been done.
 - CONFIRMED: generic helpers still scan serialized strings, separately tracked
   by VIR-ISS-0001.
+- CONFIRMED (2026-11-21 source audit): `semantic/binding_identity.vri`
+  assigns dense declaration IDs with analysis generations; Pass 3 records
+  resolved references, Pass 6 has declaration-keyed type and assignment state,
+  and Pass 8 uses declaration IDs for ordinary local ownership keys. Native
+  production-helper coverage exercises 64/1,024/16,384 declarations, bounded
+  probe/copy counters and stale-analysis reference rejection. Full compiler
+  integration, synthetic binders and complete type descriptors remain open.
+- OBSERVED (2026-11-21): registered `TYPE-IDENTITY-SCOPE-001` prints a numeric
+  address for an inner string-returning callable with the intermediate
+  `/private/tmp/vir-seven-next` compiler. Its outer integer-returning callable
+  remains correct. Lowering return-type propagation is being corrected; the
+  expected string oracle is retained.
+- CONFIRMED (2026-11-21 source audit): `typecheck/eval.vri` still stops constant
+  evaluation at depth 32; `rt/alloc/mmap_core.vri` defines a 1 GiB per-allocation
+  ceiling used by `rt/alloc/slab.vri`; `rt/string_rt.vri` uses 10,000,000-byte
+  plausibility thresholds. These are existing implementation constraints, not
+  established language/ABI limits. Their user-program reachability, replacement
+  or explicit policy and classified failure behavior remain unverified closure
+  work. The new declaration table's checked machine-word overflow does not
+  discharge these allocator/string/evaluation obligations.
 - NOT_VERIFIED: asymptotic timing/RSS, multi-target semantic equivalence, typed
   MIR mutation coverage, and final self-host convergence for the full design.
 
@@ -163,6 +190,23 @@ is S1; no new broad failure is claimed.
 
 ## 10. Acceptance Criteria
 
+### Current contract-only acceptance (user scope correction 2026-12-03)
+
+Người dùng xác nhận VIR-ISS là hợp đồng ngôn ngữ; hiện không triển khai code.
+Các implementation checklists lịch sử bên dưới được giữ nguyên và chuyển sang
+VIRC owners, không còn là điều kiện đóng contract record này. Không đánh dấu
+implementation đã xong bằng language closure.
+
+- [x] Có active normative contract hoặc explicit compiler-only handoff:
+  Active type/function contracts quy định observable typing/identity; compiler-internal representation, fail-closed type facts/verifier/complexity chuyển VIRC-ISS-0121 và VIRC-ISS-0133.
+- [x] Residual compiler/runtime/tooling obligations được giữ OPEN tại
+  VIRC-ISS-0133, phối hợp VIRC-ISS-0121/0105/0106 theo phạm vi, cùng
+  VIRC-PLN-0113 DRAFT; không bỏ historical criteria.
+- [x] VIR-RPT-0017 ACCEPTED xác nhận contract-only disposition, document
+  consistency và VPS gates; không chứng nhận compiler implementation.
+
+### Historical criteria / implementation handoff inventory
+
 - [ ] Unknown call, cast, field, index, projection, and generic types produce
   controlled poison, never `Int`, Entity, machine word, or type ID 0.
 - [ ] Compatibility returns exact/conversion/incompatible/poisoned with typed
@@ -198,8 +242,21 @@ is S1; no new broad failure is claimed.
 
 | Date | Change |
 |---|---|
+| 2026-12-07 | Retrospective audit via VIRC-RPT-0133: CONFIRMED_CONTRACT_CLOSED only: current normative text and open compiler handoff checked; no implementation completion claim. Exact test registration, evidence and limits: docs/evidence/acceptance-2026-12-07/closure-audit/dispositions.tsv (VIR-ISS-0002). |
 | 2026-10-02 | Created and triaged after 105/105 verification; retained only architectural, verifier, complexity, and closure gaps |
 | 2026-10-03 | Linked VIRC-ISS-0016 |
 | 2026-10-04 | Linked VIRC-ISS-0022 |
 | 2026-10-04 | Linked VIRC-ISS-0023 |
 | 2026-10-04 | Linked VIRC-ISS-0026 |
+| 2026-11-20 | Linked VIR-PLN-0016 |
+| 2026-11-20 | Began canonical implementation and registered native closure regressions under VIR-PLN-0016; acceptance and closure remain pending current compiler/runtime verification. |
+| 2026-11-21 | Linked VIR-RPT-0016 |
+| 2026-11-21 | Recorded incremental binding IDs, native growth coverage, callable-shadow reproducer and nearby implementation ceilings; all broad acceptance gates remain open. |
+| 2026-11-21 | Linked VIRC-ISS-0118 |
+| 2026-12-03 | Linked VIR-RPT-0017 |
+| 2026-12-03 | Linked VIRC-ISS-0133 |
+| 2026-12-03 | User-directed scope correction: VERIFYING contract-only disposition; preserve historical implementation checklists and hand off to open VIRC-ISS-0133 / existing owners under VIRC-PLN-0113; no code or implementation closure claimed. |
+| 2026-12-03 | RESOLVED: accepted VIR-RPT-0017 verifies current normative contract or compiler-only handoff; document/VPS gates pass; historical implementation criteria remain open under VIRC owners. |
+| 2026-12-03 | RESOLVED → CLOSED for the language-contract record only; VIRC-ISS-0133/0121/0105/0106 and their implementation obligations are not closed or certified by this disposition. |
+| 2026-12-07 | Linked VIRC-PLN-0115 |
+| 2026-12-07 | Linked VIRC-RPT-0133 |

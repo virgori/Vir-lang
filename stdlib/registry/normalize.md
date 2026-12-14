@@ -3,13 +3,13 @@ module: normalize
 title: Normalize
 summary: Unicode NFC/NFD normalization — namespace normalize.*.
 source:
-  - name: normalize
+  - name: str.normalize
     path: vir/str/normalize.vri
-status: closed
+status: draft
 notes: >-
   nfc/nfd + is/eq helpers. Full Unicode normalization algorithm promised for
-  pinned version; partial tables = debt. No NFKC/NFKD this pass. Shared Unicode
-  version pin (pre-UCD; see unicode.md). No .vri until map applied.
+  pinned version 17.0.0. Generated canonical decomposition/composition and CCC,
+  algorithmic Hangul. No NFKC/NFKD this pass. See unicode.md for provenance.
 ---
 
 # Normalize
@@ -27,12 +27,14 @@ Target:
 > NFC/NFD conform to the Unicode normalization algorithm for the Unicode
 > version declared by the stdlib.
 
-Current partial decomposition/composition / CCC tables =
-**non-conforming implementation debt**. Do **not** document the public API as
-“NFC for our subset.”
+Generated canonical decomposition/composition, composition exclusions and CCC
+tables implement NFC/NFD including algorithmic Hangul. The native conformance
+runner checks all 20,034 official NormalizationTest rows with ten NFC/NFD
+invariants per row. Public string storage still inherits VIRC-ISS-0089;
+internal length-bearing `normalizeBytes` preserves embedded NUL.
 
 Shares the **stdlib Unicode data version** with [`unicode`](unicode.md)
-(pin: **`pre-UCD`**) / [`char`](char.md) / [`grapheme`](grapheme.md) /
+(pin: **`17.0.0`**) / [`grapheme`](grapheme.md) /
 [`collation`](collation.md).
 
 ## Boundary

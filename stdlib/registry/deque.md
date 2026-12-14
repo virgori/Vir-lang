@@ -5,7 +5,7 @@ summary: Double-ended queue (ring buffer) — deque.*; last Core Collections mod
 source:
   - name: deque
     path: vir/collections/deque.vri
-status: closed
+status: stable
 notes: >-
   Design closed D1–D7. push move-in; pop move-out None if empty; front/back
   copy-limited. clear keeps cap; free ends lifetime; no deep-free; no public

@@ -3,12 +3,12 @@ id: "VIRON-SPC-0001"
 type: "SPEC"
 domain: "VIRON"
 title: "Viron v2.0 Architecture — Core Architecture & Responsibilities"
-status: "DRAFT"
-version: "1.0.0"
+status: "ACTIVE"
+version: "1.1.0"
 language: "vi"
 spec_class: "ARCHITECTURE"
 created: "2026-10-02"
-updated: "2026-10-02"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components: []
@@ -182,8 +182,15 @@ virc test.vri -I ../stdlib -o /tmp/test
 6. **Global Cache sở hữu nội dung gói bất biến theo nội dung.**
 7. **Dự án sở hữu mã nguồn, manifest, lockfile và artifact đầu ra trong `target/`.**
 
+## 6. Đối Soát Triển Khai Hiện Hành (Viron 2.1.0)
+
+- Viron được triển khai thành dự án Vir độc lập tại `tools/viron/` (`module.list`, `vir.toml`, `version.json`, build ra `bin/viron` kèm `bin/viron.build.json`), tách hoàn toàn khỏi `stdlib/`.
+- Ranh giới gọi compiler sử dụng `--sysroot` kết hợp `module.list` bắt buộc trong thư mục dự án (cờ `--module-map` của compiler được giữ như mở rộng tương lai mà không phá vỡ tính tất định cục bộ).
+- Mọi tiến trình con (`virc`, `zstd`, `curl`, test runner) sử dụng lớp POSIX `fork`/`waitpid`/`execv`/`getenv` chuẩn hóa trong `tools/viron/src/process/process.vri`.
+
 ## 99. Revision History
 
 | Date | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1.0.0 | Migrated from `docs/viron/architecture.md` and assigned stable ID `VIRON-SPC-0001` |
+| 2026-12-08 | 1.1.0 | Reconciled with verified standalone `viron 2.1.0` contract (`VIRON-RPT-0004`) and promoted `DRAFT` → `ACTIVE`. |

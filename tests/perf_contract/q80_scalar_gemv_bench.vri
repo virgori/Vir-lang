@@ -1,0 +1,151 @@
+##
+ * tests/perf_contract/q80_scalar_gemv_bench.vri
+ * Model-independent scalar FP64/Q8 GEMV benchmark.
+ * Governed by VIRC-ISS-0091 and VIRC-PLN-0068.
+ ##
+
+import Platform, syscall3, sys_clock_gettime, sys_platform from rt.syscall
+import alloc, free from alloc
+import Q80_OWNERSHIP_BORROWED, q80CreateView, q80ValidateView, q80GemvScalar from math.tensor_q8_0
+
+const SAMPLE_COUNT = 11
+const BENCH_ROWS = 128
+const BENCH_COLS = 2048
+const BLOCK_SIZE = 32
+
+func now_ns() -> int:
+    let buffer = alloc(32)
+    let platform = sys_platform()
+    if platform == Platform.MacOS_ARM64 || platform == Platform.MacOS_x86_64 do
+        if syscall3(0x2000074, buffer, 0, 0) != 0 do out 0 end
+        let
+            seconds = read_word(buffer, 0)
+            microseconds = read_word(buffer, 8) bit_and 0xFFFFFFFF
+        out seconds * 1000000000 + microseconds * 1000
+    end
+    if sys_clock_gettime(1, buffer) != 0 do out 0 end
+    let
+        seconds = read_word(buffer, 0)
+        nanoseconds = read_word(buffer, 8)
+    out seconds * 1000000000 + nanoseconds
+end.
+
+func sort_samples(samples: ptr, count: int):
+    var outer = 1
+    when outer < count loop
+        let value = native_load of (int)(samples, outer)
+        var inner = outer - 1
+        when inner >= 0 & native_load of (int)(samples, inner) > value loop
+            native_store of (int)(samples, inner + 1, native_load of (int)(samples, inner))
+            inner = inner - 1
+        end
+        native_store of (int)(samples, inner + 1, value)
+        outer = outer + 1
+    end
+end.
+
+func setup_weights(weights: ptr, rows: int, cols: int):
+    let blocks_per_row = cols / BLOCK_SIZE
+    var r = 0
+    when r < rows loop
+        let row_offset = r * blocks_per_row * 40
+        var b = 0
+        when b < blocks_per_row loop
+            let blk_ptr = ((weights as int) + row_offset + b * 40) as ptr
+            # Scale factor: 0.125 + 0.001 * (r + b)
+            let scale_val: f64 = 0.125
+            native_store of (f64)(blk_ptr, 0, scale_val)
+            # 32 signed bytes in pattern (-16 .. 15)
+            var e = 0
+            when e < 32 loop
+                let raw_val = ((r * 7 + b * 3 + e) mod 31) - 15
+                let byte_val = raw_val bit_and 255
+                native_write_u8(blk_ptr as int, 8 + e, byte_val)
+                e = e + 1
+            end
+            b = b + 1
+        end
+        r = r + 1
+    end
+end.
+
+func setup_activations(activations: ptr, cols: int):
+    var i = 0
+    when i < cols loop
+        # Nonzero deterministic values in range [-1.5 .. 1.5]
+        let num = ((i * 17 + 5) mod 29) - 14
+        let val: f64 = (num as float) * 0.1
+        native_store of (f64)(activations, i, val)
+        i = i + 1
+    end
+end.
+
+func compute_checksum(output: ptr, rows: int) -> int:
+    var
+        sum_int = 0
+        r = 0
+    when r < rows loop
+        let val: f64 = native_load of (f64)(output, r)
+        # Scale to integer cents to form robust checksum
+        let fixed = (val * 100.0) as int
+        sum_int = (sum_int * 31 + fixed) bit_and 0x7FFFFFFF
+        r = r + 1
+    end
+    out sum_int
+end.
+
+func main() -> int:
+    let
+        blocks_per_row = BENCH_COLS / BLOCK_SIZE
+        weight_bytes = BENCH_ROWS * blocks_per_row * 40
+        weights = alloc(weight_bytes)
+        activations = alloc(BENCH_COLS * 8)
+        output = alloc(BENCH_ROWS * 8)
+        generationCell = alloc(8)
+        samples = alloc(SAMPLE_COUNT * 8) as ptr
+
+    native_write_i64(generationCell as int, 0, 1)
+    setup_weights(weights as ptr, BENCH_ROWS, BENCH_COLS)
+    setup_activations(activations as ptr, BENCH_COLS)
+
+    let view = q80CreateView(
+        weights as ptr,
+        weight_bytes,
+        0,
+        weight_bytes,
+        BENCH_ROWS,
+        BENCH_COLS,
+        blocks_per_row * 40,
+        8,
+        true,
+        Q80_OWNERSHIP_BORROWED,
+        generationCell as ptr,
+        1
+    )
+
+    # Warmup
+    q80GemvScalar(&view, activations as ptr, BENCH_COLS, output as ptr, BENCH_ROWS)
+    let checksum = compute_checksum(output as ptr, BENCH_ROWS)
+
+    # Timed runs
+    var s = 0
+    when s < SAMPLE_COUNT loop
+        let t0 = now_ns()
+        q80GemvScalar(&view, activations as ptr, BENCH_COLS, output as ptr, BENCH_ROWS)
+        let t1 = now_ns()
+        let dt = t1 - t0
+        native_store of (int)(samples, s, dt)
+        s = s + 1
+    end
+
+    sort_samples(samples, SAMPLE_COUNT)
+    let median_ns = native_load of (int)(samples, SAMPLE_COUNT / 2)
+
+    print "benchmark=q80_scalar_gemv"
+    print "rows=$BENCH_ROWS"
+    print "columns=$BENCH_COLS"
+    print "checksum=$checksum"
+    print "samples=$SAMPLE_COUNT"
+    print "median_ns=$median_ns"
+    out 0
+end.

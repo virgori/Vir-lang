@@ -1,0 +1,450 @@
+##
+ * compiler/src/main/driver/pipeline/step_vrm_cache.vri — Content-Addressed .vrm Relocatable Module Cache
+ * ======================================================================================================
+ * VIRC-ISS-0154 / VIRC-PLN-0132: Sound, 100% bit-exact per-module relocatable ARM64 chunk cache (VRM1).
+ * Reuses mc_arm64_stream_serialize_chunk / mc_arm64_stream_merge_chunk binary layout with atomic rename.
+ ##
+
+const VRM_MAGIC: i64       = 0x314D5256  # "VRM1"
+const VRM_HDR_BYTES: int   = 32
+const VRM_MAX_CHUNKS: int  = 1024
+const VRM_CHUNK_CAP: int   = 4194304     # 4 MiB virtual per module chunk (demand-paged)
+
+func vrmCacheResolveDir() -> int:
+    if g_vrm_cache_disabled == 1 do out 0 end
+    if g_vrm_cache_dir != 0 do
+        if rt_strlen(g_vrm_cache_dir) > 0 do out g_vrm_cache_dir end
+    end
+    let env_dir = cliEnvironmentGet("VIRC_CACHE_DIR" as int)
+    if env_dir > 0 & rt_strlen(env_dir) > 0 do
+        out env_dir
+    end
+    out 0
+end.
+
+func vrmCacheActive() -> int:
+    if vrmCacheResolveDir() != 0 do out 1 end
+    out 0
+end.
+
+func vrmCacheEnsureDir(dir_path: int) -> int:
+    if dir_path == 0 || rt_strlen(dir_path) == 0 do out 0 end
+    let _mk = sys_mkdir(dir_path, 493)  # 0755
+    out 1
+end.
+
+var g_vrm_h1: i64 = 0
+var g_vrm_h2: i64 = 0
+
+func vrmHashReset(seed1: i64, seed2: i64):
+    g_vrm_h1 = seed1
+    g_vrm_h2 = seed2
+end.
+
+func vrmMix1(h: i64, v: i64) -> i64:
+    let x = (h xor v) * 1099511628211
+    out x xor ((x shr 27) bit_and 0x1FFFFFFFFF)
+end.
+
+func vrmMix2(h: i64, v: i64) -> i64:
+    let x = (h + v + 0x517CC1B727220A95) * 0x2545F4914F6CDD1D
+    out x xor ((x shr 31) bit_and 0x1FFFFFFFF)
+end.
+
+func vrmHashI64(v: i64):
+    g_vrm_h1 = vrmMix1(g_vrm_h1, v)
+    g_vrm_h2 = vrmMix2(g_vrm_h2, v)
+end.
+
+func vrmHashFatStr(s: i64):
+    if s == 0 do
+        vrmHashI64(0 - 1)
+        out
+    end
+    let n = fat_str_len(s as string)
+    vrmHashI64(n as i64)
+    var i = 0
+    when i < n loop
+        let b = fat_str_byte_at(s as string, i) as i64
+        g_vrm_h1 = vrmMix1(g_vrm_h1, b)
+        g_vrm_h2 = vrmMix2(g_vrm_h2, b)
+        i = i + 1
+    end
+end.
+
+func vrmHashTypeId(tid: i64):
+    if tid <= 0 do
+        vrmHashI64(0)
+        out
+    end
+    g_vrm_h1 = vrmMix1(g_vrm_h1, sem_type_kind(tid) as i64)
+    g_vrm_h2 = vrmMix2(g_vrm_h2, sem_type_bits(tid) as i64)
+    g_vrm_h1 = vrmMix1(g_vrm_h1, sem_type_flags(tid) as i64)
+    g_vrm_h2 = vrmMix2(g_vrm_h2, sem_type_kind(tid) as i64)
+    let tname = sem_type_name(tid)
+    vrmHashFatStr(tname as i64)
+end.
+
+func vrmHashBuiltinId(bid: i64):
+    if bid >= 0 & bid < 4096 do
+        vrmHashI64(bid)
+        out
+    end
+    vrmHashI64(0x707472)
+end.
+
+# Canonical AST + semantic-fact hash (zero-allocation, ignores expanded node.line, span_id,
+# raw ASLR pointers in builtin_id/op/ExternFunc.int_val, and sequential binding_id).
+func vrmHashAstNode(node: &AstNode, with_sem: int):
+    if (node as i64) == 0 do
+        vrmHashI64(0x7A7A7A)
+        out
+    end
+    g_vrm_h1 = vrmMix1(g_vrm_h1, node.node_type as i64)
+    var op_val = node.op as i64
+    if op_val < 0 || op_val >= 4096 do op_val = 0 end
+    g_vrm_h2 = vrmMix2(g_vrm_h2, op_val)
+    if node.node_type == AstType.ExternFunc do
+        vrmHashFatStr(node.int_val as i64)
+    else
+        g_vrm_h1 = vrmMix1(g_vrm_h1, node.int_val as i64)
+    end
+    g_vrm_h2 = vrmMix2(g_vrm_h2, node.float_val)
+    vrmHashBuiltinId(node.builtin_id as i64)
+    vrmHashFatStr(node.name as i64)
+    vrmHashFatStr(node.name2 as i64)
+    if with_sem == 1 do
+        let tid = sem_node_tid(node)
+        let opm = sem_node_op_mode(node)
+        let aux = sem_node_aux(node)
+        vrmHashTypeId(tid)
+        vrmHashI64(opm as i64)
+        vrmHashTypeId(aux)
+        if node.binding_id > 0 do
+            vrmHashTypeId(sem_binding_tid(node))
+        end
+    end
+    let nc = vec_len_rt(node.children)
+    vrmHashI64(nc as i64)
+    var i = 0
+    when i < nc loop
+        let ch = vec_get_rt(node.children, i) as AstNode
+        vrmHashAstNode(ch, with_sem)
+        i = i + 1
+    end
+end.
+
+func vrmHashFuncSignature(fn_node: &AstNode):
+    if (fn_node as i64) == 0 do out end
+    g_vrm_h1 = vrmMix1(g_vrm_h1, fn_node.int_val as i64)
+    vrmHashBuiltinId(fn_node.builtin_id as i64)
+    vrmHashFatStr(fn_node.name as i64)
+    vrmHashFatStr(fn_node.name2 as i64)
+    let nc = vec_len_rt(fn_node.children)
+    var i = 0
+    when i < nc loop
+        let ch = vec_get_rt(fn_node.children, i) as AstNode
+        if (ch as i64) != 0 & ch.node_type != AstType.Block do
+            vrmHashAstNode(ch, 1)
+        end
+        i = i + 1
+    end
+end.
+
+# Sound global compilation fingerprint: compiler version, target/opt flags, FFI imports,
+# all global types/layouts/enums/consts/vars/signatures, and all -O2 inlinable leaf bodies.
+func vrmComputeGlobalHash(ast: &AstNode, target_flags: i64, opt_level: int,
+                          w_kinds: i64, w_nodes: i64, w_names: i64):
+    vrmHashReset(0x14650FB0739D0383, 0x6C62272E07BB0142)
+    vrmHashFatStr(vircVersionNumber() as i64)
+    g_vrm_h1 = vrmMix1(g_vrm_h1, VRM_MAGIC)
+    g_vrm_h2 = vrmMix2(g_vrm_h2, target_flags)
+    g_vrm_h1 = vrmMix1(g_vrm_h1, opt_level as i64)
+    g_vrm_h2 = vrmMix2(g_vrm_h2, g_disable_specialization as i64)
+    g_vrm_h1 = vrmMix1(g_vrm_h1, get_lir_regalloc_mutate_mode() as i64)
+
+    let n_ffi = ffi_import_count()
+    vrmHashI64(n_ffi as i64)
+    var fi = 0
+    when fi < n_ffi loop
+        vrmHashFatStr(ffi_import_name(fi) as i64)
+        g_vrm_h1 = vrmMix1(g_vrm_h1, ffi_import_kind(fi) as i64)
+        fi = fi + 1
+    end
+
+    let n_top = vec_len_rt(ast.children)
+    var ti = 0
+    when ti < n_top loop
+        let ch = vec_get_rt(ast.children, ti) as AstNode
+        if (ch as i64) != 0 do
+            let nt = ch.node_type
+            if nt == AstType.FuncDef do
+                vrmHashFuncSignature(ch)
+            eif nt == AstType.EntityDef || nt == AstType.PackedDef do
+                vrmHashFatStr(ch.name as i64)
+                vrmHashFatStr(ch.name2 as i64)
+                vrmHashBuiltinId(ch.builtin_id as i64)
+                let n_ech = vec_len_rt(ch.children)
+                var ei = 0
+                when ei < n_ech loop
+                    let ech = vec_get_rt(ch.children, ei) as AstNode
+                    if (ech as i64) != 0 do
+                        if ech.node_type == AstType.FuncDef do
+                            vrmHashFuncSignature(ech)
+                        else
+                            vrmHashAstNode(ech, 1)
+                        end
+                    end
+                    ei = ei + 1
+                end
+            eif nt == AstType.BindAttr || nt == AstType.ExposeAttr do
+                vrmHashFatStr(ch.name as i64)
+                vrmHashFatStr(ch.name2 as i64)
+                if vec_len_rt(ch.children) > 0 do
+                    let inner = vec_get_rt(ch.children, 0) as AstNode
+                    if (inner as i64) != 0 & inner.node_type == AstType.FuncDef do
+                        vrmHashFuncSignature(inner)
+                    else
+                        vrmHashAstNode(inner, 1)
+                    end
+                end
+            else
+                vrmHashAstNode(ch, 1)
+            end
+        end
+        ti = ti + 1
+    end
+
+    if opt_level >= 2 do
+        let n_w = vec_len_rt(w_nodes)
+        var wi = 0
+        when wi < n_w loop
+            let wk = vec_get_rt(w_kinds, wi) as int
+            if wk == VIRC_WORK_FUNC || wk == VIRC_WORK_METHOD do
+                let wn = vec_get_rt(w_nodes, wi) as AstNode
+                if vircAstMayBeInlineLeaf(wn) == 1 do
+                    vrmHashFatStr(vec_get_rt(w_names, wi))
+                    vrmHashAstNode(wn, 1)
+                end
+            end
+            wi = wi + 1
+        end
+    end
+end.
+
+func vrmComputeChunkHash(g_h1: i64, g_h2: i64, w_vecs: i64,
+                         c_start: int, c_end: int):
+    let w_fids = native_read_i64(w_vecs, 0)
+    let w_nodes = native_read_i64(w_vecs, 8)
+    let w_kinds = native_read_i64(w_vecs, 16)
+    let w_names = native_read_i64(w_vecs, 24)
+    let w_mods = native_read_i64(w_vecs, 32)
+    let w_ents = native_read_i64(w_vecs, 40)
+    vrmHashReset(g_h1, g_h2)
+    vrmHashI64((c_end - c_start) as i64)
+    var idx = c_start
+    when idx < c_end loop
+        let fid = vec_get_rt(w_fids, idx)
+        let kind = vec_get_rt(w_kinds, idx) as int
+        g_vrm_h1 = vrmMix1(g_vrm_h1, fid)
+        g_vrm_h2 = vrmMix2(g_vrm_h2, kind as i64)
+        vrmHashFatStr(vec_get_rt(w_names, idx))
+        vrmHashFatStr(vec_get_rt(w_mods, idx))
+        vrmHashFatStr(vec_get_rt(w_ents, idx))
+        if kind == VIRC_WORK_GLOBAL_INIT do
+            vrmHashI64(0x67696E69)
+        else
+            let wn = vec_get_rt(w_nodes, idx) as AstNode
+            vrmHashAstNode(wn, 1)
+        end
+        idx = idx + 1
+    end
+    g_vrm_h1 = vrmMix1(g_vrm_h1, g_vrm_h2)
+    g_vrm_h2 = vrmMix2(g_vrm_h2, g_vrm_h1)
+end.
+
+func vrmWorkItemFileId(ast_node: i64, kind: int) -> int:
+    if kind == VIRC_WORK_GLOBAL_INIT || ast_node == 0 do out 0 - 1 end
+    let node = ast_node as AstNode
+    let sp = node.span_id
+    if sp != 0 & ((sp shr 62) bit_and 1) == 1 do
+        out ((sp shr 46) bit_and 0xFFFF) as int
+    end
+    if g_active_source_manager != 0 & node.line > 0 do
+        out sm_file_from_line(g_active_source_manager, node.line) as int
+    end
+    out 0
+end.
+
+# Partition worklist along source module boundaries (splitting oversized modules > 64 funcs)
+# so editing 1 source file invalidates only that file's .vrm chunk(s).
+func vrmBuildModuleChunks(w_nodes: i64, w_kinds: i64, func_count: int) -> (i64, i64, int):
+    var starts = avec_new_cap_rt(64)
+    var ends = avec_new_cap_rt(64)
+    if func_count <= 0 do out (starts, ends, 0) end
+
+    var idx = 0
+    if vec_get_rt(w_kinds, 0) == VIRC_WORK_GLOBAL_INIT do
+        starts = vec_push_rt(starts, 0)
+        ends = vec_push_rt(ends, 1)
+        idx = 1
+    end
+
+    when idx < func_count loop
+        let cur_chunks = vec_len_rt(starts)
+        if cur_chunks >= VRM_MAX_CHUNKS - 1 do
+            starts = vec_push_rt(starts, idx)
+            ends = vec_push_rt(ends, func_count)
+            break
+        end
+        let c_start = idx
+        let base_fid = vrmWorkItemFileId(vec_get_rt(w_nodes, idx), vec_get_rt(w_kinds, idx) as int)
+        idx = idx + 1
+        when idx < func_count & (idx - c_start) < 128 loop
+            let next_fid = vrmWorkItemFileId(vec_get_rt(w_nodes, idx), vec_get_rt(w_kinds, idx) as int)
+            if next_fid != base_fid do break end
+            idx = idx + 1
+        end
+        starts = vec_push_rt(starts, c_start)
+        ends = vec_push_rt(ends, idx)
+    end
+    out (starts, ends, vec_len_rt(starts))
+end.
+
+func vrmHexDigit(nibble: int) -> int:
+    if nibble < 10 do out 48 + nibble end
+    out 87 + nibble  # 'a'..'f'
+end.
+
+func vrmAppendHex64(buf: int, pos: int, val: i64) -> int:
+    var p = pos
+    var shift = 60
+    when shift >= 0 loop
+        let nib = ((val shr shift) bit_and 15) as int
+        native_write_u8(buf, p, vrmHexDigit(nib))
+        p = p + 1
+        shift = shift - 4
+    end
+    out p
+end.
+
+func vrmBuildPathArena(dir_path: int, h1: i64, h2: i64, pid_suffix: int) -> int:
+    let dlen = rt_strlen(dir_path)
+    let buf = alloc(dlen + 64)
+    rt_memcpy(buf, dir_path, dlen)
+    var p = dlen
+    if p > 0 & native_read_u8(buf, p - 1) != 47 do
+        native_write_u8(buf, p, 47)  # '/'
+        p = p + 1
+    end
+    p = vrmAppendHex64(buf, p, h1)
+    p = vrmAppendHex64(buf, p, h2)
+    native_write_u8(buf, p, 46)      # '.'
+    native_write_u8(buf, p + 1, 118) # 'v'
+    native_write_u8(buf, p + 2, 114) # 'r'
+    native_write_u8(buf, p + 3, 109) # 'm'
+    p = p + 4
+    if pid_suffix > 0 do
+        native_write_u8(buf, p, 46)
+        p = p + 1
+        var pshift = 28
+        when pshift >= 0 loop
+            let pnib = ((pid_suffix shr pshift) bit_and 15) as int
+            native_write_u8(buf, p, vrmHexDigit(pnib))
+            p = p + 1
+            pshift = pshift - 4
+        end
+        native_write_u8(buf, p, 46)
+        native_write_u8(buf, p + 1, 116) # 't'
+        native_write_u8(buf, p + 2, 109) # 'm'
+        native_write_u8(buf, p + 3, 112) # 'p'
+        p = p + 4
+    end
+    native_write_u8(buf, p, 0)
+    out buf
+end.
+
+func vrmReadAll(fd: int, buf: int, total: int) -> int:
+    var got = 0
+    when got < total loop
+        let n = sys_read(fd, buf + got, total - got)
+        if n <= 0 do out 0 end
+        got = got + n
+    end
+    out 1
+end.
+
+func vrmWriteAll(fd: int, buf: int, total: int) -> int:
+    var sent = 0
+    when sent < total loop
+        let n = sys_write(fd, buf + sent, total - sent)
+        if n <= 0 do out 0 end
+        sent = sent + n
+    end
+    out 1
+end.
+
+func vrmCacheTryLoad(dir_path: int, h1: i64, h2: i64, dst_shm: int, cap: int) -> int:
+    if dir_path == 0 do out 0 end
+    var hit = 0
+    arena:
+        let path = vrmBuildPathArena(dir_path, h1, h2, 0)
+        let fd = sys_open(path, VIR_O_RDONLY, 0)
+        if fd >= 0 do
+            let hdr = alloc(VRM_HDR_BYTES)
+            if vrmReadAll(fd, hdr, VRM_HDR_BYTES) == 1 do
+                let magic = native_read_i64(hdr, 0)
+                let plen = native_read_i64(hdr, 8)
+                let hh1 = native_read_i64(hdr, 16)
+                let hh2 = native_read_i64(hdr, 24)
+                if magic == VRM_MAGIC & hh1 == h1 & hh2 == h2 & plen >= 96 & plen <= cap do
+                    if vrmReadAll(fd, dst_shm, plen as int) == 1 do
+                        if native_read_i64(dst_shm, 0) == 1 & native_read_i64(dst_shm, 72) == plen do
+                            hit = 1
+                        else
+                            native_write_i64(dst_shm, 0, 0)
+                        end
+                    else
+                        native_write_i64(dst_shm, 0, 0)
+                    end
+                end
+            end
+            let _cl = sys_close(fd)
+        end
+    end
+    out hit
+end.
+
+func vrmCacheStore(dir_path: int, h1: i64, h2: i64, src_shm: int) -> int:
+    if dir_path == 0 do out 0 end
+    if native_read_i64(src_shm, 0) != 1 do out 0 end
+    let plen = native_read_i64(src_shm, 72)
+    if plen < 96 do out 0 end
+    var stored = 0
+    arena:
+        let pid = sys_getpid()
+        let final_path = vrmBuildPathArena(dir_path, h1, h2, 0)
+        let tmp_path = vrmBuildPathArena(dir_path, h1, h2, pid)
+        let fd = sys_open(tmp_path, VIR_O_WRONLY bit_or VIR_O_CREAT bit_or VIR_O_TRUNC, 420)
+        if fd >= 0 do
+            let hdr = alloc(VRM_HDR_BYTES)
+            native_write_i64(hdr, 0, VRM_MAGIC)
+            native_write_i64(hdr, 8, plen)
+            native_write_i64(hdr, 16, h1)
+            native_write_i64(hdr, 24, h2)
+            let ok1 = vrmWriteAll(fd, hdr, VRM_HDR_BYTES)
+            var ok2 = 0
+            if ok1 == 1 do
+                ok2 = vrmWriteAll(fd, src_shm, plen as int)
+            end
+            let _cl = sys_close(fd)
+            if ok1 == 1 & ok2 == 1 do
+                let _rn = sys_rename(tmp_path, final_path)
+                stored = 1
+            else
+                let _ul = sys_unlink(tmp_path)
+            end
+        end
+    end
+    out stored
+end.

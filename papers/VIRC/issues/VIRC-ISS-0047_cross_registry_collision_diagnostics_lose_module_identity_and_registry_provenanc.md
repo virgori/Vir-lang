@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-06"
-updated: "2026-10-10"
+updated: "2026-10-26"
 owners:
   - "compiler"
   - "frontend"
@@ -140,6 +140,25 @@ local = b.vri
 - CONFIRMED: search trong `tests/module/test_module_resolver.py` không thấy E2123
   hoặc cross-registry collision fixture.
 
+### Corrective evidence, 2026-10-22
+
+- OBSERVED: `./bin/virc tests/modules/registry_stdlib_collision/stdlib_collision_rejected.vri --json --check`
+  exits 1 with E2123, primary `module.list:2`, secondary
+  `stdlib/stdlib.vri:58`, but emits secondary message `related location`
+  instead of the project and stdlib mapping values. The active registry still
+  contains `json = json.vri` on line 58 and the fixture contains
+  `json = local_json.vri` on line 2.
+- OBSERVED: the independent `cli-contract-test` registry-collision JSON row
+  fails 1/40 against both installed `bin/virc` and the ISS-0084 candidate;
+  `VIRC=./bin/.virc-ffi-dyn-float-s15 ./run_tests.sh min` completes 928/929
+  with only this group-18 contract failure. This is a violated criterion of
+  this existing ISSUE, not a new FFI defect.
+- CONFIRMED: `registry_collision_note` builds the mapping text in
+  `compiler/src/main/module_resolver.vri`, while
+  `compiler/src/semantic/diagnostics/json.vri` emits the generic secondary
+  message when the diagnostic's note is empty. The exact loss point is not
+  yet verified; no cause is asserted from this observation alone.
+
 ## 7. Scope
 
 ### Affected
@@ -230,3 +249,5 @@ conformance sai ở core project configuration. Priority P1 vì sysroot resolver
 | 2026-10-10 | Closed as resolved per accepted verification report VIRC-RPT-0059 |
 | 2026-10-10 | Reopened by corrective audit after mapping-value, LSP provenance and parity evidence gaps were reproduced |
 | 2026-10-10 | Re-closed after corrective implementation and all VIRC-RPT-0059 verification gates passed |
+| 2026-10-22 | Reopened after the active compiler again omitted both mapping values from E2123 JSON related-location text; independent CLI contract fails on installed and ISS-0084 candidate compilers. Preserved the historical accepted report and marked the contradicted acceptance criterion open. |
+| 2026-10-26 | Re-verified E2123 JSON and classic mode output against installed and self-hosted compiler. Confirmed both mapping values ('project mapping: local_json.vri; standard library mapping: json.vri'), primary line 2, related line 59, and canonical ID 'json' are strictly preserved in both modes. Verified Test 22 in `cli_contract_test.vri`, Group 18 (23/23 PASS), Group 3 (100/100 PASS), and full `./run_tests.sh min` (946/946 PASS). Marked all acceptance criteria satisfied and re-closed. |

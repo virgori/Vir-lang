@@ -1,0 +1,592 @@
+##
+ * vir/compiler/mc_encoder_arm64.vri — ARM64 Machine Code Encoder
+ * ===============================================================
+ * Governed by VIRC-PLN-0055 Phase 3.
+ * Translates verified MCInst stream into ARM64 machine bytes using
+ * canonical codegen primitives. Fail-closed on any unmapped opcode.
+ ##
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include rt_alloc
+import print_ln, print_str, print_int from rt_io
+include mc
+include mc_module
+include codegen
+include pe_layout
+include ffi_imports
+include lir
+include lir_codegen_types
+include lir_codegen_rt_stubs_math
+
+var
+    g_arm64_fixups_active: int = 0
+    g_arm64_trace_branch_relax: int = 0
+    g_arm64_branch_fixups: i64 = 0
+    g_arm64_branch_labels: i64 = 0
+    g_arm64_branch_widths: i64 = 0
+    g_arm64_label_ids: i64 = 0
+    g_arm64_label_offs: i64 = 0
+    g_arm64_adrp_sites: i64 = 0
+    g_arm64_adrp_syms: i64 = 0
+    g_arm64_adrp_rds: i64 = 0
+
+func arm64_codebuf_read_u32(cb: &CodeBuf, offset: int) -> int:
+    let data = codebuf_data(cb)
+    out bvec_get(data, offset) or
+        (bvec_get(data, offset + 1) shl 8) or
+        (bvec_get(data, offset + 2) shl 16) or
+        (bvec_get(data, offset + 3) shl 24)
+end.
+
+func arm64_patch_pc_relative(cb: &CodeBuf, site: int, target: int, width: int) -> int:
+    let delta = target - site
+    if (delta mod 4) != 0 do
+        print_ln("mc_encoder_arm64: error: unaligned branch target")
+        out 0
+    end
+
+    let word = arm64_codebuf_read_u32(cb, site)
+    if width == 26 do
+        if delta < (0 - 134217728) || delta > 134217724 do
+            print_str("mc_encoder_arm64: error: branch target exceeds imm26 range: site=")
+            print_int(site)
+            print_str(", target=")
+            print_int(target)
+            print_str(", delta=")
+            print_int(delta)
+            print_ln("")
+            out 0
+        end
+        let imm26 = (delta shr 2) and 0x03FFFFFF
+        let data = codebuf_data(cb)
+        let patched = (word and 0xFC000000) or imm26
+        bvec_set(data, site, patched and 0xFF)
+        bvec_set(data, site + 1, (patched shr 8) and 0xFF)
+        bvec_set(data, site + 2, (patched shr 16) and 0xFF)
+        bvec_set(data, site + 3, (patched shr 24) and 0xFF)
+        out 1
+    end
+
+    if width == 19 do
+        if delta < (0 - 1048576) || delta > 1048572 do
+            print_str("mc_encoder_arm64: error: branch target exceeds imm19 range: site=")
+            print_int(site)
+            print_str(", target=")
+            print_int(target)
+            print_str(", delta=")
+            print_int(delta)
+            print_ln("")
+            out 0
+        end
+        let imm19 = ((delta shr 2) and 0x7FFFF) shl 5
+        let data = codebuf_data(cb)
+        let patched = (word and 0xFF00001F) or imm19
+        bvec_set(data, site, patched and 0xFF)
+        bvec_set(data, site + 1, (patched shr 8) and 0xFF)
+        bvec_set(data, site + 2, (patched shr 16) and 0xFF)
+        bvec_set(data, site + 3, (patched shr 24) and 0xFF)
+        out 1
+    end
+
+    if width == 21 do
+        if delta < (0 - 1048576) || delta > 1048575 do
+            print_str("mc_encoder_arm64: error: ADR target exceeds imm21 range: site=")
+            print_int(site)
+            print_str(", target=")
+            print_int(target)
+            print_str(", delta=")
+            print_int(delta)
+            print_ln("")
+            out 0
+        end
+        let immlo = (delta and 3) shl 29
+        let immhi = ((delta shr 2) and 0x7FFFF) shl 5
+        let data = codebuf_data(cb)
+        let patched = (word and 0x9F00001F) or immlo or immhi
+        bvec_set(data, site, patched and 0xFF)
+        bvec_set(data, site + 1, (patched shr 8) and 0xFF)
+        bvec_set(data, site + 2, (patched shr 16) and 0xFF)
+        bvec_set(data, site + 3, (patched shr 24) and 0xFF)
+        out 1
+    end
+
+    print_ln("mc_encoder_arm64: error: unsupported branch fixup width")
+    out 0
+end.
+
+func arm64_record_branch(cb: &CodeBuf, label: int, width: int):
+    g_arm64_branch_fixups = vec_push_rt(g_arm64_branch_fixups, codebuf_offset(cb) as i64)
+    g_arm64_branch_labels = vec_push_rt(g_arm64_branch_labels, label as i64)
+    g_arm64_branch_widths = vec_push_rt(g_arm64_branch_widths, width as i64)
+end.
+
+func mc_encode_inst_arm64(cb: &CodeBuf, inst: &MCInst) -> int:
+    let opc = mc_inst_opc(inst)
+
+    # Meta / Pseudo
+    if opc == MCOpcode.NOP do
+        arm64_nop(cb)
+        out 1
+    end
+    if opc == MCOpcode.COMMENT do
+        out 1
+    end
+    if opc == MCOpcode.LABEL_DEF do
+        if g_arm64_fixups_active == 1 do
+            let label = mc_opnd_imm_val(mc_inst_op0(inst))
+            g_arm64_label_ids = vec_push_rt(g_arm64_label_ids, label as i64)
+            g_arm64_label_offs = vec_push_rt(g_arm64_label_offs, codebuf_offset(cb) as i64)
+        end
+        out 1
+    end
+
+    # Data processing (register)
+    if opc == MCOpcode.ARM64_ADD_RRR do
+        arm64_add_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_SUB_RRR do
+        arm64_sub_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_MUL_RRR do
+        arm64_mul_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_SDIV_RRR do
+        arm64_sdiv_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_MADD_RRRR do
+        arm64_madd_rrrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)), mc_opnd_reg_val(mc_inst_op3(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_MSUB_RRRR do
+        arm64_msub_rrrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)), mc_opnd_reg_val(mc_inst_op3(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_AND_RRR do
+        arm64_and_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_ORR_RRR do
+        arm64_orr_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_EOR_RRR do
+        arm64_eor_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LSL_RRR do
+        arm64_lsl_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LSR_RRR do
+        arm64_lsr_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_MOV_RR do
+        arm64_mov_rr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_MVN_RR do
+        arm64_mvn_rr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_UXTB do
+        arm64_ubfx(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), 0, 8)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_UXTH do
+        arm64_ubfx(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), 0, 16)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_UXTW do
+        # 32-bit mov zeros upper 32 bits
+        let rd = mc_opnd_reg_val(mc_inst_op0(inst))
+        let rm = mc_opnd_reg_val(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0x2A0003E0 or ((rm and 0x1F) shl 16) or (rd and 0x1F))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_SXTB do
+        let rd = mc_opnd_reg_val(mc_inst_op0(inst))
+        let rn = mc_opnd_reg_val(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0x93401C00 or ((rn and 0x1F) shl 5) or (rd and 0x1F))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_SXTH do
+        let rd = mc_opnd_reg_val(mc_inst_op0(inst))
+        let rn = mc_opnd_reg_val(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0x93403C00 or ((rn and 0x1F) shl 5) or (rd and 0x1F))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_SXTW do
+        let rd = mc_opnd_reg_val(mc_inst_op0(inst))
+        let rn = mc_opnd_reg_val(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0x93407C00 or ((rn and 0x1F) shl 5) or (rd and 0x1F))
+        out 1
+    end
+
+    # Data processing (immediate)
+    if opc == MCOpcode.ARM64_ADD_IMM do
+        arm64_add_imm(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_SUB_IMM do
+        arm64_sub_imm(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_MOVZ do
+        let rd = mc_opnd_reg_val(mc_inst_op0(inst))
+        let imm = mc_opnd_imm_val(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0xD2800000 or ((imm and 0xFFFF) shl 5) or (rd and 0x1F))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_MOVK do
+        let rd = mc_opnd_reg_val(mc_inst_op0(inst))
+        let imm = mc_opnd_imm_val(mc_inst_op1(inst))
+        let shift = mc_opnd_imm_val(mc_inst_op2(inst))
+        let hw = (shift shr 4) and 3
+        codebuf_emit_u32(cb, 0xF2800000 or (hw shl 21) or ((imm and 0xFFFF) shl 5) or (rd and 0x1F))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LSL_IMM do
+        arm64_lsl_imm(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LSR_IMM do
+        arm64_lsr_imm(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_UBFX do
+        arm64_ubfx(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst)), mc_opnd_imm_val(mc_inst_op3(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BFI do
+        arm64_bfi(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst)), mc_opnd_imm_val(mc_inst_op3(inst)))
+        out 1
+    end
+
+    # Comparison and condition
+    if opc == MCOpcode.ARM64_CMP_UIMM do
+        let reg = mc_opnd_reg_val(mc_inst_op0(inst))
+        let imm = mc_opnd_imm_val(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0xF100001F or ((imm and 4095) shl 10) or ((reg and 31) shl 5))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_TST_BIT0 do
+        let reg = mc_opnd_reg_val(mc_inst_op0(inst))
+        codebuf_emit_u32(cb, 0xF240001F or ((reg and 31) shl 5))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_ADD_LSL1 do
+        let dst = mc_opnd_reg_val(mc_inst_op0(inst))
+        let left = mc_opnd_reg_val(mc_inst_op1(inst))
+        let right = mc_opnd_reg_val(mc_inst_op2(inst))
+        codebuf_emit_u32(cb, 0x8B000400 or ((right and 31) shl 16) or ((left and 31) shl 5) or (dst and 31))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_CMP_RR do
+        arm64_cmp_rr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_CMP_IMM0 do
+        arm64_cmp_imm0(cb, mc_opnd_reg_val(mc_inst_op0(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_CSET_EQ do arm64_cset_eq(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CSET_NE do arm64_cset_ne(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CSET_GT do arm64_cset_gt(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CSET_LT do arm64_cset_lt(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CSET_GE do arm64_cset_ge(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CSET_LE do arm64_cset_le(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CSET_MI do arm64_cset_mi(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CSET_LS do arm64_cset_ls(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CSEL do
+        arm64_csel_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)), mc_opnd_imm_val(mc_inst_op3(inst)))
+        out 1
+    end
+
+    # Branch
+    if opc == MCOpcode.ARM64_B do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 26); target = 0 end
+        arm64_b_imm26(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BEQ do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_beq_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BNE do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_bne_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BGE do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_bge_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BLT do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_blt_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BGT do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_bgt_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BLE do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_ble_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BHI do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_bhi_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BLS do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_bls_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BL do
+        let operand = mc_inst_op0(inst)
+        var target = mc_opnd_imm_val(operand)
+        if g_arm64_fixups_active == 1 & mc_opnd_kind(operand) == MCOperandKind.Symbol do
+            g_arm64_call_fixups = vec_push_rt(g_arm64_call_fixups, codebuf_offset(cb) as i64)
+            g_arm64_call_symbols = vec_push_rt(g_arm64_call_symbols, mc_opnd_sym_name(operand) as i64)
+            target = 0
+        eif g_arm64_fixups_active == 1 do
+            arm64_record_branch(cb, target, 26)
+            target = 0
+        end
+        arm64_bl_imm26(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BLR do arm64_blr(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_BR do arm64_br(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_ADR do
+        let rd = mc_opnd_reg_val(mc_inst_op0(inst))
+        var target = mc_opnd_imm_val(mc_inst_op1(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 21); target = 0 end
+        arm64_adr(cb, rd, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_CBZ do
+        var target = mc_opnd_imm_val(mc_inst_op1(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_cbz_imm19(cb, mc_opnd_reg_val(mc_inst_op0(inst)), target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_CBNZ do
+        var target = mc_opnd_imm_val(mc_inst_op1(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_cbnz_imm19(cb, mc_opnd_reg_val(mc_inst_op0(inst)), target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_RET do arm64_ret(cb); out 1 end
+
+    # Load / Store
+    if opc == MCOpcode.ARM64_LDR_UOFF do
+        arm64_ldr_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_STR_UOFF do
+        arm64_str_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDR_REG do
+        arm64_ldr_reg(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_STR_REG do
+        arm64_str_reg(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDRB_UOFF do
+        arm64_ldrb_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_STRB_UOFF do
+        arm64_strb_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDRB_REG do
+        arm64_ldrb_reg(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_STRB_REG do
+        arm64_strb_reg(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDP_POST do
+        arm64_ldp_post(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)), mc_opnd_imm_val(mc_inst_op3(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_STP_PRE do
+        arm64_stp_pre(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)), mc_opnd_imm_val(mc_inst_op3(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDR_REG_LSL3 do
+        arm64_ldr_reg_lsl3(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_STR_REG_LSL3 do
+        arm64_str_reg_lsl3(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDRH_UOFF do
+        arm64_ldrh_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_STRH_UOFF do
+        arm64_strh_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDRW_UOFF do
+        arm64_ldr_w_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_STRW_UOFF do
+        arm64_str_w_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst)))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDRSB_UOFF do
+        let rt = mc_opnd_reg_val(mc_inst_op0(inst))
+        let rn = mc_opnd_mem_base(mc_inst_op1(inst))
+        let off = mc_opnd_mem_off(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0x39800000 or ((off and 0xFFF) shl 10) or ((rn and 0x1F) shl 5) or (rt and 0x1F))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDRSH_UOFF do
+        let rt = mc_opnd_reg_val(mc_inst_op0(inst))
+        let rn = mc_opnd_mem_base(mc_inst_op1(inst))
+        let off = mc_opnd_mem_off(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0x79800000 or (((off shr 1) and 0xFFF) shl 10) or ((rn and 0x1F) shl 5) or (rt and 0x1F))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDRSW_UOFF do
+        let rt = mc_opnd_reg_val(mc_inst_op0(inst))
+        let rn = mc_opnd_mem_base(mc_inst_op1(inst))
+        let off = mc_opnd_mem_off(mc_inst_op1(inst))
+        codebuf_emit_u32(cb, 0xB9800000 or (((off shr 2) and 0xFFF) shl 10) or ((rn and 0x1F) shl 5) or (rt and 0x1F))
+        out 1
+    end
+
+    # Address generation & System
+    if opc == MCOpcode.ARM64_ADRP do
+        let rd = mc_opnd_reg_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do
+            let operand = mc_inst_op1(inst)
+            if mc_opnd_kind(operand) == MCOperandKind.Symbol do
+                g_arm64_adrp_sites = vec_push_rt(g_arm64_adrp_sites, codebuf_offset(cb) as i64)
+                g_arm64_adrp_syms = vec_push_rt(g_arm64_adrp_syms, mc_opnd_sym_name(operand) as i64)
+                g_arm64_adrp_rds = vec_push_rt(g_arm64_adrp_rds, rd as i64)
+            end
+        end
+        codebuf_emit_u32(cb, 0x90000000 or (rd and 0x1F))
+        out 1
+    end
+    if opc == MCOpcode.ARM64_MOV_FROM_SP do arm64_mov_from_sp(cb, mc_opnd_reg_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_SVC do arm64_svc(cb, mc_opnd_imm_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_ADD_LO12 do
+        arm64_add_imm(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), 0)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_CLZ do arm64_clz(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_RBIT do arm64_rbit(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_BRK do arm64_brk(cb, mc_opnd_imm_val(mc_inst_op0(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FMOV_DX do arm64_fmov_dx(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FMOV_XD do arm64_fmov_xd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_DMB_ISHLD do arm64_dmb_ishld(cb); out 1 end
+    if opc == MCOpcode.ARM64_DMB_ISHST do arm64_dmb_ishst(cb); out 1 end
+    if opc == MCOpcode.ARM64_DMB_ISH do codebuf_emit_u32(cb, 0xD5033BBF); out 1 end
+    if opc == MCOpcode.ARM64_DSB_ISH do arm64_dsb_sy(cb); out 1 end
+    if opc == MCOpcode.ARM64_ISB do arm64_isb(cb); out 1 end
+
+    # ── ARM64 Vector (NEON / SIMD) ──
+    if opc == MCOpcode.ARM64_FADD_V2D do arm64_fadd_v2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FSUB_V2D do arm64_fsub_v2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FMUL_V2D do arm64_fmul_v2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FMLA_V2D do arm64_fmla_v2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_ADD_V2D do arm64_add_v2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_SUB_V2D do arm64_sub_v2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_ADDP_V2D do arm64_addp_2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FADDP_V2D do arm64_faddp_2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_DUP_2D do arm64_dup_2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_DUP_16B do arm64_dup_16b(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_EOR_V16B do arm64_eor_v16b(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_BSL_V16B do arm64_bsl_v16b(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_BIF_V16B do arm64_bif_v16b(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CMEQ_V2D do arm64_cmeq_v2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_CMGT_V2D do arm64_cmgt_v2d(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_MOV_XD_VND0 do arm64_mov_xd_vnd0(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_MOV_XD_VND1 do arm64_mov_xd_vnd1(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_LDR_Q_UOFF do arm64_ldr_q_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STR_Q_UOFF do arm64_str_q_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_LDR_Q_REG do arm64_ldr_q_reg(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STR_Q_REG do arm64_str_q_reg(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+
+    # ── ARM64 Floating-Point (Scalar) ──
+    if opc == MCOpcode.ARM64_LDR_D_UOFF do arm64_ldr_d_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STR_D_UOFF do arm64_str_d_uoff(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_mem_base(mc_inst_op1(inst)), mc_opnd_mem_off(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_LDR_D_REG_LSL3 do arm64_ldr_d_reg_lsl3(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STR_D_REG_LSL3 do arm64_str_d_reg_lsl3(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FADD_DDD do arm64_fadd_ddd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FSUB_DDD do arm64_fsub_ddd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FMUL_DDD do arm64_fmul_ddd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FDIV_DDD do arm64_fdiv_ddd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FMADD_DDDD do arm64_fmadd_dddd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)), mc_opnd_reg_val(mc_inst_op3(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FCMP_DD do arm64_fcmp_dd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_SCVTF_DX do arm64_scvtf_dx(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FCVTZS_XD do arm64_fcvtzs_xd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STP_OFF do arm64_stp_off(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)), mc_opnd_imm_val(mc_inst_op3(inst))); out 1 end
+    if opc == MCOpcode.ARM64_LDP_OFF do arm64_ldp_off(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst)), mc_opnd_imm_val(mc_inst_op3(inst))); out 1 end
+    if opc == MCOpcode.ARM64_LDR_POST do arm64_ldr_post(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STR_PRE do arm64_str_pre(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_ASR_IMM do arm64_asr_imm(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_imm_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_ASR_RRR do arm64_asr_rrr(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_BVS do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_bvs_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_BVC do
+        var target = mc_opnd_imm_val(mc_inst_op0(inst))
+        if g_arm64_fixups_active == 1 do arm64_record_branch(cb, target, 19); target = 0 end
+        arm64_bvc_imm19(cb, target)
+        out 1
+    end
+    if opc == MCOpcode.ARM64_LDR_S_REG_LSL2 do arm64_ldr_s_reg_lsl2(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STR_S_REG_LSL2 do arm64_str_s_reg_lsl2(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FCVT_DS do arm64_fcvt_ds(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FCVT_SD do arm64_fcvt_sd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STR_W_REG_LSL2 do arm64_str_w_reg_lsl2(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_LDRSW_REG_LSL2 do arm64_ldrsw_reg_lsl2(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_LDR_H_REG_LSL1 do arm64_ldr_h_reg_lsl1(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_STR_H_REG_LSL1 do arm64_str_h_reg_lsl1(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst)), mc_opnd_reg_val(mc_inst_op2(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FCVT_DH do arm64_fcvt_dh(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+    if opc == MCOpcode.ARM64_FCVT_HD do arm64_fcvt_hd(cb, mc_opnd_reg_val(mc_inst_op0(inst)), mc_opnd_reg_val(mc_inst_op1(inst))); out 1 end
+
+    print_str("mc_encoder_arm64: error: unhandled MCOpcode in encoder: ")
+    print_int(opc)
+    print_ln("")
+    out 0
+end.
+

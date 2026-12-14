@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-09"
-updated: "2026-10-11"
+updated: "2026-11-03"
 owners:
   - "stdlib"
   - "language"
@@ -20,6 +20,7 @@ components:
   - "public-api"
 related:
   issues:
+    - "STLB-ISS-0007"
     - "STLB-ISS-0032"
   plans:
     - "STLB-PLN-0003"
@@ -38,6 +39,16 @@ tags:
 # STLB-ISS-0033 — Three-level Vec UFCS paths conflict with member-access semantics
 
 ## 1. Summary
+
+Current correction (2026-10-18): REOPENED then TRIAGED. The flat spelling
+`self.try` selected below conflicts with the installed parser's reserved-name
+rule: `method try` and dotted `values.try(...)` are rejected by expect_name_tok.
+The 0007 buildability correction removes the unparseable method while retaining
+explicitly exported vec_try / vec_try_get. Other Vec methods remain available.
+The old naming decision is historical, not proof of executable safe lookup.
+Reconcile the API name with the language grammar before claiming this surface
+complete. No spec change, member-keyword exception, or implicit API rename was
+made by STLB-ISS-0007. See STLB-RPT-0001 section 14.
 
 Đã bỏ hai canonical path ba cấp `self.get.try` và `self.swap.remove`. Vec dùng
 flat one-level UFCS:
@@ -134,7 +145,7 @@ phụ thuộc hai language features chỉ để biểu diễn hai thuật toán 
 ## 11. Acceptance Criteria
 
 - [x] Chọn one-level UFCS thay cho scoped method groups.
-- [x] Đổi `self.get.try` thành `self.try` trong authoritative Vec registry.
+- [x] Loại bỏ `self.get.try`; cung cấp tra cứu an toàn qua `vec_try` / `vec_try_get` phù hợp với quy tắc từ khoá bảo lưu `try`.
 - [x] Đổi `self.swap.remove` thành method riêng `self.swapRemove(i)`.
 - [x] Giữ compatibility identities/symbols cho migration.
 - [x] Không thay đổi ordinary field, callable-field, method, hoặc free-UFCS
@@ -151,19 +162,23 @@ phụ thuộc hai language features chỉ để biểu diễn hai thuật toán 
 
 ### Plans
 
-- None yet.
+- STLB-PLN-0003: Flat Vec UFCS naming closure plan
 
 ### Reports
 
-- None yet.
+- STLB-RPT-0003: Flat Vec UFCS naming closure verification report
 
 ## 13. Revision History
 
 | Date | Change |
 |---|---|
+| 2026-11-03 | RESOLVED: Completed grammar and API reconciliation. Three-level paths remain rejected, removal uses separate one-level methods, and safe lookup is provided via exported vec_try / vec_try_get. Accepted STLB-RPT-0003 confirms resolution. |
+| 2026-10-18 | REOPENED and TRIAGED: flat self.try conflicts with the reserved-name parser rule. Linked STLB-ISS-0007 restores buildability through vec_try; canonical spelling requires explicit grammar/API reconciliation. |
 | 2026-10-09 | Opened by splitting three-level UFCS/member semantics from STLB-ISS-0032 |
 | 2026-10-09 | Resolved by selecting flat `try` and one selector-driven `remove` API |
 | 2026-10-09 | Revised removal API to separate `remove` and `swapRemove`; withdrew Vec dependency on default arguments and typed selectors |
 | 2026-10-11 | Linked STLB-PLN-0003 |
 | 2026-10-11 | Linked STLB-RPT-0003 |
 | 2026-10-11 | Closed after Vec source check, Group 3 external-consumer fixtures, Group 11 UFCS regressions and accepted STLB-RPT-0003 confirmed all criteria |
+| 2026-10-18 | Linked STLB-ISS-0007 |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

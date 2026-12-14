@@ -1,0 +1,380 @@
+# Statement execution over an owned candidate model. The connection installs
+# the candidate only after all rows/constraints and durable commit succeed.
+include types
+import Buffer, buffer_new, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import alloc, free from alloc
+import str_from_bytes, str_free from string.legacy
+import sql
+import SqlValue, sqlPayload, sqlCloneValue, sqlReleaseValue, sqlReleaseParameters, sqlCopy from sql.core
+import SqlAst from sql.syntax
+import SqContext, sqFail, sqEncodeRecord, sqDecodeRecord from sqlite.codec
+import SqRecord, sqRecordNew, sqRecordFree from sqlite.btree
+import SqTable, SqModel, sqFindTable, sqFindColumn, sqTokenIs, sqTokenName, sqSchemaTable, sqTableFree from sqlite.model
+import sqEval, sqApplyAffinity from sqlite.expr
+import sqTruth from sqlite.numeric
+import sqScalarCheck from sqlite.scalar
+import SqliteRows, sqRowsNew, sqRowsFree from sqlite.rows
+import sqQuery from sqlite.query
+
+entity SqExecution:
+    rows: SqliteRows
+    changes: int
+    lastRowid: int
+end.
+
+func sqEmptyColumns(ref table: SqTable) -> Buffer:
+    var columns = buffer_new(64); index = 0
+    when index < table.columns.len / 24 loop
+        let value = sql.null()
+        buffer_push_u64(columns, value.storage); index = index + 1
+    end
+    out columns
+end.
+
+func sqClause(ref tree: SqlAst, name: string) -> int:
+    let borrowed = (name as ptr) as int
+    var clause = tree.nodeLeft(tree.root())
+    when clause >= 0 loop
+        if sqTokenIs(tree, tree.nodeToken(clause), borrowed as string) do out tree.nodeLeft(clause) end
+        clause = tree.nodeNext(clause)
+    end
+    out -1
+end.
+
+func sqNamedTable(ref context: SqContext, ref tree: SqlAst, ref model: SqModel, node: int) -> int:
+    if node < 0 || (tree.nodeKind(node) as int) != 10 || sqTokenIs(tree, tree.nodeToken(node) + 1, ".") do sqFail(context, 1000, 0, "one unqualified SQLite table is required"); out 0 end
+    let name = (sqTokenName(tree, tree.nodeToken(node)) as ptr) as int
+        address = sqFindTable(model, name as string)
+    str_free(name as string)
+    if address == 0 do sqFail(context, 1, tree.nodeStart(node), "SQLite table does not exist") end
+    out address
+end.
+
+func sqWhere -> bool:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; columns: Buffer
+    in address: int; node: int; rowid: int
+    if node < 0 do out true end
+    var value = sqEval(context, tree, bindings, columns, address, node, rowid)
+    let selected = sqTruth(context, value.storage) == 1
+    value.free()
+    out selected
+end.
+
+func sqProjectionNames:
+    ref context: SqContext; tree: SqlAst; output: SqliteRows
+    in address: int; projection: int
+    var node = projection
+    when node >= 0 & context.code == 0 loop
+        let token = tree.nodeToken(node)
+        if (tree.nodeKind(node) as int) == 10 & sqTokenIs(tree, token, "*") do
+            if address == 0 do sqFail(context, 1, tree.nodeStart(node), "wildcard requires a table"); break end
+            var table = address as SqTable
+            var column = 0
+            when column < table.columns.len loop
+                let name = (sqlCopy(native_read_i64(table.columns.data, column) as string) as ptr) as int
+                buffer_push_u64(output.names, name); column = column + 24
+            end
+        else
+            var name = 0
+            if (tree.nodeKind(node) as int) == 16 do name = (sqTokenName(tree, tree.nodeToken(tree.nodeRight(node))) as ptr) as int
+            eif (tree.nodeKind(node) as int) == 10 & ((tree.tokenKind(token) as int) == 1 || (tree.tokenKind(token) as int) == 2) do name = (sqTokenName(tree, token) as ptr) as int
+            else name = (str_from_bytes(((tree.source as ptr) as int + tree.nodeStart(node)) as ptr, tree.nodeEnd(node) - tree.nodeStart(node)) as ptr) as int end
+            buffer_push_u64(output.names, name)
+        end
+        node = tree.nodeNext(node)
+    end
+end.
+
+func sqProject -> Buffer:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; columns: Buffer
+    in address: int; projection: int; rowid: int
+    var values = buffer_new(64); node = projection
+    when node >= 0 & context.code == 0 loop
+        if (tree.nodeKind(node) as int) == 10 & sqTokenIs(tree, tree.nodeToken(node), "*") do
+            var table = address as SqTable; index = 0
+            when index < columns.len / 8 loop
+                var value = sql.null()
+                value.free()
+                if index == table.primaryColumn do value = sql.integer(rowid)
+                else value = SqlValue(storage: sqlCloneValue(native_read_i64(columns.data, index * 8))) end
+                buffer_push_u64(values, value.storage); index = index + 1
+            end
+        else
+            let value = sqEval(context, tree, bindings, columns, address, node, rowid)
+            buffer_push_u64(values, value.storage)
+        end
+        node = tree.nodeNext(node)
+    end
+    out values
+end.
+
+func sqNormalizeRow -> int:
+    ref context: SqContext; table: SqTable; fields: Buffer
+    in suggestedRowid: int
+    var rowid = suggestedRowid; column = 0
+    if fields.len / 8 != table.columns.len / 24 do sqFail(context, 1, 0, "SQLite column/value count mismatch"); out rowid end
+    when column < fields.len / 8 & context.code == 0 loop
+        let address = native_read_i64(fields.data, column * 8)
+            required = native_read_i64(table.columns.data, column * 24 + 16)
+        sqApplyAffinity(context, address, native_read_i64(table.columns.data, column * 24 + 8))
+        let item = sqlPayload(address)
+        if column == table.primaryColumn do
+            if item.tag == 1 do rowid = item.integral
+            eif item.tag != 0 do sqFail(context, 20, 0, "INTEGER PRIMARY KEY requires an exact integer") end
+        eif required != 0 & item.tag == 0 do sqFail(context, 19, 0, "SQLite NOT NULL constraint failed") end
+        column = column + 1
+    end
+    if table.primaryColumn >= 0 & context.code == 0 do
+        let slot = table.primaryColumn * 8
+        sqlReleaseValue(native_read_i64(fields.data, slot))
+        let value = sql.null()
+        native_write_i64(fields.data, slot, value.storage)
+    end
+    out rowid
+end.
+
+func sqInsertRecord(ref context: SqContext, ref table: SqTable, rowid: int, payload: Buffer):
+    var offset = 0
+    when offset < table.rows.len loop
+        let entry = native_read_i64(table.rows.data, offset) as SqRecord
+        if entry.rowid == rowid do
+            var rejected = payload
+            buffer_free(rejected); sqFail(context, 19, 0, "SQLite rowid/PRIMARY KEY uniqueness constraint failed"); out
+        end
+        if entry.rowid > rowid do break end
+        offset = offset + 8
+    end
+    let address = sqRecordNew(rowid, payload); previousLength = table.rows.len
+    buffer_push_u64(table.rows, 0)
+    var position = previousLength
+    when position > offset loop
+        native_write_i64(table.rows.data, position, native_read_i64(table.rows.data, position - 8)); position = position - 8
+    end
+    native_write_i64(table.rows.data, offset, address)
+end.
+
+func sqNextRowid(ref context: SqContext, ref table: SqTable) -> int:
+    if table.rows.len == 0 do out 1 end
+    let last = native_read_i64(table.rows.data, table.rows.len - 8) as SqRecord
+    if last.rowid == 9223372036854775807 do sqFail(context, 1000, 0, "random rowid allocation after INT64_MAX is outside this profile"); out 0 end
+    if last.rowid < 0 do out 1 end
+    out last.rowid + 1
+end.
+
+func sqExecute -> SqExecution:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; model: SqModel
+    var execution = SqExecution(rows: sqRowsNew(), changes: 0, lastRowid: 0)
+    # Resolve every function, including unreachable branches and empty inputs.
+    var node = 0
+    when node < tree.nodeCount() & context.code == 0 loop
+        if (tree.nodeKind(node) as int) == 13 do sqScalarCheck(context, tree, node) end
+        node = node + 1
+    end
+    if context.code != 0 do out execution end
+    let kind = tree.nodeKind(tree.root()) as int
+    if kind == 1 do
+        sqRowsFree(execution.rows); execution.rows = sqQuery(context, tree, bindings, model)
+        out execution
+    end
+    if kind == 5 do
+        let address = sqSchemaTable(context, ((tree.source as ptr) as int) as string)
+        let table = address as SqTable
+        if context.code == 0 & sqFindTable(model, ((table.name as ptr) as int) as string) != 0 do sqFail(context, 1, 0, "SQLite table already exists") end
+        if context.code == 0 do buffer_push_u64(model.tables, address); model.cookie = model.cookie + 1
+        else sqTableFree(address) end
+        out execution
+    end
+    let firstClause = tree.nodeLeft(tree.root())
+    var address = 0; projection = -1; predicate = -1; firstRow = -1; explicitColumns = -1
+    if kind == 1 do
+        projection = tree.nodeLeft(firstClause)
+        if sqTokenIs(tree, 1, "DISTINCT") do sqFail(context, 1000, 0, "SELECT DISTINCT is outside the initial SQLite profile") end
+        var clause = tree.nodeNext(firstClause)
+        when clause >= 0 & context.code == 0 loop
+            if sqTokenIs(tree, tree.nodeToken(clause), "FROM") do address = sqNamedTable(context, tree, model, tree.nodeLeft(clause))
+            eif sqTokenIs(tree, tree.nodeToken(clause), "WHERE") do predicate = tree.nodeLeft(clause)
+            else sqFail(context, 1000, tree.nodeStart(clause), "unsupported SQLite SELECT clause") end
+            clause = tree.nodeNext(clause)
+        end
+        sqProjectionNames(context, tree, execution.rows, address, projection)
+    else
+        address = sqNamedTable(context, tree, model, tree.nodeLeft(firstClause))
+        if context.code == 0 do
+            var clause = tree.nodeNext(firstClause)
+            if kind == 2 do
+                if sqTokenIs(tree, tree.nodeToken(tree.nodeLeft(firstClause)) + 1, "(") do
+                    explicitColumns = tree.nodeLeft(clause); clause = tree.nodeNext(clause)
+                end
+                firstRow = clause
+                if firstRow < 0 do sqFail(context, 1000, 0, "DEFAULT VALUES is outside the initial SQLite profile") end
+            else
+                when clause >= 0 loop
+                    if sqTokenIs(tree, tree.nodeToken(clause), "WHERE") do predicate = tree.nodeLeft(clause)
+                    eif !sqTokenIs(tree, tree.nodeToken(clause), "UPDATE") do sqFail(context, 1000, tree.nodeStart(clause), "unsupported SQLite mutation clause") end
+                    clause = tree.nodeNext(clause)
+                end
+            end
+        end
+    end
+    if context.code != 0 do out execution end
+    if kind == 1 & address == 0 do
+        var columns = buffer_new(8)
+        if sqWhere(context, tree, bindings, columns, 0, predicate, 0) do
+            var values = sqProject(context, tree, bindings, columns, 0, projection, 0)
+            buffer_push_u64(execution.rows.entries, sqRecordNew(0, values))
+        end
+        buffer_free(columns); out execution
+    end
+    var table = address as SqTable
+    if kind == 2 do
+        var mapping = buffer_new(64); node = explicitColumns
+        if explicitColumns >= 0 do
+            when node >= 0 & context.code == 0 loop
+                let name = (sqTokenName(tree, tree.nodeToken(node)) as ptr) as int
+                    column = sqFindColumn(table, name as string)
+                str_free(name as string)
+                if column < 0 do sqFail(context, 1, tree.nodeStart(node), "unknown INSERT column") end
+                var previous = 0
+                when previous < mapping.len loop
+                    if native_read_i64(mapping.data, previous) == column do sqFail(context, 1, tree.nodeStart(node), "duplicate INSERT column") end
+                    previous = previous + 8
+                end
+                buffer_push_u64(mapping, column); node = tree.nodeNext(node)
+            end
+        else
+            var column = 0
+            when column < table.columns.len / 24 loop buffer_push_u64(mapping, column); column = column + 1 end
+        end
+        var clause = firstRow; empty = buffer_new(8)
+        when clause >= 0 & context.code == 0 loop
+            if !sqTokenIs(tree, tree.nodeToken(clause), "INSERT") do sqFail(context, 1000, tree.nodeStart(clause), "INSERT RETURNING is outside the initial SQLite profile"); break end
+            var fields = sqEmptyColumns(table); index = 0
+            var expression = tree.nodeLeft(clause)
+            when expression >= 0 & context.code == 0 loop
+                if index >= mapping.len / 8 do sqFail(context, 1, tree.nodeStart(expression), "too many INSERT values"); break end
+                let column = native_read_i64(mapping.data, index * 8)
+                let value = sqEval(context, tree, bindings, empty, 0, expression, 0)
+                sqlReleaseValue(native_read_i64(fields.data, column * 8)); native_write_i64(fields.data, column * 8, value.storage)
+                index = index + 1; expression = tree.nodeNext(expression)
+            end
+            if index != mapping.len / 8 do sqFail(context, 1, 0, "INSERT column/value count mismatch") end
+            var rowid = 1
+            # Explicit keys need no generated rowid and remain usable when the
+            # table already contains INT64_MAX.
+            if table.primaryColumn < 0 || sqlPayload(native_read_i64(fields.data, table.primaryColumn * 8)).tag == 0 do rowid = sqNextRowid(context, table) end
+            rowid = sqNormalizeRow(context, table, fields, rowid)
+            if context.code == 0 do
+                var payload = sqEncodeRecord(context, fields)
+                sqInsertRecord(context, table, rowid, payload)
+                execution.changes = execution.changes + 1; execution.lastRowid = rowid
+            end
+            sqlReleaseParameters(fields); clause = tree.nodeNext(clause)
+        end
+        buffer_free(mapping); buffer_free(empty)
+        out execution
+    end
+    # Validate against a NULL dummy row even when the table is empty.
+    var dummy = sqEmptyColumns(table)
+    if predicate >= 0 do var checked = sqEval(context, tree, bindings, dummy, address, predicate, 0); checked.free() end
+    if kind == 1 do var checkedValues = sqProject(context, tree, bindings, dummy, address, projection, 0); sqlReleaseParameters(checkedValues) end
+    if kind == 3 do
+        var validationClause = tree.nodeNext(firstClause)
+        when validationClause >= 0 & context.code == 0 loop
+            if sqTokenIs(tree, tree.nodeToken(validationClause), "UPDATE") do
+                let assignment = tree.nodeLeft(validationClause)
+                    name = (sqTokenName(tree, tree.nodeToken(tree.nodeLeft(assignment))) as ptr) as int
+                    target = sqFindColumn(table, name as string)
+                str_free(name as string)
+                if target < 0 do sqFail(context, 1, tree.nodeStart(assignment), "unknown UPDATE column")
+                eif target == table.primaryColumn do sqFail(context, 1000, tree.nodeStart(assignment), "updating INTEGER PRIMARY KEY is outside the initial profile") end
+                var checked = sqEval(context, tree, bindings, dummy, address, tree.nodeRight(assignment), 0)
+                checked.free()
+            end
+            validationClause = tree.nodeNext(validationClause)
+        end
+    end
+    sqlReleaseParameters(dummy)
+    var resultRows = buffer_new(64); position = 0
+    when position < table.rows.len & context.code == 0 loop
+        let storedAddress = native_read_i64(table.rows.data, position)
+        var entry = storedAddress as SqRecord
+        var fields = sqDecodeRecord(context, entry.payload.data as int, entry.payload.len)
+        # Real affinity affects values returned from integer-optimized records.
+        var column = 0
+        when column < fields.len / 8 loop
+            if native_read_i64(table.columns.data, column * 24 + 8) == 2 do sqApplyAffinity(context, native_read_i64(fields.data, column * 8), 2) end
+            column = column + 1
+        end
+        let selected = sqWhere(context, tree, bindings, fields, address, predicate, entry.rowid)
+        if selected & context.code == 0 do
+            if kind == 1 do
+                var projected = sqProject(context, tree, bindings, fields, address, projection, entry.rowid)
+                buffer_push_u64(execution.rows.entries, sqRecordNew(entry.rowid, projected))
+            eif kind == 4 do execution.changes = execution.changes + 1
+            eif kind == 3 do
+                var replacement = buffer_new(fields.len); index = 0
+                when index < fields.len loop buffer_push_u64(replacement, sqlCloneValue(native_read_i64(fields.data, index))); index = index + 8 end
+                # Restore the alias value for untouched INTEGER PRIMARY KEY.
+                if table.primaryColumn >= 0 do
+                    let slot = table.primaryColumn * 8; value = sql.integer(entry.rowid)
+                    sqlReleaseValue(native_read_i64(replacement.data, slot)); native_write_i64(replacement.data, slot, value.storage)
+                end
+                var clause = tree.nodeNext(firstClause); assigned = buffer_new(32)
+                when clause >= 0 & context.code == 0 loop
+                    if sqTokenIs(tree, tree.nodeToken(clause), "UPDATE") do
+                        let assignment = tree.nodeLeft(clause); nameNode = tree.nodeLeft(assignment)
+                            name = (sqTokenName(tree, tree.nodeToken(nameNode)) as ptr) as int
+                            target = sqFindColumn(table, name as string)
+                        str_free(name as string)
+                        if target < 0 do sqFail(context, 1, tree.nodeStart(nameNode), "unknown UPDATE column"); break end
+                        if target == table.primaryColumn do sqFail(context, 1000, tree.nodeStart(nameNode), "updating INTEGER PRIMARY KEY is outside the initial profile"); break end
+                        var previous = 0
+                        when previous < assigned.len loop
+                            if native_read_i64(assigned.data, previous) == target do sqFail(context, 1000, tree.nodeStart(nameNode), "duplicate UPDATE targets are outside the initial profile") end
+                            previous = previous + 8
+                        end
+                        buffer_push_u64(assigned, target)
+                        let value = sqEval(context, tree, bindings, fields, address, tree.nodeRight(assignment), entry.rowid)
+                        sqlReleaseValue(native_read_i64(replacement.data, target * 8)); native_write_i64(replacement.data, target * 8, value.storage)
+                    end
+                    clause = tree.nodeNext(clause)
+                end
+                buffer_free(assigned)
+                var newRowid = sqNormalizeRow(context, table, replacement, entry.rowid)
+                var payload = sqEncodeRecord(context, replacement)
+                # New records are collected separately; uniqueness is checked
+                # after all old records have been retained/updated.
+                buffer_push_u64(resultRows, sqRecordNew(newRowid, payload))
+                sqlReleaseParameters(replacement); execution.changes = execution.changes + 1
+            end
+        end
+        if kind == 3 || kind == 4 do
+            if !selected do
+                var copied = buffer_new(entry.payload.len)
+                buffer_write_bytes(copied, entry.payload.data, entry.payload.len)
+                buffer_push_u64(resultRows, sqRecordNew(entry.rowid, copied))
+            end
+        end
+        sqlReleaseParameters(fields); position = position + 8
+    end
+    if kind == 3 || kind == 4 do
+        # Insert into a fresh sorted vector to enforce rowid uniqueness.
+        position = 0
+        var oldRows = table.rows
+        table.rows = buffer_new(64)
+        when position < resultRows.len loop
+            let resultAddress = native_read_i64(resultRows.data, position)
+            var resultEntry = resultAddress as SqRecord
+            if context.code == 0 do sqInsertRecord(context, table, resultEntry.rowid, resultEntry.payload)
+            else buffer_free(resultEntry.payload) end
+            free(resultAddress as ptr); position = position + 8
+        end
+        buffer_free(resultRows)
+        position = 0
+        when position < oldRows.len loop sqRecordFree(native_read_i64(oldRows.data, position)); position = position + 8 end
+        buffer_free(oldRows)
+    else buffer_free(resultRows) end
+    out execution
+end.
+
+export SqliteRows, SqExecution, sqRowsNew, sqRowsFree, sqExecute

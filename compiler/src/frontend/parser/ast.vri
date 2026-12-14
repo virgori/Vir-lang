@@ -5,13 +5,11 @@
 
 include types_prelude
 include rt_vec_rt
+include lexer_tokens
 
 import vir_alloc, page_alloc from rt_alloc
 include ide_facts
-import ideFactTypeUse, g_ideFactsEnabled, ideFactOrigin, ideFactFind, ideFactSetProjection, ideFactScopeEnd from compiler.ide_facts
 
-extern func native_read_i64(addr: int, offset: int) -> int
-extern func native_write_i64(addr: int, offset: int, val: int) -> int
 extern func native_write_u8(addr: int, offset: int, val: int) -> int
 
 
@@ -136,6 +134,7 @@ enum AstType:
     SwizzleAssign   = 120,   # Spec §24.2 swizzle write-mask: v~mask = expr
     VarDeclGroup    = 121,   # Grouped var/let/const declaration list
     DelStmt         = 122    # Spec §20.1.2 delete statement: del m[key]
+    SelectArm       = 123    # handle/binding/body or timeout/body
 end.
 
 enum ParamMode:
@@ -185,24 +184,41 @@ entity AstNode:
     op:             OpType,
     line:           int,
     int_val:        int,
-    float_val:      float,
+    float_val:      i64,
     builtin_id:     int,
     children:       int,
-    span_id:        int
+    span_id:        int,
+    binding_id:     int,
+    binding_generation: int
 end.
 
-# Bump-pointer AST arena: one slab for child vecs + node handle log (reset per parse).
-const AST_BUMP_BYTES: int = 8388608
-# Runtime feature toggle: keeping this mutable avoids dead-branch diagnostics
-# while the bump allocator remains available for benchmarking/rollout.
-var AST_BUMP_ENABLED: int = 0
+# Chunked 1 MiB mmap slab for persistent AstNode storage (zero per-node TLSF overhead).
+const AST_SLAB_BYTES: int = 1048576
+const AST_NODE_BYTES: int = 96
+# FuncDef.int_val flags: bit 0 retains the explicit type-receiver marker.
+const AST_FUNC_ASYNC: int = 2
 const VEC_RT_HEADER: int = 16
 const VEC_RT_INIT_CAP: int = 16
 const VEC_RT_ELEM: int = 8
 
-var g_ast_bump_mem: i64 = 0
-var g_ast_bump_pos: int = 0
+var g_ast_slab_base: i64 = 0
+var g_ast_slab_pos: int = 0
 var g_ast_empty_name: i64 = 0
+
+func ast_slab_alloc_node() -> i64:
+    if g_ast_slab_base == 0 || g_ast_slab_pos + AST_NODE_BYTES > AST_SLAB_BYTES do
+        let fresh = page_alloc(AST_SLAB_BYTES)
+        if fresh != 0 do
+            g_ast_slab_base = fresh
+            g_ast_slab_pos = 0
+        else
+            out 0
+        end
+    end
+    let ptr = g_ast_slab_base + g_ast_slab_pos
+    g_ast_slab_pos = g_ast_slab_pos + AST_NODE_BYTES
+    out ptr
+end.
 
 func ast_bump_align(pos: int):
     rem = pos mod 8
@@ -210,154 +226,85 @@ func ast_bump_align(pos: int):
     out pos
 end.
 
-func ast_vec_bump_alloc(cap: int):
-    if g_ast_bump_mem == 0 do out 0 end
-    need = VEC_RT_HEADER + cap * VEC_RT_ELEM
-    g_ast_bump_pos = ast_bump_align(g_ast_bump_pos)
-    if g_ast_bump_pos + need > AST_BUMP_BYTES do out 0 end
-    base = g_ast_bump_mem + g_ast_bump_pos
-    g_ast_bump_pos = g_ast_bump_pos + need
-    data = base + VEC_RT_HEADER
-    native_write_i64(base, 0, cap)
-    native_write_i64(base, 8, 0)
-    out data
-end.
-
 func ast_vec_bump_new():
-    data = ast_vec_bump_alloc(VEC_RT_INIT_CAP)
-    if data == 0 do out vec_new_rt() end
-    out data
+    out vec_new_small_rt()
 end.
 
-func ast_vec_is_bump(v: int):
-    if v == 0 or g_ast_bump_mem == 0 do out false end
-    out v >= g_ast_bump_mem + VEC_RT_HEADER and v < g_ast_bump_mem + AST_BUMP_BYTES
-end.
-
-# vec_push_rt cannot grow an interior slab pointer with vir_realloc.  Grow
-# bump-backed child vectors into a fresh slab slice; if the slab is full,
-# copy into a normal heap vector and let vec_rt own future growth.
 func ast_vec_push(v: int, val: int):
-    if not ast_vec_is_bump(v) do out vec_push_rt(v, val) end
-    len = native_read_i64(v - 8, 0)
-    cap = native_read_i64(v - VEC_RT_HEADER, 0)
-    if len < cap do
-        native_write_i64(v, len * VEC_RT_ELEM, val)
-        native_write_i64(v - 8, 0, len + 1)
-        out v
-    end
-
-    new_cap = cap * 2
-    if new_cap < VEC_RT_INIT_CAP do new_cap = VEC_RT_INIT_CAP end
-    new_v = ast_vec_bump_alloc(new_cap)
-    if new_v == 0 do
-        new_v = vec_new_rt()
-        i = 0
-        when i < len loop
-            new_v = vec_push_rt(new_v, native_read_i64(v, i * VEC_RT_ELEM))
-            i = i + 1
-        end
-        out vec_push_rt(new_v, val)
-    end
-
-    i = 0
-    when i < len loop
-        native_write_i64(new_v, i * VEC_RT_ELEM, native_read_i64(v, i * VEC_RT_ELEM))
-        i = i + 1
-    end
-    native_write_i64(new_v - 8, 0, len)
-    native_write_i64(new_v, len * VEC_RT_ELEM, val)
-    native_write_i64(new_v - 8, 0, len + 1)
-    out new_v
+    out vec_push_rt(v, val)
 end.
 
 func ast_arena_begin():
     if g_ast_empty_name == 0 do
         g_ast_empty_name = fat_str_new("")
     end
-    if AST_BUMP_ENABLED == 1 and g_ast_bump_mem == 0 do
-        g_ast_bump_mem = vir_alloc(AST_BUMP_BYTES)
-    end
-    if AST_BUMP_ENABLED == 0 do g_ast_bump_mem = 0 end
-    g_ast_bump_pos = 0
 end.
 
 func ast_arena_end():
-    g_ast_bump_pos = 0
+    out 0
 end.
 
 func ast_new(typ: AstType):
     # Most AST nodes are leaves.  Allocate their child vector lazily in
-    # ast_add_child instead of reserving 16 slots for every literal/name.
+    # ast_add_child instead of reserving slots for every literal/name.
     # Empty node names are immutable, so all nodes can share one fat header.
     if g_ast_empty_name == 0 do
         g_ast_empty_name = fat_str_new("")
     end
-    p = vir_alloc(80)
-    native_write_i64(p, 0, g_ast_empty_name)
-    native_write_i64(p, 8, g_ast_empty_name)
-    native_write_i64(p, 16, typ as int)
-    native_write_i64(p, 24, OpType.Add as int)
-    native_write_i64(p, 32, 0)
-    native_write_i64(p, 40, 0)
-    native_write_i64(p, 48, 0)
-    native_write_i64(p, 56, 0)
-    native_write_i64(p, 64, 0)
-    native_write_i64(p, 72, 0)
-    out p as AstNode
+    let slab_ptr = ast_slab_alloc_node()
+    if slab_ptr != 0 do
+        # Fresh OS-zeroed slab page: all numeric/pointer fields start at 0 (OpType.Add == 0).
+        let node = slab_ptr as AstNode
+        node.name = g_ast_empty_name as string
+        node.name2 = g_ast_empty_name as string
+        node.node_type = typ
+        out node
+    end
+    let node = vir_alloc(96) as AstNode
+    node.name = g_ast_empty_name as string
+    node.name2 = g_ast_empty_name as string
+    node.node_type = typ
+    node.op = OpType.Add
+    node.line = 0
+    node.int_val = 0
+    node.float_val = 0
+    node.builtin_id = 0
+    node.children = 0
+    node.span_id = 0
+    node.binding_id = 0
+    node.binding_generation = 0
+    out node
 end.
 
 func ast_set_span(node: AstNode, span_id: int):
-    native_write_i64(node as i64, 72, span_id)
+    node.span_id = span_id
 end.
 
 func ast_get_span(node: AstNode):
-    out native_read_i64(node as i64, 72)
+    out node.span_id
 end.
 
 func ast_new_tok(typ: AstType, tok: Token):
     let n = ast_new(typ)
     n.line = tok.line
-    native_write_i64(n as i64, 72, tok.span_id)
+    n.span_id = tok.span_id
     out n
 end.
 
+# Child views borrow the parsed tree; traversing a node does not move it out
+# of its parent. Storage stays in the parser arena for the complete pipeline.
+func ast_child_view(parent: &AstNode, index: int) -> &AstNode:
+    if parent == 0 || index < 0 do out 0 as AstNode end
+    if index >= vec_len_rt(parent.children) do out 0 as AstNode end
+    out vec_get_rt(parent.children, index) as AstNode
+end.
+
 func ast_add_child(parent: AstNode, child: AstNode):
-    # Soft ABI: nested CALL (vec_new_rt / vec_push_rt) can clobber entity
-    # fields on the parent handle. Save/restore raw 64-bit words directly
-    # without allocating temporary heap string headers.
-    let p_ptr = parent as i64
-    let s_name = native_read_i64(p_ptr, 0)
-    let s_name2 = native_read_i64(p_ptr, 8)
-    let s_type = native_read_i64(p_ptr, 16)
-    let s_op = native_read_i64(p_ptr, 24)
-    let s_line = native_read_i64(p_ptr, 32)
-    let s_int = native_read_i64(p_ptr, 40)
-    let s_float = native_read_i64(p_ptr, 48)
-    let s_bid = native_read_i64(p_ptr, 56)
-    var kids = native_read_i64(p_ptr, 64)
-    let s_span = native_read_i64(p_ptr, 72)
+    var kids = parent.children
     if kids == 0 do
-        if AST_BUMP_ENABLED == 0 do
-            kids = vec_new_rt()
-        else
-            kids = ast_vec_bump_new()
-        end
+        kids = vec_new_small_rt()
     end
-    if AST_BUMP_ENABLED == 0 do
-        kids = vec_push_rt(kids, child)
-    else
-        kids = ast_vec_push(kids, child)
-    end
-    native_write_i64(p_ptr, 0, s_name)
-    native_write_i64(p_ptr, 8, s_name2)
-    native_write_i64(p_ptr, 16, s_type)
-    native_write_i64(p_ptr, 24, s_op)
-    native_write_i64(p_ptr, 32, s_line)
-    native_write_i64(p_ptr, 40, s_int)
-    native_write_i64(p_ptr, 48, s_float)
-    native_write_i64(p_ptr, 56, s_bid)
-    native_write_i64(p_ptr, 64, kids)
-    native_write_i64(p_ptr, 72, s_span)
+    kids = vec_push_rt(kids, child as i64)
+    parent.children = kids
     out parent
 end.

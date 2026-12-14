@@ -9,7 +9,7 @@ source:
   - name: types
     path: vir/core/types.vri
     notes: parse_int / parse_float are non-conforming today
-status: closed
+status: draft
 notes: >-
   Independent parse.* namespace. Strict whole-input; Result + ParseIntError /
   ParseFloatError. int + intRadix stable; float planned (no stub→0 contract).

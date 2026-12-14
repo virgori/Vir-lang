@@ -1,79 +1,72 @@
 #!/bin/bash
 # ==============================================================================
-# tests/test_stdlib_modules.sh — Automated Standard Library Module Verification
+# tests/test_stdlib_modules.sh — Registry-Derived Standard Library Verification
 # ==============================================================================
-# Verifies that standard library modules parse, typecheck, and reach LIR
-# cleanly without frontend syntax, semantic, or ownership errors.
+# Uses native verifier bin/vir-stdlib-check (tools/vir-stdlib-check/) to:
+#   1. Join-validate stdlib/stdlib.vri, stdlib/conformance/{modules,aliases,unmapped}.tsv,
+#      and stdlib/registry/*.md (including security-tier promotion gates).
+#   2. Verify the compiler baseline separately before running per-module checks.
+#   3. Exercise every compile-eligible active module derived from the registry
+#      with explicit PASS / FAIL / BLOCKED / NOT_EXERCISED accounting.
+#   4. Verify the executable imported Result consumer end-to-end.
 # ==============================================================================
 
-set -e
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VIRC="${VIRC:-./bin/virc}"
+CHECKER="./bin/vir-stdlib-check"
 
 if [ ! -x "$VIRC" ]; then
-    echo "Error: Compiler executable not found at $VIRC"
+    echo "Error: Compiler executable not found at $VIRC" >&2
     exit 1
 fi
 
-echo "=== Verifying Standard Library Modules with $VIRC ==="
+need_build=0
+if [ ! -x "$CHECKER" ]; then
+    need_build=1
+else
+    for src in "$VIRC" tools/vir-stdlib-check/module.list tools/vir-stdlib-check/src/*.vri; do
+        if [ -f "$src" ] && [ "$src" -nt "$CHECKER" ]; then
+            need_build=1
+            break
+        fi
+    done
+fi
 
-MODULES=(
-    "stdlib/vir/core/types.vri"
-    "stdlib/vir/core/option.vri"
-    "stdlib/vir/core/result.vri"
-    "stdlib/vir/core/ops.vri"
-    "stdlib/vir/mem/buffer.vri"
-    "stdlib/vir/str/string.vri"
-    "stdlib/vir/str/builder.vri"
-    "stdlib/vir/error/error.vri"
-    "stdlib/vir/io/stdio.vri"
-    "stdlib/vir/math/basic.vri"
-    "stdlib/vir/rand/rand.vri"
-    "stdlib/vir/crypto/rng.vri"
-)
-
-PASS_COUNT=0
-FAIL_COUNT=0
-FAILED_MODULES=()
-
-for mod in "${MODULES[@]}"; do
-    if [ ! -f "$mod" ]; then
-        echo "FAIL [File not found]: $mod"
-        FAIL_COUNT=$((FAIL_COUNT + 1))
-        FAILED_MODULES+=("$mod")
-        continue
+if [ "$need_build" -eq 1 ]; then
+    mkdir -p bin
+    tmp_bin="bin/.vir-stdlib-check.tmp.$$"
+    rm -f "$tmp_bin"
+    "$VIRC" -q tools/vir-stdlib-check/src/main.vri -o "$tmp_bin"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        codesign -s - -f "$tmp_bin" >/dev/null 2>&1 || true
     fi
+    chmod +x "$tmp_bin"
+    mv -f "$tmp_bin" "$CHECKER"
+fi
 
-    set +e
-    out=$("$VIRC" "$mod" -q 2>&1)
-    rc=$?
-    set -e
-
-    # Clean compilation to LIR yields 0 if main is present, or "has no main function in LIR"
-    if [ "$rc" -eq 0 ] || echo "$out" | grep -q "has no main function in LIR"; then
-        echo "PASS: $mod"
-        PASS_COUNT=$((PASS_COUNT + 1))
-    else
-        echo "FAIL: $mod"
-        echo "$out" | head -n 25
-        FAIL_COUNT=$((FAIL_COUNT + 1))
-        FAILED_MODULES+=("$mod")
-    fi
-done
+"$CHECKER" --validate-inventory --smoke --virc "$VIRC"
 
 echo ""
-echo "=============================================================================="
-echo "Stdlib Verification Summary: $PASS_COUNT passed, $FAIL_COUNT failed"
-echo "=============================================================================="
-
-if [ "$FAIL_COUNT" -gt 0 ]; then
-    echo "Failed modules:"
-    for f in "${FAILED_MODULES[@]}"; do
-        echo "  - $f"
-    done
+echo "=== Verifying Executable Imported Result Consumer ==="
+tmp_res="/tmp/test_result_exec_$$"
+trap 'rm -f "$tmp_res"' EXIT
+set +e
+exec_out=$("$VIRC" tests/strict_v2/result_import_lowering_platform_enum_repro.vri -o "$tmp_res" 2>&1)
+exec_rc=$?
+set -e
+if [ "$exec_rc" -ne 0 ]; then
+    echo "FAIL [Executable Result]: tests/strict_v2/result_import_lowering_platform_enum_repro.vri" >&2
+    echo "$exec_out" | head -n 25 >&2
     exit 1
 fi
-
-echo "All tested standard library modules compiled cleanly!"
+if [ "$(uname -s)" = "Darwin" ]; then
+    codesign -s - -f "$tmp_res" >/dev/null 2>&1 || true
+fi
+if ! "$tmp_res"; then
+    echo "FAIL [Execution error]: $tmp_res exited non-zero" >&2
+    exit 1
+fi
+echo "PASS: Executable imported Result consumer"
 exit 0

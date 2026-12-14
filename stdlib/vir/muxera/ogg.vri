@@ -1,0 +1,366 @@
+##
+ * stdlib/vir/muxera/ogg.vri — Muxera RFC 3533 Ogg Framing & OggFLAC Container
+ * ===============================================================================
+ * STLB-PLN-0051 Phase 4: Pure-Vir RFC 3533 Ogg bitstream page muxer/demuxer with
+ * exact polynomial 0x04C11DB7 CRC-32, granule positions, segment lacing, and
+ * Xiph OggFLAC 1.0 encapsulation (decodable by standard FFmpeg/Ogg tools).
+ ##
+module vir.muxera.ogg
+
+include audio.model
+include muxera.model
+include muxera.flacbit
+include muxera.flac
+
+entity OggProbeResult:
+    stream: StreamInfo,
+    pageCount: int,
+    serialNumber: int,
+    errorKind: MediaErrorKind
+end.
+
+func oggCrc32(buf: &ByteBuffer, start: int, length: int) -> int:
+    # RFC 3533 unreflected MSB-first CRC-32 with polynomial 0x04C11DB7 (79764919)
+    var crc = 0
+    var i = 0
+    when i < length loop
+        let b = byteBufferReadU8(buf, start + i)
+        crc = crc bit_xor (b shl 24)
+        var bit = 0
+        when bit < 8 loop
+            if (crc bit_and 2147483648) != 0 do
+                crc = ((crc shl 1) bit_xor 79764919) bit_and 4294967295
+            else
+                crc = (crc shl 1) bit_and 4294967295
+            end
+            bit = bit + 1
+        end
+        i = i + 1
+    end
+    out crc bit_and 4294967295
+end.
+
+func oggWritePage:
+    in  dst: &ByteBuffer
+        offset: int
+        headerType: int
+        granulePos: int
+        serialNo: int
+        pageSeq: int
+        packetData: &ByteBuffer
+        packetOffset: int
+        packetLen: int
+    let fullSegs = packetLen / 255
+    let remBytes = packetLen mod 255
+    let numSegs = fullSegs + 1
+    if numSegs > 255 do out -1 end
+    let totalPageBytes = 27 + numSegs + packetLen
+    if offset + totalPageBytes > dst.capacity do out -1 end
+
+    # "OggS" magic (79, 103, 103, 83)
+    byteBufferWriteU8(dst, offset, 79)
+    byteBufferWriteU8(dst, offset + 1, 103)
+    byteBufferWriteU8(dst, offset + 2, 103)
+    byteBufferWriteU8(dst, offset + 3, 83)
+    byteBufferWriteU8(dst, offset + 4, 0)
+    byteBufferWriteU8(dst, offset + 5, headerType bit_and 255)
+    # 64-bit LE granule position
+    byteBufferWriteU32Le(dst, offset + 6, granulePos bit_and 4294967295)
+    byteBufferWriteU32Le(dst, offset + 10, (granulePos shr 32) bit_and 4294967295)
+    byteBufferWriteU32Le(dst, offset + 14, serialNo bit_and 4294967295)
+    byteBufferWriteU32Le(dst, offset + 18, pageSeq bit_and 4294967295)
+    # Zero CRC field before computing checksum
+    byteBufferWriteU32Le(dst, offset + 22, 0)
+    byteBufferWriteU8(dst, offset + 26, numSegs)
+
+    var s = 0
+    when s < fullSegs loop
+        byteBufferWriteU8(dst, offset + 27 + s, 255)
+        s = s + 1
+    end
+    byteBufferWriteU8(dst, offset + 27 + fullSegs, remBytes)
+
+    let payloadStart = offset + 27 + numSegs
+    var k = 0
+    when k < packetLen loop
+        byteBufferWriteU8(dst, payloadStart + k, byteBufferReadU8(packetData, packetOffset + k))
+        k = k + 1
+    end
+
+    let checksum = oggCrc32(dst, offset, totalPageBytes)
+    byteBufferWriteU32Le(dst, offset + 22, checksum)
+    out offset + totalPageBytes
+end.
+
+func oggProbeError(err: MediaErrorKind) -> OggProbeResult:
+    out OggProbeResult(
+        stream: StreamInfo(
+            streamIndex: 0,
+            codec: MediaCodec.PcmS16Le,
+            sampleRate: 0,
+            channels: 0,
+            bitsPerSample: 0,
+            frameCount: 0,
+            timeBase: TimeBase(num: 1, den: 1)
+        ),
+        pageCount: 0,
+        serialNumber: 0,
+        errorKind: err
+    )
+end.
+
+func oggFlacMux(audio: &AudioBuffer, bitsPerSample: int) -> ByteBuffer:
+    if !audioBufferIsValid(audio) || audio.frameCount <= 0 || audio.channels <= 0 || audio.channels > 8 do
+        out byteBufferCreate(0)
+    end
+    var rawFlac = flacEncode(audio, bitsPerSample)
+    if rawFlac.length < 42 do
+        out byteBufferCreate(0)
+    end
+    let probe = flacProbe(rawFlac)
+    if probe.errorKind != MediaErrorKind.None do
+        out byteBufferCreate(0)
+    end
+
+    # Upper-bound Ogg output buffer (headers + per-page OggS overhead + raw FLAC frames)
+    let estPages = (audio.frameCount / 1024) + 6
+    let outCap = rawFlac.length + (estPages * 320) + 256
+    let outBuf = byteBufferCreate(outCap)
+    var writePos = 0
+
+    arena:
+        let serialNo = 1447645745
+        # Page 0 (BOS): 51-byte OggFLAC 1.0 mapping packet + 42-byte native fLaC STREAMINFO (last=0)
+        let bosPkt = byteBufferCreate(51)
+        byteBufferWriteU8(bosPkt, 0, 127)
+        byteBufferWriteU8(bosPkt, 1, 70)
+        byteBufferWriteU8(bosPkt, 2, 76)
+        byteBufferWriteU8(bosPkt, 3, 65)
+        byteBufferWriteU8(bosPkt, 4, 67)
+        byteBufferWriteU8(bosPkt, 5, 1)
+        byteBufferWriteU8(bosPkt, 6, 0)
+        # 1 extra header packet (VORBIS_COMMENT on Page 1)
+        byteBufferWriteU8(bosPkt, 7, 0)
+        byteBufferWriteU8(bosPkt, 8, 1)
+        var hIdx = 0
+        when hIdx < 42 loop
+            byteBufferWriteU8(bosPkt, 9 + hIdx, byteBufferReadU8(rawFlac, hIdx))
+            hIdx = hIdx + 1
+        end
+        # Clear last-metadata-block flag on STREAMINFO because VORBIS_COMMENT follows
+        byteBufferWriteU8(bosPkt, 13, 0)
+        writePos = oggWritePage(outBuf, writePos, 2, 0, serialNo, 0, bosPkt, 0, 51)
+
+        # Page 1: minimal VORBIS_COMMENT metadata block (last=1, type=4, len=8)
+        let commentPkt = byteBufferCreate(12)
+        byteBufferWriteU8(commentPkt, 0, 132)
+        byteBufferWriteU8(commentPkt, 1, 0)
+        byteBufferWriteU8(commentPkt, 2, 0)
+        byteBufferWriteU8(commentPkt, 3, 8)
+        writePos = oggWritePage(outBuf, writePos, 0, 0, serialNo, 1, commentPkt, 0, 12)
+
+        # Split native FLAC audio frames and wrap each frame in an Ogg page
+        var fPos = probe.firstFrameOffset
+        var pageSeq = 2
+        var cumSamples = 0
+        let total = probe.stream.frameCount
+        let channels = probe.stream.channels
+        let bps = probe.stream.bitsPerSample
+        var maxBlock = probe.maxBlockSize
+        if maxBlock < 1024 do maxBlock = 1024 end
+        let dummySamples = allocIntArray(maxBlock)
+
+        when cumSamples < total & fPos < rawFlac.length loop
+            let frameStart = fPos
+            let bsCode = (byteBufferReadU8(rawFlac, fPos + 2) shr 4) bit_and 15
+            var scan = fPos + 4
+            let utfLen = flacReadUtf8Len(byteBufferReadU8(rawFlac, scan))
+            scan = scan + utfLen
+            var blockSamples = 0
+            if bsCode == 7 do
+                blockSamples = ((byteBufferReadU8(rawFlac, scan) shl 8) bit_or byteBufferReadU8(rawFlac, scan + 1)) + 1
+                scan = scan + 2
+            else
+                blockSamples = byteBufferReadU8(rawFlac, scan) + 1
+                scan = scan + 1
+            end
+            scan = scan + 1
+            var br = bitReaderFromBuffer(rawFlac, scan)
+            var ch = 0
+            when ch < channels loop
+                decodeSubframe(br, dummySamples, blockSamples, bps)
+                ch = ch + 1
+            end
+            bitReaderAlignByte(br)
+            let frameEnd = br.bytePos + 2
+            let frameLen = frameEnd - frameStart
+            cumSamples = cumSamples + blockSamples
+            var hdrType = 0
+            if cumSamples >= total do hdrType = 4 end
+            writePos = oggWritePage(outBuf, writePos, hdrType, cumSamples, serialNo, pageSeq, rawFlac, frameStart, frameLen)
+            fPos = frameEnd
+            pageSeq = pageSeq + 1
+        end
+    end
+
+    if writePos <= 0 do
+        out byteBufferCreate(0)
+    end
+    out ByteBuffer(data: outBuf.data, length: writePos, capacity: outBuf.capacity)
+end.
+
+func oggFlacProbe(bytes: &ByteBuffer) -> OggProbeResult:
+    if bytes.data == null || bytes.length < 79 do
+        out oggProbeError(MediaErrorKind.TruncatedData)
+    end
+    var pos = 0
+    var pageCount = 0
+    var serialNo = 0
+    var hasBos = false
+    var streamInfo = StreamInfo(
+        streamIndex: 0,
+        codec: MediaCodec.PcmS16Le,
+        sampleRate: 0,
+        channels: 0,
+        bitsPerSample: 0,
+        frameCount: 0,
+        timeBase: TimeBase(num: 1, den: 1)
+    )
+
+    when pos < bytes.length loop
+        if pos + 27 > bytes.length do
+            out oggProbeError(MediaErrorKind.TruncatedData)
+        end
+        # Verify "OggS"
+        if byteBufferReadU8(bytes, pos) != 79 || byteBufferReadU8(bytes, pos + 1) != 103 ||
+           byteBufferReadU8(bytes, pos + 2) != 103 || byteBufferReadU8(bytes, pos + 3) != 83 do
+            out oggProbeError(MediaErrorKind.MalformedHeader)
+        end
+        let numSegs = byteBufferReadU8(bytes, pos + 26)
+        if pos + 27 + numSegs > bytes.length do
+            out oggProbeError(MediaErrorKind.TruncatedData)
+        end
+        var bodyLen = 0
+        var s = 0
+        when s < numSegs loop
+            bodyLen = bodyLen + byteBufferReadU8(bytes, pos + 27 + s)
+            s = s + 1
+        end
+        let pageLen = 27 + numSegs + bodyLen
+        if pos + pageLen > bytes.length do
+            out oggProbeError(MediaErrorKind.TruncatedData)
+        end
+
+        # Verify RFC 3533 page CRC-32
+        let storedCrc = byteBufferReadU32Le(bytes, pos + 22)
+        var crcOk = false
+        arena:
+            let pageCopy = byteBufferCreate(pageLen)
+            var c = 0
+            when c < pageLen loop
+                byteBufferWriteU8(pageCopy, c, byteBufferReadU8(bytes, pos + c))
+                c = c + 1
+            end
+            byteBufferWriteU32Le(pageCopy, 22, 0)
+            if oggCrc32(pageCopy, 0, pageLen) == storedCrc do
+                crcOk = true
+            end
+        end
+        if !crcOk do
+            out oggProbeError(MediaErrorKind.MalformedHeader)
+        end
+
+        if pageCount == 0 do
+            serialNo = byteBufferReadU32Le(bytes, pos + 14)
+            let pStart = pos + 27 + numSegs
+            if bodyLen < 51 || byteBufferReadU8(bytes, pStart) != 127 ||
+               byteBufferReadU8(bytes, pStart + 1) != 70 || byteBufferReadU8(bytes, pStart + 2) != 76 ||
+               byteBufferReadU8(bytes, pStart + 3) != 65 || byteBufferReadU8(bytes, pStart + 4) != 67 do
+                out oggProbeError(MediaErrorKind.UnsupportedFormat)
+            end
+            arena:
+                let flacHdr = byteBufferCreate(42)
+                var h = 0
+                when h < 42 loop
+                    byteBufferWriteU8(flacHdr, h, byteBufferReadU8(bytes, pStart + 9 + h))
+                    h = h + 1
+                end
+                # Set last-metadata-block=1 so flacProbe reads STREAMINFO cleanly
+                byteBufferWriteU8(flacHdr, 4, 128)
+                let fp = flacProbe(flacHdr)
+                if fp.errorKind == MediaErrorKind.None do
+                    streamInfo = fp.stream
+                    hasBos = true
+                end
+            end
+            if !hasBos do
+                out oggProbeError(MediaErrorKind.MalformedHeader)
+            end
+        end
+        pos = pos + pageLen
+        pageCount = pageCount + 1
+    end
+
+    if !hasBos || pageCount < 2 do
+        out oggProbeError(MediaErrorKind.MalformedHeader)
+    end
+    out OggProbeResult(
+        stream: streamInfo,
+        pageCount: pageCount,
+        serialNumber: serialNo,
+        errorKind: MediaErrorKind.None
+    )
+end.
+
+func oggFlacDemux(bytes: &ByteBuffer) -> MediaFrame:
+    let probe = oggFlacProbe(bytes)
+    if probe.errorKind != MediaErrorKind.None do
+        out mediaFrameError(probe.errorKind)
+    end
+    # Reassemble native FLAC stream from verified Ogg pages inside arena and decode!
+    var result = mediaFrameError(MediaErrorKind.MalformedHeader)
+    var flacBuf = byteBufferCreate(bytes.length + 64)
+    var fPos = 0
+    var pos = 0
+    var pageIdx = 0
+    var extraHeaders = 0
+
+    when pos < bytes.length loop
+        let numSegs = byteBufferReadU8(bytes, pos + 26)
+        var bodyLen = 0
+        var s = 0
+        when s < numSegs loop
+            bodyLen = bodyLen + byteBufferReadU8(bytes, pos + 27 + s)
+            s = s + 1
+        end
+        let pStart = pos + 27 + numSegs
+        if pageIdx == 0 do
+            extraHeaders = (byteBufferReadU8(bytes, pStart + 7) shl 8) bit_or byteBufferReadU8(bytes, pStart + 8)
+            var h = 0
+            when h < 42 loop
+                byteBufferWriteU8(flacBuf, fPos + h, byteBufferReadU8(bytes, pStart + 9 + h))
+                h = h + 1
+            end
+            # Mark STREAMINFO as last metadata block so native flacDecode skips VORBIS_COMMENT
+            byteBufferWriteU8(flacBuf, 4, 128)
+            fPos = fPos + 42
+        else
+            if pageIdx > extraHeaders do
+                var k = 0
+                when k < bodyLen loop
+                    byteBufferWriteU8(flacBuf, fPos + k, byteBufferReadU8(bytes, pStart + k))
+                    k = k + 1
+                end
+                fPos = fPos + bodyLen
+            end
+        end
+        pos = pos + 27 + numSegs + bodyLen
+        pageIdx = pageIdx + 1
+    end
+
+    let trimmed = ByteBuffer(data: flacBuf.data, length: fPos, capacity: flacBuf.capacity)
+    result = flacDecode(trimmed)
+    out result
+end.
+
+export OggProbeResult, oggCrc32, oggFlacMux, oggFlacProbe, oggFlacDemux

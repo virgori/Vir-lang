@@ -21,7 +21,7 @@ source:
     path: vir/net/http2_stream.vri
   - name: http2.session
     path: vir/net/http2_session.vri
-status: stable
+status: draft
 ---
 
 # Net

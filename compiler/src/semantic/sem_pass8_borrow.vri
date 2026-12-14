@@ -40,6 +40,7 @@ include borrow_walk_func
 include borrow_walk_block
 include borrow_walk_branches
 include borrow_walk_loops
+include borrow_parallel
 include rt_io
 
 func pass8_stats_requested() -> int:
@@ -55,24 +56,28 @@ end.
 func pass8_stats_emit_if_requested():
     if pass8_stats_requested() == 0 do out end
     eprint_str("VIRC_PASS8_STATS ast_nodes=" as int)
-    eprint_str(rt_itoa(g_pass8_stat_ast_nodes))
+    eprint_str(fat_str_new(rt_itoa(g_pass8_stat_ast_nodes) as string) as i64)
     eprint_str(" nll_nodes=" as int)
-    eprint_str(rt_itoa(g_pass8_stat_nll_nodes))
+    eprint_str(fat_str_new(rt_itoa(g_pass8_stat_nll_nodes) as string) as i64)
     eprint_str(" hash_bytes=" as int)
-    eprint_str(rt_itoa(g_pass8_stat_hash_bytes))
+    eprint_str(fat_str_new(rt_itoa(g_pass8_stat_hash_bytes) as string) as i64)
     eprint_str(" map_probes=" as int)
-    eprint_str(rt_itoa(g_pass8_stat_map_probes))
+    eprint_str(fat_str_new(rt_itoa(g_pass8_stat_map_probes) as string) as i64)
     eprint_str(" rehash_nodes=" as int)
-    eprint_str(rt_itoa(g_pass8_stat_rehash_nodes))
+    eprint_str(fat_str_new(rt_itoa(g_pass8_stat_rehash_nodes) as string) as i64)
     eprint_str(" overlap_checks=" as int)
-    eprint_str(rt_itoa(g_pass8_stat_overlap_checks))
+    eprint_str(fat_str_new(rt_itoa(g_pass8_stat_overlap_checks) as string) as i64)
     eprint_str(" release_steps=" as int)
-    eprint_ln(rt_itoa(g_pass8_stat_release_steps))
+    eprint_str(fat_str_new(rt_itoa(g_pass8_stat_release_steps) as string) as i64)
+    eprint_str(" loop_rounds=" as int)
+    eprint_str(fat_str_new(rt_itoa(g_pass8_stat_loop_rounds) as string) as i64)
+    eprint_str(" loop_state_ops=" as int)
+    eprint_ln(fat_str_new(rt_itoa(g_pass8_stat_loop_state_ops) as string) as i64)
 end.
 
 func pass8_analyze_borrow(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &DiagnosticEngine, node: &AstNode):
     pass8_stats_reset()
-    g_pass8_func_map = pass8_map_new()
+    g_pass8_func_map = pass8_map_new_cap(16384)
     g_pass8_shadow_frames = pass8_box_new()
     g_pass8_scope_depth = 0
     g_pass8_var_scopes = pass8_box_new()
@@ -80,7 +85,7 @@ func pass8_analyze_borrow(ref symbols: SymbolTable, ref scopes: ScopeTree, diag:
     g_pass8_reported_diags = pass8_box_new()
     g_pass8_bindings = pass8_box_new()
     g_pass8_scope_stack = pass8_box_new()
-    g_pass8_scope_ids = pass8_box_new()
+    g_pass8_scope_slots = 0
     g_pass8_loop_flows = pass8_box_new()
     g_pass8_flow_kind = 0
     pass8_box_push(g_pass8_scope_stack, var_item_new(fat_str_new("scope"), 0) as i64)
@@ -99,8 +104,56 @@ func pass8_analyze_borrow(ref symbols: SymbolTable, ref scopes: ScopeTree, diag:
     if ide_enabled() == 1 do
         ide_pass8_bind(symbols, scopes)
     end
-    pass8_walk(symbols, scopes, diag, node, moved_vars, shared_borrows, mut_borrows,
-               bound_borrows, arena_locals, pre_arena_names, 0, var_types, func_locals, uninit_vars)
+    var ran_parallel = 0
+    if pass8_ast_type(node) == AstType.Program & ide_enabled() == 0 & pass8_stats_requested() == 0 do
+        let prog_children = pass8_ast_children(node)
+        let prog_count = vec_len_rt(prog_children)
+        var fn_list = avec_new_rt()
+        var pi = 0
+        when pi < prog_count loop
+            let ch = vec_get_rt(prog_children, pi) as AstNode
+            let cnt = pass8_ast_type(ch)
+            if cnt == AstType.FuncDef do
+                fn_list = vec_push_rt(fn_list, ch as i64)
+            eif cnt == AstType.EntityDef || cnt == AstType.PackedDef do
+                let ech_vec = pass8_ast_children(ch)
+                if ech_vec != 0 do
+                    let e_cnt = vec_len_rt(ech_vec)
+                    var ei = 0
+                    when ei < e_cnt loop
+                        let em = vec_get_rt(ech_vec, ei) as AstNode
+                        if pass8_ast_type(em) == AstType.FuncDef do
+                            fn_list = vec_push_rt(fn_list, em as i64)
+                        end
+                        ei = ei + 1
+                    end
+                end
+            end
+            pi = pi + 1
+        end
+        if pass8ParWorkerCount(vec_len_rt(fn_list)) > 1 do
+            # Walk non-function top-level nodes sequentially, then run all functions in parallel.
+            pi = 0
+            when pi < prog_count loop
+                let ch = vec_get_rt(prog_children, pi) as AstNode
+                let cnt = pass8_ast_type(ch)
+                if cnt != AstType.FuncDef & cnt != AstType.EntityDef & cnt != AstType.PackedDef &
+                   cnt != AstType.ExportStmt & cnt != AstType.ImportStmt & cnt != AstType.ModuleStmt &
+                   cnt != AstType.IncludeStmt & cnt != AstType.RegisterDef & cnt != AstType.EnumDef &
+                   cnt != AstType.ExternFunc do
+                    pass8_walk(symbols, scopes, diag, ch, moved_vars, shared_borrows, mut_borrows,
+                               bound_borrows, arena_locals, pre_arena_names, 0, var_types, func_locals, uninit_vars)
+                end
+                pi = pi + 1
+            end
+            ran_parallel = pass8RunFuncsParallel(symbols, scopes, diag, fn_list)
+        end
+    end
+    if ran_parallel == 0 do
+        pass8_walk(symbols, scopes, diag, node, moved_vars, shared_borrows, mut_borrows,
+                   bound_borrows, arena_locals, pre_arena_names, 0, var_types, func_locals, uninit_vars)
+    end
+    pass8ReleaseScopeSlots()
     pass8_stats_emit_if_requested()
 end.
 
@@ -127,7 +180,23 @@ func pass8_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
         out 0
     end
 
-    if nt == AstType.ExportStmt or nt == AstType.ImportStmt or nt == AstType.ModuleStmt or nt == AstType.IncludeStmt or nt == AstType.EntityDef or nt == AstType.PackedDef or nt == AstType.RegisterDef or nt == AstType.EnumDef or nt == AstType.ExternFunc do
+    if nt == AstType.EntityDef || nt == AstType.PackedDef do
+        let ch_vec = pass8_ast_children(node)
+        if ch_vec != 0 do
+            let count = vec_len_rt(ch_vec)
+            var i = 0
+            when i < count loop
+                let ch = vec_get_rt(ch_vec, i) as AstNode
+                if pass8_ast_type(ch) == AstType.FuncDef do
+                    pass8_walk_func_def(symbols, scopes, diag, ch)
+                end
+                i = i + 1
+            end
+        end
+        out 0
+    end
+
+    if nt == AstType.ExportStmt || nt == AstType.ImportStmt || nt == AstType.ModuleStmt || nt == AstType.IncludeStmt || nt == AstType.RegisterDef || nt == AstType.EnumDef || nt == AstType.ExternFunc do
         out 0
     end
 
@@ -154,7 +223,7 @@ func pass8_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
     end
 
     # 3. Variable Assignment (x = rhs / x[i] = rhs)
-    if nt == AstType.Assign or nt == AstType.FieldAssign or nt == AstType.SwizzleAssign or nt == AstType.IndexAssign do
+    if nt == AstType.Assign || nt == AstType.FieldAssign || nt == AstType.SwizzleAssign || nt == AstType.IndexAssign do
         out pass8_walk_assign(symbols, scopes, diag, node, moved_vars, shared_borrows, mut_borrows,
                               bound_borrows, arena_locals, pre_arena_names, in_arena, var_types, func_locals, uninit_vars)
     end
@@ -165,13 +234,13 @@ func pass8_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
     end
 
     # 4. Variable / Constant Declaration (let x = init / var x = init)
-    if nt == AstType.VarDecl or nt == AstType.ConstDecl do
+    if nt == AstType.VarDecl || nt == AstType.ConstDecl do
         out pass8_walk_decl(symbols, scopes, diag, node, moved_vars, shared_borrows, mut_borrows,
                             bound_borrows, arena_locals, pre_arena_names, in_arena, var_types, func_locals, uninit_vars)
     end
 
     # 5. Function & Method Calls — by-value arguments transfer ownership
-    if nt == AstType.Call or nt == AstType.MethodCall do
+    if nt == AstType.Call || nt == AstType.MethodCall do
         out pass8_walk_call(symbols, scopes, diag, node, moved_vars, shared_borrows, mut_borrows,
                             bound_borrows, arena_locals, pre_arena_names, in_arena, var_types, func_locals, uninit_vars)
     end
@@ -183,13 +252,13 @@ func pass8_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
     end
 
     # 7. Print / Throw Statements
-    if nt == AstType.PrintStmt or nt == AstType.ThrowStmt do
+    if nt == AstType.PrintStmt || nt == AstType.ThrowStmt do
         out pass8_walk_throw_or_print(symbols, scopes, diag, node, moved_vars, shared_borrows, mut_borrows,
                                       bound_borrows, arena_locals, pre_arena_names, in_arena, var_types, func_locals, uninit_vars)
     end
 
     # 8. Attribute bindings
-    if nt == AstType.BindAttr or nt == AstType.ExposeAttr do
+    if nt == AstType.BindAttr || nt == AstType.ExposeAttr do
         out pass8_walk_attr(symbols, scopes, diag, node, moved_vars, shared_borrows, mut_borrows,
                             bound_borrows, arena_locals, pre_arena_names, in_arena, var_types, func_locals, uninit_vars)
     end
@@ -224,7 +293,7 @@ func pass8_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
     end
 
     # 14. Control Flow: LoopStmt, WhileStmt, ForRange, WhenStmt
-    if nt == AstType.LoopStmt or nt == AstType.WhileStmt or nt == AstType.ForRange or nt == AstType.WhenStmt do
+    if nt == AstType.LoopStmt || nt == AstType.WhileStmt || nt == AstType.ForRange || nt == AstType.WhenStmt do
         out pass8_walk_loop(symbols, scopes, diag, node, moved_vars, shared_borrows, mut_borrows,
                             bound_borrows, arena_locals, pre_arena_names, in_arena, var_types, func_locals, uninit_vars)
     end

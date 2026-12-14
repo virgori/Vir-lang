@@ -1,0 +1,373 @@
+# Checked OS I/O boundary. Persistent profile: Darwin 64-bit and Linux 64-bit (x86_64, ARM64, RISCV64).
+# Constants/layouts derive from macOS SDK sys/{fcntl,stat,syscall,syslimits}.h and Linux asm-generic.
+include types
+import Buffer, buffer_new, buffer_free from buffer
+import str_byte_len, str_from_bytes, str_free from string.legacy
+import utf8_is_valid from str.unicode
+import sqlCopy, sqlAppend, sqlTake, sqlIntegerText from sql.core
+import SqContext, sqFail, sqReadBE, sqZeros from sqlite.codec
+import sys_platform, sys_close, sys_read, sys_write, sys_lseek, sys_fstat, sys_ftruncate, sys_unlink from syscall
+import syscall1, syscall2, syscall3, syscall4, SYS_OPEN, SYS_FCNTL, SYS_STAT64, O_RDONLY from syscall
+import buffer_push_u64 from buffer
+
+# POSIX locks are process-scoped. Prevent duplicate same-inode descriptors before
+# open/close can drop another connection's locks. Initial profile is local-thread.
+var sqIoRegistryData: int = 0
+    sqIoRegistryLength: int = 0
+    sqIoRegistryCapacity: int = 0
+
+func sqIoRegistered(device: int, inode: int) -> int:
+    var offset = 0
+    when offset < sqIoRegistryLength loop
+        if native_read_i64(sqIoRegistryData, offset) == device & native_read_i64(sqIoRegistryData, offset + 8) == inode do out native_read_i64(sqIoRegistryData, offset + 24) end
+        offset = offset + 32
+    end
+    out -1
+end.
+
+func sqIoRegister:
+    in device: int; inode: int; fd: int; owner: int
+    var registry = Buffer(data: sqIoRegistryData as ptr, len: sqIoRegistryLength, cap: sqIoRegistryCapacity)
+    buffer_push_u64(registry, device); buffer_push_u64(registry, inode)
+    buffer_push_u64(registry, fd); buffer_push_u64(registry, owner)
+    sqIoRegistryData = registry.data as int
+    sqIoRegistryLength = registry.len
+    sqIoRegistryCapacity = registry.cap
+end.
+
+func sqIoRelease(fd: int):
+    var offset = 0; found = false
+    when offset < sqIoRegistryLength loop
+        if native_read_i64(sqIoRegistryData, offset + 24) == fd do
+            sys_close(native_read_i64(sqIoRegistryData, offset + 16))
+            found = true
+            sqIoRegistryLength = sqIoRegistryLength - 32
+            var slot = 0
+            when slot < 32 loop
+                native_write_i64(sqIoRegistryData, offset + slot, native_read_i64(sqIoRegistryData, sqIoRegistryLength + slot))
+                slot = slot + 8
+            end
+        else offset = offset + 32 end
+    end
+    if !found do sys_close(fd) end
+end.
+
+entity SqIo:
+    fd: int
+    path: string
+    readOnly: bool
+end.
+
+func sqSuffix(path: &string, suffix: &string) -> string:
+    var output = buffer_new(128)
+    sqlAppend(output, path); sqlAppend(output, suffix)
+    out sqlTake(output)
+end.
+
+func sqPathValid(path: string) -> bool:
+    let source = (path as ptr) as int; size = str_byte_len(source as string)
+    if size == 0 || !utf8_is_valid(source as ptr, size) do out false end
+    var index = 0
+    when index < size loop
+        if native_read_u8(source, index) == 0 do out false end
+        index = index + 1
+    end
+    out true
+end.
+
+func sqOpenRaw(path: int, flags: int, mode: int) -> int:
+    let plat = sys_platform()
+    if plat == 2 || plat == 4 do
+        out syscall4(56, -100, path, flags, mode) # Linux ARM64/RISCV64 openat
+    eif plat == 3 do
+        out syscall4(257, -100, path, flags, mode) # Linux x86_64 openat
+    else
+        out syscall3(SYS_OPEN, path, flags, mode) # Darwin open
+    end
+end.
+
+func sqStatRaw(path: int, buf: int) -> int:
+    let plat = sys_platform()
+    if plat == 2 || plat == 4 do
+        out syscall4(79, -100, path, buf, 0) # Linux ARM64/RISCV64 newfstatat
+    eif plat == 3 do
+        out syscall2(4, path, buf) # Linux x86_64 stat
+    else
+        out syscall2(SYS_STAT64, path, buf) # Darwin stat64
+    end
+end.
+
+func sqStatExtract(buf: int, ref device: int, ref inode: int, ref mode: int, ref links: int):
+    let plat = sys_platform()
+    if plat == 2 || plat == 4 do
+        device = native_read_i64(buf, 0)
+        inode = native_read_i64(buf, 8)
+        mode = native_read_u8(buf, 16) or (native_read_u8(buf, 17) shl 8)
+        links = native_read_u8(buf, 20) or (native_read_u8(buf, 21) shl 8)
+    eif plat == 3 do
+        device = native_read_i64(buf, 0)
+        inode = native_read_i64(buf, 8)
+        links = native_read_i64(buf, 16)
+        mode = native_read_u8(buf, 24) or (native_read_u8(buf, 25) shl 8)
+    else
+        device = native_read_i64(buf, 0) and 4294967295
+        mode = native_read_u8(buf, 4) or (native_read_u8(buf, 5) shl 8)
+        links = native_read_u8(buf, 6) or (native_read_u8(buf, 7) shl 8)
+        inode = native_read_i64(buf, 8)
+    end
+end.
+
+func sqReadlink(path: int, buf: int, bufsiz: int) -> int:
+    let plat = sys_platform()
+    if plat == 3 do
+        out syscall3(89, path, buf, bufsiz) # Linux x86_64 readlink
+    eif plat == 2 || plat == 4 do
+        out syscall4(78, -100, path, buf, bufsiz) # Linux ARM64/RISCV64 readlinkat
+    else
+        out syscall3(0x200003A, path, buf, bufsiz) # Darwin readlink
+    end
+end.
+
+func sqFsync(fd: int) -> int:
+    let plat = sys_platform()
+    if plat == 3 do
+        out syscall1(74, fd) # Linux x86_64 fsync
+    eif plat == 2 || plat == 4 do
+        out syscall1(82, fd) # Linux ARM64/RISCV64 fsync
+    else
+        out syscall1(0x200005f, fd) # Darwin fsync
+    end
+end.
+
+func sqIoLock(ref context: SqContext, fd: int, readOnly: bool):
+    let plat = sys_platform()
+    if plat == 2 || plat == 3 || plat == 4 do
+        var lockType = 1 # Linux F_WRLCK
+        if readOnly do lockType = 0 end # Linux F_RDLCK
+        var fileLock = buffer_new(32)
+        sqZeros(fileLock, 32)
+        native_write_u8(fileLock.data, 0, lockType)
+        native_write_i64(fileLock.data, 8, 1073741824)
+        native_write_i64(fileLock.data, 16, 512)
+        var result = -1
+        var attempts = 0
+        when attempts < 500 loop
+            if plat == 3 do
+                result = syscall3(72, fd, 6, fileLock.data as int) # Linux x86_64 fcntl F_SETLK
+            else
+                result = syscall3(25, fd, 6, fileLock.data as int) # Linux ARM64 fcntl F_SETLK
+            end
+            if result == 0 do break end
+            var ts = buffer_new(16)
+            native_write_i64(ts.data, 0, 0)       # 0 sec
+            native_write_i64(ts.data, 8, 5000000) # 5ms
+            if plat == 3 do
+                syscall2(35, ts.data as int, 0)
+            else
+                syscall2(101, ts.data as int, 0)
+            end
+            buffer_free(ts)
+            attempts = attempts + 1
+        end
+        buffer_free(fileLock)
+        if result != 0 do sqFail(context, 5, 0, "SQLite byte-range lock is busy") end
+    else
+        var lockType = 3
+        if readOnly do lockType = 1 end
+        var fileLock = buffer_new(24)
+        sqZeros(fileLock, 24)
+        native_write_i64(fileLock.data, 0, 1073741824)
+        native_write_i64(fileLock.data, 8, 512)
+        native_write_u8(fileLock.data, 20, lockType)
+        let result = syscall3(SYS_FCNTL, fd, 8, fileLock.data as int)
+        buffer_free(fileLock)
+        if result != 0 do sqFail(context, 5, 0, "SQLite byte-range lock is busy") end
+    end
+end.
+
+func sqIoClose(ref handle: SqIo):
+    if handle.fd >= 0 do sqIoRelease(handle.fd); handle.fd = -1 end
+    str_free(handle.path)
+    handle.path = 0 as string
+end.
+
+func sqIoOpen(ref context: SqContext, path: string, readOnly: bool) -> SqIo:
+    var handle = SqIo(fd: -1, path: 0 as string, readOnly: readOnly)
+    let platform = sys_platform(); input = (path as ptr) as int
+    if platform != 0 & platform != 1 & platform != 2 & platform != 3 & platform != 4 do
+        sqFail(context, 1000, 0, "persistent SQLite OS profile requires Darwin or Linux 64-bit"); out handle
+    end
+    if !sqPathValid(input as string) do sqFail(context, 21, 0, "invalid SQLite database path"); out handle end
+    var info = buffer_new(144)
+    sqZeros(info, 144)
+    if sqStatRaw(input, info.data as int) == 0 do
+        var d = 0; var ino = 0; var m = 0; var l = 0
+        sqStatExtract(info.data as int, d, ino, m, l)
+        if sqIoRegistered(d, ino) >= 0 do buffer_free(info); sqFail(context, 5, 0, "SQLite inode already open in this process"); out handle end
+    end
+    var flags = 0x0202
+    if platform == 2 || platform == 3 || platform == 4 do flags = 0x0042 end
+    if readOnly do flags = O_RDONLY end
+    handle.fd = sqOpenRaw(input, flags, 384)
+    if handle.fd < 0 do buffer_free(info); sqFail(context, 14, 0, "cannot open SQLite database"); out handle end
+    let checked = sys_fstat(handle.fd, info.data as int)
+    var device = 0; var inode = 0; var mode = 0; var links = 0
+    sqStatExtract(info.data as int, device, inode, mode, links)
+    buffer_free(info)
+    if checked != 0 || (mode and 61440) != 32768 do sqFail(context, 14, 0, "SQLite database must be a regular file"); sqIoClose(handle); out handle end
+    let existing = sqIoRegistered(device, inode)
+    if existing >= 0 do
+        sqIoRegister(device, inode, handle.fd, existing)
+        handle.fd = -1
+        sqFail(context, 5, 0, "SQLite inode became busy during open")
+        out handle
+    end
+    if links != 1 do sqFail(context, 1000, 0, "hard-linked SQLite files are outside the journal profile"); sqIoClose(handle); out handle end
+    sqIoLock(context, handle.fd, readOnly)
+    if context.code != 0 do sqIoClose(handle); out handle end
+    var resolved = buffer_new(1024)
+    sqZeros(resolved, 1024)
+    if platform == 0 || platform == 1 do
+        let canonical = syscall3(SYS_FCNTL, handle.fd, 50, resolved.data as int)
+        var length = 0
+        when length < 1024 & native_read_u8(resolved.data, length) != 0 loop length = length + 1 end
+        if canonical != 0 || length == 1024 || !utf8_is_valid(resolved.data, length) do
+            buffer_free(resolved); sqFail(context, 14, 0, "cannot resolve canonical SQLite file path"); sqIoClose(handle); out handle
+        end
+        handle.path = str_from_bytes(resolved.data, length)
+    else
+        var numBuf = buffer_new(32)
+        sqlIntegerText(numBuf, handle.fd)
+        var fdStr = sqlTake(numBuf)
+        var procPath = sqSuffix("/proc/self/fd/", fdStr)
+        str_free(fdStr)
+        var rlLen = sqReadlink((procPath as ptr) as int, resolved.data as int, 1024)
+        str_free(procPath)
+        if rlLen > 0 & rlLen < 1024 & utf8_is_valid(resolved.data, rlLen) do
+            handle.path = str_from_bytes(resolved.data, rlLen)
+        else
+            handle.path = sqlCopy(path)
+        end
+    end
+    buffer_free(resolved)
+    sqIoRegister(device, inode, handle.fd, handle.fd)
+    out handle
+end.
+
+func sqReadFd(ref context: SqContext, fd: int, maximumBytes: int) -> Buffer:
+    let size = sys_lseek(fd, 0, 2)
+    var output = buffer_new(256)
+    if size < 0 || sys_lseek(fd, 0, 0) != 0 do sqFail(context, 10, 0, "cannot seek SQLite input"); out output end
+    if maximumBytes <= 0 || size > maximumBytes do sqFail(context, 18, 0, "configured SQLite file-memory budget exceeded"); out output end
+    buffer_free(output)
+    output = buffer_new(size)
+    var received = 0
+    when received < size loop
+        let count = sys_read(fd, output.data as int + received, size - received)
+        if count <= 0 do sqFail(context, 10, received, "short SQLite file read"); break end
+        received = received + count
+    end
+    output.len = received
+    out output
+end.
+
+func sqWriteFd:
+    ref context: SqContext
+    in fd: int; source: int; count: int; offset: int
+    if context.code != 0 do out end
+    if offset < 0 || count < 0 || sys_lseek(fd, offset, 0) != offset do sqFail(context, 10, offset, "cannot seek SQLite output"); out end
+    var written = 0
+    when written < count loop
+        let progress = sys_write(fd, source + written, count - written)
+        if progress <= 0 do sqFail(context, 10, offset + written, "short SQLite file write"); out end
+        written = written + progress
+    end
+end.
+
+func sqSync(ref context: SqContext, fd: int):
+    if context.code == 0 & sqFsync(fd) != 0 do sqFail(context, 10, 0, "SQLite fsync failed") end
+    let plat = sys_platform()
+    if (plat == 0 || plat == 1) & context.code == 0 do
+        if syscall3(SYS_FCNTL, fd, 51, 0) != 0 do sqFail(context, 10, 0, "SQLite F_FULLFSYNC failed") end
+    end
+end.
+
+func sqSyncDirectory(ref context: SqContext, path: string):
+    if context.code != 0 do out end
+    let source = (path as ptr) as int
+    var lastSlash = str_byte_len(source as string) - 1
+    when lastSlash > 0 & native_read_u8(source, lastSlash) != 47 loop lastSlash = lastSlash - 1 end
+    var length = lastSlash
+    if length == 0 do length = 1 end
+    let directory = (str_from_bytes(source as ptr, length) as ptr) as int
+        fd = sqOpenRaw(directory, O_RDONLY, 0)
+    str_free(directory as string)
+    if fd < 0 do sqFail(context, 10, 0, "cannot open SQLite parent directory"); out end
+    if context.code == 0 & sqFsync(fd) != 0 do sqFail(context, 10, 0, "SQLite directory fsync failed") end
+    sys_close(fd)
+end.
+
+func sqSideOpen(path: string) -> int:
+    let borrowed = (path as ptr) as int
+    var info = buffer_new(144)
+    sqZeros(info, 144)
+    if sqStatRaw(borrowed, info.data as int) == 0 do
+        var d = 0; var ino = 0; var m = 0; var l = 0
+        sqStatExtract(info.data as int, d, ino, m, l)
+        let owner = sqIoRegistered(d, ino)
+        if owner >= 0 do buffer_free(info); out -35 end
+    end
+    let plat = sys_platform()
+    var sideFlags = 0x0100 # Darwin O_NOFOLLOW | O_RDONLY
+    if plat == 2 || plat == 3 || plat == 4 do sideFlags = 0x20000 end # Linux O_NOFOLLOW
+    let fd = sqOpenRaw(borrowed, sideFlags, 0)
+    if fd >= 0 do
+        let checked = sys_fstat(fd, info.data as int)
+        var device = 0; var inode = 0; var mode = 0; var links = 0
+        sqStatExtract(info.data as int, device, inode, mode, links)
+        let owner = sqIoRegistered(device, inode)
+        if checked == 0 & owner >= 0 do
+            sqIoRegister(device, inode, fd, owner); buffer_free(info); out -35
+        end
+        if checked != 0 || (mode and 61440) != 32768 do sys_close(fd); buffer_free(info); out -22 end
+    end
+    buffer_free(info)
+    out fd
+end.
+
+func sqCreateSide(path: string) -> int:
+    let plat = sys_platform()
+    var flags = 0x0a01 # Darwin O_WRONLY | O_CREAT | O_EXCL
+    if plat == 2 || plat == 3 || plat == 4 do flags = 0x00c1 end # Linux O_WRONLY | O_CREAT | O_EXCL
+    out sqOpenRaw((path as ptr) as int, flags, 384)
+end.
+
+func sqRemoveSide(ref context: SqContext, path: string):
+    let source = (path as ptr) as int
+    if context.code == 0 & sys_unlink(source) != 0 do sqFail(context, 10, 0, "cannot remove SQLite journal"); out end
+    sqSyncDirectory(context, source as string)
+end.
+
+func sqTruncate(ref context: SqContext, fd: int, size: int):
+    if context.code == 0 & sys_ftruncate(fd, size) != 0 do sqFail(context, 10, size, "cannot truncate SQLite file") end
+end.
+
+func sqNonce(ref context: SqContext) -> int:
+    let fd = sqOpenRaw("/dev/urandom" as int, O_RDONLY, 0)
+    if fd < 0 do sqFail(context, 10, 0, "cannot obtain journal checksum nonce"); out 0 end
+    var bytes = buffer_new(4); received = 0
+    sqZeros(bytes, 4)
+    when received < 4 loop
+        let count = sys_read(fd, bytes.data as int + received, 4 - received)
+        if count <= 0 do sqFail(context, 10, 0, "cannot read journal checksum nonce"); break end
+        received = received + count
+    end
+    sys_close(fd)
+    let nonce = sqReadBE(context, bytes.data as int, 4, 0, 4)
+    buffer_free(bytes)
+    out nonce
+end.
+
+export SqIo, sqSuffix, sqPathValid, sqIoLock, sqIoClose, sqIoOpen
+export sqReadFd, sqWriteFd, sqSync, sqSyncDirectory, sqSideOpen, sqCreateSide
+export sqRemoveSide, sqTruncate, sqNonce

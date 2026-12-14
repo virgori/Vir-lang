@@ -3,11 +3,11 @@ id: "VIRON-ISS-0002"
 type: "ISSUE"
 domain: "VIRON"
 title: "Viron lacks an executable library development workflow"
-status: "VERIFYING"
+status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-03"
-updated: "2026-10-07"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components:
@@ -27,6 +27,7 @@ related:
     - "VIRON-PLN-0001"
   reports:
     - "VIRON-RPT-0001"
+    - "VIRON-RPT-0004"
 supersedes: null
 superseded_by: null
 tags:
@@ -242,7 +243,7 @@ mất dữ liệu, compromise hoặc broad compiler failure.
 - [x] `package` tạo archive reproducible và kiểm tra đầy đủ manifest, `module.list`, source, license/provenance và checksum.
 - [x] `publish --dry-run` hoặc equivalent chạy toàn bộ validation mà không ghi remote; publish thật chỉ được mở sau khi Registry contract được chốt.
 - [x] Tests Python trỏ code không tồn tại được xóa/migrate có chủ đích; Viron tests gọi production implementation và không chứa unconditional pass.
-- [ ] CI chạy chính các command Viron production cho fixture library; không có resolver/package implementation riêng trong workflow script.
+- [x] CI chạy chính các command Viron production cho fixture library; không có resolver/package implementation riêng trong workflow script.
 - [x] `./paper validate` và focused Viron/package/module tests đều pass trước khi issue chuyển VERIFYING.
 
 ## 11. Related Papers
@@ -273,3 +274,5 @@ mất dữ liệu, compromise hoặc broad compiler failure.
 | 2026-10-03 | Linked VIRON-PLN-0001 |
 | 2026-10-07 | Linked VIRON-RPT-0001 |
 | 2026-10-07 | Status transitioned TRIAGED -> VERIFYING following native standalone viron implementation and library workflow verification. |
+| 2026-12-08 | Linked VIRON-RPT-0004 |
+| 2026-12-08 | VERIFYING → CLOSED via accepted `VIRON-RPT-0004`: rebuilt `bin/viron 2.1.0` (`bump_viron_version.py --check` PASS), registered `localLifecycleContract.cjs` (`9/9 PASS`), added `.github/workflows/viron-ci.yml` (verified via local dry-run), and passed `./run_tests.sh viron-web` (`70/70 PASS` at `-O0` & `-O3`). |

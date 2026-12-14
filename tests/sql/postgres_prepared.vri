@@ -1,0 +1,146 @@
+# EXPECT_START
+# PASS PostgreSQL real prepared binding injection Unicode and typed values
+# EXPECT_END
+# macOS integration oracle only; point SQL_TEST_PG_CONNINFO at a disposable database.
+import sql, SqlStatement from sql
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_free from buffer
+import Slice from slice
+import str_byte_len, str_from_bytes, str_free, i64_to_str, f64_to_fixed from string.legacy
+
+extern from "/usr/lib/libSystem.B.dylib" func getenv(name: ptr) -> ptr
+
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQconnectdb(info: ptr) -> ptr
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQstatus(connection: ptr) -> i32
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQerrorMessage(connection: ptr) -> ptr
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQfinish(connection: ptr)
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQexecParams(connection: ptr, command: ptr, count: i32, types: ptr, values: ptr, lengths: ptr, formats: ptr, resultFormat: i32) -> ptr
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQresultStatus(result: ptr) -> i32
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQntuples(result: ptr) -> i32
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQgetvalue(result: ptr, row: i32, column: i32) -> ptr
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQgetlength(result: ptr, row: i32, column: i32) -> i32
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQgetisnull(result: ptr, row: i32, column: i32) -> i32
+extern from "/opt/homebrew/lib/postgresql@17/libpq.5.dylib" func PQclear(result: ptr)
+
+func postgresExecute(connection: ptr, ref statement: SqlStatement) -> ptr:
+    var values = buffer_new(32); index = 0
+    when index < statement.parameterCount() loop
+        var value = statement.parameter(index)
+        let kind = value.kind() as int
+        if kind == 3 do buffer_push_u64(values, (value.asText() as ptr) as int)
+        eif kind == 1 do buffer_push_u64(values, (i64_to_str(value.asInt()) as ptr) as int)
+        eif kind == 0 do buffer_push_u64(values, 0)
+        eif kind == 2 do
+            # Oracle fixture uses exact dyadic -1.125, not a general float adapter.
+            buffer_push_u64(values, (f64_to_fixed(value.asReal(), 6) as ptr) as int)
+        eif kind == 5 do
+            if value.asBool() do buffer_push_u64(values, (str_from_bytes("true" as ptr, 4) as ptr) as int)
+            else buffer_push_u64(values, (str_from_bytes("false" as ptr, 5) as ptr) as int) end
+        eif kind == 4 do
+            var bytes = value.asBytes(); encoded = buffer_new(bytes.len * 2 + 2); offset = 0
+            let alphabet = ("0123456789abcdef" as ptr) as int
+            buffer_push(encoded, 92); buffer_push(encoded, 120)
+            when offset < bytes.len loop
+                let byte = native_read_u8(bytes.data, offset)
+                buffer_push(encoded, native_read_u8(alphabet, byte shr 4))
+                buffer_push(encoded, native_read_u8(alphabet, byte and 15))
+                offset = offset + 1
+            end
+            buffer_push_u64(values, (str_from_bytes(encoded.data, encoded.len) as ptr) as int)
+            buffer_free(bytes); buffer_free(encoded)
+        else panic("PostgreSQL fixture encountered invalid type") end
+        value.free()
+        index = index + 1
+    end
+    let source = (statement.sqlText() as ptr) as int
+        result = PQexecParams(connection, source as ptr, statement.parameterCount() as i32, 0 as ptr, values.data, 0 as ptr, 0 as ptr, 0)
+    str_free(source as string)
+    index = 0
+    when index < values.len loop str_free(native_read_i64(values.data, index) as string); index = index + 8 end
+    buffer_free(values)
+    if (result as int) == 0 do panic("PostgreSQL returned no result") end
+    let status = PQresultStatus(result)
+    if status != 1 & status != 2 do PQclear(result); panic("PostgreSQL rejected prepared execution") end
+    out result
+end.
+
+func postgresInsert:
+    in connection: ptr; id: int; name: string
+    var query = sql.insertInto("sql_processing_users")
+    query.set("id", sql.integer(id))
+    query.set("name", sql.text(name))
+    var bytes = buffer_new(3)
+    buffer_push(bytes, 65); buffer_push(bytes, 0); buffer_push(bytes, 255)
+    query.set("payload", sql.blob(Slice(data: bytes.data, len: bytes.len)))
+    query.set("score", sql.real(-1.125))
+    query.set("active", sql.boolean(true))
+    query.set("optional", sql.null())
+    buffer_free(bytes)
+    var statement = query.build(sql.postgres())
+    query.free()
+    let result = postgresExecute(connection, statement)
+    statement.free()
+    PQclear(result)
+end.
+
+func main:
+    # libc getenv returns a borrowed C string. Do not treat it as owned Vir text.
+    # The unrelated stdlib env raw-string ABI defect is tracked separately.
+    let info = getenv("SQL_TEST_PG_CONNINFO" as ptr)
+    if (info as int) == 0 do panic("SQL_TEST_PG_CONNINFO is required; use a disposable database") end
+    let connection = PQconnectdb(info)
+    if (connection as int) == 0 do panic("PostgreSQL connect failed") end
+    if PQstatus(connection) != 0 do
+        let reason = PQerrorMessage(connection)
+        var size = 0
+        when native_read_u8(reason, size) != 0 loop size = size + 1 end
+        print(str_from_bytes(reason, size))
+        PQfinish(connection)
+        panic("PostgreSQL connect failed")
+    end
+    var ddl = sql.createTable("sql_processing_users")
+    ddl.temporary()
+    ddl.define("id", sql.integerType(), false)
+    ddl.define("name", sql.textType(), false)
+    ddl.define("payload", sql.blobType(), true)
+    ddl.define("score", sql.realType(), true)
+    ddl.define("active", sql.booleanType(), true)
+    ddl.define("optional", sql.textType(), true)
+    var schema = ddl.build(sql.postgres())
+    ddl.free()
+    let created = postgresExecute(connection, schema)
+    schema.free(); PQclear(created)
+    postgresInsert(connection, 1, "ordinary")
+    postgresInsert(connection, 2, "x'); DROP TABLE sql_processing_users; -- Việt 😀")
+    var query = sql.select("sql_processing_users")
+    query.whereEqual("name", sql.text("x'); DROP TABLE sql_processing_users; -- Việt 😀"))
+    var statement = query.build(sql.postgres())
+    query.free()
+    let result = postgresExecute(connection, statement)
+    statement.free()
+    if PQntuples(result) != 1 || native_read_u8(PQgetvalue(result, 0, 0), 0) != 50 do panic("PostgreSQL injection changed result") end
+    let returnedName = (str_from_bytes(PQgetvalue(result, 0, 1), PQgetlength(result, 0, 1)) as ptr) as int
+        returnedBlob = (str_from_bytes(PQgetvalue(result, 0, 2), PQgetlength(result, 0, 2)) as ptr) as int
+        returnedReal = (str_from_bytes(PQgetvalue(result, 0, 3), PQgetlength(result, 0, 3)) as ptr) as int
+    if (returnedName as string) != "x'); DROP TABLE sql_processing_users; -- Việt 😀" do panic("PostgreSQL Unicode roundtrip") end
+    if (returnedBlob as string) != "\\x4100ff" || (returnedReal as string) != "-1.125" do panic("PostgreSQL blob/real roundtrip") end
+    str_free(returnedName as string); str_free(returnedBlob as string); str_free(returnedReal as string)
+    if native_read_u8(PQgetvalue(result, 0, 4), 0) != 116 || PQgetisnull(result, 0, 5) != 1 do panic("PostgreSQL boolean/NULL roundtrip") end
+    PQclear(result)
+    var attack = sql.select("sql_processing_users")
+    attack.whereEqual("name", sql.text("' OR 1=1 --"))
+    var attackStatement = attack.build(sql.postgres())
+    attack.free()
+    let attacked = postgresExecute(connection, attackStatement)
+    attackStatement.free()
+    if PQntuples(attacked) != 0 do panic("PostgreSQL boolean injection") end
+    PQclear(attacked)
+    var count = sql.raw("SELECT COUNT(*) FROM sql_processing_users")
+    var countStatement = count.build(sql.postgres())
+    count.free()
+    let counted = postgresExecute(connection, countStatement)
+    countStatement.free()
+    if PQntuples(counted) != 1 || native_read_u8(PQgetvalue(counted, 0, 0), 0) != 50 do panic("PostgreSQL table changed") end
+    PQclear(counted)
+    PQfinish(connection)
+    print("PASS PostgreSQL real prepared binding injection Unicode and typed values")
+end.

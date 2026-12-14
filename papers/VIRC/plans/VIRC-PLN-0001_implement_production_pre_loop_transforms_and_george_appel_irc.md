@@ -3,9 +3,9 @@ id: "VIRC-PLN-0001"
 type: "PLAN"
 domain: "VIRC"
 title: "Implement production PRE loop transforms and George-Appel IRC"
-status: "ACTIVE"
+status: "COMPLETED"
 created: "2026-10-02"
-updated: "2026-10-04"
+updated: "2026-10-31"
 owners:
   - "compiler"
 components:
@@ -26,6 +26,7 @@ related:
     - "VIRC-RPT-0025"
     - "VIRC-RPT-0026"
     - "VIRC-RPT-0027"
+    - "VIRC-RPT-0100"
 supersedes: null
 superseded_by: null
 tags:
@@ -347,13 +348,13 @@ VIRC=<new-compiler-path> ./run_tests.sh full
 
 - [x] VIRC-ISS-0001 acceptance criteria are satisfied with production
   structural and runtime evidence.
-- [ ] VIRC-ISS-0002 acceptance criteria are satisfied with production allocator
+- [x] VIRC-ISS-0002 acceptance criteria are satisfied with production allocator
   structural and verifier evidence.
 - [x] Every named capability has a documented supported domain and observable
   skip reason outside it.
 - [x] No patch point or hand-authored transformed fixture is used as the sole
   proof of PRE/fusion/tiling/interchange.
-- [ ] Production IRC contains the full required worklist/alias iteration and
+- [x] Production IRC contains the full required worklist/alias iteration and
   legal spill rewrite/rerun; post-color copy deletion is only cleanup.
 - [x] Mutation controls fail for every identified placeholder/fake-oracle mode.
 - [x] Modular source and generated bundle are synchronized.
@@ -372,6 +373,7 @@ VIRC=<new-compiler-path> ./run_tests.sh full
 - VIRC-RPT-0025 — Independent acceptance audit of PRE and loop transforms
 - VIRC-RPT-0026 — Driver default output naming, optimizer inlining repair, and test suite integration
 - VIRC-RPT-0027 — Production PRE and loop transforms acceptance report
+- VIRC-RPT-0100 — George-Appel iterated register coalescing verification report
 - Legacy design/provenance:
   `docs/_legacy/plan/STRICT_PRE_LOOP_TRANSFORMS_AND_GEORGE_APPEL_IRC_PROMPT.md`
 
@@ -385,3 +387,5 @@ VIRC=<new-compiler-path> ./run_tests.sh full
 | 2026-10-04 | Linked VIRC-RPT-0025 |
 | 2026-10-04 | Linked VIRC-RPT-0026 |
 | 2026-10-04 | Linked VIRC-RPT-0027 |
+| 2026-10-31 | Linked VIRC-RPT-0100 |
+| 2026-10-31 | Status -> COMPLETED; all exit criteria met and VIRC-ISS-0002 closed via VIRC-RPT-0100 |

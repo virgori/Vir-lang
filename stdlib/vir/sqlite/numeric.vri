@@ -1,0 +1,399 @@
+# SQLite numeric semantics in Vir. Decimal conversion uses exact integer
+# rationals and IEEE-754 binary64 round-to-nearest, ties-to-even. No strtod or
+# SQLite C provider. Limbs use 30 bits so small products fit signed int64.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_free, buffer_write_bytes from buffer
+import SqlValue, sqlNewValue, sqlPayload, sqlValueText from sql.core
+import sqFail, SqContext from sqlite.codec
+import sql
+import str_from_bytes, str_byte_len, str_free, i64_to_str from string.legacy
+
+const SQ_BIG_BASE = 1073741824
+
+entity SqNumeric:
+    value: SqlValue
+    consumed: int
+    valid: bool
+    integerSyntax: bool
+end.
+
+func sqBig(number: int) -> Buffer:
+    var limbs = buffer_new(64); remaining = number
+    when remaining > 0 loop
+        buffer_push_u64(limbs, remaining mod SQ_BIG_BASE)
+        remaining = remaining / SQ_BIG_BASE
+    end
+    out limbs
+end.
+
+func sqBigCopy(ref source: Buffer) -> Buffer:
+    var limbs = buffer_new(source.len)
+    buffer_write_bytes(limbs, source.data, source.len)
+    out limbs
+end.
+
+func sqBigTrim(ref limbs: Buffer):
+    when limbs.len > 0 & native_read_i64(limbs.data, limbs.len - 8) == 0 loop limbs.len = limbs.len - 8 end
+end.
+
+func sqBigMultiply(ref limbs: Buffer, factor: int):
+    var offset = 0; carry = 0
+    when offset < limbs.len loop
+        let product = native_read_i64(limbs.data, offset) * factor + carry
+        native_write_i64(limbs.data, offset, product mod SQ_BIG_BASE)
+        carry = product / SQ_BIG_BASE; offset = offset + 8
+    end
+    when carry > 0 loop
+        buffer_push_u64(limbs, carry mod SQ_BIG_BASE); carry = carry / SQ_BIG_BASE
+    end
+    sqBigTrim(limbs)
+end.
+
+func sqBigAdd(ref limbs: Buffer, amount: int):
+    var carry = amount; offset = 0
+    when carry > 0 loop
+        if offset == limbs.len do buffer_push_u64(limbs, 0) end
+        let sum = native_read_i64(limbs.data, offset) + carry
+        native_write_i64(limbs.data, offset, sum mod SQ_BIG_BASE)
+        carry = sum / SQ_BIG_BASE; offset = offset + 8
+    end
+end.
+
+func sqBigShift(ref limbs: Buffer, count: int):
+    if limbs.len == 0 || count <= 0 do out end
+    let whole = count / 30; remainder = count mod 30; previous = limbs.len
+    var index = 0
+    when index < whole loop buffer_push_u64(limbs, 0); index = index + 1 end
+    index = previous - 8
+    when index >= 0 loop
+        native_write_i64(limbs.data, index + whole * 8, native_read_i64(limbs.data, index)); index = index - 8
+    end
+    index = 0
+    when index < whole * 8 loop native_write_i64(limbs.data, index, 0); index = index + 8 end
+    if remainder > 0 do sqBigMultiply(limbs, 1 shl remainder) end
+end.
+
+func sqBigCompare(ref first: Buffer, ref second: Buffer) -> int:
+    if first.len < second.len do out -1 end
+    if first.len > second.len do out 1 end
+    var offset = first.len - 8
+    when offset >= 0 loop
+        let a = native_read_i64(first.data, offset); b = native_read_i64(second.data, offset)
+        if a < b do out -1 end
+        if a > b do out 1 end
+        offset = offset - 8
+    end
+    out 0
+end.
+
+func sqBigBits(ref limbs: Buffer) -> int:
+    if limbs.len == 0 do out 0 end
+    var high = native_read_i64(limbs.data, limbs.len - 8); bits = (limbs.len / 8 - 1) * 30
+    when high > 0 loop bits = bits + 1; high = high shr 1 end
+    out bits
+end.
+
+func sqBigSubtract(ref first: Buffer, ref second: Buffer):
+    var offset = 0; borrow = 0
+    when offset < first.len loop
+        var difference = native_read_i64(first.data, offset) - borrow
+        if offset < second.len do difference = difference - native_read_i64(second.data, offset) end
+        borrow = 0
+        if difference < 0 do difference = difference + SQ_BIG_BASE; borrow = 1 end
+        native_write_i64(first.data, offset, difference); offset = offset + 8
+    end
+    sqBigTrim(first)
+end.
+
+# Internal quotient is bounded by the binary64 53-bit significand (or one
+# decimal digit). This is an algorithm precondition, not a SQL numeric limit.
+func sqBigQuotient(ref numerator: Buffer, ref denominator: Buffer) -> int:
+    var bit = sqBigBits(numerator) - sqBigBits(denominator); quotient = 0
+    if denominator.len == 0 || bit > 53 do panic("sqlite: invalid internal numeric quotient") end
+    when bit >= 0 loop
+        var scaled = sqBigCopy(denominator)
+        sqBigShift(scaled, bit)
+        if sqBigCompare(numerator, scaled) >= 0 do sqBigSubtract(numerator, scaled); quotient = quotient or (1 shl bit) end
+        buffer_free(scaled); bit = bit - 1
+    end
+    out quotient
+end.
+
+func sqNumericInteger(number: int) -> SqlValue:
+    let address = sqlNewValue(1); item = sqlPayload(address)
+    item.integral = number
+    out SqlValue(storage: address)
+end.
+
+func sqNumericBits(bits: int) -> SqlValue:
+    let address = sqlNewValue(2)
+    native_write_i64(address, 16, bits)
+    out SqlValue(storage: address)
+end.
+
+func sqRatioValue(ref numerator: Buffer, ref denominator: Buffer, negative: bool) -> SqlValue:
+    var sign = 0
+    if negative do sign = -1 shl 63 end
+    if numerator.len == 0 do out sqNumericBits(sign) end
+    var exponent = sqBigBits(numerator) - sqBigBits(denominator)
+    var compared = sqBigCopy(denominator)
+    if exponent >= 0 do
+        sqBigShift(compared, exponent)
+        if sqBigCompare(numerator, compared) < 0 do exponent = exponent - 1 end
+    else
+        buffer_free(compared); compared = sqBigCopy(numerator)
+        sqBigShift(compared, -exponent)
+        if sqBigCompare(compared, denominator) < 0 do exponent = exponent - 1 end
+    end
+    buffer_free(compared)
+    if exponent > 1023 do out sqNumericBits(sign or 0x7ff0000000000000) end
+    var unit = exponent - 52
+    if exponent < -1022 do unit = -1074 end
+    if unit < 0 do sqBigShift(numerator, -unit)
+    else sqBigShift(denominator, unit) end
+    var significand = sqBigQuotient(numerator, denominator)
+    sqBigMultiply(numerator, 2)
+    let rounding = sqBigCompare(numerator, denominator)
+    if rounding > 0 || (rounding == 0 & (significand and 1) != 0) do significand = significand + 1 end
+    if exponent < -1022 do out sqNumericBits(sign or significand) end
+    if significand == 9007199254740992 do exponent = exponent + 1; significand = significand shr 1 end
+    if exponent > 1023 do out sqNumericBits(sign or 0x7ff0000000000000) end
+    out sqNumericBits(sign or ((exponent + 1023) shl 52) or (significand and 4503599627370495))
+end.
+
+func sqNumericSpace(byte: int) -> bool:
+    out byte == 32 || (byte >= 9 & byte <= 13)
+end.
+
+func sqNumericDigit(byte: int) -> bool:
+    out byte >= 48 & byte <= 57
+end.
+
+func sqParseNumeric -> SqNumeric:
+    in source: int; size: int; prefix: bool; forceReal: bool; negate: bool
+    var parsed = SqNumeric(value: SqlValue(storage: sqlNewValue(0)), consumed: 0, valid: false, integerSyntax: false)
+    var position = 0; negative = negate; fractional = 0; dot = false; hasExponent = false
+    when position < size & sqNumericSpace(native_read_u8(source, position)) loop position = position + 1 end
+    if position < size & (native_read_u8(source, position) == 43 || native_read_u8(source, position) == 45) do
+        if native_read_u8(source, position) == 45 do negative = !negative end
+        position = position + 1
+    end
+    var digits = buffer_new(64)
+    when position < size loop
+        let byte = native_read_u8(source, position)
+        if sqNumericDigit(byte) do
+            buffer_push(digits, byte - 48)
+            if dot do fractional = fractional + 1 end
+            position = position + 1
+        eif byte == 46 & !dot do dot = true; position = position + 1
+        else break end
+    end
+    if digits.len == 0 do buffer_free(digits); out parsed end
+    var decimalExponent = 0
+    if position < size & (native_read_u8(source, position) == 101 || native_read_u8(source, position) == 69) do
+        let exponentStart = position
+        var exponentNegative = false; exponentDigits = 0
+        position = position + 1
+        if position < size & (native_read_u8(source, position) == 43 || native_read_u8(source, position) == 45) do
+            exponentNegative = native_read_u8(source, position) == 45; position = position + 1
+        end
+        when position < size & sqNumericDigit(native_read_u8(source, position)) loop
+            # Saturation is derived from source length plus binary64 exponent
+            # range: a larger exponent cannot cancel the significand length.
+            if decimalExponent <= size + 4096 do decimalExponent = decimalExponent * 10 + native_read_u8(source, position) - 48 end
+            exponentDigits = exponentDigits + 1; position = position + 1
+        end
+        if exponentDigits == 0 do position = exponentStart; decimalExponent = 0
+        else hasExponent = true end
+        if exponentNegative do decimalExponent = -decimalExponent end
+    end
+    parsed.consumed = position
+    var trailing = position
+    when trailing < size & sqNumericSpace(native_read_u8(source, trailing)) loop trailing = trailing + 1 end
+    if !prefix & trailing != size do buffer_free(digits); out parsed end
+    parsed.valid = true; parsed.integerSyntax = !dot & !hasExponent
+    if parsed.integerSyntax & !forceReal do
+        var integer = 0; overflow = false; index = 0; last = 7
+        if negative do last = 8 end
+        when index < digits.len loop
+            let digit = native_read_u8(digits.data, index)
+            if integer < -922337203685477580 || (integer == -922337203685477580 & digit > last) do overflow = true; break end
+            integer = integer * 10 - digit; index = index + 1
+        end
+        if !overflow do
+            if !negative do integer = -integer end
+            parsed.value.free(); parsed.value = sqNumericInteger(integer)
+            buffer_free(digits); out parsed
+        end
+    end
+    var first = 0; last = digits.len
+    when first < last & native_read_u8(digits.data, first) == 0 loop first = first + 1 end
+    when last > first & native_read_u8(digits.data, last - 1) == 0 loop last = last - 1 end
+    decimalExponent = decimalExponent - fractional + digits.len - last
+    let order = last - first + decimalExponent - 1
+    parsed.value.free()
+    if first == last || order < -325 do
+        var bits = 0
+        if negative do bits = -1 shl 63 end
+        parsed.value = sqNumericBits(bits)
+    eif order > 309 do
+        var bits = 0x7ff0000000000000
+        if negative do bits = bits or (-1 shl 63) end
+        parsed.value = sqNumericBits(bits)
+    else
+        var numerator = sqBig(0); denominator = sqBig(1); index = first
+        when index < last loop sqBigMultiply(numerator, 10); sqBigAdd(numerator, native_read_u8(digits.data, index)); index = index + 1 end
+        var power = decimalExponent
+        when power > 0 loop sqBigMultiply(numerator, 10); power = power - 1 end
+        when power < 0 loop sqBigMultiply(denominator, 10); power = power + 1 end
+        parsed.value = sqRatioValue(numerator, denominator, negative)
+        buffer_free(numerator); buffer_free(denominator)
+    end
+    buffer_free(digits)
+    out parsed
+end.
+
+func sqRealText(address: int) -> string:
+    let bits = native_read_i64(address, 16); exponentBits = (bits shr 52) and 2047
+        fraction = bits and 4503599627370495
+    if exponentBits == 2047 do
+        if bits < 0 do out str_from_bytes("-Inf" as ptr, 4) end
+        out str_from_bytes("Inf" as ptr, 3)
+    end
+    if exponentBits == 0 & fraction == 0 do out str_from_bytes("0.0" as ptr, 3) end
+    var significand = fraction; power = -1074
+    if exponentBits != 0 do significand = significand + 4503599627370496; power = exponentBits - 1075 end
+    var numerator = sqBig(significand); denominator = sqBig(1)
+    if power >= 0 do sqBigShift(numerator, power)
+    else sqBigShift(denominator, -power) end
+    var exponent = 0
+    if sqBigCompare(numerator, denominator) >= 0 do
+        loop
+            var next = sqBigCopy(denominator)
+            sqBigMultiply(next, 10)
+            if sqBigCompare(numerator, next) < 0 do buffer_free(next); break end
+            buffer_free(denominator); denominator = next; exponent = exponent + 1
+        end
+    else
+        when sqBigCompare(numerator, denominator) < 0 loop sqBigMultiply(numerator, 10); exponent = exponent - 1 end
+    end
+    var digits = buffer_new(16); index = 0
+    when index < 15 loop
+        let digit = sqBigQuotient(numerator, denominator)
+        buffer_push(digits, digit + 48)
+        index = index + 1
+        if index < 15 do sqBigMultiply(numerator, 10) end
+    end
+    sqBigMultiply(numerator, 2)
+    let rounding = sqBigCompare(numerator, denominator)
+    # SQLite's SQL text formatter rounds a decimal halfway case away from zero.
+    # Decimal-to-binary conversion above separately uses IEEE ties-to-even.
+    if rounding >= 0 do
+        index = 14
+        when index >= 0 & native_read_u8(digits.data, index) == 57 loop native_write_u8(digits.data, index, 48); index = index - 1 end
+        if index < 0 do native_write_u8(digits.data, 0, 49); exponent = exponent + 1
+        else native_write_u8(digits.data, index, native_read_u8(digits.data, index) + 1) end
+    end
+    buffer_free(numerator); buffer_free(denominator)
+    when digits.len > 1 & native_read_u8(digits.data, digits.len - 1) == 48 loop digits.len = digits.len - 1 end
+    var output = buffer_new(64)
+    if bits < 0 do buffer_push(output, 45) end
+    if exponent < -4 || exponent >= 15 do
+        buffer_push(output, native_read_u8(digits.data, 0)); buffer_push(output, 46)
+        if digits.len == 1 do buffer_push(output, 48)
+        else buffer_write_bytes(output, digits.data + 1, digits.len - 1) end
+        buffer_push(output, 101)
+        var absolute = exponent
+        if absolute < 0 do buffer_push(output, 45); absolute = -absolute
+        else buffer_push(output, 43) end
+        let text = (i64_to_str(absolute) as ptr) as int
+        if absolute < 10 do buffer_push(output, 48) end
+        buffer_write_bytes(output, text as ptr, str_byte_len(text as string)); str_free(text as string)
+    eif exponent >= 0 do
+        index = 0
+        when index <= exponent loop
+            if index < digits.len do buffer_push(output, native_read_u8(digits.data, index))
+            else buffer_push(output, 48) end
+            index = index + 1
+        end
+        buffer_push(output, 46)
+        if index >= digits.len do buffer_push(output, 48)
+        else buffer_write_bytes(output, digits.data + index, digits.len - index) end
+    else
+        buffer_push(output, 48); buffer_push(output, 46); index = -1
+        when index > exponent loop buffer_push(output, 48); index = index - 1 end
+        buffer_write_bytes(output, digits.data, digits.len)
+    end
+    let result = (str_from_bytes(output.data, output.len) as ptr) as int
+    buffer_free(digits); buffer_free(output)
+    out result as string
+end.
+
+func sqTruth(ref context: SqContext, address: int) -> int:
+    let item = sqlPayload(address)
+    if item.tag == 0 do out -1 end
+    if item.tag == 1 || item.tag == 5 do
+        if item.integral == 0 do out 0 end
+        out 1
+    end
+    if item.tag == 2 do
+        if item.fractional == 0.0 do out 0 end
+        out 1
+    end
+    let source = (item.content as ptr) as int
+    var parsed: SqNumeric = sqParseNumeric(source, str_byte_len(source as string), true, false, false)
+    var result = 0
+    if parsed.valid do
+        let number = sqlPayload(parsed.value.storage)
+        if (number.tag == 1 & number.integral != 0) || (number.tag == 2 & number.fractional != 0.0) do result = 1 end
+    end
+    parsed.value.free()
+    out result
+end.
+
+func sqCoerceNumeric(address: int, prefix: bool):
+    let item = sqlPayload(address)
+    if item.tag == 5 do item.tag = 1 end
+    if item.tag != 3 & item.tag != 4 do out end
+    let source = (item.content as ptr) as int
+    var parsed: SqNumeric = sqParseNumeric(source, str_byte_len(source as string), prefix, false, false)
+    if parsed.valid do
+        let number = sqlPayload(parsed.value.storage)
+        item.tag = number.tag; item.integral = number.integral
+        native_write_i64(address, 16, native_read_i64(parsed.value.storage, 16))
+    eif prefix do item.tag = 1; item.integral = 0; item.fractional = 0.0 end
+    if parsed.valid || prefix do
+        str_free(source as string); item.content = str_from_bytes(0 as ptr, 0)
+    end
+    parsed.value.free()
+end.
+
+func sqNumericInt(address: int) -> int:
+    let item = sqlPayload(address)
+    if item.tag == 1 || item.tag == 5 do out item.integral end
+    if item.fractional >= 9223372036854775808.0 do out 9223372036854775807 end
+    if item.fractional <= -9223372036854775808.0 do out -9223372036854775807 - 1 end
+    out item.fractional as int
+end.
+
+func sqNumericReal(address: int) -> float:
+    let item = sqlPayload(address)
+    if item.tag == 2 do out item.fractional end
+    out item.integral as float
+end.
+
+func sqRealValue(number: float) -> SqlValue:
+    if number != number do out sql.null() end
+    out sql.real(number)
+end.
+
+func sqValueText(address: int) -> string:
+    let item = sqlPayload(address)
+    if item.tag == 1 || item.tag == 5 do out i64_to_str(item.integral) end
+    if item.tag == 2 do out sqRealText(address) end
+    let source = (item.content as ptr) as int
+    out str_from_bytes(source as ptr, str_byte_len(source as string))
+end.
+
+export SqNumeric, sqParseNumeric, sqRealText, sqNumericInteger, sqNumericBits
+export sqTruth, sqCoerceNumeric, sqNumericInt, sqNumericReal, sqRealValue, sqValueText

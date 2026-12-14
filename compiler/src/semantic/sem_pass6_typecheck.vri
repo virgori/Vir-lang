@@ -24,6 +24,7 @@ include typecheck_containers
 include typecheck_ffi
 include typecheck_diagnostics
 include typecheck_lookup
+include typecheck_selectors
 include typecheck_lvalue
 include typecheck_walk_decl
 include typecheck_walk_stmt
@@ -38,75 +39,100 @@ include typecheck_eval
 include typecheck_type_str
 include typecheck_compat_state
 include typecheck_registry
+include typecheck_concurrency
+include typecheck_record_facts
 
 func pass6_typecheck(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &DiagnosticEngine, node: &AstNode):
+    pass6_init_strings()
     g_pass6_symbols = symbols as i64
     g_pass6_scopes = scopes as i64
     g_pass6_diag = diag as i64
     pass6_rebuild_index(symbols, scopes)
-    g_pass6_extern_names = vec_new_rt()
-    g_pass6_extern_nodes = vec_new_rt()
+    g_pass6_extern_names = avec_new_rt()
+    g_pass6_extern_nodes = avec_new_rt()
     g_pass6_extern_buckets = pass6_global_map_new()
-    g_pass6_entity_names = vec_new_rt()
-    g_pass6_entity_nodes = vec_new_rt()
+    g_pass6_extern_canon_names = avec_new_rt()
+    g_pass6_extern_canon_nodes = avec_new_rt()
+    g_pass6_extern_canon_buckets = pass6_global_map_new()
+    g_pass6_extern_suffix_buckets = pass6_global_map_new()
+    g_pass6_entity_names = avec_new_rt()
+    g_pass6_entity_nodes = avec_new_rt()
     g_pass6_entity_buckets = pass6_global_map_new()
     g_pass6_enum_buckets = pass6_global_map_new()
-    g_pass6_func_names = vec_new_rt()
-    g_pass6_func_nodes = vec_new_rt()
-    g_pass6_func_canonical_names = vec_new_rt()
+    g_pass6_func_names = avec_new_rt()
+    g_pass6_func_nodes = avec_new_rt()
+    g_pass6_func_canonical_names = avec_new_rt()
     g_pass6_func_buckets = pass6_global_map_new()
     g_pass6_func_canon_buckets = pass6_global_map_new()
+    g_pass6_func_suffix_buckets = pass6_global_map_new()
     g_pass6_func_canon_by_node = pass6_global_map_new()
     g_pass6_ret_stmt_buckets = pass6_global_map_new()
-    g_pass6_visiting_symbols = vec_new_rt()
-    g_pass6_fn_ret_cache_keys = vec_new_rt()
-    g_pass6_fn_ret_cache_vals = vec_new_rt()
-    g_pass6_visiting_funcs = vec_new_rt()
-    g_pass6_visiting_local_exprs = vec_new_rt()
-    g_pass6_sym_types = vec_new_rt()
-    g_pass6_scoped_var_names = vec_new_rt()
-    g_pass6_scoped_var_types = vec_new_rt()
-    g_pass6_scope_watermarks = vec_new_rt()
-    g_pass6_var_names = vec_new_rt()
-    g_pass6_var_types = vec_new_rt()
+    g_pass6_visiting_symbols = avec_new_rt()
+    g_pass6_fn_ret_cache_keys = avec_new_zeroed_rt(65536)
+    g_pass6_fn_ret_cache_vals = avec_new_zeroed_rt(65536)
+    g_pass6_visiting_funcs = avec_new_rt()
+    g_pass6_visiting_local_exprs = avec_new_rt()
+    g_pass6_sym_types = avec_new_rt()
+    g_pass6_binding_types = avec_new_rt()
+    g_pass6_assignment_epoch = 1
+    g_pass6_scoped_var_names = avec_new_rt()
+    g_pass6_scoped_var_types = avec_new_rt()
+    g_pass6_scope_watermarks = avec_new_rt()
+    g_pass6_var_names = avec_new_rt()
+    g_pass6_var_types = avec_new_rt()
     g_pass6_current_entity_name = 0
+    g_pass6_cur_module = pass6_empty_str()
     g_pass6_ai_mode = 0
-    g_pass6_infer_values = vec_new_rt()
-    g_pass6_train_values = vec_new_rt()
-    g_pass6_assigned_vars = vec_new_rt()
+    g_pass6_infer_values = avec_new_rt()
+    g_pass6_train_values = avec_new_rt()
+    g_pass6_assignment_stamps = avec_new_rt()
     pass6_collect_externs(node)
     pass6_collect_entities(node)
     pass6_collect_free_functions(node)
     pass6_walk(symbols, scopes, diag, node)
+    pass6FinalizeContextualArguments(diag, node)
 end.
 
 
 func pass6_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &DiagnosticEngine, node: &AstNode):
+    let res = pass6_walk_body(symbols, scopes, diag, node)
+    pass6_record_node_fact(symbols, scopes, node)
+    out res
+end.
+
+func pass6_walk_body(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &DiagnosticEngine, node: &AstNode):
     # Recovered/optional parser children may be represented by a null AST
     # entry.  Semantic traversal must ignore the absent child rather than
     # dereferencing its fields during large self-host inputs.
     if node as i64 == 0 do out 0 end
-    # Method bodies are resolved by pass 6 rather than the pass 3 walk.
-    # Capture the binding that this resolver actually selected.
-    if g_ideFactsEnabled == 1 do
-        if g_pass6_current_entity_name != 0 do
-            if node.node_type == AstType.Identifier & ideFactSymbol(node as int) < 0 do
+    let nt = node.node_type
+    # Leaf-first fast path (>55% of all AST nodes): skip concurrency/tensor/34-branch checks.
+    if nt == AstType.LiteralInt || nt == AstType.LiteralStr || nt == AstType.LiteralBool || nt == AstType.LiteralFloat || nt == AstType.LiteralNone do
+        out 0
+    end
+    if nt == AstType.Identifier do
+        # Method bodies are resolved by pass 6 rather than the pass 3 walk.
+        # Capture the binding that this resolver actually selected.
+        if g_ideFactsEnabled == 1 & g_pass6_current_entity_name != 0 do
+            if ideFactSymbol(node as int) < 0 do
                 let methodBinding = pass6_lookup_chain(symbols, scopes, scope_current_id(scopes), node.name)
                 if methodBinding >= 0 do
                     ideFactResolve(node as int, methodBinding, scope_current_id(scopes), 2)
-                    let methodSymbol = pass6_symbol_at(symbols, methodBinding)
-                    ideFactType(node as int, native_read_i64(methodSymbol as int, 16))
+                    let methodSymbol = pass6_symbol_at(symbols, methodBinding) as SymbolNode
+                    ideFactType(node as int, methodSymbol.type_id as int)
                 end
             end
         end
+        out 0
     end
+    if pass6WalkConcurrency(symbols, scopes, diag, node) == 1 do out 0 end
 
-    if node.node_type == AstType.ModuleStmt do
+    if nt == AstType.ModuleStmt do
         g_pass6_cur_module = node.name
         out 0
     end
 
-    if fat_str_len(node.name2) > 0 and is_tensor_type_str(node.name2) and not tensor_type_is_well_formed(node.name2) do
+    if fat_str_len(node.name2) > 0 & is_tensor_type_str(node.name2) & not tensor_type_is_well_formed(node.name2) do
         report_error(diag, 3024, node.line, 0)
     end
 
@@ -144,11 +170,11 @@ func pass6_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
 
     # Register/mold fields are unsigned bit slices. Reject constant writes
     # that would otherwise be silently truncated by BIT_INSERT.
-    if node.node_type == AstType.FieldAssign and vec_len_rt(node.children) > 0 do
+    if node.node_type == AstType.FieldAssign & vec_len_rt(node.children) > 0 do
         out pass6WalkFieldAssign(symbols, scopes, diag, node)
     end
 
-    if node.node_type == AstType.EntityDef or node.node_type == AstType.PackedDef do
+    if node.node_type == AstType.EntityDef || node.node_type == AstType.PackedDef do
         out pass6WalkEntityDef(symbols, scopes, diag, node)
     end
 
@@ -228,7 +254,7 @@ func pass6_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
     end
 
     # 4. Index Access Check (Index must be Int, rank matching for tensor)
-    if node.node_type == AstType.IndexAccess or node.node_type == AstType.ExprIndex do
+    if node.node_type == AstType.IndexAccess || node.node_type == AstType.ExprIndex do
         out pass6WalkIndexAccess(symbols, scopes, diag, node)
     end
 
@@ -249,7 +275,7 @@ func pass6_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
         out pass6WalkTrainBlock(symbols, scopes, diag, node)
     end
 
-    if node.node_type == AstType.ReactiveDecl or node.node_type == AstType.BundleExpr or node.node_type == AstType.ExposeAttr do
+    if node.node_type == AstType.ReactiveDecl || node.node_type == AstType.BundleExpr || node.node_type == AstType.ExposeAttr do
         out pass6WalkReactiveBlock(symbols, scopes, diag, node)
     end
 
@@ -280,6 +306,22 @@ func pass6_walk(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Diagnost
 
     if node.node_type == AstType.ConstDecl do
         out pass6WalkConstDecl(symbols, scopes, diag, node)
+    end
+
+    if node.node_type == AstType.ForRange do
+        let frc = vec_len_rt(node.children)
+        if frc >= 3 do
+            pass6_walk(symbols, scopes, diag, vec_get_rt(node.children, 0) as AstNode)
+            pass6_walk(symbols, scopes, diag, vec_get_rt(node.children, 1) as AstNode)
+            pass6_record_for_range_binding(symbols, scopes, node)
+            pass6_walk(symbols, scopes, diag, vec_get_rt(node.children, 2) as AstNode)
+            out 0
+        eif frc == 2 do
+            pass6_walk(symbols, scopes, diag, vec_get_rt(node.children, 0) as AstNode)
+            pass6_record_for_range_binding(symbols, scopes, node)
+            pass6_walk(symbols, scopes, diag, vec_get_rt(node.children, 1) as AstNode)
+            out 0
+        end
     end
 
     # Default recurse

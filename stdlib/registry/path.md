@@ -5,7 +5,7 @@ summary: Path values and pure lexical path-string operations — namespace-only 
 source:
   - name: path
     path: vir/path/path.vri
-status: closed
+status: stable
 notes: >-
   path = representation + pure path manipulation. Filesystem probes live in fs
   (exists / isFile / isDir). No receiver-style p.*; no path_* public names.

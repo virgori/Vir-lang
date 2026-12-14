@@ -1,0 +1,194 @@
+##
+ * stdlib/vir/muxera/aac.vri — Muxera Native AAC-LC Audio Encoder
+ * =================================================================
+ * STLB-PLN-0060 Phase 3: Streaming PCM -> AAC-LC encoder (44.1/48 kHz, up to
+ * 320 kbps) with ISO 14496-3 AudioSpecificConfig generation and opt-in macOS
+ * AudioToolbox native bridge (`bin/libvir_media_apple.dylib`, VIR-SPC-0007).
+ ##
+module vir.muxera.aac
+
+include types
+include vir.rt.syscall
+include audio.model
+include muxera.model
+
+extern from "bin/libvir_media_apple.dylib" func vir_aac_is_available() -> int
+extern from "bin/libvir_media_apple.dylib" func vir_aac_open(sampleRate: int, channels: int, bitrateBps: int) -> ptr
+extern from "bin/libvir_media_apple.dylib" func vir_aac_push_f32_interleaved(handle: ptr, samples: ptr, frameCount: int) -> int
+extern from "bin/libvir_media_apple.dylib" func vir_aac_finish(handle: ptr) -> int
+extern from "bin/libvir_media_apple.dylib" func vir_aac_get_asc_size(handle: ptr) -> int
+extern from "bin/libvir_media_apple.dylib" func vir_aac_copy_asc(handle: ptr, dst: ptr, maxLen: int) -> int
+extern from "bin/libvir_media_apple.dylib" func vir_aac_packet_count(handle: ptr) -> int
+extern from "bin/libvir_media_apple.dylib" func vir_aac_packet_info(handle: ptr, index: int, outSize: ptr, outSamples: ptr) -> int
+extern from "bin/libvir_media_apple.dylib" func vir_aac_packet_copy(handle: ptr, index: int, dst: ptr, maxLen: int) -> int
+extern from "bin/libvir_media_apple.dylib" func vir_aac_close(handle: ptr) -> int
+
+func isAacEncoderAvailable() -> bool:
+    if sys_platform() == 0 do
+        out vir_aac_is_available() != 0
+    end
+    out false
+end.
+
+entity EncodedAacStream:
+    sampleRate: int,
+    channels: int,
+    bitrateBps: int,
+    audioSpecificConfig: ptr,
+    audioSpecificConfigSize: int,
+    packetCount: int,
+    packetData: ptr,
+    packetSizes: ptr,
+    packetSamples: ptr,
+    errorKind: MediaErrorKind
+end.
+
+func encodedAacStreamError(kind: MediaErrorKind) -> EncodedAacStream:
+    out EncodedAacStream(
+        sampleRate: 0,
+        channels: 0,
+        bitrateBps: 0,
+        audioSpecificConfig: null,
+        audioSpecificConfigSize: 0,
+        packetCount: 0,
+        packetData: null,
+        packetSizes: null,
+        packetSamples: null,
+        errorKind: kind
+    )
+end.
+
+func encodedAacStreamIsOk(stream: &EncodedAacStream) -> bool:
+    out stream.errorKind == MediaErrorKind.None & stream.packetCount > 0 & stream.audioSpecificConfigSize >= 2
+end.
+
+# Pure-Vir ISO 14496-3 AudioSpecificConfig 16-bit builder (AAC-LC objectType=2)
+func aacSampleRateIndex(sampleRate: int) -> int:
+    var idx = 3
+    case sampleRate
+        96000: idx = 0
+        88200: idx = 1
+        64000: idx = 2
+        48000: idx = 3
+        44100: idx = 4
+        32000: idx = 5
+        24000: idx = 6
+        22050: idx = 7
+        16000: idx = 8
+        12000: idx = 9
+        11025: idx = 10
+        8000: idx = 11
+        7350: idx = 12
+        else idx = 3
+    end
+    out idx
+end.
+
+func aacBuildAudioSpecificConfig(sampleRate: int, channels: int) -> int:
+    let srIdx = aacSampleRateIndex(sampleRate)
+    out (2 shl 11) bit_or ((srIdx bit_and 15) shl 7) bit_or ((channels bit_and 15) shl 3)
+end.
+
+func aacEncodeAudioBuffer(audio: &AudioBuffer, bitrateBps: int) -> EncodedAacStream:
+    if audio.samples == null || audio.frameCount <= 0 || (audio.channels != 1 & audio.channels != 2) || audio.sampleRate <= 0 || bitrateBps <= 0 do
+        out encodedAacStreamError(MediaErrorKind.InvalidArgument)
+    end
+    if sys_platform() == 0 do
+        if vir_aac_is_available() == 0 do
+            out encodedAacStreamError(MediaErrorKind.UnsupportedFormat)
+        end
+
+        let handle = vir_aac_open(audio.sampleRate, audio.channels, bitrateBps)
+        if (handle as int) == 0 do
+            out encodedAacStreamError(MediaErrorKind.UnsupportedFormat)
+        end
+
+        # Convert planar f64 AudioBuffer -> interleaved f32 in chunks (4096 frames per chunk)
+        let chunkFrames = 4096
+        let chunkBytes = chunkFrames * audio.channels * 4
+        let f32Buf = alloc(chunkBytes)
+        let f32Base = f32Buf as int
+        let channels = audio.channels
+
+        var frameOffset = 0
+        when frameOffset < audio.frameCount loop
+            var n = audio.frameCount - frameOffset
+            if n > chunkFrames do n = chunkFrames end
+            var f = 0
+            when f < n loop
+                var c = 0
+                when c < channels loop
+                    let sampleVal = audioBufferGet(audio, c, frameOffset + f)
+                    let bits = floatToIeeeF32Bits(sampleVal)
+                    let outOff = (f * channels + c) * 4
+                    native_write_u8(f32Base, outOff, bits bit_and 255)
+                    native_write_u8(f32Base, outOff + 1, (bits shr 8) bit_and 255)
+                    native_write_u8(f32Base, outOff + 2, (bits shr 16) bit_and 255)
+                    native_write_u8(f32Base, outOff + 3, (bits shr 24) bit_and 255)
+                    c = c + 1
+                end
+                f = f + 1
+            end
+            let pushErr = vir_aac_push_f32_interleaved(handle, f32Buf as ptr, n)
+            if pushErr != 0 do
+                vir_aac_close(handle)
+                out encodedAacStreamError(MediaErrorKind.MalformedHeader)
+            end
+            frameOffset = frameOffset + n
+        end
+
+        let finErr = vir_aac_finish(handle)
+        if finErr != 0 do
+            vir_aac_close(handle)
+            out encodedAacStreamError(MediaErrorKind.MalformedHeader)
+        end
+
+        let ascSize = vir_aac_get_asc_size(handle)
+        let count = vir_aac_packet_count(handle)
+        if ascSize < 2 || count <= 0 do
+            vir_aac_close(handle)
+            out encodedAacStreamError(MediaErrorKind.TruncatedData)
+        end
+
+        let ascBuf = alloc(ascSize)
+        vir_aac_copy_asc(handle, ascBuf as ptr, ascSize)
+
+        let dataTable = alloc(count * 8)
+        let sizeTable = alloc(count * 8)
+        let sampleTable = alloc(count * 8)
+        let metaScratch = alloc(16)
+        let metaAddr = metaScratch as int
+
+        var i = 0
+        when i < count loop
+            vir_aac_packet_info(handle, i, metaAddr as ptr, (metaAddr + 8) as ptr)
+            let pktSize = native_read_i64(metaAddr, 0)
+            let pktSamples = native_read_i64(metaAddr, 8)
+            let pktBuf = alloc(pktSize)
+            vir_aac_packet_copy(handle, i, pktBuf as ptr, pktSize)
+            native_write_i64(dataTable as int, i * 8, pktBuf as int)
+            native_write_i64(sizeTable as int, i * 8, pktSize)
+            native_write_i64(sampleTable as int, i * 8, pktSamples)
+            i = i + 1
+        end
+
+        vir_aac_close(handle)
+        out EncodedAacStream(
+            sampleRate: audio.sampleRate,
+            channels: audio.channels,
+            bitrateBps: bitrateBps,
+            audioSpecificConfig: ascBuf as ptr,
+            audioSpecificConfigSize: ascSize,
+            packetCount: count,
+            packetData: dataTable as ptr,
+            packetSizes: sizeTable as ptr,
+            packetSamples: sampleTable as ptr,
+            errorKind: MediaErrorKind.None
+        )
+    end
+    out encodedAacStreamError(MediaErrorKind.UnsupportedFormat)
+end.
+
+export isAacEncoderAvailable, EncodedAacStream
+export encodedAacStreamError, encodedAacStreamIsOk
+export aacSampleRateIndex, aacBuildAudioSpecificConfig, aacEncodeAudioBuffer

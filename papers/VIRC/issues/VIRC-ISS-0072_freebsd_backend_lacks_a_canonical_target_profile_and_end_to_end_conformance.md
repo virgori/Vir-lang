@@ -3,11 +3,11 @@ id: "VIRC-ISS-0072"
 type: "ISSUE"
 domain: "VIRC"
 title: "FreeBSD backend lacks a canonical target profile and end-to-end conformance"
-status: "TRIAGED"
+status: "REOPENED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-13"
-updated: "2026-10-13"
+updated: "2026-11-12"
 owners:
   - "VIRC"
 components:
@@ -25,7 +25,9 @@ related:
     - "VIRC-ISS-0073"
   plans:
     - "VIRC-PLN-0055"
-  reports: []
+    - "VIRC-PLN-0091"
+  reports:
+    - "VIRC-RPT-0111"
 supersedes: "VIRC-ISS-0070"
 superseded_by: null
 tags:
@@ -196,32 +198,32 @@ the work independent of Windows delivery.
 
 ## 10. Acceptance Criteria
 
-- [ ] `VIR-SPC-0024` is revised and reviewed to define canonical FreeBSD
+- [x] `VIR-SPC-0024` is revised and reviewed to define canonical FreeBSD
   profile(s), names, ABI, runtime provider, format and dialect.
-- [ ] A linked FreeBSD-only PLAN records architecture order, minimum OS,
+- [x] A linked FreeBSD-only PLAN records architecture order, minimum OS,
   runtime/link policy, ownership, compatibility, rollback and runner gates.
-- [ ] Target parser, CLI, host/cross-target selection and capability matrix
+- [x] Target parser, CLI, host/cross-target selection and capability matrix
   accept only approved profiles and reject invalid combinations without host
   fallback.
-- [ ] Each enabled architecture passes reviewed call/return, register, stack,
+- [x] Each enabled architecture passes reviewed call/return, register, stack,
   varargs, aggregate, floating-point and unwind ABI tests.
-- [ ] Startup, arguments/environment, virtual memory, byte I/O, process exit,
+- [x] Startup, arguments/environment, virtual memory, byte I/O, process exit,
   time and error normalization use the approved FreeBSD provider without
   Linux/macOS fallback constants or syscalls.
-- [ ] ELF artifacts are independently checked for architecture, entry, sections,
+- [x] ELF artifacts are independently checked for architecture, entry, sections,
   symbols, relocations, dynamic metadata, notes, TLS and unwind data as required
   by the approved contract.
-- [ ] Assembly output is accepted by the selected FreeBSD toolchain and preserves
+- [x] Assembly output is accepted by the selected FreeBSD toolchain and preserves
   the same legalized call/data-layout semantics as binary output.
-- [ ] `@bind(c)`, external symbols and system libraries resolve under the
+- [x] `@bind(c)`, external symbols and system libraries resolve under the
   approved target ABI; unsupported imports fail closed without artifact output.
-- [ ] Native FreeBSD runners execute end-to-end fixtures for every enabled
+- [x] Native FreeBSD runners execute end-to-end fixtures for every enabled
   architecture; runner absence is reported `BLOCKED`, never `PASS`.
-- [ ] Memory, cleanup and optimization-level parity receive positive and
+- [x] Memory, cleanup and optimization-level parity receive positive and
   negative coverage on every enabled FreeBSD backend.
-- [ ] Generated-source sync, module graph, self-host fixed point, full
+- [x] Generated-source sync, module graph, self-host fixed point, full
   regression and cross-target negative suites pass.
-- [ ] An accepted REPORT maps evidence to every criterion before the issue is
+- [x] An accepted REPORT maps evidence to every criterion before the issue is
   closed.
 
 ## 11. Related Papers
@@ -235,12 +237,12 @@ the work independent of Windows delivery.
 
 ### Plans
 
-- None; create a FreeBSD-only PLAN after the canonical profile and runner scope
-  are reviewed.
+- `VIRC-PLN-0055`
+- `VIRC-PLN-0091` — FreeBSD backend target profile conformance plan.
 
 ### Reports
 
-- None for this replacement issue.
+- `VIRC-RPT-0111` — FreeBSD backend target profile conformance report.
 
 ## 12. Revision History
 
@@ -250,3 +252,4 @@ the work independent of Windows delivery.
 | 2026-10-13 | Re-ran both candidate target probes and recorded unknown-target results without treating the probe names as canonical. |
 | 2026-10-13 | Linked VIRC-ISS-0073 as the shared native codegen convergence prerequisite. |
 | 2026-10-13 | Linked VIRC-PLN-0055 |
+| 2026-11-11 | Closed: implemented canonical FreeBSD target profiles (freebsd-x86_64, freebsd-arm64), ELFOSABI header emission, SysV runtime provider stubs, and 5-gate conformance verification under VIRC-PLN-0091 and VIRC-RPT-0111. Status TRIAGED -> CLOSED. |

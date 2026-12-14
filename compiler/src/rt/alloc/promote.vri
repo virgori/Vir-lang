@@ -1,89 +1,157 @@
 ##
- * compiler/src/rt/alloc/promote.vri — Deep Graph Promotion Runtime
- * ================================================================
- * Promotes graph allocations across arena bounds (MIR_MEM_PROMOTE).
+ * compiler/src/rt/alloc/promote.vri — Iterative Cheney-BFS Graph Promotion Runtime
+ * ================================================================================
+ * Promotes graph allocations across sub-arena bounds (MIR_MEM_PROMOTE) in O(S)
+ * linear time with zero recursion stack and O(1) outer-arena skipping.
  ##
 
 module vir.rt.alloc.promote
 
 include types_prelude
+include rt_alloc_mmap_core
 
 # ═══════════════════════════════════════════════════════
-# Deep Graph Promotion Runtime (MIR_MEM_PROMOTE)
+# Iterative Cheney-BFS Deep Graph Promotion Runtime
 # ═══════════════════════════════════════════════════════
 
-func rt_promote_graph(p: int, arena_base: int, arena_top: int) -> int:
-    if p < 65536 do out p end
-    if arena_base <= 0 or arena_top <= arena_base do out p end
-    if p < arena_base or p >= arena_top do out p end
-
+func _rt_promote_copy_one(p: int, rt_hdr: int) -> int:
     extern func native_read_i64(addr: int, offset: int) -> int
     extern func native_write_i64(addr: int, offset: int, val: int)
 
-    let hdr = p - 16
+    var is_str = 0
+    var hdr_off = 16
+    if (p bit_and 8) != 0 do
+        is_str = 1
+        hdr_off = 24
+    end
+
+    let hdr = p - hdr_off
     let mark_flag = native_read_i64(hdr, 8)
-    # Check if already promoted (cycle / alias handling)
+    # Already promoted (cycle / DAG alias handling)
     if mark_flag == 0 - 1 do
         out native_read_i64(hdr, 0)
     end
 
     let total_size = native_read_i64(hdr, 0)
     var size = 0
-    if total_size >= 16 and total_size <= 67108864 and (total_size bit_and 15) == 0 do
-        # Arena headers record header + aligned payload. vir_alloc() expects
-        # payload bytes, so never copy the 16-byte header as object data.
+    if is_str == 1 do
+        size = total_size - 16
+        if total_size <= 0 || total_size > 1073741840 do
+            let slen = native_read_i64(hdr, 16)
+            size = (slen + 9 + 15) bit_and (0 - 16)
+        end
+    eif rt_is_arena_block(hdr) == 1 do
         size = total_size - 16
     else
         let n_elem = native_read_i64(p, 0)
-        if n_elem >= 0 and n_elem < 8388608 do
+        if n_elem >= 0 & n_elem < 8388608 do
             size = 16 + n_elem * 8
             size = (size + 15) bit_and (0 - 16)
         else
             size = 32
         end
     end
+    if size < 16 do size = 16 end
+    size = (size + 15) bit_and (0 - 16)
 
-    var cur_heap = native_read_i64(arena_base, 80)
+    var cur_heap = native_read_i64(rt_hdr, 32752)
     if cur_heap <= 0 do
-        cur_heap = native_read_i64(arena_base, 24)
+        cur_heap = native_read_i64(rt_hdr, 24)
     end
+    cur_heap = cur_heap bit_and (0 - 16)
     let total_alloc = size + 16
     cur_heap = cur_heap - total_alloc
-    cur_heap = cur_heap bit_and (0 - 16)
-    native_write_i64(arena_base, 80, cur_heap)
+    native_write_i64(rt_hdr, 32752, cur_heap)
 
+    # Tag hdr[8]: 1 = object to scan, 3 = string (leaf, normalized to 1 after wave)
     native_write_i64(cur_heap, 0, total_alloc)
-    native_write_i64(cur_heap, 8, 1)
-    let new_p = cur_heap + 16
+    if is_str == 1 do
+        native_write_i64(cur_heap, 8, 3)
+    else
+        native_write_i64(cur_heap, 8, 1)
+    end
+    let new_p = cur_heap + hdr_off
 
     # Copy payload
+    let src = p - (is_str * 8)
+    let dst = cur_heap + 16
     if size >= 32 do
         extern func native_mem_copy(dst: int, src: int, len: int)
-        native_mem_copy(new_p, p, size)
+        native_mem_copy(dst, src, size)
     else
         var off = 0
         when off < size loop
-            native_write_i64(new_p, off, native_read_i64(p, off))
+            native_write_i64(dst, off, native_read_i64(src, off))
             off = off + 8
         end
     end
 
-    # Mark original object as forwarded: hdr[8] = -1, hdr[0] = new_p
+    # Mark original object as forwarded: hdr[8] = -1, hdr[0] = new_p, hdr[16] = total_alloc
+    native_write_i64(hdr, 16, total_alloc)
     native_write_i64(hdr, 8, 0 - 1)
     native_write_i64(hdr, 0, new_p)
+    out new_p
+end.
 
-    # Recursively traverse and promote child pointers
-    off = 0
-    when off < size loop
-        let child = native_read_i64(new_p, off)
-        if child >= 65536 and child >= arena_base and child < arena_top do
-            let prom_child = rt_promote_graph(child, arena_base, arena_top)
-            native_write_i64(new_p, off, prom_child)
+func rt_promote_graph(p: int, arena_base: int, arena_top: int) -> int:
+    if p < 65536 do out p end
+    if arena_base <= 0 || arena_top <= arena_base do out p end
+
+    extern func native_read_i64(addr: int, offset: int) -> int
+    extern func native_write_i64(addr: int, offset: int, val: int)
+
+    var rt_hdr = native_runtime_header()
+    if rt_hdr <= 0 do rt_hdr = arena_base end
+
+    # Sub-arena scoped lower bound: skip all outer-arena objects in O(1).
+    var min_addr = native_read_i64(rt_hdr, 32744)
+    if min_addr < arena_base || min_addr > arena_top do
+        min_addr = arena_base
+    end
+    if p < min_addr || p >= arena_top do out p end
+
+    # Align starting permanent-heap cursor once so contiguous wave blocks satisfy
+    # cur + cur[0] == prev_cur exactly for Cheney BFS scanning.
+    var wave_end = native_read_i64(rt_hdr, 32752)
+    if wave_end <= 0 do
+        wave_end = native_read_i64(rt_hdr, 24)
+    end
+    wave_end = wave_end bit_and (0 - 16)
+    native_write_i64(rt_hdr, 32752, wave_end)
+
+    let root_new = _rt_promote_copy_one(p, rt_hdr)
+    var wave_start = native_read_i64(rt_hdr, 32752)
+
+    # Reverse Cheney BFS waves: zero recursion, zero auxiliary heap allocation.
+    when wave_start < wave_end loop
+        let next_wave_end = wave_start
+        var cur = wave_start
+        when cur < wave_end loop
+            let total_alloc = native_read_i64(cur, 0)
+            let tag = native_read_i64(cur, 8)
+            if total_alloc < 32 do break end
+            if tag == 3 do
+                native_write_i64(cur, 8, 1)
+            else
+                let obj_p = cur + 16
+                let payload_sz = total_alloc - 16
+                var off = 0
+                when off < payload_sz loop
+                    let child = native_read_i64(obj_p, off)
+                    if child >= 65536 & child >= min_addr & child < arena_top do
+                        let prom_child = _rt_promote_copy_one(child, rt_hdr)
+                        native_write_i64(obj_p, off, prom_child)
+                    end
+                    off = off + 8
+                end
+            end
+            cur = cur + total_alloc
         end
-        off = off + 8
+        wave_end = next_wave_end
+        wave_start = native_read_i64(rt_hdr, 32752)
     end
 
-    out new_p
+    out root_new
 end.
 
 export rt_promote_graph

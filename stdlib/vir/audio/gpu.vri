@@ -1,0 +1,1902 @@
+##
+ * stdlib/vir/audio/gpu.vri — Opt-In Metal GPU & Tensor Audio DSP Accelerator
+ * =============================================================================
+ * Strictly opt-in per VIR-SPC-0007 (zero GPU/Metal overhead when not imported),
+ * explicit lifecycle & shutdown per VIR-SPC-0005 / VIR-SPC-0028, and camelCase /
+ * PascalCase public APIs per VIR-SPC-0020.
+ *
+ * Uses Apple Silicon Unified Memory (UMA) via Vir's native Metal runtime
+ * (gpu.metal) to run batched audio DSP kernels directly on GPU cores:
+ *   1. Polyphase Kaiser windowed-sinc resampling (2D sample x channel grid)
+ *   2. Batched Radix-2 STFT (threadgroup-shared FFT up to N=4096)
+ *   3. 2D Tensor Matrix Multiply C = A @ B (for Mel / Chroma filterbanks)
+ *   4. Batched YIN CMND pitch tracking (1 threadgroup per frame, parallel lags)
+ *   5. Flexion R3 3-Scale Stereo Phase-Locked Pipeline (4 fused Metal passes)
+ ##
+module vir.audio.gpu
+
+include types
+include audio.math
+include audio.model
+include audio.window
+include audio.resample
+import MetalDevice, MetalBuffer, MetalPipeline, MetalSize,
+       metal_is_available, metal_init, metal_alloc_buffer,
+       metal_free_buffer, metal_compile_library, metal_create_pipeline from gpu.metal
+
+extern from "/usr/lib/libobjc.A.dylib" func sel_registerName(name: ptr) -> ptr
+extern from "/usr/lib/libobjc.A.dylib" func objc_msgSend(obj: ptr, sel: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr) -> ptr
+extern from "/usr/lib/libSystem.B.dylib" func memcpy(dst: ptr, src: ptr, n: int) -> ptr
+
+entity AudioGpuContext:
+    dev: MetalDevice,
+    libPtr: ptr,
+    pipeResample: MetalPipeline,
+    pipeResampleF32Stereo: MetalPipeline,
+    pipeStft: MetalPipeline,
+    pipeMatmul: MetalPipeline,
+    pipeSpecProj: MetalPipeline,
+    pipeYin: MetalPipeline,
+    pipeFlexAnalysis: MetalPipeline,
+    pipeFlexPhase: MetalPipeline,
+    pipeFlexSynth: MetalPipeline,
+    pipeFlexOla: MetalPipeline,
+    pipeF32ToF64: MetalPipeline,
+    active: bool
+end.
+
+var gAudioGpuSelReady: bool = false
+var gSelCmdBuf: ptr = 0 as ptr
+var gSelEncoder: ptr = 0 as ptr
+var gSelSetPipe: ptr = 0 as ptr
+var gSelSetBuf: ptr = 0 as ptr
+var gSelSetBytes: ptr = 0 as ptr
+var gSelSetTgMem: ptr = 0 as ptr
+var gSelDispatchThreads: ptr = 0 as ptr
+var gSelDispatchGroups: ptr = 0 as ptr
+var gSelEndEnc: ptr = 0 as ptr
+var gSelCommit: ptr = 0 as ptr
+var gSelWait: ptr = 0 as ptr
+var gSelRelease: ptr = 0 as ptr
+
+func initAudioGpuSelectors:
+    if gAudioGpuSelReady do out 0 end
+    gSelCmdBuf = sel_registerName("commandBuffer\0" as ptr)
+    gSelEncoder = sel_registerName("computeCommandEncoder\0" as ptr)
+    gSelSetPipe = sel_registerName("setComputePipelineState:\0" as ptr)
+    gSelSetBuf = sel_registerName("setBuffer:offset:atIndex:\0" as ptr)
+    gSelSetBytes = sel_registerName("setBytes:length:atIndex:\0" as ptr)
+    gSelSetTgMem = sel_registerName("setThreadgroupMemoryLength:atIndex:\0" as ptr)
+    gSelDispatchThreads = sel_registerName("dispatchThreads:threadsPerThreadgroup:\0" as ptr)
+    gSelDispatchGroups = sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:\0" as ptr)
+    gSelEndEnc = sel_registerName("endEncoding\0" as ptr)
+    gSelCommit = sel_registerName("commit\0" as ptr)
+    gSelWait = sel_registerName("waitUntilCompleted\0" as ptr)
+    gSelRelease = sel_registerName("release\0" as ptr)
+    gAudioGpuSelReady = true
+    out 0
+end.
+
+func audioGpuMslSource() -> ptr:
+    out "
+#include <metal_stdlib>
+using namespace metal;
+
+constant float PI_F = 3.14159265358979323846f;
+constant float TWO_PI_F = 6.28318530717958647692f;
+
+inline float f64_bits_to_f32(ulong u) {
+    if ((u & 0x7FFFFFFFFFFFFFFFul) == 0ul) return 0.0f;
+    uint sign = uint((u >> 63) & 1ul);
+    uint raw_exp = uint((u >> 52) & 0x7FFul);
+    ulong frac = u & 0x000FFFFFFFFFFFFFul;
+    if (raw_exp == 0x7FFu) {
+        if (frac != 0ul) {
+            uint f32_frac = uint(frac >> 29);
+            uint f32_bits = (sign << 31) | (0xFFu << 23) | (f32_frac ? f32_frac : (1u << 22));
+            return as_type<float>(f32_bits);
+        }
+        return sign ? -INFINITY : INFINITY;
+    }
+    int exp = int(raw_exp) - 1023;
+    if (exp < -126) return 0.0f;
+    if (exp > 127) return sign ? -INFINITY : INFINITY;
+    uint f32_exp = uint(exp + 127);
+    uint f32_frac = uint((frac + 0x10000000ul) >> 29);
+    if (f32_frac >= 0x800000u) {
+        f32_frac = 0u;
+        f32_exp += 1u;
+        if (f32_exp >= 0xFFu) return sign ? -INFINITY : INFINITY;
+    }
+    uint f32_bits = (sign << 31) | (f32_exp << 23) | f32_frac;
+    return as_type<float>(f32_bits);
+}
+
+inline ulong f32_to_f64_bits(float f) {
+    uint bits = as_type<uint>(f);
+    ulong sign = ulong(bits >> 31) << 63;
+    uint exp32 = (bits >> 23) & 0xFFu;
+    uint frac32 = bits & 0x7FFFFFu;
+    if (exp32 == 0u) {
+        if (frac32 == 0u) return sign;
+        int e = -126;
+        uint m = frac32;
+        while ((m & 0x800000u) == 0u) { m <<= 1; e--; }
+        m &= 0x7FFFFFu;
+        ulong exp64 = ulong(e + 1023) << 52;
+        return sign | exp64 | (ulong(m) << 29);
+    }
+    if (exp32 == 0xFFu) {
+        return sign | (0x7FFul << 52) | (ulong(frac32) << 29);
+    }
+    ulong exp64 = ulong(int(exp32) - 127 + 1023) << 52;
+    return sign | exp64 | (ulong(frac32) << 29);
+}
+
+inline float wrap_phase_f(float x) {
+    if (!isfinite(x)) return 0.0f;
+    float y = fmod(x + PI_F, TWO_PI_F);
+    if (y < 0.0f) y += TWO_PI_F;
+    return y - PI_F;
+}
+
+inline uint bit_reverse_u(uint x, uint bits) {
+    return reverse_bits(x) >> (32u - bits);
+}
+
+inline void fft_tg_radix2(threadgroup float2* buf, uint N, uint log2N, uint tid, uint tpg, bool inverse) {
+    for (uint i = tid; i < N; i += tpg) {
+        uint j = bit_reverse_u(i, log2N);
+        if (i < j) {
+            float2 tmp = buf[i];
+            buf[i] = buf[j];
+            buf[j] = tmp;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float angSign = inverse ? TWO_PI_F : -TWO_PI_F;
+    uint halfN = N >> 1;
+    for (uint len = 2u; len <= N; len <<= 1u) {
+        uint halfLen = len >> 1u;
+        float step = angSign / float(len);
+        for (uint b = tid; b < halfN; b += tpg) {
+            uint block = b / halfLen;
+            uint j = b - block * halfLen;
+            uint idx0 = block * len + j;
+            uint idx1 = idx0 + halfLen;
+            float theta = step * float(j);
+            float s = sin(theta);
+            float c = cos(theta);
+            float2 u = buf[idx0];
+            float2 v = buf[idx1];
+            float2 t = float2(v.x * c - v.y * s, v.x * s + v.y * c);
+            buf[idx0] = u + t;
+            buf[idx1] = u - t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (inverse) {
+        float invN = 1.0f / float(N);
+        for (uint i = tid; i < N; i += tpg) {
+            buf[i] *= invN;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// 1. Utility: Convert float32 buffer to float64 buffer on GPU
+kernel void audio_f32_to_f64(
+    device const float* src [[buffer(0)]],
+    device ulong* dst       [[buffer(1)]],
+    constant uint& count    [[buffer(2)]],
+    uint gid                [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    dst[gid] = f32_to_f64_bits(src[gid]);
+}
+
+// 2. Polyphase Kaiser Resampler (f64 host arrays -> f64 output directly via UMA!)
+struct ResampleParams {
+    uint channels;
+    uint srcFrames;
+    uint srcStride;
+    uint dstFrames;
+    uint dstStride;
+    uint numPhases;
+    uint supportInt;
+    uint taps;
+    float invRatio;
+};
+
+kernel void audio_polyphase_resample_f64(
+    device const ulong* src      [[buffer(0)]],
+    device const ulong* lut      [[buffer(1)]],
+    device ulong* dst            [[buffer(2)]],
+    constant ResampleParams& p   [[buffer(3)]],
+    uint2 gid                    [[thread_position_in_grid]]
+) {
+    uint outIdx = gid.x;
+    uint ch = gid.y;
+    if (outIdx >= p.dstFrames || ch >= p.channels) return;
+
+    ulong num = ulong(outIdx) * ulong(p.srcFrames);
+    int center = int(num / ulong(p.dstFrames));
+    float frac = float(num % ulong(p.dstFrames)) / float(p.dstFrames);
+    float pf = frac * float(p.numPhases);
+    uint p0 = uint(floor(pf));
+    if (p0 >= p.numPhases) p0 = p.numPhases - 1u;
+    float alpha = pf - float(p0);
+    float oneMinusA = 1.0f - alpha;
+
+    uint row0 = p0 * p.taps;
+    uint row1 = (p0 + 1u) * p.taps;
+    uint srcBase = ch * p.srcStride;
+    int basePos = center - int(p.supportInt);
+
+    float acc = 0.0f;
+    if (basePos >= 0 && (basePos + int(p.taps)) <= int(p.srcFrames)) {
+        for (uint t = 0u; t < p.taps; t++) {
+            float w = f64_bits_to_f32(lut[row0 + t]) * oneMinusA + f64_bits_to_f32(lut[row1 + t]) * alpha;
+            float s = f64_bits_to_f32(src[srcBase + uint(basePos + int(t))]);
+            acc = fma(s, w, acc);
+        }
+    } else {
+        float wSum = 0.0f;
+        for (uint t = 0u; t < p.taps; t++) {
+            int pos = basePos + int(t);
+            if (pos >= 0 && pos < int(p.srcFrames)) {
+                float w = f64_bits_to_f32(lut[row0 + t]) * oneMinusA + f64_bits_to_f32(lut[row1 + t]) * alpha;
+                float s = f64_bits_to_f32(src[srcBase + uint(pos)]);
+                acc = fma(s, w, acc);
+                wSum += w;
+            }
+        }
+        acc = (fabs(wSum) > 1.0e-12f) ? (acc / wSum) : 0.0f;
+    }
+    dst[ch * p.dstStride + outIdx] = f32_to_f64_bits(acc);
+}
+
+// 3. Batched STFT (1 threadgroup per frame, up to N=4096 in threadgroup memory)
+struct StftParams {
+    uint frameCount;
+    uint fftSize;
+    uint log2N;
+    uint hopSize;
+    uint numFrames;
+    uint bins;
+    uint center;
+};
+
+inline float sample_reflect_f64(device const ulong* src, uint len, int idx) {
+    if (len <= 1u) return (len == 1u) ? f64_bits_to_f32(src[0]) : 0.0f;
+    int r = idx;
+    while (r < 0 || r >= int(len)) {
+        if (r < 0) r = -r;
+        if (r >= int(len)) r = 2 * int(len) - 2 - r;
+    }
+    return f64_bits_to_f32(src[uint(r)]);
+}
+
+kernel void audio_stft_batch_f64(
+    device const ulong* src      [[buffer(0)]],
+    device const ulong* win      [[buffer(1)]],
+    device ulong* outReal        [[buffer(2)]],
+    device ulong* outImag        [[buffer(3)]],
+    constant StftParams& p       [[buffer(4)]],
+    threadgroup float2* sBuf     [[threadgroup(0)]],
+    uint tgId                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint tpg                     [[threads_per_threadgroup]]
+) {
+    if (tgId >= p.numFrames) return;
+    int start = int(tgId * p.hopSize) - (p.center != 0u ? int(p.fftSize >> 1u) : 0);
+    for (uint n = tid; n < p.fftSize; n += tpg) {
+        int idx = start + int(n);
+        float s = 0.0f;
+        if (p.center != 0u) {
+            s = sample_reflect_f64(src, p.frameCount, idx);
+        } else if (idx >= 0 && idx < int(p.frameCount)) {
+            s = f64_bits_to_f32(src[uint(idx)]);
+        }
+        float w = f64_bits_to_f32(win[n]);
+        sBuf[n] = float2(s * w, 0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    fft_tg_radix2(sBuf, p.fftSize, p.log2N, tid, tpg, false);
+
+    uint base = tgId * p.bins;
+    for (uint k = tid; k < p.bins; k += tpg) {
+        outReal[base + k] = f32_to_f64_bits(sBuf[k].x);
+        outImag[base + k] = f32_to_f64_bits(sBuf[k].y);
+    }
+}
+
+// 4. 2D Tensor Matrix Multiply C[M, N] = A[M, K] @ B[K, N] (f64 UMA buffers!)
+struct MatmulParams {
+    uint M;
+    uint K;
+    uint N;
+    uint transB;
+};
+
+kernel void audio_tensor_matmul_f64(
+    device const ulong* A        [[buffer(0)]],
+    device const ulong* B        [[buffer(1)]],
+    device ulong* C              [[buffer(2)]],
+    constant MatmulParams& p     [[buffer(3)]],
+    uint2 gid                    [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    if (row >= p.M || col >= p.N) return;
+
+    uint aBase = row * p.K;
+    float acc = 0.0f;
+    if (p.transB == 0u) {
+        for (uint k = 0u; k < p.K; k++) {
+            acc = fma(f64_bits_to_f32(A[aBase + k]), f64_bits_to_f32(B[k * p.N + col]), acc);
+        }
+    } else {
+        uint bBase = col * p.K;
+        for (uint k = 0u; k < p.K; k++) {
+            acc = fma(f64_bits_to_f32(A[aBase + k]), f64_bits_to_f32(B[bBase + k]), acc);
+        }
+    }
+    C[row * p.N + col] = f32_to_f64_bits(acc);
+}
+
+// 5. Batched YIN CMND Pitch Tracker (1 threadgroup per frame, parallel lags!)
+struct YinParams {
+    uint srcFrames;
+    uint frameLen;
+    uint hopLen;
+    uint numFrames;
+    uint minTau;
+    uint maxTau;
+    float sampleRate;
+    float threshold;
+};
+
+kernel void audio_yin_cmnd_f64(
+    device const ulong* src      [[buffer(0)]],
+    device ulong* outHz          [[buffer(1)]],
+    device ulong* outVoiced      [[buffer(2)]],
+    constant YinParams& p        [[buffer(3)]],
+    threadgroup float* sDiff     [[threadgroup(0)]],
+    uint tgId                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint tpg                     [[threads_per_threadgroup]]
+) {
+    if (tgId >= p.numFrames) return;
+    int start = int(tgId * p.hopLen) - int(p.frameLen >> 1u);
+    uint halfLen = p.frameLen >> 1u;
+    uint lagCount = p.maxTau + 1u;
+
+    for (uint tau = tid; tau < lagCount; tau += tpg) {
+        if (tau == 0u) {
+            sDiff[0] = 0.0f;
+        } else {
+            float sum = 0.0f;
+            for (uint j = 0u; j < halfLen; j++) {
+                int p0 = start + int(j);
+                int p1 = p0 + int(tau);
+                float x0 = (p0 >= 0 && p0 < int(p.srcFrames)) ? f64_bits_to_f32(src[uint(p0)]) : 0.0f;
+                float x1 = (p1 >= 0 && p1 < int(p.srcFrames)) ? f64_bits_to_f32(src[uint(p1)]) : 0.0f;
+                float d = x0 - x1;
+                sum = fma(d, d, sum);
+            }
+            sDiff[tau] = sum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float running = 0.0f;
+        sDiff[0] = 1.0f;
+        for (uint tau = 1u; tau <= p.maxTau; tau++) {
+            running += sDiff[tau];
+            sDiff[tau] = (running > 1.0e-15f) ? (sDiff[tau] * float(tau) / running) : 1.0f;
+        }
+
+        int chosen = -1;
+        uint t = p.minTau;
+        while (t <= p.maxTau) {
+            if (sDiff[t] < p.threshold) {
+                while ((t + 1u) <= p.maxTau && sDiff[t + 1u] < sDiff[t]) {
+                    t++;
+                }
+                chosen = int(t);
+                break;
+            }
+            t++;
+        }
+
+        float hz = 0.0f;
+        float voiced = 0.0f;
+        if (chosen < 0) {
+            uint bestIdx = p.minTau;
+            float bestVal = sDiff[p.minTau];
+            for (uint k = p.minTau + 1u; k <= p.maxTau; k++) {
+                if (sDiff[k] < bestVal) {
+                    bestVal = sDiff[k];
+                    bestIdx = k;
+                }
+            }
+            chosen = int(bestIdx);
+            voiced = (bestVal < p.threshold) ? 1.0f : 0.0f;
+        } else {
+            voiced = 1.0f;
+        }
+
+        float betterTau = float(chosen);
+        if (chosen > int(p.minTau) && chosen < int(p.maxTau)) {
+            float y0 = sDiff[chosen - 1];
+            float y1 = sDiff[chosen];
+            float y2 = sDiff[chosen + 1];
+            float denom = y0 - 2.0f * y1 + y2;
+            if (fabs(denom) > 1.0e-12f) {
+                float shift = clamp(0.5f * (y0 - y2) / denom, -0.5f, 0.5f);
+                betterTau += shift;
+            }
+        }
+        if (betterTau > 0.0f) {
+            hz = p.sampleRate / betterTau;
+        }
+        outHz[tgId] = f32_to_f64_bits(hz);
+        outVoiced[tgId] = f32_to_f64_bits(voiced);
+    }
+}
+
+// 6. Flexion R3 Stereo Phase-Locked — Pass 1: Cubic Hermite + Hann + Packed Stereo Forward FFT
+struct FlexionScaleParams {
+    uint srcFrames;
+    uint srcStride;
+    uint outFrames;
+    uint fftSize;
+    uint log2N;
+    uint bins;
+    uint synthHop;
+    uint numFrames;
+    uint minActive;
+    uint maxActive;
+    uint phaseLocking;
+    uint isShort;
+    float analysisHop;
+    float transientThreshold;
+};
+
+inline float cubic_hermite_sample(device const ulong* src, uint base, uint len, float pos) {
+    int i = int(floor(pos));
+    float frac = pos - float(i);
+    int i0 = clamp(i - 1, 0, int(len) - 1);
+    int i1 = clamp(i,     0, int(len) - 1);
+    int i2 = clamp(i + 1, 0, int(len) - 1);
+    int i3 = clamp(i + 2, 0, int(len) - 1);
+    float y0 = f64_bits_to_f32(src[base + uint(i0)]);
+    float y1 = f64_bits_to_f32(src[base + uint(i1)]);
+    float y2 = f64_bits_to_f32(src[base + uint(i2)]);
+    float y3 = f64_bits_to_f32(src[base + uint(i3)]);
+    float c0 = y1;
+    float c1 = 0.5f * (y2 - y0);
+    float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * frac + c2) * frac + c1) * frac + c0;
+}
+
+kernel void flexion_stereo_analysis_fft_f32(
+    device const ulong* src         [[buffer(0)]],
+    device const float* win         [[buffer(1)]],
+    device float4* specOut          [[buffer(2)]],
+    constant FlexionScaleParams& p  [[buffer(3)]],
+    threadgroup float2* sBuf        [[threadgroup(0)]],
+    uint tgId                       [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint tpg                        [[threads_per_threadgroup]]
+) {
+    if (tgId >= p.numFrames) return;
+    float aStart = float(tgId) * p.analysisHop - float(p.fftSize >> 1u);
+    uint baseR = p.srcStride;
+
+    for (uint n = tid; n < p.fftSize; n += tpg) {
+        float pos = aStart + float(n);
+        float w = win[n];
+        float sL = cubic_hermite_sample(src, 0u, p.srcFrames, pos);
+        float sR = cubic_hermite_sample(src, baseR, p.srcFrames, pos);
+        sBuf[n] = float2(sL * w, sR * w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    fft_tg_radix2(sBuf, p.fftSize, p.log2N, tid, tpg, false);
+
+    uint outBase = tgId * p.bins;
+    for (uint k = tid; k < p.bins; k += tpg) {
+        uint mk = (k == 0u) ? 0u : (p.fftSize - k);
+        float2 zk = sBuf[k];
+        float2 zmk = sBuf[mk];
+        float rL = 0.5f * (zk.x + zmk.x);
+        float iL = 0.5f * (zk.y - zmk.y);
+        float rR = 0.5f * (zk.y + zmk.y);
+        float iR = 0.5f * (zmk.x - zk.x);
+        specOut[outBase + k] = float4(rL, iL, rR, iR);
+    }
+}
+
+// 7. Flexion R3 Stereo Phase-Locked — Pass 2: Phase Propagation + Peak Locking + Band Packing
+// Single threadgroup of 256 threads iterating f = 0..numFrames-1 with barrier synchronization.
+kernel void flexion_stereo_phase_prop_f32(
+    device const float4* specIn     [[buffer(0)]],
+    device const float* bandWeights [[buffer(1)]],
+    device float2* synthSpec        [[buffer(2)]],
+    device float* prevState         [[buffer(3)]], // [0..bins-1]=prevAPh, [bins..2*bins-1]=prevSPh, [2*bins..3*bins-1]=prevMag
+    constant FlexionScaleParams& p  [[buffer(4)]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint tpg                        [[threads_per_threadgroup]]
+) {
+    threadgroup float curMag[2050];
+    threadgroup float curPhase[2050];
+    threadgroup float synthPhase[2050];
+    threadgroup float fluxPart[256];
+    threadgroup uint  transientFlag;
+
+    uint bins = p.bins;
+    device float* prevAPh = prevState;
+    device float* prevSPh = prevState + bins;
+    device float* prevMag = prevState + 2u * bins;
+
+    for (uint k = tid; k < bins; k += tpg) {
+        prevAPh[k] = 0.0f;
+        prevSPh[k] = 0.0f;
+        prevMag[k] = 0.0f;
+        curMag[k] = 0.0f;
+        curPhase[k] = 0.0f;
+        synthPhase[k] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float omegaStep = TWO_PI_F / float(p.fftSize);
+    float invAnalysisHop = 1.0f / p.analysisHop;
+    float synthHopF = float(p.synthHop);
+    uint halfFft = p.fftSize >> 1u;
+    uint lo = p.minActive;
+    uint hi = p.maxActive;
+    uint pStart = (lo + 1u < 1u) ? 1u : (lo + 1u);
+    uint pEnd = (hi > 0u && hi - 1u < bins - 1u) ? (hi - 1u) : (bins - 2u);
+
+    for (uint f = 0u; f < p.numFrames; f++) {
+        uint inBase = f * bins;
+        uint outBase = f * p.fftSize;
+
+        // Zero packed output spectrum
+        for (uint n = tid; n < p.fftSize; n += tpg) {
+            synthSpec[outBase + n] = float2(0.0f, 0.0f);
+        }
+
+        // Compute sum-spectrum magnitude, phase, and transient flux
+        float localFlux = 0.0f;
+        for (uint k = lo + tid; k <= hi; k += tpg) {
+            float4 sp = specIn[inBase + k];
+            float sr = sp.x + sp.z;
+            float si = sp.y + sp.w;
+            float m = sqrt(sr * sr + si * si);
+            curMag[k] = m;
+            curPhase[k] = (m > 1.0e-12f) ? atan2(si, sr) : 0.0f;
+            if (p.isShort != 0u && f > 0u) {
+                float d = m - prevMag[k];
+                if (d > 0.0f) localFlux += d;
+            }
+        }
+        if (p.isShort != 0u) {
+            fluxPart[tid] = localFlux;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint tr = 0u;
+            if (p.isShort != 0u && f > 0u) {
+                float totalFlux = 0.0f;
+                for (uint i = 0u; i < tpg; i++) totalFlux += fluxPart[i];
+                if (totalFlux > p.transientThreshold) tr = 1u;
+            }
+            transientFlag = tr;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool resetPh = (f == 0u) || (transientFlag != 0u);
+        for (uint k = lo + tid; k <= hi; k += tpg) {
+            if (resetPh) {
+                synthPhase[k] = curPhase[k];
+            } else {
+                float omega = omegaStep * float(k);
+                float expectedAdv = omega * p.analysisHop;
+                float dev = wrap_phase_f(curPhase[k] - prevAPh[k] - expectedAdv);
+                float trueFreq = omega + dev * invAnalysisHop;
+                synthPhase[k] = wrap_phase_f(prevSPh[k] + trueFreq * synthHopF);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Race-free rigid peak phase locking (exact ascending peak priority!)
+        if (!resetPh && p.phaseLocking != 0u && (hi - lo) >= 4u) {
+            for (uint k = lo + tid; k <= hi; k += tpg) {
+                float locked = synthPhase[k];
+                if (k >= pStart && k <= pEnd) {
+                    int pLo = max(int(pStart), int(k) - 2);
+                    int pHi = min(int(pEnd), int(k) + 2);
+                    float mK = curMag[k];
+                    for (int pk = pLo; pk <= pHi; pk++) {
+                        if (pk == int(k)) continue;
+                        float mCur = curMag[pk];
+                        if (mCur > curMag[pk - 1] && mCur >= curMag[pk + 1] && mCur > 1.0e-12f && mK <= mCur) {
+                            locked = wrap_phase_f(curPhase[k] + (synthPhase[pk] - curPhase[pk]));
+                        }
+                    }
+                }
+                // Store temporarily in prevSPh[k] (already read above!), then copy back
+                prevSPh[k] = locked;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k = lo + tid; k <= hi; k += tpg) {
+                synthPhase[k] = prevSPh[k];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Rotate L & R by common phase delta, apply band weight, pack Y = L_hat + j*R_hat
+        for (uint k = lo + tid; k <= hi; k += tpg) {
+            float m = curMag[k];
+            float cPh = curPhase[k];
+            float sPh = synthPhase[k];
+            prevAPh[k] = cPh;
+            prevSPh[k] = sPh;
+            prevMag[k] = m;
+
+            float rot = (m > 1.0e-12f) ? (sPh - cPh) : 0.0f;
+            float cosRot = cos(rot);
+            float sinRot = sin(rot);
+            float wBand = bandWeights[k];
+
+            float4 sp = specIn[inBase + k];
+            float nLr = (sp.x * cosRot - sp.y * sinRot) * wBand;
+            float nLi = (sp.x * sinRot + sp.y * cosRot) * wBand;
+            float nRr = (sp.z * cosRot - sp.w * sinRot) * wBand;
+            float nRi = (sp.z * sinRot + sp.w * cosRot) * wBand;
+
+            if (k == 0u || k == halfFft) {
+                synthSpec[outBase + k] = float2(nLr, nRr);
+            } else {
+                uint mk = p.fftSize - k;
+                synthSpec[outBase + k] = float2(nLr - nRi, nLi + nRr);
+                synthSpec[outBase + mk] = float2(nLr + nRi, nRr - nLi);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// 8. Flexion R3 Stereo Phase-Locked — Pass 3: Packed Stereo Inverse FFT
+kernel void flexion_stereo_synth_ifft_f32(
+    device float2* synthSpec        [[buffer(0)]],
+    constant FlexionScaleParams& p  [[buffer(1)]],
+    threadgroup float2* sBuf        [[threadgroup(0)]],
+    uint tgId                       [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint tpg                        [[threads_per_threadgroup]]
+) {
+    if (tgId >= p.numFrames) return;
+    uint base = tgId * p.fftSize;
+    for (uint n = tid; n < p.fftSize; n += tpg) {
+        sBuf[n] = synthSpec[base + n];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    fft_tg_radix2(sBuf, p.fftSize, p.log2N, tid, tpg, true);
+
+    for (uint n = tid; n < p.fftSize; n += tpg) {
+        synthSpec[base + n] = sBuf[n];
+    }
+}
+
+// 9. Flexion R3 Stereo Phase-Locked — Pass 4: 4-Frame Race-Free OLA Gather & Scale Accumulation
+kernel void flexion_stereo_ola_gather_f32(
+    device const float2* timeFrames [[buffer(0)]],
+    device const float* win         [[buffer(1)]],
+    device float* accumL            [[buffer(2)]],
+    device float* accumR            [[buffer(3)]],
+    constant FlexionScaleParams& p  [[buffer(4)]],
+    uint outIdx                     [[thread_position_in_grid]]
+) {
+    if (outIdx >= p.outFrames) return;
+    uint pos = outIdx + (p.fftSize >> 1u);
+    int fMax = int(pos / p.synthHop);
+    float2 acc = float2(0.0f, 0.0f);
+    float norm = 0.0f;
+
+    for (int df = 0; df < 4; df++) {
+        int f = fMax - df;
+        if (f < 0 || f >= int(p.numFrames)) continue;
+        int m = int(pos) - f * int(p.synthHop);
+        if (m < 0 || m >= int(p.fftSize)) continue;
+        float w = win[m];
+        float2 y = timeFrames[uint(f) * p.fftSize + uint(m)];
+        acc = fma(y, float2(w, w), acc);
+        norm = fma(w, w, norm);
+    }
+
+    if (norm > 1.0e-12f) {
+        float invNorm = 1.0f / norm;
+        accumL[outIdx] += acc.x * invNorm;
+        accumR[outIdx] += acc.y * invNorm;
+    }
+}
+
+// 10. Fused Tiled 16x16 Spectral Projection (Mel / Chroma directly from complex/power STFT!)
+// Zero CPU energyMat build; decodes each f64 element only ONCE per 16x16 threadgroup tile!
+struct SpecProjParams {
+    uint frames;
+    uint bins;
+    uint outCols;
+    uint mode; // 0=complex r^2+i^2, 1=complex r^2+i^2 (DC=0), 2=power abs(r), 3=mag r^2 (DC=0)
+};
+
+kernel void audio_spectral_proj_f64(
+    device const ulong* specRe   [[buffer(0)]],
+    device const ulong* specIm   [[buffer(1)]],
+    device const ulong* weights  [[buffer(2)]], // [outCols, bins]
+    device ulong* outMat         [[buffer(3)]], // [frames, outCols]
+    constant SpecProjParams& p   [[buffer(4)]],
+    uint2 gid                    [[thread_position_in_grid]],
+    uint2 lid                    [[thread_position_in_threadgroup]],
+    uint2 tgid                   [[threadgroup_position_in_grid]]
+) {
+    threadgroup float tileE[16][16];
+    threadgroup float tileW[16][16];
+
+    uint col = tgid.x * 16u + lid.x; // outCol (0..outCols-1)
+    uint row = tgid.y * 16u + lid.y; // frame  (0..frames-1)
+
+    float acc = 0.0f;
+    uint numTiles = (p.bins + 15u) / 16u;
+    for (uint t = 0u; t < numTiles; t++) {
+        uint kE = t * 16u + lid.x;
+        float eVal = 0.0f;
+        if (row < p.frames && kE < p.bins) {
+            if ((p.mode == 1u || p.mode == 3u) && kE == 0u) {
+                eVal = 0.0f;
+            } else {
+                uint idx = row * p.bins + kE;
+                float r = f64_bits_to_f32(specRe[idx]);
+                if (p.mode == 0u || p.mode == 1u) {
+                    float im = f64_bits_to_f32(specIm[idx]);
+                    eVal = r * r + im * im;
+                } else if (p.mode == 2u) {
+                    eVal = fabs(r);
+                } else {
+                    eVal = r * r;
+                }
+            }
+        }
+        tileE[lid.y][lid.x] = eVal;
+
+        uint kW = t * 16u + lid.y;
+        float wVal = 0.0f;
+        if (col < p.outCols && kW < p.bins) {
+            wVal = f64_bits_to_f32(weights[col * p.bins + kW]);
+        }
+        tileW[lid.y][lid.x] = wVal;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 16u; kk++) {
+            acc = fma(tileE[lid.y][kk], tileW[kk][lid.x], acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < p.frames && col < p.outCols) {
+        outMat[row * p.outCols + col] = f32_to_f64_bits(acc);
+    }
+}
+
+// 11. Direct GPU Stereo f32 -> Planar f64 Polyphase Kaiser Resampler (zero intermediate host copy!)
+kernel void audio_polyphase_resample_stereo_f32_to_f64(
+    device const float* srcL     [[buffer(0)]],
+    device const float* srcR     [[buffer(1)]],
+    device const float* lut      [[buffer(2)]],
+    device ulong* dstF64         [[buffer(3)]],
+    constant ResampleParams& p   [[buffer(4)]],
+    uint2 gid                    [[thread_position_in_grid]]
+) {
+    uint outIdx = gid.x;
+    uint ch = gid.y;
+    if (outIdx >= p.dstFrames || ch >= 2u) return;
+
+    device const float* src = (ch == 0u) ? srcL : srcR;
+    ulong num = ulong(outIdx) * ulong(p.srcFrames);
+    int center = int(num / ulong(p.dstFrames));
+    float frac = float(num % ulong(p.dstFrames)) / float(p.dstFrames);
+    float pf = frac * float(p.numPhases);
+    uint p0 = uint(floor(pf));
+    if (p0 >= p.numPhases) p0 = p.numPhases - 1u;
+    float alpha = pf - float(p0);
+    float oneMinusA = 1.0f - alpha;
+
+    uint row0 = p0 * p.taps;
+    uint row1 = (p0 + 1u) * p.taps;
+    int basePos = center - int(p.supportInt);
+
+    float acc = 0.0f;
+    if (basePos >= 0 && (basePos + int(p.taps)) <= int(p.srcFrames)) {
+        for (uint t = 0u; t < p.taps; t++) {
+            float w = lut[row0 + t] * oneMinusA + lut[row1 + t] * alpha;
+            acc = fma(src[uint(basePos + int(t))], w, acc);
+        }
+    } else {
+        float wSum = 0.0f;
+        for (uint t = 0u; t < p.taps; t++) {
+            int pos = basePos + int(t);
+            if (pos >= 0 && pos < int(p.srcFrames)) {
+                float w = lut[row0 + t] * oneMinusA + lut[row1 + t] * alpha;
+                acc = fma(src[uint(pos)], w, acc);
+                wSum += w;
+            }
+        }
+        acc = (fabs(wSum) > 1.0e-12f) ? (acc / wSum) : 0.0f;
+    }
+    dstF64[ch * p.dstStride + outIdx] = f32_to_f64_bits(acc);
+}
+\0" as ptr
+end.
+
+func audioGpuAvailable() -> bool:
+    out metal_is_available()
+end.
+
+func emptyAudioGpuContext() -> AudioGpuContext:
+    out AudioGpuContext(
+        dev: MetalDevice(device_ptr: 0 as ptr, queue_ptr: 0 as ptr, name: "None"),
+        libPtr: 0 as ptr,
+        pipeResample: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeResampleF32Stereo: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeStft: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeMatmul: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeSpecProj: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeYin: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeFlexAnalysis: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeFlexPhase: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeFlexSynth: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeFlexOla: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        pipeF32ToF64: MetalPipeline(pipeline_ptr: 0 as ptr, name: "none"),
+        active: false
+    )
+end.
+
+func audioGpuInit() -> AudioGpuContext:
+    if !metal_is_available() do
+        out emptyAudioGpuContext()
+    end
+    initAudioGpuSelectors()
+    let devPtr = metal_init()
+    if devPtr.device_ptr == (0 as ptr) || devPtr.queue_ptr == (0 as ptr) do
+        out emptyAudioGpuContext()
+    end
+    let dev = MetalDevice(device_ptr: devPtr.device_ptr, queue_ptr: devPtr.queue_ptr, name: devPtr.name)
+    let lib = metal_compile_library(&dev, audioGpuMslSource())
+    if lib == (0 as ptr) do
+        out emptyAudioGpuContext()
+    end
+
+    let pResample = metal_create_pipeline(&dev, lib, "audio_polyphase_resample_f64\0" as ptr)
+    let pResampleF32 = metal_create_pipeline(&dev, lib, "audio_polyphase_resample_stereo_f32_to_f64\0" as ptr)
+    let pStft = metal_create_pipeline(&dev, lib, "audio_stft_batch_f64\0" as ptr)
+    let pMatmul = metal_create_pipeline(&dev, lib, "audio_tensor_matmul_f64\0" as ptr)
+    let pSpecProj = metal_create_pipeline(&dev, lib, "audio_spectral_proj_f64\0" as ptr)
+    let pYin = metal_create_pipeline(&dev, lib, "audio_yin_cmnd_f64\0" as ptr)
+    let pFlexA = metal_create_pipeline(&dev, lib, "flexion_stereo_analysis_fft_f32\0" as ptr)
+    let pFlexP = metal_create_pipeline(&dev, lib, "flexion_stereo_phase_prop_f32\0" as ptr)
+    let pFlexS = metal_create_pipeline(&dev, lib, "flexion_stereo_synth_ifft_f32\0" as ptr)
+    let pFlexO = metal_create_pipeline(&dev, lib, "flexion_stereo_ola_gather_f32\0" as ptr)
+    let pConv = metal_create_pipeline(&dev, lib, "audio_f32_to_f64\0" as ptr)
+
+    let ok = pResample.pipeline_ptr != (0 as ptr) &
+             pResampleF32.pipeline_ptr != (0 as ptr) &
+             pStft.pipeline_ptr != (0 as ptr) &
+             pMatmul.pipeline_ptr != (0 as ptr) &
+             pSpecProj.pipeline_ptr != (0 as ptr) &
+             pYin.pipeline_ptr != (0 as ptr) &
+             pFlexA.pipeline_ptr != (0 as ptr) &
+             pFlexP.pipeline_ptr != (0 as ptr) &
+             pFlexS.pipeline_ptr != (0 as ptr) &
+             pFlexO.pipeline_ptr != (0 as ptr) &
+             pConv.pipeline_ptr != (0 as ptr)
+
+    if !ok do
+        objc_msgSend(lib, gSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        out emptyAudioGpuContext()
+    end
+
+    out AudioGpuContext(
+        dev: dev,
+        libPtr: lib,
+        pipeResample: pResample,
+        pipeResampleF32Stereo: pResampleF32,
+        pipeStft: pStft,
+        pipeMatmul: pMatmul,
+        pipeSpecProj: pSpecProj,
+        pipeYin: pYin,
+        pipeFlexAnalysis: pFlexA,
+        pipeFlexPhase: pFlexP,
+        pipeFlexSynth: pFlexS,
+        pipeFlexOla: pFlexO,
+        pipeF32ToF64: pConv,
+        active: true
+    )
+end.
+
+func audioGpuIsReady(ctx: &AudioGpuContext) -> bool:
+    out ctx.active & ctx.dev.queue_ptr != (0 as ptr) & ctx.libPtr != (0 as ptr)
+end.
+
+func releasePipeline(p: ptr):
+    if p != (0 as ptr) do
+        objc_msgSend(p, gSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+    out 0
+end.
+
+func audioGpuShutdown(ref ctx: AudioGpuContext):
+    if !ctx.active do out 0 end
+    initAudioGpuSelectors()
+    releasePipeline(ctx.pipeResample.pipeline_ptr)
+    releasePipeline(ctx.pipeResampleF32Stereo.pipeline_ptr)
+    releasePipeline(ctx.pipeStft.pipeline_ptr)
+    releasePipeline(ctx.pipeMatmul.pipeline_ptr)
+    releasePipeline(ctx.pipeSpecProj.pipeline_ptr)
+    releasePipeline(ctx.pipeYin.pipeline_ptr)
+    releasePipeline(ctx.pipeFlexAnalysis.pipeline_ptr)
+    releasePipeline(ctx.pipeFlexPhase.pipeline_ptr)
+    releasePipeline(ctx.pipeFlexSynth.pipeline_ptr)
+    releasePipeline(ctx.pipeFlexOla.pipeline_ptr)
+    releasePipeline(ctx.pipeF32ToF64.pipeline_ptr)
+    if ctx.libPtr != (0 as ptr) do
+        objc_msgSend(ctx.libPtr, gSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+    ctx.libPtr = 0 as ptr
+    ctx.active = false
+    out 0
+end.
+
+# Helper: integer log2 for power-of-two FFT sizes
+func gpuLog2Int(n: int) -> int:
+    var v = n
+    var r = 0
+    when v > 1 loop
+        v = v / 2
+        r = r + 1
+    end
+    out r
+end.
+
+# Helper: pointer to raw f64 payload of a Vir allocFloatArray (skips 16-byte [len, cap] header)
+func floatArrayDataPtr(arr: ptr) -> ptr:
+    out ((arr as int) + 16) as ptr
+end.
+
+# Helper: write a uint32 into a byte buffer at byteOffset
+func writeU32(buf: ptr, byteOffset: int, val: int):
+    let addr = (buf as int) + byteOffset
+    native_write_u8(addr, 0, val and 255)
+    native_write_u8(addr, 1, (val shr 8) and 255)
+    native_write_u8(addr, 2, (val shr 16) and 255)
+    native_write_u8(addr, 3, (val shr 24) and 255)
+    out 0
+end.
+
+# Helper: write IEEE-754 float32 bits from a Vir f64 float at byteOffset
+func writeF32FromF64(buf: ptr, byteOffset: int, val: float):
+    var tmp = alloc(8) as ptr
+    native_store of (float)(tmp, 0, val)
+    let u = native_read_i64(tmp as int, 0)
+    let sign = (u shr 63) and 1
+    let rawExp = (u shr 52) and 2047
+    let frac = u and 4503599627370495
+    var bits32 = 0
+    if rawExp == 0 do
+        bits32 = sign shl 31
+    eif rawExp == 2047 do
+        bits32 = (sign shl 31) or (255 shl 23) or ((frac shr 29) and 8388607)
+    else
+        let exp = rawExp - 1023
+        if exp < -126 do
+            bits32 = sign shl 31
+        eif exp > 127 do
+            bits32 = (sign shl 31) or (255 shl 23)
+        else
+            let e32 = exp + 127
+            let f32 = (frac shr 29) and 8388607
+            bits32 = (sign shl 31) or (e32 shl 23) or f32
+        end
+    end
+    writeU32(buf, byteOffset, bits32)
+    out 0
+end.
+
+# ═══════════════════════════════════════════════════════════════════════
+# 1. GPU Polyphase Kaiser Resampler
+# ═══════════════════════════════════════════════════════════════════════
+
+func polyphaseResampleGpu:
+    ref ctx: AudioGpuContext
+    in  src: &AudioBuffer
+        targetFrames: int
+        targetSampleRate: int
+        halfTaps: int
+        kaiserBeta: float
+        cutoffRatio: float
+    if !audioBufferIsValid(src) || src.frameCount <= 0 || targetFrames <= 0 || targetSampleRate <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if !audioGpuIsReady(ctx) || targetFrames < 4096 do
+        out polyphaseResampleBuffer(src, targetFrames, targetSampleRate, halfTaps, kaiserBeta, cutoffRatio)
+    end
+    if targetFrames == src.frameCount do
+        let copy = audioBufferClone(src)
+        out AudioBuffer(
+            samples: copy.samples,
+            channels: copy.channels,
+            frameCount: copy.frameCount,
+            frameStride: copy.frameStride,
+            sampleRate: targetSampleRate,
+            layout: copy.layout
+        )
+    end
+
+    let dst = audioBufferCreate(src.channels, targetFrames, targetSampleRate)
+    let ratio = (targetFrames as float) / (src.frameCount as float)
+    let invRatio = (src.frameCount as float) / (targetFrames as float)
+    var cutoff = cutoffRatio
+    if ratio < 1.0 do cutoff = ratio * cutoffRatio end
+    if cutoff < 0.05 do cutoff = 0.05 end
+    if cutoff > 1.0 do cutoff = 1.0 end
+
+    var half = halfTaps
+    if half < 4 do half = 4 end
+    let support = (half as float) / cutoff
+    let supportInt = (mathCeil(support) as int) + 1
+    let taps = 2 * supportInt + 2
+    let numPhases = 256
+    let phasesF = numPhases as float
+    let invI0 = 1.0 / mathBesselI0(kaiserBeta)
+
+    let srcBytes = src.channels * src.frameStride * 8
+    let dstBytes = dst.channels * dst.frameStride * 8
+    let lutCount = (numPhases + 1) * taps
+    let lutBytes = lutCount * 8
+
+    let mbSrc = metal_alloc_buffer(&ctx.dev, srcBytes)
+    let mbLut = metal_alloc_buffer(&ctx.dev, lutBytes)
+    let mbDst = metal_alloc_buffer(&ctx.dev, dstBytes)
+
+    if mbSrc.buf_ptr == (0 as ptr) || mbLut.buf_ptr == (0 as ptr) || mbDst.buf_ptr == (0 as ptr) do
+        metal_free_buffer(mbSrc.buf_ptr)
+        metal_free_buffer(mbLut.buf_ptr)
+        metal_free_buffer(mbDst.buf_ptr)
+        out polyphaseResampleBuffer(src, targetFrames, targetSampleRate, halfTaps, kaiserBeta, cutoffRatio)
+    end
+
+    memcpy(mbSrc.data_ptr, floatArrayDataPtr(src.samples), srcBytes)
+    let lutPtr = mbLut.data_ptr
+    var p = 0
+    when p <= numPhases loop
+        let frac = (p as float) / phasesF
+        let rowBase = p * taps
+        var wSum = 0.0
+        var t = 0
+        when t < taps loop
+            let dist = frac - ((t - supportInt) as float)
+            let norm = dist / support
+            var w = 0.0
+            if mathAbs(norm) < 1.0 do
+                let arg = kaiserBeta * mathSqrt(1.0 - norm * norm)
+                let win = mathBesselI0(arg) * invI0
+                w = cutoff * mathSinc(dist * cutoff) * win
+            end
+            native_store of (float)(lutPtr, rowBase + t, w)
+            wSum = wSum + w
+            t = t + 1
+        end
+        if mathAbs(wSum) > 1.0e-12 do
+            let invSum = 1.0 / wSum
+            var t2 = 0
+            when t2 < taps loop
+                let v = native_load of (float)(lutPtr, rowBase + t2)
+                native_store of (float)(lutPtr, rowBase + t2, v * invSum)
+                t2 = t2 + 1
+            end
+        end
+        p = p + 1
+    end
+
+    arena:
+        let params = alloc(40) as ptr
+        writeU32(params, 0, src.channels)
+        writeU32(params, 4, src.frameCount)
+        writeU32(params, 8, src.frameStride)
+        writeU32(params, 12, targetFrames)
+        writeU32(params, 16, dst.frameStride)
+        writeU32(params, 20, numPhases)
+        writeU32(params, 24, supportInt)
+        writeU32(params, 28, taps)
+        writeF32FromF64(params, 32, invRatio)
+
+        let cmdBuf = objc_msgSend(ctx.dev.queue_ptr, gSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        let enc = objc_msgSend(cmdBuf, gSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeResample.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSrc.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbLut.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbDst.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 36 as ptr, 3 as ptr, 0 as ptr)
+
+        var grid = MetalSize(width: targetFrames, height: src.channels, depth: 1)
+        var group = MetalSize(width: 256, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchThreads, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+
+    memcpy(floatArrayDataPtr(dst.samples), mbDst.data_ptr, dstBytes)
+    metal_free_buffer(mbSrc.buf_ptr)
+    metal_free_buffer(mbLut.buf_ptr)
+    metal_free_buffer(mbDst.buf_ptr)
+    out dst
+end.
+
+# ═══════════════════════════════════════════════════════════════════════
+# 2. GPU 2D Tensor Matrix Multiply C[M, N] = A[M, K] @ B[K, N]
+# ═══════════════════════════════════════════════════════════════════════
+
+func audioTensorMatmulGpu:
+    ref ctx: AudioGpuContext
+    in  aPtr: ptr
+        bPtr: ptr
+        cPtr: ptr
+        m: int
+        k: int
+        n: int
+        transB: bool
+    if !audioGpuIsReady(ctx) || m <= 0 || k <= 0 || n <= 0 do out false end
+    let aBytes = m * k * 8
+    let bBytes = k * n * 8
+    let cBytes = m * n * 8
+    let mbA = metal_alloc_buffer(&ctx.dev, aBytes)
+    let mbB = metal_alloc_buffer(&ctx.dev, bBytes)
+    let mbC = metal_alloc_buffer(&ctx.dev, cBytes)
+    if mbA.buf_ptr == (0 as ptr) || mbB.buf_ptr == (0 as ptr) || mbC.buf_ptr == (0 as ptr) do
+        metal_free_buffer(mbA.buf_ptr)
+        metal_free_buffer(mbB.buf_ptr)
+        metal_free_buffer(mbC.buf_ptr)
+        out false
+    end
+
+    memcpy(mbA.data_ptr, floatArrayDataPtr(aPtr), aBytes)
+    memcpy(mbB.data_ptr, floatArrayDataPtr(bPtr), bBytes)
+
+    arena:
+        let params = alloc(16) as ptr
+        writeU32(params, 0, m)
+        writeU32(params, 4, k)
+        writeU32(params, 8, n)
+        var tb = 0
+        if transB do tb = 1 end
+        writeU32(params, 12, tb)
+
+        let cmdBuf = objc_msgSend(ctx.dev.queue_ptr, gSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        let enc = objc_msgSend(cmdBuf, gSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeMatmul.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbA.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbB.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbC.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 16 as ptr, 3 as ptr, 0 as ptr)
+
+        var grid = MetalSize(width: n, height: m, depth: 1)
+        var gw = 16
+        if n < 16 do gw = n end
+        var gh = 16
+        if m < 16 do gh = m end
+        var group = MetalSize(width: gw, height: gh, depth: 1)
+        objc_msgSend(enc, gSelDispatchThreads, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+
+    memcpy(floatArrayDataPtr(cPtr), mbC.data_ptr, cBytes)
+    metal_free_buffer(mbA.buf_ptr)
+    metal_free_buffer(mbB.buf_ptr)
+    metal_free_buffer(mbC.buf_ptr)
+    out true
+end.
+
+# ═══════════════════════════════════════════════════════════════════════
+# 3. GPU Batched STFT Raw Kernel
+# ═══════════════════════════════════════════════════════════════════════
+
+func audioStftBatchGpu:
+    ref ctx: AudioGpuContext
+    in  monoSamples: ptr
+        frameCount: int
+        fftSize: int
+        hopSize: int
+        winSamples: ptr
+        center: bool
+        numFrames: int
+        outReal: ptr
+        outImag: ptr
+    if !audioGpuIsReady(ctx) || frameCount <= 0 || numFrames <= 0 || fftSize <= 0 || fftSize > 4096 do
+        out false
+    end
+    let bins = (fftSize / 2) + 1
+    let srcBytes = frameCount * 8
+    let winBytes = fftSize * 8
+    let outBytes = numFrames * bins * 8
+
+    let mbSrc = metal_alloc_buffer(&ctx.dev, srcBytes)
+    let mbWin = metal_alloc_buffer(&ctx.dev, winBytes)
+    let mbRe = metal_alloc_buffer(&ctx.dev, outBytes)
+    let mbIm = metal_alloc_buffer(&ctx.dev, outBytes)
+    if mbSrc.buf_ptr == (0 as ptr) || mbWin.buf_ptr == (0 as ptr) || mbRe.buf_ptr == (0 as ptr) || mbIm.buf_ptr == (0 as ptr) do
+        metal_free_buffer(mbSrc.buf_ptr)
+        metal_free_buffer(mbWin.buf_ptr)
+        metal_free_buffer(mbRe.buf_ptr)
+        metal_free_buffer(mbIm.buf_ptr)
+        out false
+    end
+
+    memcpy(mbSrc.data_ptr, floatArrayDataPtr(monoSamples), srcBytes)
+    memcpy(mbWin.data_ptr, floatArrayDataPtr(winSamples), winBytes)
+
+    arena:
+        let params = alloc(32) as ptr
+        writeU32(params, 0, frameCount)
+        writeU32(params, 4, fftSize)
+        writeU32(params, 8, gpuLog2Int(fftSize))
+        writeU32(params, 12, hopSize)
+        writeU32(params, 16, numFrames)
+        writeU32(params, 20, bins)
+        var cen = 0
+        if center do cen = 1 end
+        writeU32(params, 24, cen)
+
+        let cmdBuf = objc_msgSend(ctx.dev.queue_ptr, gSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        let enc = objc_msgSend(cmdBuf, gSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeStft.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSrc.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbWin.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbRe.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbIm.buf_ptr, 0 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 28 as ptr, 4 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetTgMem, (fftSize * 8) as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+        var groups = MetalSize(width: numFrames, height: 1, depth: 1)
+        var tpg = MetalSize(width: 256, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchGroups, (&groups) as ptr, (&tpg) as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+
+    memcpy(floatArrayDataPtr(outReal), mbRe.data_ptr, outBytes)
+    memcpy(floatArrayDataPtr(outImag), mbIm.data_ptr, outBytes)
+    metal_free_buffer(mbSrc.buf_ptr)
+    metal_free_buffer(mbWin.buf_ptr)
+    metal_free_buffer(mbRe.buf_ptr)
+    metal_free_buffer(mbIm.buf_ptr)
+    out true
+end.
+
+# ═══════════════════════════════════════════════════════════════════════
+# 4. GPU Batched YIN CMND Raw Kernel
+# ═══════════════════════════════════════════════════════════════════════
+
+func audioYinBatchGpu:
+    ref ctx: AudioGpuContext
+    in  monoSamples: ptr
+        srcFrames: int
+        frameLen: int
+        hopLen: int
+        numFrames: int
+        minTau: int
+        maxTau: int
+        sampleRate: int
+        threshold: float
+        outHz: ptr
+        outVoiced: ptr
+    if !audioGpuIsReady(ctx) || srcFrames <= 0 || numFrames <= 0 || maxTau > 4096 do
+        out false
+    end
+    let srcBytes = srcFrames * 8
+    let outBytes = numFrames * 8
+    let mbSrc = metal_alloc_buffer(&ctx.dev, srcBytes)
+    let mbHz = metal_alloc_buffer(&ctx.dev, outBytes)
+    let mbVoiced = metal_alloc_buffer(&ctx.dev, outBytes)
+    if mbSrc.buf_ptr == (0 as ptr) || mbHz.buf_ptr == (0 as ptr) || mbVoiced.buf_ptr == (0 as ptr) do
+        metal_free_buffer(mbSrc.buf_ptr)
+        metal_free_buffer(mbHz.buf_ptr)
+        metal_free_buffer(mbVoiced.buf_ptr)
+        out false
+    end
+
+    memcpy(mbSrc.data_ptr, floatArrayDataPtr(monoSamples), srcBytes)
+
+    arena:
+        let params = alloc(32) as ptr
+        writeU32(params, 0, srcFrames)
+        writeU32(params, 4, frameLen)
+        writeU32(params, 8, hopLen)
+        writeU32(params, 12, numFrames)
+        writeU32(params, 16, minTau)
+        writeU32(params, 20, maxTau)
+        writeF32FromF64(params, 24, sampleRate as float)
+        writeF32FromF64(params, 28, threshold)
+
+        let tgBytes = ((maxTau + 2) * 4 + 15) and (0 - 16)
+        let cmdBuf = objc_msgSend(ctx.dev.queue_ptr, gSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        let enc = objc_msgSend(cmdBuf, gSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeYin.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSrc.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbHz.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbVoiced.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 32 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetTgMem, tgBytes as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+        var groups = MetalSize(width: numFrames, height: 1, depth: 1)
+        var tpg = MetalSize(width: 256, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchGroups, (&groups) as ptr, (&tpg) as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+
+    memcpy(floatArrayDataPtr(outHz), mbHz.data_ptr, outBytes)
+    memcpy(floatArrayDataPtr(outVoiced), mbVoiced.data_ptr, outBytes)
+    metal_free_buffer(mbSrc.buf_ptr)
+    metal_free_buffer(mbHz.buf_ptr)
+    metal_free_buffer(mbVoiced.buf_ptr)
+    out true
+end.
+
+# ═══════════════════════════════════════════════════════════════════════
+# 5. GPU Flexion R3 Single-Scale Stereo Phase-Locked 4-Pass Fused Pipeline
+# ═══════════════════════════════════════════════════════════════════════
+
+func audioFlexionScaleStereoGpu:
+    ref ctx: AudioGpuContext
+    in  mbSrc: &MetalBuffer
+        srcFrames: int
+        srcStride: int
+        outFrames: int
+        stretchRatio: float
+        fftSize: int
+        winF64: ptr
+        bandWeightsF64: ptr
+        minActive: int
+        maxActive: int
+        phaseLocking: bool
+        isShort: bool
+        transientThreshold: float
+        mbAccumL: &MetalBuffer
+        mbAccumR: &MetalBuffer
+    if !audioGpuIsReady(ctx) || fftSize > 4096 || minActive > maxActive do out false end
+
+    let bins = (fftSize / 2) + 1
+    let synthHop = fftSize / 4
+    let analysisHop = (synthHop as float) / stretchRatio
+    let halfFft = fftSize / 2
+    let numFrames = ((outFrames + halfFft) / synthHop) + 2
+
+    let mbWin = metal_alloc_buffer(&ctx.dev, fftSize * 4)
+    let mbWeights = metal_alloc_buffer(&ctx.dev, bins * 4)
+    let mbSpecIn = metal_alloc_buffer(&ctx.dev, numFrames * bins * 16)
+    let mbSynth = metal_alloc_buffer(&ctx.dev, numFrames * fftSize * 8)
+    let mbPrev = metal_alloc_buffer(&ctx.dev, bins * 12)
+
+    if mbWin.buf_ptr == (0 as ptr) || mbWeights.buf_ptr == (0 as ptr) ||
+       mbSpecIn.buf_ptr == (0 as ptr) || mbSynth.buf_ptr == (0 as ptr) || mbPrev.buf_ptr == (0 as ptr) do
+        metal_free_buffer(mbWin.buf_ptr)
+        metal_free_buffer(mbWeights.buf_ptr)
+        metal_free_buffer(mbSpecIn.buf_ptr)
+        metal_free_buffer(mbSynth.buf_ptr)
+        metal_free_buffer(mbPrev.buf_ptr)
+        out false
+    end
+
+    # Convert small window (<=4096) & bandWeights (<=2049) to f32 once on host
+    var wi = 0
+    when wi < fftSize loop
+        let wv: float = winF64[wi]
+        writeF32FromF64(mbWin.data_ptr, wi * 4, wv)
+        wi = wi + 1
+    end
+    var bi = 0
+    when bi < bins loop
+        let bv: float = bandWeightsF64[bi]
+        writeF32FromF64(mbWeights.data_ptr, bi * 4, bv)
+        bi = bi + 1
+    end
+
+    arena:
+        let params = alloc(64) as ptr
+        writeU32(params, 0, srcFrames)
+        writeU32(params, 4, srcStride)
+        writeU32(params, 8, outFrames)
+        writeU32(params, 12, fftSize)
+        writeU32(params, 16, gpuLog2Int(fftSize))
+        writeU32(params, 20, bins)
+        writeU32(params, 24, synthHop)
+        writeU32(params, 28, numFrames)
+        writeU32(params, 32, minActive)
+        writeU32(params, 36, maxActive)
+        var pl = 0
+        if phaseLocking do pl = 1 end
+        var sh = 0
+        if isShort do sh = 1 end
+        writeU32(params, 40, pl)
+        writeU32(params, 44, sh)
+        writeF32FromF64(params, 48, analysisHop)
+        writeF32FromF64(params, 52, transientThreshold)
+
+        # Encode ALL 4 GPU passes into ONE Metal command buffer (zero CPU stalls!)
+        let cmdBuf = objc_msgSend(ctx.dev.queue_ptr, gSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        let enc = objc_msgSend(cmdBuf, gSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+        # Pass 1: Batched Cubic Hermite + Hann + Packed Stereo Analysis FFT
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeFlexAnalysis.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSrc.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbWin.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSpecIn.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 56 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetTgMem, (fftSize * 8) as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        var grp1 = MetalSize(width: numFrames, height: 1, depth: 1)
+        var tpg256 = MetalSize(width: 256, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchGroups, (&grp1) as ptr, (&tpg256) as ptr, 0 as ptr, 0 as ptr)
+
+        # Pass 2: Phase Vocoder + Rigid Peak Locking + Band Weighting + Packed Synth Spectrum
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeFlexPhase.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSpecIn.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbWeights.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSynth.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbPrev.buf_ptr, 0 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 56 as ptr, 4 as ptr, 0 as ptr)
+        var grpOne = MetalSize(width: 1, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchGroups, (&grpOne) as ptr, (&tpg256) as ptr, 0 as ptr, 0 as ptr)
+
+        # Pass 3: Batched Packed Stereo Synthesis IFFT
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeFlexSynth.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSynth.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 56 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetTgMem, (fftSize * 8) as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelDispatchGroups, (&grp1) as ptr, (&tpg256) as ptr, 0 as ptr, 0 as ptr)
+
+        # Pass 4: 4-Frame Race-Free Overlap-Add Gather & Scale Accumulation
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeFlexOla.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSynth.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbWin.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbAccumL.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbAccumR.buf_ptr, 0 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 56 as ptr, 4 as ptr, 0 as ptr)
+        var gridOla = MetalSize(width: outFrames, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchThreads, (&gridOla) as ptr, (&tpg256) as ptr, 0 as ptr, 0 as ptr)
+
+        objc_msgSend(enc, gSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+
+    metal_free_buffer(mbWin.buf_ptr)
+    metal_free_buffer(mbWeights.buf_ptr)
+    metal_free_buffer(mbSpecIn.buf_ptr)
+    metal_free_buffer(mbSynth.buf_ptr)
+    metal_free_buffer(mbPrev.buf_ptr)
+    out true
+end.
+
+func audioConvertF32BufToF64Gpu:
+    ref ctx: AudioGpuContext
+    in  mbF32: &MetalBuffer
+        dstF64: ptr
+        count: int
+    if !audioGpuIsReady(ctx) || count <= 0 do out false end
+    let dstBytes = count * 8
+    let mbF64 = metal_alloc_buffer(&ctx.dev, dstBytes)
+    if mbF64.buf_ptr == (0 as ptr) do out false end
+    arena:
+        let cntBuf = alloc(8) as ptr
+        writeU32(cntBuf, 0, count)
+        let cmdBuf = objc_msgSend(ctx.dev.queue_ptr, gSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        let enc = objc_msgSend(cmdBuf, gSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeF32ToF64.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbF32.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbF64.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, cntBuf, 4 as ptr, 2 as ptr, 0 as ptr)
+        var grid = MetalSize(width: count, height: 1, depth: 1)
+        var group = MetalSize(width: 256, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchThreads, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+    memcpy(dstF64, mbF64.data_ptr, dstBytes)
+    metal_free_buffer(mbF64.buf_ptr)
+    out true
+end.
+
+# ═══════════════════════════════════════════════════════════════════════
+# 6. Fused Tiled 16x16 Spectral Projection (Mel / Chroma — zero CPU energy loop!)
+# ═══════════════════════════════════════════════════════════════════════
+
+func audioSpectralProjGpu:
+    ref ctx: AudioGpuContext
+    in  specRe: ptr
+        specIm: ptr
+        weights: ptr
+        outMat: ptr
+        frames: int
+        bins: int
+        outCols: int
+        mode: int
+    if !audioGpuIsReady(ctx) || frames <= 0 || bins <= 0 || outCols <= 0 do out false end
+    let specBytes = frames * bins * 8
+    let wBytes = outCols * bins * 8
+    let outBytes = frames * outCols * 8
+    let mbRe = metal_alloc_buffer(&ctx.dev, specBytes)
+    var mbIm = MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    if specIm != null & (mode == 0 || mode == 1) do
+        mbIm = metal_alloc_buffer(&ctx.dev, specBytes)
+    else
+        mbIm = metal_alloc_buffer(&ctx.dev, 16)
+    end
+    let mbW = metal_alloc_buffer(&ctx.dev, wBytes)
+    let mbOut = metal_alloc_buffer(&ctx.dev, outBytes)
+    if mbRe.buf_ptr == (0 as ptr) || mbIm.buf_ptr == (0 as ptr) || mbW.buf_ptr == (0 as ptr) || mbOut.buf_ptr == (0 as ptr) do
+        metal_free_buffer(mbRe.buf_ptr)
+        metal_free_buffer(mbIm.buf_ptr)
+        metal_free_buffer(mbW.buf_ptr)
+        metal_free_buffer(mbOut.buf_ptr)
+        out false
+    end
+
+    memcpy(mbRe.data_ptr, floatArrayDataPtr(specRe), specBytes)
+    if specIm != null & (mode == 0 || mode == 1) do
+        memcpy(mbIm.data_ptr, floatArrayDataPtr(specIm), specBytes)
+    end
+    memcpy(mbW.data_ptr, floatArrayDataPtr(weights), wBytes)
+
+    arena:
+        let params = alloc(16) as ptr
+        writeU32(params, 0, frames)
+        writeU32(params, 4, bins)
+        writeU32(params, 8, outCols)
+        writeU32(params, 12, mode)
+
+        let cmdBuf = objc_msgSend(ctx.dev.queue_ptr, gSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        let enc = objc_msgSend(cmdBuf, gSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeSpecProj.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbRe.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbIm.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbW.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbOut.buf_ptr, 0 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 16 as ptr, 4 as ptr, 0 as ptr)
+
+        let gx = (outCols + 15) / 16
+        let gy = (frames + 15) / 16
+        var groups = MetalSize(width: gx, height: gy, depth: 1)
+        var tpg = MetalSize(width: 16, height: 16, depth: 1)
+        objc_msgSend(enc, gSelDispatchGroups, (&groups) as ptr, (&tpg) as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(cmdBuf, gSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+
+    memcpy(floatArrayDataPtr(outMat), mbOut.data_ptr, outBytes)
+    metal_free_buffer(mbRe.buf_ptr)
+    metal_free_buffer(mbIm.buf_ptr)
+    metal_free_buffer(mbW.buf_ptr)
+    metal_free_buffer(mbOut.buf_ptr)
+    out true
+end.
+
+# ═══════════════════════════════════════════════════════════════════════
+# 7. Command Buffer Helpers & Direct F32-to-F64 Resample for Overlapped GPU R3
+# ═══════════════════════════════════════════════════════════════════════
+
+func audioGpuBeginCommandBuffer(ref ctx: AudioGpuContext) -> ptr:
+    if !audioGpuIsReady(ctx) do out 0 as ptr end
+    out objc_msgSend(ctx.dev.queue_ptr, gSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+end.
+
+func audioGpuBeginEncoder(cmdBuf: ptr) -> ptr:
+    if cmdBuf == (0 as ptr) do out 0 as ptr end
+    out objc_msgSend(cmdBuf, gSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+end.
+
+func audioGpuEndEncoderAndCommit(enc: ptr, cmdBuf: ptr):
+    if enc != (0 as ptr) do
+        objc_msgSend(enc, gSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+    if cmdBuf != (0 as ptr) do
+        objc_msgSend(cmdBuf, gSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+    out 0
+end.
+
+func audioGpuWaitCommandBuffer(cmdBuf: ptr):
+    if cmdBuf != (0 as ptr) do
+        objc_msgSend(cmdBuf, gSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+    out 0
+end.
+
+entity FlexionScaleGpuScratch:
+    mbWin: MetalBuffer,
+    mbWeights: MetalBuffer,
+    mbSpecIn: MetalBuffer,
+    mbSynth: MetalBuffer,
+    mbPrev: MetalBuffer,
+    valid: bool
+end.
+
+func flexionScaleGpuScratchFree(ref sc: FlexionScaleGpuScratch):
+    metal_free_buffer(sc.mbWin.buf_ptr)
+    metal_free_buffer(sc.mbWeights.buf_ptr)
+    metal_free_buffer(sc.mbSpecIn.buf_ptr)
+    metal_free_buffer(sc.mbSynth.buf_ptr)
+    metal_free_buffer(sc.mbPrev.buf_ptr)
+    sc.valid = false
+    out 0
+end.
+
+func audioFlexionScaleEncodeGpu:
+    ref ctx: AudioGpuContext
+    in  enc: ptr
+        mbSrc: &MetalBuffer
+        srcFrames: int
+        srcStride: int
+        outFrames: int
+        stretchRatio: float
+        fftSize: int
+        winF64: ptr
+        bandWeightsF64: ptr
+        minActive: int
+        maxActive: int
+        phaseLocking: bool
+        isShort: bool
+        transientThreshold: float
+        mbAccumL: &MetalBuffer
+        mbAccumR: &MetalBuffer
+    let emptyMb = MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    if !audioGpuIsReady(ctx) || enc == (0 as ptr) || fftSize > 4096 || minActive > maxActive do
+        out FlexionScaleGpuScratch(mbWin: emptyMb, mbWeights: emptyMb, mbSpecIn: emptyMb, mbSynth: emptyMb, mbPrev: emptyMb, valid: false)
+    end
+
+    let bins = (fftSize / 2) + 1
+    let synthHop = fftSize / 4
+    let analysisHop = (synthHop as float) / stretchRatio
+    let halfFft = fftSize / 2
+    let numFrames = ((outFrames + halfFft) / synthHop) + 2
+
+    let mbWin = metal_alloc_buffer(&ctx.dev, fftSize * 4)
+    let mbWeights = metal_alloc_buffer(&ctx.dev, bins * 4)
+    let mbSpecIn = metal_alloc_buffer(&ctx.dev, numFrames * bins * 16)
+    let mbSynth = metal_alloc_buffer(&ctx.dev, numFrames * fftSize * 8)
+    let mbPrev = metal_alloc_buffer(&ctx.dev, bins * 12)
+    if mbWin.buf_ptr == (0 as ptr) || mbWeights.buf_ptr == (0 as ptr) ||
+       mbSpecIn.buf_ptr == (0 as ptr) || mbSynth.buf_ptr == (0 as ptr) || mbPrev.buf_ptr == (0 as ptr) do
+        metal_free_buffer(mbWin.buf_ptr)
+        metal_free_buffer(mbWeights.buf_ptr)
+        metal_free_buffer(mbSpecIn.buf_ptr)
+        metal_free_buffer(mbSynth.buf_ptr)
+        metal_free_buffer(mbPrev.buf_ptr)
+        out FlexionScaleGpuScratch(mbWin: emptyMb, mbWeights: emptyMb, mbSpecIn: emptyMb, mbSynth: emptyMb, mbPrev: emptyMb, valid: false)
+    end
+
+    var wi = 0
+    when wi < fftSize loop
+        let wv: float = winF64[wi]
+        writeF32FromF64(mbWin.data_ptr, wi * 4, wv)
+        wi = wi + 1
+    end
+    var bi = 0
+    when bi < bins loop
+        let bv: float = bandWeightsF64[bi]
+        writeF32FromF64(mbWeights.data_ptr, bi * 4, bv)
+        bi = bi + 1
+    end
+
+    arena:
+        let params = alloc(64) as ptr
+        writeU32(params, 0, srcFrames)
+        writeU32(params, 4, srcStride)
+        writeU32(params, 8, outFrames)
+        writeU32(params, 12, fftSize)
+        writeU32(params, 16, gpuLog2Int(fftSize))
+        writeU32(params, 20, bins)
+        writeU32(params, 24, synthHop)
+        writeU32(params, 28, numFrames)
+        writeU32(params, 32, minActive)
+        writeU32(params, 36, maxActive)
+        var pl = 0
+        if phaseLocking do pl = 1 end
+        var sh = 0
+        if isShort do sh = 1 end
+        writeU32(params, 40, pl)
+        writeU32(params, 44, sh)
+        writeF32FromF64(params, 48, analysisHop)
+        writeF32FromF64(params, 52, transientThreshold)
+
+        var grp1 = MetalSize(width: numFrames, height: 1, depth: 1)
+        var tpg256 = MetalSize(width: 256, height: 1, depth: 1)
+        var grpOne = MetalSize(width: 1, height: 1, depth: 1)
+        var gridOla = MetalSize(width: outFrames, height: 1, depth: 1)
+
+        # Pass 1
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeFlexAnalysis.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSrc.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbWin.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSpecIn.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 56 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetTgMem, (fftSize * 8) as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelDispatchGroups, (&grp1) as ptr, (&tpg256) as ptr, 0 as ptr, 0 as ptr)
+
+        # Pass 2
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeFlexPhase.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSpecIn.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbWeights.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSynth.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbPrev.buf_ptr, 0 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 56 as ptr, 4 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelDispatchGroups, (&grpOne) as ptr, (&tpg256) as ptr, 0 as ptr, 0 as ptr)
+
+        # Pass 3
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeFlexSynth.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSynth.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 56 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetTgMem, (fftSize * 8) as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelDispatchGroups, (&grp1) as ptr, (&tpg256) as ptr, 0 as ptr, 0 as ptr)
+
+        # Pass 4
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeFlexOla.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSynth.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbWin.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbAccumL.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbAccumR.buf_ptr, 0 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 56 as ptr, 4 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelDispatchThreads, (&gridOla) as ptr, (&tpg256) as ptr, 0 as ptr, 0 as ptr)
+    end
+    out FlexionScaleGpuScratch(mbWin: mbWin, mbWeights: mbWeights, mbSpecIn: mbSpecIn, mbSynth: mbSynth, mbPrev: mbPrev, valid: true)
+end.
+
+func audioEncodeResampleStereoF32ToF64Gpu:
+    ref ctx: AudioGpuContext
+    in  enc: ptr
+        mbSrcL: &MetalBuffer
+        mbSrcR: &MetalBuffer
+        srcFrames: int
+        mbDstF64: &MetalBuffer
+        dstFrames: int
+        dstStride: int
+        halfTaps: int
+        kaiserBeta: float
+        cutoffRatio: float
+    let emptyMb = MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    if !audioGpuIsReady(ctx) || enc == (0 as ptr) || srcFrames <= 0 || dstFrames <= 0 do
+        out emptyMb
+    end
+
+    let ratio = (dstFrames as float) / (srcFrames as float)
+    let invRatio = (srcFrames as float) / (dstFrames as float)
+    var cutoff = cutoffRatio
+    if ratio < 1.0 do cutoff = ratio * cutoffRatio end
+    if cutoff < 0.05 do cutoff = 0.05 end
+    if cutoff > 1.0 do cutoff = 1.0 end
+
+    var half = halfTaps
+    if half < 4 do half = 4 end
+    let support = (half as float) / cutoff
+    let supportInt = (mathCeil(support) as int) + 1
+    let taps = 2 * supportInt + 2
+    let numPhases = 256
+    let phasesF = numPhases as float
+    let invI0 = 1.0 / mathBesselI0(kaiserBeta)
+
+    let mbLut = metal_alloc_buffer(&ctx.dev, (numPhases + 1) * taps * 4)
+    if mbLut.buf_ptr == (0 as ptr) do out emptyMb end
+
+    arena:
+        let rowTmp = allocFloatArray(taps)
+        var p = 0
+        when p <= numPhases loop
+            let frac = (p as float) / phasesF
+            let rowBase = p * taps
+            var wSum = 0.0
+            var t = 0
+            when t < taps loop
+                let dist = frac - ((t - supportInt) as float)
+                let norm = dist / support
+                var w = 0.0
+                if mathAbs(norm) < 1.0 do
+                    let arg = kaiserBeta * mathSqrt(1.0 - norm * norm)
+                    let win = mathBesselI0(arg) * invI0
+                    w = cutoff * mathSinc(dist * cutoff) * win
+                end
+                rowTmp[t] = w
+                wSum = wSum + w
+                t = t + 1
+            end
+            var invSum = 1.0
+            if mathAbs(wSum) > 1.0e-12 do invSum = 1.0 / wSum end
+            var t2 = 0
+            when t2 < taps loop
+                let v: float = rowTmp[t2]
+                writeF32FromF64(mbLut.data_ptr, (rowBase + t2) * 4, v * invSum)
+                t2 = t2 + 1
+            end
+            p = p + 1
+        end
+
+        let params = alloc(40) as ptr
+        writeU32(params, 0, 2)
+        writeU32(params, 4, srcFrames)
+        writeU32(params, 8, srcFrames)
+        writeU32(params, 12, dstFrames)
+        writeU32(params, 16, dstStride)
+        writeU32(params, 20, numPhases)
+        writeU32(params, 24, supportInt)
+        writeU32(params, 28, taps)
+        writeF32FromF64(params, 32, invRatio)
+
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeResampleF32Stereo.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSrcL.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbSrcR.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbLut.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbDstF64.buf_ptr, 0 as ptr, 3 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, params, 36 as ptr, 4 as ptr, 0 as ptr)
+
+        var grid = MetalSize(width: dstFrames, height: 2, depth: 1)
+        var group = MetalSize(width: 256, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchThreads, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    end
+    out mbLut
+end.
+
+func audioEncodeF32ToF64OffsetGpu:
+    ref ctx: AudioGpuContext
+    in  enc: ptr
+        mbF32: &MetalBuffer
+        mbDstF64: &MetalBuffer
+        dstByteOffset: int
+        count: int
+    if !audioGpuIsReady(ctx) || enc == (0 as ptr) || count <= 0 do out false end
+    arena:
+        let cntBuf = alloc(8) as ptr
+        writeU32(cntBuf, 0, count)
+        objc_msgSend(enc, gSelSetPipe, ctx.pipeF32ToF64.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbF32.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBuf, mbDstF64.buf_ptr, dstByteOffset as ptr, 1 as ptr, 0 as ptr)
+        objc_msgSend(enc, gSelSetBytes, cntBuf, 4 as ptr, 2 as ptr, 0 as ptr)
+        var grid = MetalSize(width: count, height: 1, depth: 1)
+        var group = MetalSize(width: 256, height: 1, depth: 1)
+        objc_msgSend(enc, gSelDispatchThreads, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    end
+    out true
+end.
+
+export AudioGpuContext, FlexionScaleGpuScratch, floatArrayDataPtr
+export audioGpuAvailable, audioGpuInit, audioGpuIsReady, audioGpuShutdown
+export polyphaseResampleGpu, audioTensorMatmulGpu, audioSpectralProjGpu
+export audioStftBatchGpu, audioYinBatchGpu
+export audioFlexionScaleStereoGpu, audioConvertF32BufToF64Gpu
+export audioGpuBeginCommandBuffer, audioGpuBeginEncoder, audioGpuEndEncoderAndCommit, audioGpuWaitCommandBuffer
+export audioFlexionScaleEncodeGpu, flexionScaleGpuScratchFree
+export audioEncodeResampleStereoF32ToF64Gpu, audioEncodeF32ToF64OffsetGpu

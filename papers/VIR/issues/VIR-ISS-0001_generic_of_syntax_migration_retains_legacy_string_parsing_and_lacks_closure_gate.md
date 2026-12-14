@@ -3,11 +3,11 @@ id: "VIR-ISS-0001"
 type: "ISSUE"
 domain: "VIR"
 title: "Generic of syntax migration retains legacy string parsing and lacks closure gates"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-02"
-updated: "2026-10-08"
+updated: "2026-12-07"
 owners:
   - "language"
   - "compiler"
@@ -22,8 +22,14 @@ related:
   issues:
     - "VIR-ISS-0002"
     - "VIRC-ISS-0058"
-  plans: []
-  reports: []
+    - "VIRC-ISS-0133"
+  plans:
+    - "VIR-PLN-0016"
+    - "VIRC-PLN-0115"
+  reports:
+    - "VIR-RPT-0016"
+    - "VIR-RPT-0017"
+    - "VIRC-RPT-0133"
 supersedes: null
 superseded_by: null
 tags:
@@ -155,6 +161,23 @@ S2 rather than a claim of broad compiler failure.
 
 ## 10. Acceptance Criteria
 
+### Current contract-only acceptance (user scope correction 2026-12-03)
+
+Người dùng xác nhận VIR-ISS là hợp đồng ngôn ngữ; hiện không triển khai code.
+Các implementation checklists lịch sử bên dưới được giữ nguyên và chuyển sang
+VIRC owners, không còn là điều kiện đóng contract record này. Không đánh dấu
+implementation đã xong bằng language closure.
+
+- [x] Có active normative contract hoặc explicit compiler-only handoff:
+  VIR-SPC-0017/0018 §4.2.1: canonical `of (...)`; internal encoding/tooling/strict bootstrap chuyển VIRC-ISS-0133.
+- [x] Residual compiler/runtime/tooling obligations được giữ OPEN tại
+  VIRC-ISS-0133, phối hợp VIRC-ISS-0121/0105/0106 theo phạm vi, cùng
+  VIRC-PLN-0113 DRAFT; không bỏ historical criteria.
+- [x] VIR-RPT-0017 ACCEPTED xác nhận contract-only disposition, document
+  consistency và VPS gates; không chứng nhận compiler implementation.
+
+### Historical criteria / implementation handoff inventory
+
 - [ ] Semantic/lowering code no longer accepts `<...>` as a type encoding.
 - [ ] Nested substitution, arity, specialization isolation, deterministic
   mangling, and distinct same-base identities remain green.
@@ -188,5 +211,16 @@ S2 rather than a claim of broad compiler failure.
 
 | Date | Change |
 |---|---|
+| 2026-12-07 | Retrospective audit via VIRC-RPT-0133: CONFIRMED_CONTRACT_CLOSED only: current normative text and open compiler handoff checked; no implementation completion claim. Exact test registration, evidence and limits: docs/evidence/acceptance-2026-12-07/closure-audit/dispositions.tsv (VIR-ISS-0001). |
 | 2026-10-02 | Created and triaged from active source and executed-test audit; limited to unfinished migration closure |
 | 2026-10-08 | Linked VIRC-ISS-0058 |
+| 2026-11-20 | Linked VIR-PLN-0016 |
+| 2026-11-20 | Began canonical implementation and registered native closure regressions under VIR-PLN-0016; acceptance and closure remain pending current compiler/runtime verification. |
+| 2026-11-21 | Linked VIR-RPT-0016 |
+| 2026-12-03 | Linked VIR-RPT-0017 |
+| 2026-12-03 | Linked VIRC-ISS-0133 |
+| 2026-12-03 | User-directed scope correction: VERIFYING contract-only disposition; preserve historical implementation checklists and hand off to open VIRC-ISS-0133 / existing owners under VIRC-PLN-0113; no code or implementation closure claimed. |
+| 2026-12-03 | RESOLVED: accepted VIR-RPT-0017 verifies current normative contract or compiler-only handoff; document/VPS gates pass; historical implementation criteria remain open under VIRC owners. |
+| 2026-12-03 | RESOLVED → CLOSED for the language-contract record only; VIRC-ISS-0133/0121/0105/0106 and their implementation obligations are not closed or certified by this disposition. |
+| 2026-12-07 | Linked VIRC-PLN-0115 |
+| 2026-12-07 | Linked VIRC-RPT-0133 |

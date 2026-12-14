@@ -10,6 +10,7 @@
  ##
 
 include types
+import ThreadPool, thread_pool_submit, thread_pool_wait_all from thread.pool
 
 const
     Q80_OWNERSHIP_BORROWED: 0
@@ -266,27 +267,16 @@ func q80GemvScalar:
     end
 end.
 
-func q80GemvSimd:
+func q80GemvSimdRows:
     in view: &Q80TensorView
        activations: ptr
-       activationLength: int
        output: ptr
-       outputLength: int
-
-    let code = q80ValidateKernelBuffers(
-        view,
-        activations,
-        activationLength,
-        output,
-        outputLength
-    )
-    if code != Q80_OK do
-        throw code
-    end
+       startRow: int
+       endRow: int
 
     let blockCount = view.columns / Q80_BLOCK_ELEMENTS
-    var row = 0
-    when row < view.rows loop
+    var row = startRow
+    when row < endRow loop
         var
             total: f64 = 0.0
             blockIndex = 0
@@ -320,6 +310,127 @@ func q80GemvSimd:
         end
         native_store of (f64)(output, row, total)
         row = row + 1
+    end
+end.
+
+func q80GemvSimd:
+    in view: &Q80TensorView
+       activations: ptr
+       activationLength: int
+       output: ptr
+       outputLength: int
+
+    let code = q80ValidateKernelBuffers(
+        view,
+        activations,
+        activationLength,
+        output,
+        outputLength
+    )
+    if code != Q80_OK do
+        throw code
+    end
+
+    q80GemvSimdRows(view, activations, output, 0, view.rows)
+end.
+
+func _q80ParallelWorkerTask(ctx: int):
+    let
+        viewPtr = native_read_i64(ctx, 0) as ptr
+        activations = native_read_i64(ctx, 8) as ptr
+        output = native_read_i64(ctx, 16) as ptr
+        startRow = native_read_i64(ctx, 24)
+        endRow = native_read_i64(ctx, 32)
+    let view = viewPtr as Q80TensorView
+    q80GemvSimdRows(&view, activations, output, startRow, endRow)
+end.
+
+func q80GemvParallel:
+    in view: &Q80TensorView
+       activations: ptr
+       activationLength: int
+       output: ptr
+       outputLength: int
+    ref pool: ThreadPool
+
+    let nullScratch: ptr = 0 as ptr
+    q80GemvParallelScratch(
+        view,
+        activations,
+        activationLength,
+        output,
+        outputLength,
+        pool,
+        nullScratch
+    )
+end.
+
+func q80GemvParallelScratch:
+    in view: &Q80TensorView
+       activations: ptr
+       activationLength: int
+       output: ptr
+       outputLength: int
+    ref pool: ThreadPool
+    in scratch: ptr
+
+    let code = q80ValidateKernelBuffers(
+        view,
+        activations,
+        activationLength,
+        output,
+        outputLength
+    )
+    if code != Q80_OK do
+        throw code
+    end
+
+    # Fast path: single worker or small workload (PLN-0070 §5/§7)
+    let numWorkers = pool.num_workers
+    if numWorkers <= 1 || view.rows < 64 do
+        q80GemvSimdRows(view, activations, output, 0, view.rows)
+        out
+    end
+
+    # Balanced static row partition
+    let
+        rowsPerWorker = view.rows / numWorkers
+        remainder = view.rows mod numWorkers
+    var
+        taskBuf = scratch
+        shouldFree = false
+    if taskBuf == none do
+        taskBuf = alloc(numWorkers * 40)
+        shouldFree = true
+    end
+
+    var
+        w = 0
+        currentStart = 0
+    when w < numWorkers loop
+        var currentChunk = rowsPerWorker
+        if w < remainder do
+            currentChunk = currentChunk + 1
+        end
+        let currentEnd = currentStart + currentChunk
+
+        if currentEnd > currentStart do
+            let taskCtx = (taskBuf as int) + w * 40
+            native_write_i64(taskCtx, 0, (view as ptr) as int)
+            native_write_i64(taskCtx, 8, activations as int)
+            native_write_i64(taskCtx, 16, output as int)
+            native_write_i64(taskCtx, 24, currentStart)
+            native_write_i64(taskCtx, 32, currentEnd)
+            thread_pool_submit(pool, _q80ParallelWorkerTask as int, taskCtx)
+        end
+
+        currentStart = currentEnd
+        w = w + 1
+    end
+
+    thread_pool_wait_all(pool)
+    if shouldFree do
+        free(taskBuf)
     end
 end.
 
@@ -394,3 +505,4 @@ export Q80_ERROR_OWNERSHIP
 export q80RequiredRowBytes, q80ValidateView, q80CreateView
 export q80BlockAddress, q80SignedByte, q80ValidateKernelBuffers
 export q80GemvScalar, q80GemvSimd, q80GemvNeon, q80Gemv, q80Gemm
+export q80GemvSimdRows, q80GemvParallel, q80GemvParallelScratch

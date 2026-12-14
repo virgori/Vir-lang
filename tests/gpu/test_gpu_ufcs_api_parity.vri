@@ -1,0 +1,327 @@
+##
+ * tests/gpu/test_gpu_ufcs_api_parity.vri — GPU UFCS & GpuNamespace Parity Suite
+ * ==============================================================================
+ * Validates:
+ * 1. Canonical GpuNamespace (`var gpu: GpuNamespace`) initialization, discovery, and sync
+ * 2. Canonical constant `hostPageSize = 16384` and `GPU_HOST_PAGE_BYTES` alias
+ * 3. GpuBuffer UFCS methods: alloc, wrap, upload, uploadAt, download, downloadAt, copyTo, copyToOffset, free
+ * 4. GpuBuffer GEMV UFCS methods: `matrix.gemv(offset, ...)` and `matrix.gemvDirect(...)`
+ * 5. Safe teardown via `gpu.shutdown()`
+ *
+ * Implements STLB-PLN-0050 and resolves STLB-ISS-0059.
+ ##
+
+include types
+import gpu, hostPageSize, GPU_HOST_PAGE_BYTES, GpuBuffer, GpuDevice from gpu
+
+# Darwin sys_mmap syscall: SYS_MMAP = 0x20000c5 (197)
+func alloc_page_aligned(bytes: int) -> int:
+    out syscall6(0x20000c5, 0, bytes, 0x3, 0x1002, -1, 0)
+end.
+
+# Darwin sys_munmap syscall: SYS_MUNMAP = 0x2000049 (73)
+func free_page_aligned(addr: int, bytes: int):
+    syscall2(0x2000049, addr, bytes)
+end.
+
+# Exact IEEE-754 binary64 encode of a small integer (|n| < 2^52)
+func encode_f64_from_int(n: int) -> int:
+    if n == 0 do out 0 end
+    var neg = 0
+    var m = n
+    if n < 0 do
+        neg = 1
+        m = 0 - n
+    end
+    var p = 0
+    var pw = 1
+    when (pw * 2) <= m loop
+        pw = pw * 2
+        p = p + 1
+    end
+    let
+        frac = (m - pw) shl (52 - p)
+        exp_field = p + 1023
+    out (neg shl 63) or (exp_field shl 52) or frac
+end.
+
+# Exact decode of an IEEE-754 binary64 value into (value * 8) as an integer
+func decode_f64_times8(bits: int) -> int:
+    let sentinel = 4611686018427387904
+    if (bits and 0x7FFFFFFFFFFFFFFF) == 0 do out 0 end
+    let
+        sign = (bits shr 63) and 1
+        e = (bits shr 52) and 0x7FF
+    if e == 0x7FF do out sentinel end
+    let
+        frac = bits and 0xFFFFFFFFFFFFF
+        mant = frac or (1 shl 52)
+        sh = e - 1023 - 52 + 3
+    var v = 0
+    if sh >= 0 do
+        v = mant shl sh
+    else
+        let rs = 0 - sh
+        if rs > 62 do out sentinel end
+        v = mant shr rs
+    end
+    if sign == 1 do
+        out 0 - v
+    end
+    out v
+end.
+
+func main:
+    print("=== Gate 1: GpuNamespace Discovery & Constants ===")
+    var
+        ps = hostPageSize
+        legacy_ps = GPU_HOST_PAGE_BYTES
+    if ps != 16384 do
+        print("FAIL: hostPageSize is not 16384")
+        out 1
+    end
+    if legacy_ps != 16384 do
+        print("FAIL: GPU_HOST_PAGE_BYTES alias is not 16384")
+        out 1
+    end
+    if not gpu.isAvailable() do
+        print("FAIL: gpu.isAvailable() returned false")
+        out 1
+    end
+    if gpu.backend() != 1 do
+        print("FAIL: gpu.backend() is not Metal (1)")
+        out 1
+    end
+    if not gpu.init() do
+        print("FAIL: gpu.init() returned false")
+        out 1
+    end
+    if gpu.deviceCount() < 1 do
+        print("FAIL: gpu.deviceCount() < 1")
+        out 1
+    end
+    let dev = gpu.device(0)
+    print("Device Name: ")
+    print(dev.name)
+    gpu.sync()
+    print("Gate 1 PASS: GpuNamespace and constants verified")
+
+    print("=== Gate 2: UFCS Buffer Lifecycle (alloc, upload, copyTo, download, free) ===")
+    let
+        test_bytes = 256
+        host_src = alloc(test_bytes)
+        host_dst = alloc(test_bytes)
+
+    var i = 0
+    when i < test_bytes loop
+        native_write_u8(host_src as i64, i, (i * 7 + 13) and 0xFF)
+        native_write_u8(host_dst as i64, i, 0)
+        i = i + 1
+    end
+
+    var
+        b1 = gpu.alloc(test_bytes)
+        b2 = gpu.alloc(test_bytes)
+    if b1.device_ptr == 0 || b2.device_ptr == 0 do
+        print("FAIL: gpu.alloc failed")
+        out 2
+    end
+
+    if b1.upload(host_src as ptr, test_bytes) == 0 do
+        print("FAIL: b1.upload failed")
+        out 2
+    end
+
+    if b1.copyTo(&b2, test_bytes) == 0 do
+        print("FAIL: b1.copyTo failed")
+        out 2
+    end
+
+    if b2.download(host_dst as ptr, test_bytes) == 0 do
+        print("FAIL: b2.download failed")
+        out 2
+    end
+
+    i = 0
+    when i < test_bytes loop
+        let
+            exp = native_read_u8(host_src as i64, i)
+            act = native_read_u8(host_dst as i64, i)
+        if exp != act do
+            print("FAIL: Byte mismatch after copyTo at index ")
+            print(i)
+            out 2
+        end
+        i = i + 1
+    end
+
+    b1.free()
+    b2.free()
+    if b1.device_ptr != 0 || b2.device_ptr != 0 do
+        print("FAIL: Buffer free did not zero device_ptr")
+        out 2
+    end
+    free(host_src)
+    free(host_dst)
+    print("Gate 2 PASS: Basic UFCS buffer lifecycle verified")
+
+    print("=== Gate 3: UFCS Offset Operations (uploadAt, downloadAt, copyToOffset) ===")
+    let
+        seg_src = alloc(128)
+        seg_dst = alloc(128)
+    i = 0
+    when i < 128 loop
+        native_write_u8(seg_src as i64, i, (i * 11 + 3) and 0xFF)
+        native_write_u8(seg_dst as i64, i, 0)
+        i = i + 1
+    end
+
+    var
+        b3 = gpu.alloc(256)
+        b4 = gpu.alloc(256)
+    if b3.uploadAt(64, seg_src as ptr, 128) == 0 do
+        print("FAIL: uploadAt failed")
+        out 3
+    end
+    if b3.copyToOffset(&b4, 32, 64, 128) == 0 do
+        print("FAIL: copyToOffset failed")
+        out 3
+    end
+    if b4.downloadAt(32, seg_dst as ptr, 128) == 0 do
+        print("FAIL: downloadAt failed")
+        out 3
+    end
+
+    i = 0
+    when i < 128 loop
+        let
+            exp = native_read_u8(seg_src as i64, i)
+            act = native_read_u8(seg_dst as i64, i)
+        if exp != act do
+            print("FAIL: Offset mismatch at index ")
+            print(i)
+            out 3
+        end
+        i = i + 1
+    end
+    b3.free()
+    b4.free()
+    free(seg_src)
+    free(seg_dst)
+    print("Gate 3 PASS: Offset UFCS operations verified")
+
+    print("=== Gate 4: Zero-Copy Wrap via gpu.wrap ===")
+    let host_mmap = alloc_page_aligned(hostPageSize)
+    if host_mmap <= 0 do
+        print("FAIL: alloc_page_aligned failed")
+        out 4
+    end
+
+    var wbuf = gpu.wrap(host_mmap as ptr, hostPageSize)
+    if wbuf.raw_buffer == (0 as ptr) || wbuf.device_ptr == 0 do
+        print("FAIL: gpu.wrap failed to wrap page-aligned memory")
+        out 4
+    end
+    if wbuf.device_ptr != host_mmap do
+        print("FAIL: Zero-copy pointer invariant broken")
+        out 4
+    end
+    print("Gate 4 PASS: Zero-copy wrapping verified")
+
+    print("=== Gate 5: Q8_0 Float64 GEMV UFCS (matrix.gemv and matrix.gemvDirect) ===")
+    # 1 block = 32 elements. Scale = 0.5 (f64 = 0x3FE0000000000000), stride = 40 bytes (8 bytes scale + 32 bytes quants).
+    native_write_i64(host_mmap, 0, 0x3FE0000000000000)
+
+    # Weights: 1, 2, 3, ... 32
+    # Dot product sum = sum(k * 1.0) = 32 * 33 / 2 = 528
+    # Times scale 0.5 = 264.0
+    var exp_sum = 0
+    var k = 0
+    when k < 32 loop
+        let w_val = k + 1
+        native_write_u8(host_mmap, 8 + k, w_val and 0xFF)
+        exp_sum = exp_sum + w_val
+        k = k + 1
+    end
+
+    # Staging buffers for activations (32 * 8 = 256 bytes) and output (1 * 8 = 8 bytes)
+    var
+        act_buf = gpu.alloc(256)
+        out_buf = gpu.alloc(8)
+    let
+        host_act = alloc(256)
+        host_out = alloc(8)
+
+    # Activations = 1.0 (IEEE-754 binary64 0x3FF0000000000000)
+    let one_f64 = encode_f64_from_int(1)
+    k = 0
+    when k < 32 loop
+        native_write_i64(host_act as i64, k * 8, one_f64)
+        k = k + 1
+    end
+    if act_buf.upload(host_act as ptr, 256) == 0 do
+        print("FAIL: Activation upload failed")
+        out 5
+    end
+
+    # 1. Test wbuf.gemv with offset 0
+    if wbuf.gemv(0, &act_buf, &out_buf, 1, 32, 40) == 0 do
+        print("FAIL: wbuf.gemv failed")
+        out 5
+    end
+    if out_buf.download(host_out as ptr, 8) == 0 do
+        print("FAIL: Output download failed")
+        out 5
+    end
+    let
+        res_bits1 = native_read_i64(host_out as i64, 0)
+        res_t8_1 = decode_f64_times8(res_bits1)
+    # Expected: 264.0 * 8 = 2112
+    if res_t8_1 != (264 * 8) do
+        print("FAIL: gemv result mismatch: got ")
+        print(res_t8_1)
+        print(" expected ")
+        print(264 * 8)
+        out 5
+    end
+
+    # 2. Test wbuf.gemvDirect (offset 0 convenience)
+    native_write_i64(host_out as i64, 0, 0)
+    out_buf.upload(host_out as ptr, 8)
+    if wbuf.gemvDirect(&act_buf, &out_buf, 1, 32, 40) == 0 do
+        print("FAIL: wbuf.gemvDirect failed")
+        out 5
+    end
+    if out_buf.download(host_out as ptr, 8) == 0 do
+        print("FAIL: Output download after gemvDirect failed")
+        out 5
+    end
+    let
+        res_bits2 = native_read_i64(host_out as i64, 0)
+        res_t8_2 = decode_f64_times8(res_bits2)
+    if res_t8_2 != (264 * 8) do
+        print("FAIL: gemvDirect result mismatch: got ")
+        print(res_t8_2)
+        print(" expected ")
+        print(264 * 8)
+        out 5
+    end
+
+    # Cleanup
+    act_buf.free()
+    out_buf.free()
+    wbuf.free()
+    free_page_aligned(host_mmap, hostPageSize)
+    free(host_act)
+    free(host_out)
+    print("Gate 5 PASS: Q8_0 Float64 GEMV UFCS verified")
+
+    print("=== Gate 6: Teardown ===")
+    gpu.shutdown()
+    print("Gate 6 PASS: Subsystem shutdown cleanly")
+
+    print("==================================================")
+    print("ALL GPU UFCS API PARITY TESTS PASS (exit 0)")
+    print("==================================================")
+    out 0
+end.

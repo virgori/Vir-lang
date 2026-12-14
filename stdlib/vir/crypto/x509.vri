@@ -1,111 +1,138 @@
 ##
- * vir/crypto/x509.vri — X.509 Certificate Parsing & Validation
- * =============================================================
- * Inspired by Go: crypto/x509
+ * vir/crypto/x509.vri — X.509 Certificate Parsing & Fail-Closed Validation
+ * =========================================================================
+ * Security tier: sensitive / experimental (not production-eligible).
  *
- * ⚠️  EXPERIMENTAL / INCOMPLETE
- * PEM unwrap + hostname matching helpers only. DER field extraction
- * and cryptographic chain validation are NOT implemented — x509_validate
- * always fails closed.
+ * Provides PEM unwrapping, ASN.1 DER TLV header parsing, and RFC 6125
+ * hostname matching helpers. Full DER field extraction, signature
+ * verification, revocation, and CA chain validation are NOT implemented:
+ * `x509_validate` ALWAYS fails closed (`valid: false`).
  ##
 
-module vir.crypto.x509
-
 include types
-include option
-import Option, Some, None, is_some, is_none, unwrap from option
-include vec
-import Vec, vec_new, vec_push, vec_get, vec_len from vec
-include builder
-import StringBuilder, sb_new, sb_append, sb_append_i64, sb_build, sb_free from builder
+import alloc, free from alloc
+import StringBuilder, sb_new, sb_append_byte, sb_build, sb_free from builder
 
-# ═══════════════════════════════════════════════════════
-# ASN.1 tag constants
-# ═══════════════════════════════════════════════════════
+const ASN1_INTEGER: int = 2
+const ASN1_BIT_STRING: int = 3
+const ASN1_OCTET_STRING: int = 4
+const ASN1_NULL: int = 5
+const ASN1_OID: int = 6
+const ASN1_UTF8_STRING: int = 12
+const ASN1_PRINTABLE_STRING: int = 19
+const ASN1_IA5_STRING: int = 22
+const ASN1_UTC_TIME: int = 23
+const ASN1_GENERALIZED_TIME: int = 24
+const ASN1_SEQUENCE: int = 48
+const ASN1_SET: int = 49
 
-const ASN1_INTEGER          = 2
-const ASN1_BIT_STRING       = 3
-const ASN1_OCTET_STRING     = 4
-const ASN1_NULL             = 5
-const ASN1_OID              = 6
-const ASN1_UTF8_STRING      = 12
-const ASN1_PRINTABLE_STRING = 19
-const ASN1_IA5_STRING       = 22
-const ASN1_UTC_TIME         = 23
-const ASN1_GENERALIZED_TIME = 24
-const ASN1_SEQUENCE         = 48;  # 0x30
-const ASN1_SET              = 49;  # 0x31
+func _x509CstrLen(addr: int) -> int:
+    if addr == 0 do out 0 end
+    var n = 0
+    when native_read_u8(addr, n) != 0 loop
+        n = n + 1
+    end
+    out n
+end.
 
-# ═══════════════════════════════════════════════════════
-# ASN.1 DER TLV parser
-# ═══════════════════════════════════════════════════════
+func _x509CstrEq(a: int, b: int) -> bool:
+    let
+        la = _x509CstrLen(a)
+        lb = _x509CstrLen(b)
+    if la != lb do out false end
+    var i = 0
+    when i < la loop
+        if native_read_u8(a, i) != native_read_u8(b, i) do
+            out false
+        end
+        i = i + 1
+    end
+    out true
+end.
+
+func _x509StartsWithRange(addr: int, start: int, endPos: int, prefixAddr: int) -> bool:
+    let plen = _x509CstrLen(prefixAddr)
+    if endPos - start < plen do out false end
+    var i = 0
+    when i < plen loop
+        if native_read_u8(addr, start + i) != native_read_u8(prefixAddr, i) do
+            out false
+        end
+        i = i + 1
+    end
+    out true
+end.
 
 entity Asn1Tlv:
-    tag:    int,
-        length: int,
-        offset: int;      # offset of value in the data stream
-    data:   string;   # raw bytes
+    tag: int,
+    length: int,
+    offset: int,
+    valid: bool
 end.
-func asn1_parse_tlv(data: string, pos: int):
-    tag = str_byte_at(data, pos)
-    pos = pos + 1
 
-    # Parse length
-    first_len = str_byte_at(data, pos)
-    pos = pos + 1
-    length = 0
+func asn1_parse_tlv(data: string, pos: int) -> Asn1Tlv:
+    let
+        addr = (data as ptr) as int
+        totalLen = _x509CstrLen(addr)
+    if pos < 0 || pos + 2 > totalLen do
+        out Asn1Tlv(tag: -1, length: 0, offset: pos, valid: false)
+    end
+    let tag = native_read_u8(addr, pos)
+    var cursor = pos + 1
+    let firstLen = native_read_u8(addr, cursor)
+    cursor = cursor + 1
+    var length = 0
 
-    if first_len < 128 do
-        length = first_len
+    if firstLen < 128 do
+        length = firstLen
     else
-        num_bytes = first_len & 127
-        i = 0
-        when i < num_bytes loop
-            length = length * 256 + str_byte_at(data, pos)
-            pos = pos + 1
+        let numBytes = firstLen bit_and 127
+        if numBytes == 0 || numBytes > 4 || cursor + numBytes > totalLen do
+            out Asn1Tlv(tag: -1, length: 0, offset: cursor, valid: false)
+        end
+        var i = 0
+        when i < numBytes loop
+            length = length * 256 + native_read_u8(addr, cursor)
+            cursor = cursor + 1
             i = i + 1
         end
     end
-
-    out Asn1Tlv (
-        tag: tag,
-        length: length,
-        offset: pos,
-        data: data
-    )
+    if length < 0 || cursor + length > totalLen do
+        out Asn1Tlv(tag: -1, length: 0, offset: cursor, valid: false)
+    end
+    out Asn1Tlv(tag: tag, length: length, offset: cursor, valid: true)
 end.
-# ═══════════════════════════════════════════════════════
-# X.509 Certificate fields
-# ═══════════════════════════════════════════════════════
 
 entity X509Name:
-    common_name:  string,
-        organization: string,
-        country:      string,
-        raw:          string
-end.
-entity X509Cert:
-    version:      int;           # 1, 2, or 3
-    serial:       string;        # serial number as hex
-    issuer:       X509Name,
-        subject:      X509Name,
-        not_before:   string;        # UTC time string
-    not_after:    string;        # UTC time string
-    sig_algo:     string;        # e.g. "sha256WithRSAEncryption"
-    pub_key_algo: string;        # e.g. "RSA", "EC"
-    pub_key_bits: int,
-        is_ca:        bool,
-        dns_names:    Vec;           # Vec of (string) — Subject Alternative Names
-    raw_der:      string;        # raw DER bytes
-end.
-func x509_empty_name():
-    out X509Name (
-        common_name: "", organization: "", country: "", raw: ""
-    )
+    common_name: string,
+    organization: string,
+    country: string,
+    raw: string
 end.
 
-func x509_empty_cert():
-    out X509Cert (
+entity X509Cert:
+    version: int,
+    serial: string,
+    issuer: X509Name,
+    subject: X509Name,
+    not_before: string,
+    not_after: string,
+    sig_algo: string,
+    pub_key_algo: string,
+    pub_key_bits: int,
+    is_ca: bool,
+    san_ptrs: ptr,
+    san_count: int,
+    san_cap: int,
+    raw_der: string
+end.
+
+func x509_empty_name() -> X509Name:
+    out X509Name(common_name: "", organization: "", country: "", raw: "")
+end.
+
+func x509_empty_cert() -> X509Cert:
+    out X509Cert(
         version: 3,
         serial: "",
         issuer: x509_empty_name(),
@@ -116,176 +143,208 @@ func x509_empty_cert():
         pub_key_algo: "",
         pub_key_bits: 0,
         is_ca: false,
-        dns_names: vec_new(),
+        san_ptrs: null,
+        san_count: 0,
+        san_cap: 0,
         raw_der: ""
     )
 end.
 
-# ═══════════════════════════════════════════════════════
-# PEM decode
-# ═══════════════════════════════════════════════════════
+func x509_add_san(ref cert: X509Cert, dnsName: string):
+    if cert.san_count >= cert.san_cap do
+        var nextCap = 8
+        if cert.san_cap > 0 do
+            nextCap = cert.san_cap * 2
+        end
+        let nextBuf = alloc(nextCap * 8)
+        var i = 0
+        when i < cert.san_count loop
+            native_write_i64(nextBuf as int, i * 8, native_read_i64(cert.san_ptrs as int, i * 8))
+            i = i + 1
+        end
+        if cert.san_ptrs != null do
+            free(cert.san_ptrs)
+        end
+        cert.san_ptrs = nextBuf
+        cert.san_cap = nextCap
+    end
+    native_write_i64(cert.san_ptrs as int, cert.san_count * 8, (dnsName as ptr) as int)
+    cert.san_count = cert.san_count + 1
+end.
 
-func pem_decode(pem_text: string):
-    # Extract base64 content between -----BEGIN...---- and -----END...-----
-    lines = vec_new()
-    start = 0
-    i = 0
-    in_body = false
-    len = str_len(pem_text)
+func x509_cert_free(ref cert: X509Cert):
+    if cert.san_ptrs != null do
+        free(cert.san_ptrs)
+        cert.san_ptrs = null
+    end
+    cert.san_count = 0
+    cert.san_cap = 0
+end.
 
-    when i < len loop
-        c = str_byte_at(pem_text, i)
-        if c == 10 do # newline
-            line = str_slice(pem_text, start, i)
-            if str_starts_with(line, "-----BEGIN") do
-                in_body = true
-            eif str_starts_with(line, "-----END") do
-                in_body = false
-            eif in_body do
-                vec_push(lines, line)
+func pem_decode(pemText: string) -> string:
+    let
+        addr = (pemText as ptr) as int
+        totalLen = _x509CstrLen(addr)
+        beginTag = ("-----BEGIN" as ptr) as int
+        endTag = ("-----END" as ptr) as int
+    var
+        sb = sb_new()
+        start = 0
+        i = 0
+        inBody = false
+
+    when i <= totalLen loop
+        var atBreak = i == totalLen
+        if !atBreak do
+            atBreak = native_read_u8(addr, i) == 10
+        end
+        if atBreak do
+            var lineEnd = i
+            if lineEnd > start & native_read_u8(addr, lineEnd - 1) == 13 do
+                lineEnd = lineEnd - 1
+            end
+            if _x509StartsWithRange(addr, start, lineEnd, beginTag) do
+                inBody = true
+            eif _x509StartsWithRange(addr, start, lineEnd, endTag) do
+                inBody = false
+            eif inBody do
+                var k = start
+                when k < lineEnd loop
+                    sb_append_byte(sb, native_read_u8(addr, k))
+                    k = k + 1
+                end
             end
             start = i + 1
         end
         i = i + 1
     end
 
-    # Concatenate base64 lines
-    sb = sb_new()
-    j = 0
-    when j < vec_len(lines) loop
-        sb_append(sb, vec_get(lines, j))
-        j = j + 1
-    end
-    result = sb_build(sb)
+    let result = sb_build(sb)
     sb_free(sb)
-    out result;    # base64 encoded DER
+    out result
 end.
 
-func x509_parse_pem(pem: string):
-    # PEM unwrap only — does NOT parse ASN.1/DER fields or verify signatures.
-    cert = x509_empty_cert()
+func x509_parse_pem(pem: string) -> X509Cert:
+    var cert = x509_empty_cert()
     cert.raw_der = pem_decode(pem)
     out cert
 end.
 
-# ═══════════════════════════════════════════════════════
-# Certificate chain validation
-# ═══════════════════════════════════════════════════════
-
 entity CertPool:
-    certs: Vec;     # Vec of (X509Cert)
+    count: int
 end.
-func certpool_new():
-    out CertPool ( certs: vec_new() )
+
+func certpool_new() -> CertPool:
+    out CertPool(count: 0)
 end.
-func certpool_add(pool: CertPool, cert: X509Cert):
-    vec_push(pool.certs, cert)
+
+func certpool_add(ref pool: CertPool, cert: &X509Cert):
+    let _ = cert.version
+    pool.count = pool.count + 1
 end.
-func certpool_find_issuer(pool: CertPool, subject_issuer: X509Name):
-    i = 0
-    when i < vec_len(pool.certs) loop
-        cert = vec_get(pool.certs, i)
-        if str_eq(cert.subject.common_name, subject_issuer.common_name) do
-            out Some(cert)
-        end
-        i = i + 1
-    end
-    out None
-end.
-# ═══════════════════════════════════════════════════════
-# Validation result
-# ═══════════════════════════════════════════════════════
 
 entity CertValidation:
-    valid:   bool,
-        error:   string,
-        chain:   Vec;      # Vec of (X509Cert)
+    valid: bool,
+    error: string
 end.
-func x509_validate:
-    in  cert: X509Cert
-        roots: CertPool
-        now_timestamp: int
-    # FAIL-CLOSED: no DER field parse, no signature check, no expiry/CA
-    # path validation. Never claim success until a real verifier exists.
-    chain = vec_new()
-    vec_push(chain, cert)
-    out CertValidation (
+
+func x509_validate(cert: &X509Cert, roots: &CertPool, nowTimestamp: int) -> CertValidation:
+    # FAIL-CLOSED: DER signature, expiry, and CA path validation are not
+    # implemented in pure Vir. Never claim valid == true until verified.
+    let _ = cert.version + roots.count + nowTimestamp
+    out CertValidation(
         valid: false,
-        error: "x509_validate: signature/chain verification not implemented",
-        chain: chain
+        error: "x509_validate: fail-closed — signature and chain verification not implemented"
     )
 end.
 
-func _dns_label_count(s: string):
-    if str_len(s) == 0 do
-        out 0
-    end
-    n = 1
-    i = 0
-    when i < str_len(s) loop
-        if str_byte_at(s, i) == 46 do
-            n = n + 1
+func _x509LabelCount(addr: int, len: int) -> int:
+    if len <= 0 do out 0 end
+    var
+        labels = 1
+        i = 0
+    when i < len loop
+        if native_read_u8(addr, i) == 46 do
+            labels = labels + 1
         end
         i = i + 1
     end
-    out n
+    out labels
 end.
 
-func _wildcard_matches(pattern: string, hostname: string):
-    # RFC 6125: only leftmost label may be '*'; must match exactly one label.
-    # Reject: *.example.com vs evilexample.com (suffix without leading '.')
-    if str_starts_with(pattern, "*.") == false do
+func _x509WildcardMatchAddr(patAddr: int, hostAddr: int) -> bool:
+    # RFC 6125: only leftmost label may be '*'; requires >= 3 labels
+    # (*.example.com) and matches exactly one non-empty label.
+    let
+        patLen = _x509CstrLen(patAddr)
+        hostLen = _x509CstrLen(hostAddr)
+    if patLen < 4 || hostLen == 0 do out false end
+    if native_read_u8(patAddr, 0) != 42 || native_read_u8(patAddr, 1) != 46 do
         out false
     end
-    if str_starts_with(hostname, ".") do
+    if _x509LabelCount(patAddr, patLen) < 3 do
         out false
     end
-    suffix = str_slice(pattern, 1, str_len(pattern))
-    # suffix begins with '.'  e.g. ".example.com"
-    if str_ends_with(hostname, suffix) == false do
+    if native_read_u8(hostAddr, 0) == 46 || native_read_u8(hostAddr, hostLen - 1) == 46 do
         out false
     end
-    # hostname must have exactly one more label than the suffix domain
-    # pattern "*.example.com" → 3 labels; host "a.example.com" → 3 labels
-    if _dns_label_count(hostname) != _dns_label_count(pattern) do
+    if _x509LabelCount(hostAddr, hostLen) != _x509LabelCount(patAddr, patLen) do
         out false
     end
-    # left label must not contain '.'
-    host_prefix_len = str_len(hostname) - str_len(suffix)
-    if host_prefix_len <= 0 do
-        out false
-    end
-    j = 0
-    when j < host_prefix_len loop
-        if str_byte_at(hostname, j) == 46 do
+    # Suffix is patAddr[1 .. patLen) starting with '.'
+    let suffixLen = patLen - 1
+    if hostLen <= suffixLen do out false end
+    let prefixLen = hostLen - suffixLen
+    var i = 0
+    when i < prefixLen loop
+        if native_read_u8(hostAddr, i) == 46 do
             out false
         end
-        j = j + 1
+        i = i + 1
+    end
+    i = 0
+    when i < suffixLen loop
+        if native_read_u8(hostAddr, prefixLen + i) != native_read_u8(patAddr, 1 + i) do
+            out false
+        end
+        i = i + 1
     end
     out true
 end.
 
-func x509_matches_hostname(cert: X509Cert, hostname: string):
-    # Check SANs first, then CN (exact only — CN wildcards still use helper)
-    i = 0
-    when i < vec_len(cert.dns_names) loop
-        san = vec_get(cert.dns_names, i)
-        if str_eq(san, hostname) do
-            out true
-        end
-        if _wildcard_matches(san, hostname) do
-            out true
-        end
-        i = i + 1
+func x509_matches_hostname(cert: &X509Cert, hostname: string) -> bool:
+    let
+        hostAddr = (hostname as ptr) as int
+        hostLen = _x509CstrLen(hostAddr)
+    if hostLen == 0 do
+        out false
     end
-    cn = cert.subject.common_name
-    if str_eq(cn, hostname) do
+    if cert.san_count > 0 do
+        var i = 0
+        when i < cert.san_count loop
+            let sanAddr = native_read_i64(cert.san_ptrs as int, i * 8)
+            if _x509CstrEq(sanAddr, hostAddr) || _x509WildcardMatchAddr(sanAddr, hostAddr) do
+                out true
+            end
+            i = i + 1
+        end
+        # RFC 6125 §6.4.4: when SAN DNS names are present, do not fall back to CN.
+        out false
+    end
+    let cnAddr = (cert.subject.common_name as ptr) as int
+    if _x509CstrLen(cnAddr) == 0 do
+        out false
+    end
+    if _x509CstrEq(cnAddr, hostAddr) do
         out true
     end
-    out _wildcard_matches(cn, hostname)
+    out _x509WildcardMatchAddr(cnAddr, hostAddr)
 end.
 
+export ASN1_INTEGER, ASN1_BIT_STRING, ASN1_OCTET_STRING, ASN1_NULL, ASN1_OID
+export ASN1_UTF8_STRING, ASN1_PRINTABLE_STRING, ASN1_IA5_STRING
+export ASN1_UTC_TIME, ASN1_GENERALIZED_TIME, ASN1_SEQUENCE, ASN1_SET
 export Asn1Tlv, asn1_parse_tlv, pem_decode
-export X509Name, X509Cert, x509_empty_name, x509_empty_cert, x509_parse_pem
-export CertPool, certpool_new, certpool_add, certpool_find_issuer
+export X509Name, X509Cert, x509_empty_name, x509_empty_cert, x509_add_san, x509_cert_free, x509_parse_pem
+export CertPool, certpool_new, certpool_add
 export CertValidation, x509_validate, x509_matches_hostname

@@ -6,7 +6,7 @@ Canonical multiline form:
 
 ```vir
 let
-    source = load_source(path)
+    source = loadSource(path)
     tokens = lex(source)
 
 var
@@ -14,8 +14,8 @@ var
     errors = 0
 
 const
-    MAX_ERRORS = 32
-    DEFAULT_CAPACITY = 4096
+    maxErrors = 32
+    defaultCapacity = 4096
 ```
 
 Same-line group members require `;`:
@@ -24,6 +24,29 @@ Same-line group members require `;`:
 let width = 80; height = 24
 var row = 0; column = 0
 ```
+
+Indent multiline members for readability, but never treat indentation as
+syntax. These layouts are semantically identical:
+
+```vir
+var a = 10
+    b = 20
+    a = 30
+    c = 40
+```
+
+```vir
+var a = 10
+b = 20
+a = 30
+c = 40
+```
+
+Within an active group, resolve each bare `name = expression` left-to-right. If
+the name is already accessible, the line is assignment; otherwise it declares
+a binding with the active `var`/`let`/`const` kind. Assignment errors never
+fall back to declaration. A bare outer name is assigned; write an explicit
+declaration form to shadow it.
 
 Avoid repetitive adjacent declarations:
 
@@ -84,7 +107,7 @@ end.
 Compact aligned form is valid for a short group:
 
 ```vir
-func buffer_write:
+func writeBuffer:
     ref buffer: Buffer
     in  source: ptr
         length: int

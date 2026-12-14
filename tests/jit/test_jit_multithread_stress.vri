@@ -1,0 +1,199 @@
+import ThreadPool, thread_pool_new, thread_pool_submit,
+       thread_pool_wait_all, thread_pool_shutdown from thread.pool
+import native_mutex_create, native_mutex_destroy,
+       native_mutex_lock, native_mutex_unlock from thread
+import JitBridge, JitBlock, jit_bridge_new, jit_bridge_free,
+       jit_emit_dual, jit_finalise, jit_get_entry,
+       jit_patch_to_fast, jit_patch_to_safe,
+       jit_worker_enter, jit_worker_leave, jit_active_workers from jit.bridge
+import Result, Success, Failure, isFailure, unwrap from result
+import i64_to_str from string.legacy
+import alloc, free from alloc
+import native_write_i64 from rt.string_rt
+import println, print from stdio
+
+entity StressContext:
+    fn_addr:        int,
+    safe_count:     int,
+    fast_count:     int,
+    error_count:    int,
+    mtx:            int,
+    lease_mtx:      int,
+    workers_ptr:    int
+end.
+
+func worker_task(ctx_int: int) -> int:
+    let ctx = ctx_int as StressContext
+    native_mutex_lock(ctx.lease_mtx)
+    let w_in = native_read_i64(ctx.workers_ptr, 0)
+    native_write_i64(ctx.workers_ptr, 0, w_in + 1)
+    native_mutex_unlock(ctx.lease_mtx)
+
+    let fn = ctx.fn_addr
+    var i = 0
+    when i < 50 loop
+        let res = fn(10)
+        native_mutex_lock(ctx.mtx)
+        if res == 20 do
+            ctx.safe_count = ctx.safe_count + 1
+        eif res == 110 do
+            ctx.fast_count = ctx.fast_count + 1
+        else
+            ctx.error_count = ctx.error_count + 1
+        end
+        native_mutex_unlock(ctx.mtx)
+        i = i + 1
+    end
+
+    native_mutex_lock(ctx.lease_mtx)
+    let w_out = native_read_i64(ctx.workers_ptr, 0)
+    if w_out > 0 do
+        native_write_i64(ctx.workers_ptr, 0, w_out - 1)
+    end
+    native_mutex_unlock(ctx.lease_mtx)
+    out 0
+end.
+
+func main() -> int:
+    println("=== Multithreaded JIT Hotpatch Publication & Rollback Stress Test ===")
+    println("Workers: 8 threads, Total invocations: 10,000 (200 tasks x 50)")
+
+    # 1. Initialize JIT Bridge
+    var jb = jit_bridge_new(8192)
+    # Set high blacklist threshold for stress toggling
+    jb.blacklist_threshold = 0
+
+    let safe_buf = alloc(16)
+    native_write_i64(safe_buf, 0, 0xd65f03c011002800); # add w0, w0, #10; ret (20)
+
+    let fast_buf = alloc(16)
+    native_write_i64(fast_buf, 0, 0xd65f03c011019000); # add w0, w0, #100; ret (110)
+
+    let emit_res = jit_emit_dual(jb, 101, safe_buf, 8, fast_buf, 8)
+    if isFailure(emit_res) do
+        println("FAIL: emit_dual failed")
+        out 1
+    end
+    let blk_idx = unwrap(emit_res)
+
+    let fin_res = jit_finalise(jb)
+    if isFailure(fin_res) do
+        println("FAIL: jit_finalise failed")
+        out 2
+    end
+
+    let entry_res = jit_get_entry(jb, blk_idx)
+    let fn_addr = unwrap(entry_res)
+
+    # 2. Initialize Shared Stress Context
+    let ctx_ptr = alloc(56)
+    let ctx = ctx_ptr as StressContext
+    ctx.fn_addr = fn_addr
+    ctx.safe_count = 0
+    ctx.fast_count = 0
+    ctx.error_count = 0
+    ctx.mtx = native_mutex_create()
+    ctx.lease_mtx = jb.lease_mutex
+    ctx.workers_ptr = jb.workers_ptr
+
+    # 3. Create 8-Worker Thread Pool
+    var pool = thread_pool_new(8)
+    if pool.num_workers != 8 do
+        println("FAIL: thread_pool_new did not spawn 8 workers")
+        out 3
+    end
+
+    # 4. Interleaved Submission & Concurrent Hotpatch Toggling
+    var rejected_concurrent_frees = 0
+    var batch = 0
+    when batch < 20 loop
+        if (batch mod 2) == 1 do
+            jit_patch_to_fast(jb, blk_idx)
+        else
+            jit_patch_to_safe(jb, blk_idx)
+        end
+
+        # Submit 10 tasks (500 executions)
+        var t = 0
+        when t < 10 loop
+            thread_pool_submit(pool, worker_task as int, ctx_ptr)
+            t = t + 1
+        end
+
+        # Test reclamation while tasks are actively executing in the worker pool
+        if batch == 5 || batch == 10 || batch == 15 do
+            let active_free = jit_bridge_free(jb)
+            if isFailure(active_free) do
+                rejected_concurrent_frees = rejected_concurrent_frees + 1
+            end
+        end
+
+        batch = batch + 1
+    end
+
+    # 5. Wait for all 200 tasks (10,000 executions) to complete
+    thread_pool_wait_all(pool)
+    thread_pool_shutdown(pool)
+
+    # 6. Verification
+    let total_invocations = ctx.safe_count + ctx.fast_count
+    println("Execution Results:")
+    print("  Safe variant invocations: ")
+    println(i64_to_str(ctx.safe_count))
+    print("  Fast variant invocations: ")
+    println(i64_to_str(ctx.fast_count))
+    print("  Corrupted / torn errors:  ")
+    println(i64_to_str(ctx.error_count))
+    print("  Total invocations:        ")
+    println(i64_to_str(total_invocations))
+
+    if ctx.error_count > 0 do
+        println("FAIL: Torn or corrupted instructions detected!")
+        out 4
+    end
+
+    if ctx.safe_count == 0 || ctx.fast_count == 0 do
+        println("FAIL: Expected both Safe and Fast variants to be executed concurrently!")
+        out 5
+    end
+
+    if total_invocations != 10000 do
+        println("FAIL: Total invocations did not match 10,000")
+        out 6
+    end
+
+    println("SUCCESS: 10,000 concurrent invocations across 8 workers with zero torn instructions!")
+    print("  Rejected concurrent frees during active execution: ")
+    println(i64_to_str(rejected_concurrent_frees))
+    if rejected_concurrent_frees == 0 do
+        println("FAIL: Expected at least one concurrent free attempt to be rejected while workers were active!")
+        out 9
+    end
+
+    # 7. Verified Lifetime Protection Gate:
+    # Attempting to free while a worker lease is active must fail closed!
+    jit_worker_enter(jb)
+    let early_free = jit_bridge_free(jb)
+    if not isFailure(early_free) do
+        println("FAIL: jit_bridge_free must reject unmapping while worker lease is active!")
+        out 7
+    end
+    println("SUCCESS: Lifetime protection gate rejected premature free during active worker reference!")
+    jit_worker_leave(jb)
+
+    # 8. Cleanup
+    native_mutex_destroy(ctx.mtx)
+    free(ctx_ptr)
+    free(safe_buf)
+    free(fast_buf)
+    print("  Active worker leases remaining: ")
+    println(i64_to_str(jit_active_workers(jb)))
+    let final_free = jit_bridge_free(jb)
+    if isFailure(final_free) do
+        println("FAIL: jit_bridge_free failed after all worker leases released")
+        out 8
+    end
+    println("SUCCESS: Clean reclamation completed after all workers drained!")
+
+    out 0
+end.

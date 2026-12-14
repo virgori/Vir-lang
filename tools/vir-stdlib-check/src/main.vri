@@ -1,0 +1,283 @@
+##
+ * tools/vir-stdlib-check/src/main.vri — Native Stdlib Conformance & Security Verifier
+ * ====================================================================================
+ * Replaces hardcoded sample smoke lists with registry-derived native verification.
+ *
+ * Modes:
+ *   --validate-inventory   Join-validate stdlib.vri, modules.tsv, aliases.tsv,
+ *                          unmapped.tsv, and stdlib/registry/*.md + security gates.
+ *   --smoke                1) Check compiler baseline separately (exit 2 on broken baseline)
+ *                          2) Exercise all compile-eligible active modules from modules.tsv
+ *                             and report explicit PASS / FAIL / BLOCKED / NOT_EXERCISED.
+ *
+ * Exit codes:
+ *   0  PASS
+ *   1  Inventory, security-gate, or per-module conformance failure
+ *   2  Compiler baseline failure (reported separately from per-module results)
+ ##
+
+include vir_stdlib_check.sys
+include vir_stdlib_check.inventory
+
+# ── Compiler Baseline Control Gate (Separate from Per-Module Conformance) ─────
+
+func run_compiler_baseline_check(vircBin: int) -> int:
+    sc_print("=== Compiler Baseline Control Check ===\n" as int)
+    if sc_file_exists(vircBin) == 0 do
+        sc_print("  [BASELINE-FAIL] compiler executable not found: " as int)
+        sc_print(vircBin)
+        sc_print("\n" as int)
+        out 1
+    end
+
+    let pidStr = sc_int_to_str(sc_getpid())
+    let verOut = sc_concat3("/tmp/vsc_ver_" as int, pidStr, ".log" as int)
+    let posSrc = sc_concat3("/tmp/vsc_pos_" as int, pidStr, ".vri" as int)
+    let posOut = sc_concat3("/tmp/vsc_pos_" as int, pidStr, ".log" as int)
+    let negSrc = sc_concat3("/tmp/vsc_neg_" as int, pidStr, ".vri" as int)
+    let negOut = sc_concat3("/tmp/vsc_neg_" as int, pidStr, ".log" as int)
+
+    # Control 1: virc --version exits 0 and emits non-empty version banner
+    let argvVer = alloc(24)
+    native_write_i64(argvVer, 0, vircBin)
+    native_write_i64(argvVer, 8, "--version" as int)
+    native_write_i64(argvVer, 16, 0)
+    let verRc = sc_run_argv(vircBin, argvVer, verOut, verOut)
+    let verText = sc_read_file(verOut)
+    let verOk = (verRc == 0) and (verText != 0) and (sc_contains(verText, "virc" as int) == 1)
+    if !verOk do
+        sc_print("  [BASELINE-FAIL] --version control failed (rc=" as int)
+        sc_print_int(verRc)
+        sc_print(")\n" as int)
+    else
+        sc_print("  [BASELINE-PASS] --version diagnostic ok\n" as int)
+    end
+
+    # Control 2: positive minimal Vir source passes --check -q
+    sc_write_file(posSrc, "func main():\n    let x = 1 + 2\n    print(x)\nend.\n" as int)
+    let argvPos = alloc(40)
+    native_write_i64(argvPos, 0, vircBin)
+    native_write_i64(argvPos, 8, posSrc)
+    native_write_i64(argvPos, 16, "--check" as int)
+    native_write_i64(argvPos, 24, "-q" as int)
+    native_write_i64(argvPos, 32, 0)
+    let posRc = sc_run_argv(vircBin, argvPos, posOut, posOut)
+    let posOk = (posRc == 0)
+    if !posOk do
+        sc_print("  [BASELINE-FAIL] positive control failed --check (rc=" as int)
+        sc_print_int(posRc)
+        sc_print(")\n" as int)
+    else
+        sc_print("  [BASELINE-PASS] positive control passed --check\n" as int)
+    end
+
+    # Control 3: negative undefined-identifier source fails --check WITH diagnostic code
+    sc_write_file(negSrc, "func main():\n    print(undefined_baseline_probe_symbol)\nend.\n" as int)
+    let argvNeg = alloc(40)
+    native_write_i64(argvNeg, 0, vircBin)
+    native_write_i64(argvNeg, 8, negSrc)
+    native_write_i64(argvNeg, 16, "--check" as int)
+    native_write_i64(argvNeg, 24, "-q" as int)
+    native_write_i64(argvNeg, 32, 0)
+    let negRc = sc_run_argv(vircBin, argvNeg, negOut, negOut)
+    let negText = sc_read_file(negOut)
+    let negOk = (negRc != 0) and (negText != 0) and (sc_contains(negText, "E2001" as int) == 1)
+    if !negOk do
+        sc_print("  [BASELINE-FAIL] negative diagnostic control failed (expected non-zero + E2001, rc=" as int)
+        sc_print_int(negRc)
+        sc_print(")\n" as int)
+    else
+        sc_print("  [BASELINE-PASS] negative control emitted E2001 diagnostic\n" as int)
+    end
+
+    sc_unlink(verOut)
+    sc_unlink(posSrc)
+    sc_unlink(posOut)
+    sc_unlink(negSrc)
+    sc_unlink(negOut)
+    if verText != 0 do free(verText) end
+    if negText != 0 do free(negText) end
+    free(argvVer)
+    free(argvPos)
+    free(argvNeg)
+    free(verOut)
+    free(posSrc)
+    free(posOut)
+    free(negSrc)
+    free(negOut)
+    free(pidStr)
+
+    if verOk & posOk & negOk do
+        out 0
+    end
+    out 1
+end.
+
+# ── Registry-Derived Conformance Smoke (All Active Modules Accounted For) ─────
+
+func run_registry_smoke(vircBin: int, stdlibRoot: int, modTbl: int, onlyPublic: int) -> int:
+    sc_print("\n=== Registry-Derived Standard Library Conformance Sweep ===\n" as int)
+
+    let modIds = native_read_i64(modTbl, 0)
+    let modSrcs = native_read_i64(modTbl, 8)
+    let modRoles = native_read_i64(modTbl, 16)
+    let modMats = native_read_i64(modTbl, 32)
+    let totalMods = list_len(modIds)
+
+    # Deduplicate physical source checks so aliased files are compiled once
+    let checkedPaths = list_new()
+    let checkedRcs = list_new()
+
+    let pidStr = sc_int_to_str(sc_getpid())
+    let diagFile = sc_concat3("/tmp/vsc_mod_" as int, pidStr, ".log" as int)
+
+    var passCount = 0
+    var failCount = 0
+    var blockedCount = 0
+    var notExercisedCount = 0
+
+    let argvChk = alloc(40)
+    native_write_i64(argvChk, 0, vircBin)
+    native_write_i64(argvChk, 16, "--check" as int)
+    native_write_i64(argvChk, 24, "-q" as int)
+    native_write_i64(argvChk, 32, 0)
+
+    var i = 0
+    when i < totalMods loop
+        let mid = list_get(modIds, i)
+        let sp = list_get(modSrcs, i)
+        let role = list_get(modRoles, i)
+        let mat = list_get(modMats, i)
+
+        if sc_streq(mat, "blocked" as int) == 1 do
+            blockedCount = blockedCount + 1
+        eif onlyPublic == 1 & sc_streq(role, "public" as int) == 0 do
+            notExercisedCount = notExercisedCount + 1
+        else
+            let prevIdx = list_find_str(checkedPaths, sp)
+            var rc = 0
+            if prevIdx >= 0 do
+                rc = list_get(checkedRcs, prevIdx)
+            else
+                let fullSrc = sc_concat3(stdlibRoot, "/" as int, sp)
+                native_write_i64(argvChk, 8, fullSrc)
+                rc = sc_run_argv(vircBin, argvChk, diagFile, diagFile)
+                list_push(checkedPaths, sp)
+                list_push(checkedRcs, rc)
+                free(fullSrc)
+            end
+
+            if rc == 0 do
+                passCount = passCount + 1
+            else
+                failCount = failCount + 1
+                sc_print("  [FAIL] " as int)
+                sc_print(mid)
+                sc_print(" (" as int)
+                sc_print(sp)
+                sc_print(") expected compile-clean maturity=" as int)
+                sc_print(mat)
+                sc_print("\n" as int)
+            end
+        end
+        i = i + 1
+    end
+
+    sc_unlink(diagFile)
+    free(diagFile)
+    free(argvChk)
+    free(pidStr)
+
+    sc_print("Conformance Summary:\n" as int)
+    sc_print("  PASS          : " as int)
+    sc_print_int(passCount)
+    sc_print("\n  FAIL          : " as int)
+    sc_print_int(failCount)
+    sc_print("\n  BLOCKED       : " as int)
+    sc_print_int(blockedCount)
+    sc_print("\n  NOT_EXERCISED : " as int)
+    sc_print_int(notExercisedCount)
+    sc_print("\n  TOTAL         : " as int)
+    sc_print_int(totalMods)
+    sc_print("\n" as int)
+
+    if failCount > 0 do
+        out 1
+    end
+    out 0
+end.
+
+# ── Main CLI Entrypoint ───────────────────────────────────────────────────────
+
+func main():
+    var doValidate = 1
+    var doSmoke = 0
+    var onlyPublic = 0
+    var vircBin = "./bin/virc" as int
+    var stdlibVri = "stdlib/stdlib.vri" as int
+    var modulesTsv = "stdlib/conformance/modules.tsv" as int
+    var aliasesTsv = "stdlib/conformance/aliases.tsv" as int
+    var unmappedTsv = "stdlib/conformance/unmapped.tsv" as int
+    var registryDir = "stdlib/registry" as int
+    var stdlibRoot = "stdlib/vir" as int
+
+    let argc = arg_count()
+    var i = 1
+    when i < argc loop
+        let arg = get_arg(i) as int
+        if sc_streq(arg, "--validate-inventory" as int) == 1 do
+            doValidate = 1
+        eif sc_streq(arg, "--smoke" as int) == 1 do
+            doSmoke = 1
+        eif sc_streq(arg, "--public-only" as int) == 1 do
+            onlyPublic = 1
+        eif sc_streq(arg, "--virc" as int) == 1 & i + 1 < argc do
+            vircBin = get_arg(i + 1) as int
+            i = i + 1
+        eif sc_streq(arg, "--stdlib-vri" as int) == 1 & i + 1 < argc do
+            stdlibVri = get_arg(i + 1) as int
+            i = i + 1
+        eif sc_streq(arg, "--modules-tsv" as int) == 1 & i + 1 < argc do
+            modulesTsv = get_arg(i + 1) as int
+            i = i + 1
+        eif sc_streq(arg, "--aliases-tsv" as int) == 1 & i + 1 < argc do
+            aliasesTsv = get_arg(i + 1) as int
+            i = i + 1
+        eif sc_streq(arg, "--unmapped-tsv" as int) == 1 & i + 1 < argc do
+            unmappedTsv = get_arg(i + 1) as int
+            i = i + 1
+        eif sc_streq(arg, "--registry-dir" as int) == 1 & i + 1 < argc do
+            registryDir = get_arg(i + 1) as int
+            i = i + 1
+        eif sc_streq(arg, "--stdlib-root" as int) == 1 & i + 1 < argc do
+            stdlibRoot = get_arg(i + 1) as int
+            i = i + 1
+        end
+        i = i + 1
+    end
+
+    var modTbl = 0
+    if doValidate == 1 do
+        sc_print("=== Stdlib Conformance Inventory & Security-Tier Validation ===\n" as int)
+        let invErrs = inv_run_validation(stdlibVri, modulesTsv, aliasesTsv, unmappedTsv, registryDir, stdlibRoot, modTbl)
+        if invErrs > 0 do
+            sc_print("FAIL: stdlib conformance inventory validation found violations\n" as int)
+            sc_exit(1)
+        end
+        sc_print("PASS: stdlib conformance inventory & security-tier gates valid\n" as int)
+    end
+
+    if doSmoke == 1 do
+        let baseRc = run_compiler_baseline_check(vircBin)
+        if baseRc != 0 do
+            sc_print("FAIL: compiler baseline broken — aborting before attributing per-module failures\n" as int)
+            sc_exit(2)
+        end
+        let smokeRc = run_registry_smoke(vircBin, stdlibRoot, modTbl, onlyPublic)
+        if smokeRc != 0 do
+            sc_exit(1)
+        end
+    end
+
+    sc_exit(0)
+end.

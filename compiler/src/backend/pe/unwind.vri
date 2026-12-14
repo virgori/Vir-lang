@@ -1,0 +1,412 @@
+##
+ * vir/compiler/backend/pe/unwind.vri
+ *
+ * Windows PE/COFF Exception Handling and Unwind Directory Subsystem.
+ * Generates .pdata (RUNTIME_FUNCTION) directory and .xdata (UNWIND_INFO) records
+ * conforming strictly to the Microsoft x64 and ARM64 exception handling specifications.
+ ##
+
+module vir.backend.pe.unwind
+
+import bvec_new, bvec_push, bvec_push_u16_le, bvec_push_u32_le,
+       bvec_len, bvec_get from rt_vec_rt
+import vec_new_rt, vec_push_rt, vec_get_rt, vec_set_rt, vec_len_rt from rt_vec_rt
+
+include pe_layout
+
+func pe_read_u32_le(data: int, offset: int) -> int:
+    out bvec_get(data, offset) or
+        (bvec_get(data, offset + 1) shl 8) or
+        (bvec_get(data, offset + 2) shl 16) or
+        (bvec_get(data, offset + 3) shl 24)
+end.
+
+func pe_arm64_push_alloc_unwind(data: int, allocation_size: int) -> int:
+    let scaled_size = allocation_size / 16
+    if scaled_size <= 31 do
+        data = bvec_push(data, scaled_size)
+    else
+        data = bvec_push(data, 0xC0 or ((scaled_size shr 8) and 0x07))
+        data = bvec_push(data, scaled_size and 0xFF)
+    end
+    out data
+end.
+
+func pe_arm64_collect_epilogs(text: int, fn_start: int, fn_end: int, prolog_size: int, allocation_size: int) -> int:
+    var epilogs = vec_new_rt()
+    var scan = fn_start
+    when scan + 4 <= fn_end loop
+        if pe_read_u32_le(text, scan) == 0xD65F03C0 do
+            if prolog_size == 8 do
+                # _start: mov sp,fp; ldp fp,lr,[sp],16; ret.
+                if scan >= fn_start + 8 &
+                   pe_read_u32_le(text, scan - 8) == 0x910003BF &
+                   pe_read_u32_le(text, scan - 4) == 0xA8C17BFD do
+                    epilogs = vec_push_rt(epilogs, (scan - 8) as i64)
+                end
+            else
+                var alloc_instructions = 0
+                if allocation_size > 0 do
+                    alloc_instructions = ((allocation_size - 1) / 4080) + 1
+                end
+                let epilog_start = scan - 24 - alloc_instructions * 4
+                var matches = 0
+                if epilog_start >= fn_start &
+                   pe_read_u32_le(text, scan - 24) == 0xA8C16FFA &
+                   pe_read_u32_le(text, scan - 20) == 0xA8C167F8 &
+                   pe_read_u32_le(text, scan - 16) == 0xA8C15FF6 &
+                   pe_read_u32_le(text, scan - 12) == 0xA8C157F4 &
+                   pe_read_u32_le(text, scan - 8) == 0x910003BF &
+                   pe_read_u32_le(text, scan - 4) == 0xA8C17BFD do
+                    matches = 1
+                end
+                var alloc_index = 0
+                when matches == 1 & alloc_index < alloc_instructions loop
+                    let alloc_word = pe_read_u32_le(text, epilog_start + alloc_index * 4)
+                    if (alloc_word and 0xFFC003FF) != 0x910003FF do
+                        matches = 0
+                    end
+                    alloc_index = alloc_index + 1
+                end
+                if matches == 1 do
+                    epilogs = vec_push_rt(epilogs, epilog_start as i64)
+                end
+            end
+        end
+        scan = scan + 4
+    end
+    out epilogs
+end.
+
+func pe_build_xdata(rdata: int, rdata_rva: int, arch: int, text: int, funcs: int) -> int:
+    let total_fn = vec_len_rt(funcs) / 5
+    var fi = 0
+    when fi < total_fn loop
+        let cur_xdata_rva = rdata_rva + bvec_len(rdata)
+        vec_set_rt(funcs, fi * 5 + 4, cur_xdata_rva as i64)
+        if arch == 1 do
+            # x86-64 UNWIND_INFO
+            let prolog_sz = vec_get_rt(funcs, fi * 5 + 2)
+            let alloc_sz = vec_get_rt(funcs, fi * 5 + 3)
+            if prolog_sz == 4 do
+                # _start stub: SizeOfProlog = 4, UWOP_ALLOC_SMALL 40
+                rdata = bvec_push(rdata, 0x01)
+                rdata = bvec_push(rdata, 0x04)
+                rdata = bvec_push(rdata, 0x01)
+                rdata = bvec_push(rdata, 0x00)
+                rdata = bvec_push(rdata, 0x04)
+                rdata = bvec_push(rdata, 0x42)
+                rdata = bvec_push(rdata, 0x00)
+                rdata = bvec_push(rdata, 0x00)
+            eif alloc_sz > 0 & alloc_sz <= 128 do
+                # Vir function with small stack alloc: SizeOfProlog = 15, CountOfCodes = 8
+                rdata = bvec_push(rdata, 0x01)
+                rdata = bvec_push(rdata, 0x0F)
+                rdata = bvec_push(rdata, 0x08)
+                rdata = bvec_push(rdata, 0x05) # FrameRegister = 5 (RBP)
+                let alloc_info = ((alloc_sz - 8) / 8) and 0x0F
+                rdata = bvec_push(rdata, 0x0F)
+                rdata = bvec_push(rdata, (alloc_info shl 4) or 0x02) # UWOP_ALLOC_SMALL
+                rdata = bvec_push(rdata, 0x0B)
+                rdata = bvec_push(rdata, 0x60) # RSI (6)
+                rdata = bvec_push(rdata, 0x0A)
+                rdata = bvec_push(rdata, 0x70) # RDI (7)
+                rdata = bvec_push(rdata, 0x09)
+                rdata = bvec_push(rdata, 0xE0) # R14 (14)
+                rdata = bvec_push(rdata, 0x07)
+                rdata = bvec_push(rdata, 0xD0) # R13 (13)
+                rdata = bvec_push(rdata, 0x05)
+                rdata = bvec_push(rdata, 0x30) # RBX (3)
+                rdata = bvec_push(rdata, 0x04)
+                rdata = bvec_push(rdata, 0x03) # UWOP_SET_FPREG (3)
+                rdata = bvec_push(rdata, 0x01)
+                rdata = bvec_push(rdata, 0x50) # RBP (5)
+            eif alloc_sz > 128 do
+                # Vir function with large stack alloc: SizeOfProlog = 18, CountOfCodes = 9
+                rdata = bvec_push(rdata, 0x01)
+                rdata = bvec_push(rdata, 0x12)
+                rdata = bvec_push(rdata, 0x09)
+                rdata = bvec_push(rdata, 0x05) # FrameRegister = 5 (RBP)
+                let scaled_alloc = (alloc_sz / 8) and 0xFFFF
+                rdata = bvec_push(rdata, 0x12)
+                rdata = bvec_push(rdata, 0x01) # UWOP_ALLOC_LARGE
+                rdata = bvec_push_u16_le(rdata, scaled_alloc)
+                rdata = bvec_push(rdata, 0x0B)
+                rdata = bvec_push(rdata, 0x60) # RSI (6)
+                rdata = bvec_push(rdata, 0x0A)
+                rdata = bvec_push(rdata, 0x70) # RDI (7)
+                rdata = bvec_push(rdata, 0x09)
+                rdata = bvec_push(rdata, 0xE0) # R14 (14)
+                rdata = bvec_push(rdata, 0x07)
+                rdata = bvec_push(rdata, 0xD0) # R13 (13)
+                rdata = bvec_push(rdata, 0x05)
+                rdata = bvec_push(rdata, 0x30) # RBX (3)
+                rdata = bvec_push(rdata, 0x04)
+                rdata = bvec_push(rdata, 0x03) # UWOP_SET_FPREG (3)
+                rdata = bvec_push(rdata, 0x01)
+                rdata = bvec_push(rdata, 0x50) # RBP (5)
+                rdata = bvec_push(rdata, 0x00)
+                rdata = bvec_push(rdata, 0x00) # Padding to 4 bytes
+            else
+                # Vir function with no stack alloc: SizeOfProlog = 11, CountOfCodes = 7
+                rdata = bvec_push(rdata, 0x01)
+                rdata = bvec_push(rdata, 0x0B)
+                rdata = bvec_push(rdata, 0x07)
+                rdata = bvec_push(rdata, 0x05) # FrameRegister = 5 (RBP)
+                rdata = bvec_push(rdata, 0x0B)
+                rdata = bvec_push(rdata, 0x60) # RSI (6)
+                rdata = bvec_push(rdata, 0x0A)
+                rdata = bvec_push(rdata, 0x70) # RDI (7)
+                rdata = bvec_push(rdata, 0x09)
+                rdata = bvec_push(rdata, 0xE0) # R14 (14)
+                rdata = bvec_push(rdata, 0x07)
+                rdata = bvec_push(rdata, 0xD0) # R13 (13)
+                rdata = bvec_push(rdata, 0x05)
+                rdata = bvec_push(rdata, 0x30) # RBX (3)
+                rdata = bvec_push(rdata, 0x04)
+                rdata = bvec_push(rdata, 0x03) # UWOP_SET_FPREG (3)
+                rdata = bvec_push(rdata, 0x01)
+                rdata = bvec_push(rdata, 0x50) # RBP (5)
+                rdata = bvec_push(rdata, 0x00)
+                rdata = bvec_push(rdata, 0x00) # Padding to 4 bytes
+            end
+        else
+            # ARM64 .xdata Exception Unwind Record
+            let fn_start = vec_get_rt(funcs, fi * 5 + 0)
+            let fn_end = vec_get_rt(funcs, fi * 5 + 1)
+            let fn_len = fn_end - fn_start
+            let fn_words = ((fn_len + 3) / 4) and 0x3FFFF
+            let prolog_size = vec_get_rt(funcs, fi * 5 + 2)
+            let allocation_size = vec_get_rt(funcs, fi * 5 + 3)
+            let epilogs = pe_arm64_collect_epilogs(text, fn_start, fn_end, prolog_size, allocation_size)
+            let epilog_count = vec_len_rt(epilogs)
+
+            var
+                unwind_byte_count = 3
+                full_chunks = 0
+                remainder = 0
+            if prolog_size != 8 do
+                # Four save_regp_x opcodes (2 bytes each), set_fp,
+                # save_fplr_x, and end.
+                unwind_byte_count = 11
+                if allocation_size > 0 do
+                    full_chunks = (allocation_size - 1) / 4080
+                    remainder = allocation_size - full_chunks * 4080
+                    if remainder <= 496 do
+                        unwind_byte_count = unwind_byte_count + 1
+                    else
+                        unwind_byte_count = unwind_byte_count + 2
+                    end
+                    unwind_byte_count = unwind_byte_count + full_chunks * 2
+                end
+            end
+
+            let code_words = (unwind_byte_count + 3) / 4
+            if epilog_count <= 31 & code_words <= 31 do
+                # Vers=0, X=0, E=0. Each epilogue has an explicit scope so
+                # functions with multiple return blocks unwind correctly.
+                let arm_xhdr = fn_words or (epilog_count shl 22) or (code_words shl 27)
+                rdata = bvec_push_u32_le(rdata, arm_xhdr)
+            else
+                # Extended header: 16-bit Epilog Count, 8-bit Code Words.
+                let arm_xhdr = fn_words
+                rdata = bvec_push_u32_le(rdata, arm_xhdr)
+                rdata = bvec_push_u32_le(rdata, (epilog_count and 0xFFFF) or ((code_words and 0xFF) shl 16))
+            end
+
+            var epilog_index = 0
+            when epilog_index < epilog_count loop
+                let epilog_start = vec_get_rt(epilogs, epilog_index)
+                let epilog_offset = ((epilog_start - fn_start) / 4) and 0x3FFFF
+                # Epilog Start Index is zero: all emitted epilogues share the
+                # same unwind-code sequence at the beginning of the code array.
+                rdata = bvec_push_u32_le(rdata, epilog_offset)
+                epilog_index = epilog_index + 1
+            end
+
+            if prolog_size == 8 do
+                # _start: mov sp,fp; ldp fp,lr,[sp],16; ret.
+                rdata = bvec_push(rdata, 0xE1) # set_fp
+                rdata = bvec_push(rdata, 0x81) # save_fplr_x 16
+                rdata = bvec_push(rdata, 0xE4) # end
+            else
+                # The code array is the exact reverse of the prologue and the
+                # exact forward order of the mirrored epilogue.
+                if allocation_size > 0 do
+                    rdata = pe_arm64_push_alloc_unwind(rdata, remainder)
+                    var chunk_index = 0
+                    when chunk_index < full_chunks loop
+                        rdata = pe_arm64_push_alloc_unwind(rdata, 4080)
+                        chunk_index = chunk_index + 1
+                    end
+                end
+                rdata = bvec_push(rdata, 0xCD) # save_regp_x x26/x27, 16
+                rdata = bvec_push(rdata, 0xC1)
+                rdata = bvec_push(rdata, 0xCD) # save_regp_x x24/x25, 16
+                rdata = bvec_push(rdata, 0x41)
+                rdata = bvec_push(rdata, 0xCC) # save_regp_x x22/x23, 16
+                rdata = bvec_push(rdata, 0xC1)
+                rdata = bvec_push(rdata, 0xCC) # save_regp_x x20/x21, 16
+                rdata = bvec_push(rdata, 0x41)
+                rdata = bvec_push(rdata, 0xE1) # set_fp
+                rdata = bvec_push(rdata, 0x81) # save_fplr_x 16
+                rdata = bvec_push(rdata, 0xE4) # end
+            end
+
+            var padding = code_words * 4 - unwind_byte_count
+            when padding > 0 loop
+                rdata = bvec_push(rdata, 0xE3) # nop padding
+                padding = padding - 1
+            end
+        end
+        fi = fi + 1
+    end
+
+    # Pad .rdata to 8-byte alignment
+    when (bvec_len(rdata) mod 8) != 0 loop
+        rdata = bvec_push(rdata, 0)
+    end
+
+    out rdata
+end.
+
+func pe_detect_functions(text: int, start_offset: int, arch: int) -> int:
+    var funcs = vec_new_rt()
+    var cur = 0
+    if arch == 1 do
+        # x86-64 function detection
+        when cur < start_offset loop
+            if cur + 11 <= start_offset &
+               bvec_get(text, cur) == 0x55 &
+               bvec_get(text, cur + 1) == 0x48 &
+               bvec_get(text, cur + 2) == 0x89 &
+               bvec_get(text, cur + 3) == 0xE5 &
+               bvec_get(text, cur + 4) == 0x53 &
+               bvec_get(text, cur + 5) == 0x41 &
+               bvec_get(text, cur + 6) == 0x55 &
+               bvec_get(text, cur + 7) == 0x41 &
+               bvec_get(text, cur + 8) == 0x56 &
+               bvec_get(text, cur + 9) == 0x57 &
+               bvec_get(text, cur + 10) == 0x56 do
+                var prolog_sz = 11
+                var alloc_sz = 0
+                if cur + 15 <= start_offset &
+                   bvec_get(text, cur + 11) == 0x48 &
+                   bvec_get(text, cur + 12) == 0x83 &
+                   bvec_get(text, cur + 13) == 0xEC do
+                    prolog_sz = 15
+                    alloc_sz = bvec_get(text, cur + 14)
+                eif cur + 18 <= start_offset &
+                   bvec_get(text, cur + 11) == 0x48 &
+                   bvec_get(text, cur + 12) == 0x81 &
+                   bvec_get(text, cur + 13) == 0xEC do
+                    prolog_sz = 18
+                    alloc_sz = bvec_get(text, cur + 14) or
+                               (bvec_get(text, cur + 15) shl 8) or
+                               (bvec_get(text, cur + 16) shl 16) or
+                               (bvec_get(text, cur + 17) shl 24)
+                end
+                funcs = vec_push_rt(funcs, cur as i64)
+                funcs = vec_push_rt(funcs, 0)
+                funcs = vec_push_rt(funcs, prolog_sz as i64)
+                funcs = vec_push_rt(funcs, alloc_sz as i64)
+                funcs = vec_push_rt(funcs, 0)
+            end
+            cur = cur + 1
+        end
+    else
+        # ARM64 function detection (step by 4)
+        when cur < start_offset loop
+            if cur + 24 <= start_offset &
+               bvec_get(text, cur) == 0xFD & bvec_get(text, cur + 1) == 0x7B & bvec_get(text, cur + 2) == 0xBF & bvec_get(text, cur + 3) == 0xA9 &
+               bvec_get(text, cur + 4) == 0xFD & bvec_get(text, cur + 5) == 0x03 & bvec_get(text, cur + 6) == 0x00 & bvec_get(text, cur + 7) == 0x91 &
+               bvec_get(text, cur + 8) == 0xF4 & bvec_get(text, cur + 9) == 0x57 & bvec_get(text, cur + 10) == 0xBF & bvec_get(text, cur + 11) == 0xA9 &
+               bvec_get(text, cur + 12) == 0xF6 & bvec_get(text, cur + 13) == 0x5F & bvec_get(text, cur + 14) == 0xBF & bvec_get(text, cur + 15) == 0xA9 &
+               bvec_get(text, cur + 16) == 0xF8 & bvec_get(text, cur + 17) == 0x67 & bvec_get(text, cur + 18) == 0xBF & bvec_get(text, cur + 19) == 0xA9 &
+               bvec_get(text, cur + 20) == 0xFA & bvec_get(text, cur + 21) == 0x6F & bvec_get(text, cur + 22) == 0xBF & bvec_get(text, cur + 23) == 0xA9 do
+                var prolog_sz = 24
+                var alloc_sz = 0
+                var scan = cur + 24
+                when scan + 4 <= start_offset loop
+                    let word = pe_read_u32_le(text, scan)
+                    if (word and 0xFFC003FF) == 0xD10003FF do
+                        alloc_sz = alloc_sz + ((word shr 10) and 0xFFF)
+                        prolog_sz = prolog_sz + 4
+                        scan = scan + 4
+                    else
+                        scan = start_offset
+                    end
+                end
+                funcs = vec_push_rt(funcs, cur as i64)
+                funcs = vec_push_rt(funcs, 0)
+                funcs = vec_push_rt(funcs, prolog_sz as i64)
+                funcs = vec_push_rt(funcs, alloc_sz as i64)
+                funcs = vec_push_rt(funcs, 0)
+            end
+            cur = cur + 4
+        end
+    end
+
+    # Set end_off for each detected function
+    let total_fn = vec_len_rt(funcs) / 5
+    if total_fn > 0 do
+        var fi = 0
+        when fi < total_fn loop
+            var next_start = start_offset
+            if fi + 1 < total_fn do
+                next_start = vec_get_rt(funcs, (fi + 1) * 5)
+            end
+            vec_set_rt(funcs, fi * 5 + 1, next_start as i64)
+            fi = fi + 1
+        end
+    else
+        if start_offset > 0 do
+            funcs = vec_push_rt(funcs, 0)
+            funcs = vec_push_rt(funcs, start_offset as i64)
+            funcs = vec_push_rt(funcs, 4)
+            funcs = vec_push_rt(funcs, 40)
+            funcs = vec_push_rt(funcs, 0)
+        end
+    end
+
+    # Append _start function entry at start_offset (ending at start_offset + 256)
+    var start_prolog_size = 4
+    var start_alloc_size = 40
+    if arch != 1 do
+        start_prolog_size = 8
+        start_alloc_size = 0
+    end
+    funcs = vec_push_rt(funcs, start_offset as i64)
+    funcs = vec_push_rt(funcs, (start_offset + 256) as i64)
+    funcs = vec_push_rt(funcs, start_prolog_size as i64)
+    funcs = vec_push_rt(funcs, start_alloc_size as i64)
+    funcs = vec_push_rt(funcs, 0)
+
+    out funcs
+end.
+
+func pe_build_pdata(arch: int, funcs: int) -> int:
+    var pdata = bvec_new()
+    let total_fn = vec_len_rt(funcs) / 5
+    var fi = 0
+    when fi < total_fn loop
+        let fn_start = vec_get_rt(funcs, fi * 5 + 0)
+        let fn_end = vec_get_rt(funcs, fi * 5 + 1)
+        let fn_xdata = vec_get_rt(funcs, fi * 5 + 4)
+        if arch == 1 do
+            # x86-64: RUNTIME_FUNCTION (12 bytes each: BeginAddress, EndAddress, UnwindData)
+            pdata = bvec_push_u32_le(pdata, PE_SEC_ALIGN + fn_start)
+            pdata = bvec_push_u32_le(pdata, PE_SEC_ALIGN + fn_end)
+            pdata = bvec_push_u32_le(pdata, fn_xdata)
+        else
+            # ARM64: IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY (8 bytes each: BeginAddress, UnwindData)
+            pdata = bvec_push_u32_le(pdata, PE_SEC_ALIGN + fn_start)
+            pdata = bvec_push_u32_le(pdata, fn_xdata)
+        end
+        fi = fi + 1
+    end
+    out pdata
+end.
+
+export pe_read_u32_le, pe_arm64_push_alloc_unwind, pe_arm64_collect_epilogs,
+       pe_build_xdata, pe_detect_functions, pe_build_pdata

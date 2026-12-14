@@ -28,9 +28,12 @@ def get_module_content_for_bundle(module_path: Path, src_start_line: int, src_en
     if src_start_line < 1 or src_start_line > len(lines) + 1:
         raise ValueError(f"Invalid source marker {module_path}:{src_start_line}")
     slice_lines = lines[src_start_line - 1 : None if src_end_line is None else src_end_line - 1]
+    is_entry = module_path.name == "entry.vri"
     result = []
     for line in slice_lines:
         if re.match(r"^\s*include\s+", line):
+            continue
+        if not is_entry and re.match(r"^\s*module\s+", line):
             continue
         result.append(line)
     return result

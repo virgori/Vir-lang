@@ -15,38 +15,41 @@ module vir.compiler.lir_ra_arena
 include types_prelude
 include rt_vec_rt
 include rt_string_rt
+import vir_alloc, vir_free from rt_alloc
 
 const RA_BLOCK_SIZE: i64 = 65536   # 64 KiB initial block size
 
-# RaBlock header layout (32 bytes):
-# 0:  data_ptr (i64)
-# 8:  offset (i64)
-# 16: capacity (i64)
-# 24: next_block (i64)
+entity RaBlock:
+    data_ptr: i64,
+    offset: i64,
+    capacity: i64,
+    next_block: i64
+end.
 
-# RaArena header layout (32 bytes):
-# 0:  head_block (i64)
-# 8:  cur_block (i64)
-# 16: block_count (i64)
-# 24: total_bytes (i64)
+entity RaArena:
+    head_block: i64,
+    cur_block: i64,
+    block_count: i64,
+    total_bytes: i64
+end.
 
 func ra_block_new(cap_bytes: i64):
-    let blk = alloc(32)
-    let buf = alloc(cap_bytes)
-    native_write_i64(blk, 0, buf)
-    native_write_i64(blk, 8, 0)
-    native_write_i64(blk, 16, cap_bytes)
-    native_write_i64(blk, 24, 0)
+    let blk = vir_alloc(32) as RaBlock
+    let buf = vir_alloc(cap_bytes)
+    blk.data_ptr = buf
+    blk.offset = 0
+    blk.capacity = cap_bytes
+    blk.next_block = 0
     out blk
 end.
 
 func ra_arena_new():
-    let arena = alloc(32)
-    let first_blk = ra_block_new(RA_BLOCK_SIZE)
-    native_write_i64(arena, 0, first_blk)
-    native_write_i64(arena, 8, first_blk)
-    native_write_i64(arena, 16, 1)
-    native_write_i64(arena, 24, 0)
+    let arena = vir_alloc(32) as RaArena
+    let first_blk = ra_block_new(RA_BLOCK_SIZE) as i64
+    arena.head_block = first_blk
+    arena.cur_block = first_blk
+    arena.block_count = 1
+    arena.total_bytes = 0
     out arena
 end.
 
@@ -55,21 +58,22 @@ func ra_arena_alloc(arena: i64, size: i64):
     if arena == 0 do
         out alloc(size)
     end
+    let a = arena as RaArena
     # Align to 16 bytes
     let aligned = (size + 15) and (0 - 16)
-    var cur = native_read_i64(arena, 8)
-    if cur == 0 do
-        cur = ra_block_new(RA_BLOCK_SIZE)
-        native_write_i64(arena, 0, cur)
-        native_write_i64(arena, 8, cur)
+    var cur_ptr = a.cur_block
+    if cur_ptr == 0 do
+        cur_ptr = ra_block_new(RA_BLOCK_SIZE) as i64
+        a.head_block = cur_ptr
+        a.cur_block = cur_ptr
     end
-    let off = native_read_i64(cur, 8)
-    let cap = native_read_i64(cur, 16)
+    let cur = cur_ptr as RaBlock
+    let off = cur.offset
+    let cap = cur.capacity
     if off + aligned <= cap do
-        let ptr = native_read_i64(cur, 0) + off
-        native_write_i64(cur, 8, off + aligned)
-        let tot = native_read_i64(arena, 24)
-        native_write_i64(arena, 24, tot + aligned)
+        let ptr = cur.data_ptr + off
+        cur.offset = off + aligned
+        a.total_bytes = a.total_bytes + aligned
         out ptr
     end
 
@@ -79,39 +83,56 @@ func ra_arena_alloc(arena: i64, size: i64):
         next_cap = aligned + 128
     end
     let new_blk = ra_block_new(next_cap)
-    native_write_i64(cur, 24, new_blk)
-    native_write_i64(arena, 8, new_blk)
-    let cnt = native_read_i64(arena, 16)
-    native_write_i64(arena, 16, cnt + 1)
+    cur.next_block = new_blk as i64
+    a.cur_block = new_blk as i64
+    a.block_count = a.block_count + 1
 
-    let ptr = native_read_i64(new_blk, 0)
-    native_write_i64(new_blk, 8, aligned)
-    let tot = native_read_i64(arena, 24)
-    native_write_i64(arena, 24, tot + aligned)
+    let ptr = new_blk.data_ptr
+    new_blk.offset = aligned
+    a.total_bytes = a.total_bytes + aligned
     out ptr
 end.
 
 # Checkpoint: pack current block pointer and current offset
 func ra_arena_checkpoint(arena: i64):
     if arena == 0 do out 0 end
-    let cur = native_read_i64(arena, 8)
-    if cur == 0 do out 0 end
-    let off = native_read_i64(cur, 8)
-    out cur + off
+    let a = arena as RaArena
+    let cur_ptr = a.cur_block
+    if cur_ptr == 0 do out 0 end
+    let cur = cur_ptr as RaBlock
+    out cur_ptr + cur.offset
 end.
 
 # Reset whole arena back to initial state (reusing allocated blocks)
 func ra_arena_reset(arena: i64):
     if arena == 0 do out 0 end
-    var b = native_read_i64(arena, 0)
+    let a = arena as RaArena
+    var b = a.head_block
     when b != 0 loop
-        native_write_i64(b, 8, 0)
-        b = native_read_i64(b, 24)
+        let blk = b as RaBlock
+        blk.offset = 0
+        b = blk.next_block
     end
-    let head = native_read_i64(arena, 0)
-    native_write_i64(arena, 8, head)
-    native_write_i64(arena, 24, 0)
+    a.cur_block = a.head_block
+    a.total_bytes = 0
     out 0
 end.
 
-export ra_arena_new, ra_arena_alloc, ra_arena_checkpoint, ra_arena_reset
+# Destroy whole arena and release all backing blocks to TLSF/OS
+func ra_arena_destroy(arena: i64):
+    if arena == 0 do out 0 end
+    let a = arena as RaArena
+    var b = a.head_block
+    when b != 0 loop
+        let blk = b as RaBlock
+        let nxt = blk.next_block
+        let buf = blk.data_ptr
+        if buf != 0 do vir_free(buf) end
+        vir_free(b)
+        b = nxt
+    end
+    vir_free(arena)
+    out 0
+end.
+
+export ra_arena_new, ra_arena_alloc, ra_arena_checkpoint, ra_arena_reset, ra_arena_destroy

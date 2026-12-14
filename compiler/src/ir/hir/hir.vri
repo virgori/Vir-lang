@@ -1,12 +1,12 @@
 ##
  * vir/compiler/hir.vri — High-level Intermediate Representation (Vir v2.0)
  * =========================================================================
- * Full-fidelity HIR data structures for canonical compiler lowering.
+ * Canonical normalized Typed HIR data structures constructed per function
+ * from verified semantic TypeId / BindingId side-tables before MIR lowering.
  ##
 
 include types_prelude
 include rt_vec_rt
-
 include rt_string_rt
 
 enum HirKind:
@@ -37,11 +37,34 @@ enum HirKind:
     EnumConstruct  = 24
     EnumPattern    = 25
     Case           = 26
+    Cast           = 27
+    AddrOf         = 28
+    Interp         = 29
+    Quantize       = 30
+    Swizzle        = 31
+    Arena          = 32
+    Try            = 33
+    Throw          = 34
+    Ensure         = 35
+    Revert         = 36
+    Await          = 37
+    Task           = 38
+    ChannelOp      = 39
+    Map            = 40
+    Dict           = 41
+    Tuple          = 42
+    OtherStmt      = 43
 end.
 
 entity HirNode:
     kind: HirKind,
     type_id: i64,
+    aux_type_id: i64,
+    binding_id: i64,
+    op_mode: int,
+    tdesc: i64,
+    quant_meta: i64,
+    origin_ast: i64,
     name: string,
     name2: string,
     imm_val: i64,
@@ -60,17 +83,29 @@ entity HirFunc:
     id: i64,
     name: string,
     name2: string,
+    return_type_id: i64,
     params: i64,
     body: HirNode,
-    strings: i64
+    strings: i64,
+    node_count: int,
+    provenance_gen: int,
+    is_async: int,
+    ast_map_keys: i64,
+    ast_map_vals: i64,
+    ast_map_cap: int,
+    ast_map_len: int
 end.
 
 func hir_new(kind: HirKind, type_id: i64) -> HirNode:
     out HirNode (
         kind: kind,
         type_id: type_id,
-        # HIR names are always fat strings. This keeps synthetic/default
-        # names safe for the same comparison path as parser-derived names.
+        aux_type_id: 0,
+        binding_id: 0,
+        op_mode: 0,
+        tdesc: 0,
+        quant_meta: 0,
+        origin_ast: 0,
         name: fat_str_new(""),
         name2: fat_str_new(""),
         imm_val: 0,
@@ -83,6 +118,33 @@ func hir_new(kind: HirKind, type_id: i64) -> HirNode:
         args: vec_new_rt(),
         body: vec_new_rt(),
         line: 0
+    )
+end.
+
+# Arena-allocated HirNode for per-function streaming Typed HIR (reclaimed on function arena exit).
+func hir_new_arena(kind: HirKind, type_id: i64, binding_id: i64, op_mode: int,
+                   tdesc: i64, quant_meta: i64, origin_ast: i64, line: i64) -> HirNode:
+    out HirNode (
+        kind: kind,
+        type_id: type_id,
+        aux_type_id: 0,
+        binding_id: binding_id,
+        op_mode: op_mode,
+        tdesc: tdesc,
+        quant_meta: quant_meta,
+        origin_ast: origin_ast,
+        name: fat_str_new(""),
+        name2: fat_str_new(""),
+        imm_val: 0,
+        op: 0,
+        left_node: 0,
+        right_node: 0,
+        cond_node: 0,
+        then_block: 0,
+        else_block: 0,
+        args: 0,
+        body: 0,
+        line: line
     )
 end.
 
@@ -101,10 +163,132 @@ func hir_func_new(id: i64, name: string, name2: string, params: i64, body: HirNo
         id: id,
         name: name,
         name2: name2,
+        return_type_id: 0,
         params: params,
         body: body,
-        strings: vec_new_rt()
+        strings: vec_new_rt(),
+        node_count: 0,
+        provenance_gen: 0,
+        is_async: 0,
+        ast_map_keys: 0,
+        ast_map_vals: 0,
+        ast_map_cap: 0,
+        ast_map_len: 0
     )
 end.
 
-export HirKind, HirNode, HirFunc, hir_new, hir_add_arg, hir_add_stmt, hir_func_new
+func hir_ptr_hash(ptr: i64, mask: i64) -> i64:
+    var x = (ptr shr 4) xor (ptr shr 13)
+    x = x * 2654435761
+    if x < 0 do x = 0 - x end
+    out x bit_and mask
+end.
+
+var g_hir_map_keys: i64 = 0
+var g_hir_map_vals: i64 = 0
+var g_hir_map_gens: i64 = 0
+var g_hir_map_cap: int = 0
+var g_hir_map_gen: i64 = 0
+
+func hir_func_new_typed(id: i64, name: string, ret_tid: i64, prov_gen: int, is_async: int) -> HirFunc:
+    if g_hir_map_cap == 0 do
+        g_hir_map_cap = 256
+        g_hir_map_keys = vec_new_zeroed_rt(g_hir_map_cap)
+        g_hir_map_vals = vec_new_zeroed_rt(g_hir_map_cap)
+        g_hir_map_gens = vec_new_zeroed_rt(g_hir_map_cap)
+    end
+    g_hir_map_gen = g_hir_map_gen + 1
+    out HirFunc (
+        id: id,
+        name: name,
+        name2: fat_str_new(""),
+        return_type_id: ret_tid,
+        params: avec_new_rt(),
+        body: 0 as HirNode,
+        strings: 0,
+        node_count: 0,
+        provenance_gen: prov_gen,
+        is_async: is_async,
+        ast_map_keys: g_hir_map_keys,
+        ast_map_vals: g_hir_map_vals,
+        ast_map_cap: g_hir_map_cap,
+        ast_map_len: 0
+    )
+end.
+
+func hir_func_map_rehash(hf: &HirFunc):
+    let old_cap = g_hir_map_cap
+        old_keys = g_hir_map_keys
+        old_vals = g_hir_map_vals
+        old_gens = g_hir_map_gens
+        cur_gen = g_hir_map_gen
+        new_cap = old_cap * 2
+        mask = (new_cap - 1) as i64
+    let keys = vec_new_zeroed_rt(new_cap)
+        vals = vec_new_zeroed_rt(new_cap)
+        gens = vec_new_zeroed_rt(new_cap)
+    var i = 0
+    when i < old_cap loop
+        if vec_get_rt(old_gens, i) == cur_gen do
+            let k = vec_get_rt(old_keys, i)
+            var slot = hir_ptr_hash(k, mask)
+            when vec_get_rt(gens, slot) == cur_gen loop
+                slot = (slot + 1) bit_and mask
+            end
+            vec_set_rt(keys, slot, k)
+            vec_set_rt(vals, slot, vec_get_rt(old_vals, i))
+            vec_set_rt(gens, slot, cur_gen)
+        end
+        i = i + 1
+    end
+    vec_free_rt(old_keys)
+    vec_free_rt(old_vals)
+    vec_free_rt(old_gens)
+    g_hir_map_keys = keys
+    g_hir_map_vals = vals
+    g_hir_map_gens = gens
+    g_hir_map_cap = new_cap
+    hf.ast_map_keys = keys
+    hf.ast_map_vals = vals
+    hf.ast_map_cap = new_cap
+end.
+
+func hir_func_map_put(hf: &HirFunc, ast_ptr: i64, hnode_ptr: i64):
+    if (hf as i64) == 0 || ast_ptr == 0 do out end
+    if (hf.ast_map_len + 1) * 10 >= g_hir_map_cap * 7 do
+        hir_func_map_rehash(hf)
+    end
+    let mask = (g_hir_map_cap - 1) as i64
+        cur_gen = g_hir_map_gen
+    var slot = hir_ptr_hash(ast_ptr, mask)
+    when vec_get_rt(g_hir_map_gens, slot) == cur_gen loop
+        if vec_get_rt(g_hir_map_keys, slot) == ast_ptr do
+            vec_set_rt(g_hir_map_vals, slot, hnode_ptr)
+            out
+        end
+        slot = (slot + 1) bit_and mask
+    end
+    vec_set_rt(g_hir_map_keys, slot, ast_ptr)
+    vec_set_rt(g_hir_map_vals, slot, hnode_ptr)
+    vec_set_rt(g_hir_map_gens, slot, cur_gen)
+    hf.ast_map_len = hf.ast_map_len + 1
+end.
+
+func hir_func_map_get(hf: &HirFunc, ast_ptr: i64) -> HirNode:
+    if (hf as i64) == 0 || ast_ptr == 0 do out 0 as HirNode end
+    if g_hir_map_cap == 0 do out 0 as HirNode end
+    let mask = (g_hir_map_cap - 1) as i64
+        cur_gen = g_hir_map_gen
+    var slot = hir_ptr_hash(ast_ptr, mask)
+        probes = 0
+    when probes < g_hir_map_cap loop
+        if vec_get_rt(g_hir_map_gens, slot) != cur_gen do out 0 as HirNode end
+        if vec_get_rt(g_hir_map_keys, slot) == ast_ptr do out vec_get_rt(g_hir_map_vals, slot) as HirNode end
+        slot = (slot + 1) bit_and mask
+        probes = probes + 1
+    end
+    out 0 as HirNode
+end.
+
+export HirKind, HirNode, HirFunc, hir_new, hir_new_arena, hir_add_arg, hir_add_stmt,
+       hir_func_new, hir_func_new_typed, hir_func_map_put, hir_func_map_get

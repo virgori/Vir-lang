@@ -5,7 +5,7 @@ summary: Value → string primitives (int/bool/pad); float planned — not strea
 source:
   - name: format
     path: vir/io/format.vri
-status: closed
+status: stable
 notes: >-
   Stable: int/intRadix/hex/bin/oct/bool + padLeft/Right/Center. No auto-prefix on
   int/intRadix; hex/bin/oct keep prefixes. Float planned until native meets tests.

@@ -6,7 +6,7 @@ source:
   - name: error
     path: vir/error/error.vri
     notes: panic_msg / unreachable / unimplemented / todo migrate here
-status: closed
+status: stable
 notes: >-
   Namespace panic.* only — no new language keywords. Non-returning; no recovery
   / unwind contract. Distinct from Result and from process.abort. Docs only.

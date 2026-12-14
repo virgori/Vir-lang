@@ -1,0 +1,279 @@
+##
+ * compiler/src/lower/ast_to_mir/lookup_index.vri — O(1) AST->MIR Hash & Suffix Indices
+ * ====================================================================================
+ * VIRC-ISS-0151 / VIRC-PLN-0129:
+ * - 2048-bucket name hash + zero-allocation qualified `(mod, ".", name)` lookup
+ * - Suffix-bucket indices for constants, globals, and functions with O(1) prefix visibility
+ * - Pointer-bucket index for O(1) AstNode -> function-module lookup
+ ##
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+import include_module_visible_in_prefix from names_context
+
+const AST_HASH_BUCKETS: int = 2048
+const AST_HASH_MASK: int = 2047
+const AST_NODE_HASH_BUCKETS: int = 4096
+const AST_NODE_HASH_MASK: int = 4095
+
+var
+    g_const_suffix_hash: i64 = 0
+    g_lower_global_suffix_hash: i64 = 0
+    g_func_ast_suffix_hash: i64 = 0
+    g_func_ast_node_hash: i64 = 0
+
+func ast_hash_bytes(data: i64, start: int, n: int) -> int:
+    if n <= 0 || data == 0 do out 0 end
+    var h = (n * 17) and AST_HASH_MASK
+    var i = 0
+    when i < n loop
+        h = (h * 131 + native_read_u8(data, start + i)) and AST_HASH_MASK
+        i = i + 1
+    end
+    out h
+end.
+
+func ast_hash_name(name: &string) -> int:
+    let s = name as i64
+    let n = fat_str_len(s)
+    if n <= 0 do out 0 end
+    if fat_str_is_header(s) == 1 do
+        out ast_hash_bytes(fat_str_data(s), 0, n)
+    end
+    var h = (n * 17) and AST_HASH_MASK
+    var i = 0
+    when i < n loop
+        h = (h * 131 + fat_str_byte_at(s, i)) and AST_HASH_MASK
+        i = i + 1
+    end
+    out h
+end.
+
+func ast_hash_qualified(mod_s: i64, name_s: i64) -> int:
+    let mn = fat_str_len(mod_s)
+    let nn = fat_str_len(name_s)
+    if mn <= 0 || nn <= 0 do out 0 end
+    var h = ((mn + 1 + nn) * 17) and AST_HASH_MASK
+    var i = 0
+    if fat_str_is_header(mod_s) == 1 do
+        let md = fat_str_data(mod_s)
+        when i < mn loop
+            h = (h * 131 + native_read_u8(md, i)) and AST_HASH_MASK
+            i = i + 1
+        end
+    else
+        when i < mn loop
+            h = (h * 131 + fat_str_byte_at(mod_s, i)) and AST_HASH_MASK
+            i = i + 1
+        end
+    end
+    h = (h * 131 + 46) and AST_HASH_MASK
+    i = 0
+    if fat_str_is_header(name_s) == 1 do
+        let nd = fat_str_data(name_s)
+        when i < nn loop
+            h = (h * 131 + native_read_u8(nd, i)) and AST_HASH_MASK
+            i = i + 1
+        end
+    else
+        when i < nn loop
+            h = (h * 131 + fat_str_byte_at(name_s, i)) and AST_HASH_MASK
+            i = i + 1
+        end
+    end
+    out h
+end.
+
+func ast_str_eq_qualified(full_s: i64, mod_s: i64, name_s: i64) -> int:
+    let mn = fat_str_len(mod_s)
+    let nn = fat_str_len(name_s)
+    if fat_str_len(full_s) != mn + 1 + nn do out 0 end
+    if fat_str_byte_at(full_s, mn) != 46 do out 0 end
+    var i = 0
+    if fat_str_is_header(full_s) == 1 & fat_str_is_header(mod_s) == 1 & fat_str_is_header(name_s) == 1 do
+        let fd = fat_str_data(full_s)
+        let md = fat_str_data(mod_s)
+        let nd = fat_str_data(name_s)
+        when i < nn loop
+            if native_read_u8(fd, mn + 1 + i) != native_read_u8(nd, i) do out 0 end
+            i = i + 1
+        end
+        i = 0
+        when i < mn loop
+            if native_read_u8(fd, i) != native_read_u8(md, i) do out 0 end
+            i = i + 1
+        end
+        out 1
+    end
+    when i < nn loop
+        if fat_str_byte_at(full_s, mn + 1 + i) != fat_str_byte_at(name_s, i) do out 0 end
+        i = i + 1
+    end
+    i = 0
+    when i < mn loop
+        if fat_str_byte_at(full_s, i) != fat_str_byte_at(mod_s, i) do out 0 end
+        i = i + 1
+    end
+    out 1
+end.
+
+func ast_suffix_matches(full_s: i64, dot_pos: int, name_s: i64, name_len: int) -> int:
+    if dot_pos <= 0 || fat_str_byte_at(full_s, dot_pos) != 46 do out 0 end
+    var bi = 0
+    if fat_str_is_header(full_s) == 1 & fat_str_is_header(name_s) == 1 do
+        let fd = fat_str_data(full_s)
+        let nd = fat_str_data(name_s)
+        when bi < name_len loop
+            if native_read_u8(fd, dot_pos + 1 + bi) != native_read_u8(nd, bi) do out 0 end
+            bi = bi + 1
+        end
+        out 1
+    end
+    when bi < name_len loop
+        if fat_str_byte_at(full_s, dot_pos + 1 + bi) != fat_str_byte_at(name_s, bi) do out 0 end
+        bi = bi + 1
+    end
+    out 1
+end.
+
+func hash_table_lookup_qualified(hash_tab: i64, names: i64, mod_name: &string, name: &string) -> int:
+    if hash_tab == 0 || names == 0 do out 0 - 1 end
+    let ms = mod_name as i64
+    let ns = name as i64
+    if fat_str_len(ms) == 0 || fat_str_len(ns) == 0 do out 0 - 1 end
+    let bid = ast_hash_qualified(ms, ns)
+    let bucket = vec_get_rt(hash_tab, bid)
+    if bucket == 0 do out 0 - 1 end
+    let names_len = vec_len_rt(names)
+    let n = vec_len_rt(bucket)
+    var i = 0
+    when i < n loop
+        let idx = vec_get_rt(bucket, i) as int
+        if idx >= 0 & idx < names_len do
+            if ast_str_eq_qualified(vec_get_rt(names, idx), ms, ns) == 1 do
+                out idx
+            end
+        end
+        i = i + 1
+    end
+    out 0 - 1
+end.
+
+func suffix_hash_insert(suffix_tab: i64, full_name: &string, idx: i64):
+    if suffix_tab == 0 do out end
+    let s = full_name as i64
+    let slen = fat_str_len(s)
+    if slen <= 2 do out end
+    var last_dot = 0 - 1
+    if fat_str_is_header(s) == 1 do
+        let data = fat_str_data(s)
+        var di = slen - 1
+        when di >= 1 loop
+            if native_read_u8(data, di) == 46 do
+                last_dot = di
+                di = 0
+            else
+                di = di - 1
+            end
+        end
+        if last_dot > 0 & last_dot + 1 < slen do
+            let bid = ast_hash_bytes(data, last_dot + 1, slen - last_dot - 1)
+            var bucket = vec_get_rt(suffix_tab, bid)
+            if bucket == 0 do bucket = vec_new_rt() end
+            bucket = vec_push_rt(bucket, idx)
+            vec_set_rt(suffix_tab, bid, bucket)
+        end
+        out
+    end
+    var di = slen - 1
+    when di >= 1 loop
+        if fat_str_byte_at(s, di) == 46 do
+            last_dot = di
+            di = 0
+        else
+            di = di - 1
+        end
+    end
+    if last_dot > 0 & last_dot + 1 < slen do
+        let suf_len = slen - last_dot - 1
+        var h = (suf_len * 17) and AST_HASH_MASK
+        var si = 0
+        when si < suf_len loop
+            h = (h * 131 + fat_str_byte_at(s, last_dot + 1 + si)) and AST_HASH_MASK
+            si = si + 1
+        end
+        var bucket = vec_get_rt(suffix_tab, h)
+        if bucket == 0 do bucket = vec_new_rt() end
+        bucket = vec_push_rt(bucket, idx)
+        vec_set_rt(suffix_tab, h, bucket)
+    end
+end.
+
+func suffix_hash_find_visible(suffix_tab: i64, names: i64, cur_scope: &string, short_name: &string, require_unique: int) -> int:
+    if suffix_tab == 0 || names == 0 do out 0 - 1 end
+    let ns = short_name as i64
+    let nlen = fat_str_len(ns)
+    if nlen <= 0 do out 0 - 1 end
+    let bid = ast_hash_name(short_name)
+    let bucket = vec_get_rt(suffix_tab, bid)
+    if bucket == 0 do out 0 - 1 end
+    let names_len = vec_len_rt(names)
+    let bcount = vec_len_rt(bucket)
+    var found_idx = 0 - 1
+    var match_count = 0
+    var i = 0
+    when i < bcount loop
+        let idx = vec_get_rt(bucket, i) as int
+        if idx >= 0 & idx < names_len do
+            let full_s = vec_get_rt(names, idx)
+            let dot_pos = fat_str_len(full_s) - nlen - 1
+            if ast_suffix_matches(full_s, dot_pos, ns, nlen) == 1 do
+                if include_module_visible_in_prefix(cur_scope, full_s, dot_pos) == 1 do
+                    if require_unique == 0 do
+                        out idx
+                    end
+                    match_count = match_count + 1
+                    found_idx = idx
+                end
+            end
+        end
+        i = i + 1
+    end
+    if require_unique == 1 & match_count == 1 do
+        out found_idx
+    end
+    out 0 - 1
+end.
+
+func ast_node_hash_insert(node_tab: i64, node_ptr: i64, idx: i64):
+    if node_tab == 0 || node_ptr == 0 do out end
+    let bid = ((node_ptr shr 4) and AST_NODE_HASH_MASK) as int
+    var bucket = vec_get_rt(node_tab, bid)
+    if bucket == 0 do bucket = vec_new_rt() end
+    bucket = vec_push_rt(bucket, idx)
+    vec_set_rt(node_tab, bid, bucket)
+end.
+
+func ast_node_hash_lookup(node_tab: i64, nodes_vec: i64, node_ptr: i64) -> int:
+    if node_tab == 0 || nodes_vec == 0 || node_ptr == 0 do out 0 - 1 end
+    let bid = ((node_ptr shr 4) and AST_NODE_HASH_MASK) as int
+    let bucket = vec_get_rt(node_tab, bid)
+    if bucket == 0 do out 0 - 1 end
+    let n = vec_len_rt(bucket)
+    var i = 0
+    when i < n loop
+        let idx = vec_get_rt(bucket, i) as int
+        if vec_get_rt(nodes_vec, idx) == node_ptr do
+            out idx
+        end
+        i = i + 1
+    end
+    out 0 - 1
+end.
+
+export AST_HASH_BUCKETS, AST_HASH_MASK, AST_NODE_HASH_BUCKETS, AST_NODE_HASH_MASK,
+       g_const_suffix_hash, g_lower_global_suffix_hash, g_func_ast_suffix_hash, g_func_ast_node_hash,
+       ast_hash_bytes, ast_hash_name, ast_hash_qualified, ast_str_eq_qualified, ast_suffix_matches,
+       hash_table_lookup_qualified, suffix_hash_insert, suffix_hash_find_visible,
+       ast_node_hash_insert, ast_node_hash_lookup

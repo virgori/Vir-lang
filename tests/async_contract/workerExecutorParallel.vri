@@ -1,0 +1,109 @@
+##
+ * ASYNCEXEC-003 — Native Multi-Threaded Worker Coroutine Executor Qualification
+ *   - Real OS worker thread IDs != caller thread ID
+ *   - True concurrent barrier overlap (>= 2 OS workers active simultaneously)
+ *   - Exclusive poll invariant (single coroutine never polled concurrently)
+ *   - Multiple await pass suspensions across OS worker threads + clean shutdown/join
+ ##
+import createWorkerExecutor, workerExecutorCount,
+    workerExecutorTotalPolls, currentWorkerThreadId from async.worker
+import spawnOnExecutor, waitOnExecutor, shutdownExecutor from async.executor
+import native_mutex_create, native_mutex_destroy, native_mutex_lock, native_mutex_unlock,
+    native_condvar_create, native_condvar_destroy, native_condvar_wait,
+    native_condvar_broadcast from thread
+import native_read_i64, native_write_i64 from rt.string_rt
+
+async func barrierCoro(id: int, statePtr: int) -> int:
+    let
+        tid = currentWorkerThreadId()
+        callerTid = native_read_i64(statePtr, 0)
+        mtx = native_read_i64(statePtr, 8)
+        cv = native_read_i64(statePtr, 16)
+    native_mutex_lock(mtx)
+    if tid != callerTid do
+        native_write_i64(statePtr, 32, native_read_i64(statePtr, 32) + 1)
+    end
+    let firstTid = native_read_i64(statePtr, 40)
+    if firstTid == 0 do
+        native_write_i64(statePtr, 40, tid)
+    eif firstTid != tid do
+        native_write_i64(statePtr, 48, 1)
+    end
+    let arrived = native_read_i64(statePtr, 24) + 1
+    native_write_i64(statePtr, 24, arrived)
+    if arrived >= 2 do
+        native_condvar_broadcast(cv)
+    else
+        when native_read_i64(statePtr, 24) < 2 loop
+            native_condvar_wait(cv, mtx)
+        end
+    end
+    native_mutex_unlock(mtx)
+    # Suspend and resume across OS worker pool after barrier!
+    await pass
+    var acc = id * 10
+    await pass
+    out acc + 7
+end.
+
+async func exclusiveCoro(n: int) -> int:
+    var sum = 0
+    var i = 0
+    when i < 5 loop
+        sum = sum + n + i
+        i = i + 1
+        await pass
+    end
+    out sum
+end.
+
+func main() -> int:
+    let
+        mtx = native_mutex_create()
+        cv = native_condvar_create()
+        statePtr = alloc(56)
+    native_write_i64(statePtr, 0, currentWorkerThreadId())
+    native_write_i64(statePtr, 8, mtx)
+    native_write_i64(statePtr, 16, cv)
+    native_write_i64(statePtr, 24, 0)
+    native_write_i64(statePtr, 32, 0)
+    native_write_i64(statePtr, 40, 0)
+    native_write_i64(statePtr, 48, 0)
+
+    let wexec = createWorkerExecutor(4)
+    if wexec == 0 || workerExecutorCount(wexec) != 4 do out 10 end
+
+    # 1. Two coroutines meet at real OS thread barrier simultaneously, then suspend/resume
+    let b1 = spawnOnExecutor(wexec, barrierCoro(1, statePtr))
+    let b2 = spawnOnExecutor(wexec, barrierCoro(2, statePtr))
+    let rb1 = waitOnExecutor(wexec, b1)
+    let rb2 = waitOnExecutor(wexec, b2)
+    if rb1 != 17 || rb2 != 27 do out 11 end
+    if native_read_i64(statePtr, 32) != 2 do out 12 end
+    if native_read_i64(statePtr, 48) != 1 do out 13 end
+
+    # 2. Fan out 128 multi-suspension coroutines across OS workers
+    let count = 128
+    var handles = []
+    var i = 0
+    when i < count loop
+        push(handles, spawnOnExecutor(wexec, exclusiveCoro(i)))
+        i = i + 1
+    end
+    var total = 0
+    i = 0
+    when i < count loop
+        let r = waitOnExecutor(wexec, handles[i])
+        let expected = 5 * i + 10
+        if r != expected do out 14 end
+        total = total + r
+        i = i + 1
+    end
+
+    if workerExecutorTotalPolls(wexec) < count * 5 do out 15 end
+    shutdownExecutor(wexec)
+    native_condvar_destroy(cv)
+    native_mutex_destroy(mtx)
+    print(total)
+    out 0
+end.

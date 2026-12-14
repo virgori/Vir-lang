@@ -16,6 +16,15 @@ Read [`references/module-list.md`](references/module-list.md) for project module
 work and [`references/stdlib.md`](references/stdlib.md) before using a stdlib
 API.
 
+## Public API naming gate
+
+For stdlib and framework API work, also read `vir-clean-code` and
+`VIR-SPC-0020`. Its mandatory ban on new `snake_case` APIs applies to exports,
+public parameters and fields, constants, module segments, aliases, docs and
+examples. A registry entry or a passing compiler test does not waive this gate.
+Resolve existing names exactly when calling them; do not introduce a new
+snake_case facade or treat a compatibility spelling as the canonical design.
+
 ## Dependency choice
 
 - `include module` composes an implementation fragment into the current

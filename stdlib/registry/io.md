@@ -11,7 +11,7 @@ source:
     path: vir/io/buffered.vri
   - name: io
     path: vir/rt/io.vri
-status: closed
+status: draft
 aliases: [stdio]
 notes: >-
   Contract closed. Standard streams, lines(), chain, tee remain planned.
@@ -679,16 +679,16 @@ api: Reader.read
 -->
 
 ```vir
-(r: Reader).read(buf: Slice) -> Result of (int)
+(r: Reader).read(buffer: Slice) -> Result of (int)
 ```
 
 Primitive read into caller-owned borrowed memory; may return short count.
 
 ### Parameters
 
-#### `buf: Slice`
+#### `buffer: Slice`
 
-Destination view. `buf.len` = max bytes for this call.
+Destination view. `buffer.len` = max bytes for this call.
 
 ### Returns
 
@@ -701,7 +701,7 @@ I/O failure (today `Failure`).
 ### Example
 
 ```vir
-let n = reader.read(buf)
+let n = reader.read(buffer)
 ```
 
 ---
@@ -715,20 +715,20 @@ api: Reader.exact
 -->
 
 ```vir
-(r: Reader).exact(buf: Slice) -> Result of (int)
+(r: Reader).exact(buffer: Slice) -> Result of (int)
 ```
 
-Fill `buf` completely or fail/EOF.
+Fill `buffer` completely or fail/EOF.
 
 ### Parameters
 
-#### `buf: Slice`
+#### `buffer: Slice`
 
 Borrowed destination that must be filled entirely on success.
 
 ### Returns
 
-`Result` — `Success(n)` with `n == buf.len`; `Failure(UnexpectedEof)` if EOF early; other `Failure` on I/O failure.
+`Result` — `Success(n)` with `n == buffer.len`; `Failure(UnexpectedEof)` if EOF early; other `Failure` on I/O failure.
 
 ### Errors
 
@@ -737,7 +737,7 @@ EOF before full; I/O error.
 ### Example
 
 ```vir
-reader.exact(buf)
+reader.exact(buffer)
 ```
 
 ### Notes
@@ -755,20 +755,20 @@ api: Reader.atleast
 -->
 
 ```vir
-(r: Reader).atleast(buf: Slice, min: int) -> Result of (int)
+(r: Reader).atleast(buffer: Slice, min: int) -> Result of (int)
 ```
 
-Read at least `min` bytes into `buf` (`min` ≤ `buf.len`).
+Read at least `min` bytes into `buffer` (`min` ≤ `buffer.len`).
 
 ### Parameters
 
-#### `buf: Slice`
+#### `buffer: Slice`
 
 Borrowed destination.
 
 #### `min: int`
 
-Minimum bytes required; unit = bytes; `>= 0` and `<= buf.len`.
+Minimum bytes required; unit = bytes; `>= 0` and `<= buffer.len`.
 
 ### Returns
 

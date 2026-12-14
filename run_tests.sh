@@ -25,6 +25,39 @@ trap 'rm -f "$A_OUT" "$COMPILER_INGEST_OUT"' EXIT
 MODE="${1:-min}"
 TARGET_GROUP=""
 
+# Retrospective ISSUE closure verification: fail-closed strengthened oracles.
+if [ "$MODE" = "closure-audit" ]; then
+    shift
+    exec bash tests/test_recent_closure_audit.sh "$@"
+fi
+
+# Native Viron registry/OAuth integration has a focused mode as well as its
+# group-3 registration; a missing dependency or failed case exits nonzero.
+if [ "$MODE" = "viron-web" ]; then
+    exec bash tests/test_viron_web.sh
+fi
+if [ "$MODE" = "lsp-completion" ]; then
+    exec bash tests/test_lsp_saga_completion.sh
+fi
+if [ "$MODE" = "language-boundary" ]; then
+    exec bash tests/test_language_library_boundary.sh
+fi
+if [ "$MODE" = "saga-migration" ]; then
+    exec bash tests/test_saga_migration.sh
+fi
+if [ "$MODE" = "generic-migration" ]; then
+    exec bash tests/test_generic_migration.sh
+fi
+if [ "$MODE" = "ffi-oracle" ]; then
+    exec bash tests/test_ffi_oracle.sh
+fi
+if [ "$MODE" = "semantic-identity" ]; then
+    exec bash tests/test_semantic_identity.sh
+fi
+if [ "$MODE" = "perf-hotspots" ]; then
+    exec bash tests/perf_contract/test_hotspots.sh
+fi
+
 # Contract/release-gate spelling: `all` is an alias for the exhaustive suite.
 if [ "$MODE" = "all" ]; then
     MODE="full"
@@ -32,14 +65,14 @@ fi
 
 if [[ "$MODE" =~ ^[0-9]+$ ]]; then
     TARGET_GROUP="$MODE"
-    if [ "$TARGET_GROUP" -lt 1 ] || [ "$TARGET_GROUP" -gt 31 ]; then
-        echo "Lỗi: Nhóm phải từ 1 đến 31."
+    if [ "$TARGET_GROUP" -lt 1 ] || [ "$TARGET_GROUP" -gt 33 ]; then
+        echo "Lỗi: Nhóm phải từ 1 đến 33."
         exit 1
     fi
     MODE="single"
 elif [ "$MODE" != "min" ] && [ "$MODE" != "full" ]; then
     echo "Chế độ không hợp lệ: $MODE"
-    echo "Cách dùng: $0 [min|full|all|<1..31>]"
+    echo "Cách dùng: $0 [min|full|all|<1..33>]"
     exit 1
 fi
 
@@ -47,7 +80,11 @@ TOTAL_PASS=0
 TOTAL_FAIL=0
 declare -a GP_PASS
 declare -a GP_FAIL
-for i in $(seq 1 31); do GP_PASS[$i]=0; GP_FAIL[$i]=0; done
+for i in $(seq 1 33); do GP_PASS[$i]=0; GP_FAIL[$i]=0; done
+
+run_compiler_for_rejection() {
+    perl -e 'alarm shift @ARGV; exec @ARGV' "${VIR_TEST_COMPILE_TIMEOUT:-60}" "$VIRC" "$@"
+}
 
 run_test_in_group() {
     local g="$1"
@@ -100,7 +137,7 @@ run_test_in_group() {
     # Negative test (compile rejection expected)
     if [[ "$test" == *_rejected.vri ]] || [[ "$test" == *_rejected_*.vri ]] || [[ "$test" == *_negative.vri ]]; then
         local reject_out
-        reject_out=$($VIRC "$test" -o "$A_OUT" 2>&1)
+        reject_out=$(run_compiler_for_rejection "$test" -o "$A_OUT" 2>&1)
         local reject_rc=$?
         local related_out=""
         if [ -n "$expected_related_file" ] || [ -n "$expected_related_line" ]; then
@@ -108,7 +145,9 @@ run_test_in_group() {
         fi
         if [ $reject_rc -ne 0 ]; then
             local fail_reason=""
-            if [ -e "$A_OUT" ]; then
+            if [ "$reject_rc" -ne 1 ]; then
+                fail_reason="compiler không kết thúc bằng diagnostic exit 1 (exit: $reject_rc)"
+            elif [ -e "$A_OUT" ]; then
                 fail_reason="compiler vẫn sinh artifact cho negative test"
             elif [ -n "$expected_diag" ] && ! grep -Fq "[$expected_diag]" <<<"$reject_out"; then
                 fail_reason="kỳ vọng diagnostic code: $expected_diag"
@@ -188,7 +227,7 @@ run_test_in_group() {
     local rc=$?
 
     # Chuẩn hoá whitespace
-    actual=$(echo "$actual" | sed -e :a -e '/^\n*$/{$d;N;};/\n$/ba')
+    actual=$(echo "$actual" | tr -d '\r' | sed -e :a -e '/^\n*$/{$d;N;};/\n$/ba')
     if [ -n "$expected_exit" ] && [ "$rc" -ne "$expected_exit" ]; then
         echo "  [FAIL-RUNTIME] $test (exit code: $rc, expected: $expected_exit)"
         echo "    Output: $actual"
@@ -231,9 +270,9 @@ run_compile_reject_in_group() {
     rm -f "$A_OUT"
 
     local reject_out
-    reject_out=$("$VIRC" "$@" -o "$A_OUT" 2>&1)
+    reject_out=$(run_compiler_for_rejection "$@" -o "$A_OUT" 2>&1)
     local reject_rc=$?
-    if [ "$reject_rc" -ne 0 ] && [ ! -e "$A_OUT" ] && grep -Fq "$expected" <<<"$reject_out"; then
+    if [ "$reject_rc" -eq 1 ] && [ ! -e "$A_OUT" ] && grep -Fq "$expected" <<<"$reject_out"; then
         echo "  [PASS-REJECT] $label"
         GP_PASS[$g]=$((GP_PASS[$g]+1))
         TOTAL_PASS=$((TOTAL_PASS+1))
@@ -254,10 +293,14 @@ run_entry_asm_target() {
     local call_pattern="$2"
     local asm_path="./scratch/entry_${target}.s"
     local compile_out
+    local dispatch_ok=0
     rm -f "$asm_path"
-    if compile_out=$("$VIRC" tests/test_entry.vri --target "$target" -S -q -o "$asm_path" 2>&1) \
-        && grep -Fq "$call_pattern" "$asm_path" \
-        && ! grep -Eq '^[[:space:]]*(bl|call|jal ra,)[[:space:]]+main$' "$asm_path"; then
+    if compile_out=$("$VIRC" tests/test_entry.vri --target "$target" -S -q -o "$asm_path" 2>&1); then
+        if grep -Fq "$call_pattern" "$asm_path"; then
+            dispatch_ok=1
+        fi
+    fi
+    if [ "$dispatch_ok" -eq 1 ] && ! grep -Eq '^[[:space:]]*(bl|call|jal ra,)[[:space:]]+main$' "$asm_path"; then
         echo "  [PASS-MC] @entry $target assembly dispatch"
         GP_PASS[$g]=$((GP_PASS[$g]+1))
         TOTAL_PASS=$((TOTAL_PASS+1))
@@ -290,7 +333,7 @@ run_contract_suite_in_group() {
     if [ ! -x "$runner_bin" ]; then
         need_build=1
     else
-        for src in tools/vir-test/src/*.vri tools/vir-test/src/*/*.vri tools/vir-test/module.list stdlib/vir/virgex/virgex.vri stdlib/vir/core/vec.vri; do
+        for src in "$BOOTSTRAP_VIRC" tools/vir-test/src/*.vri tools/vir-test/src/*/*.vri tools/vir-test/module.list stdlib/stdlib.vri stdlib/vir/virgex/*.vri stdlib/vir/core/vec.vri stdlib/vir/pattern/*.vri stdlib/vir/core/*.vri; do
             if [ -f "$src" ] && [ "$src" -nt "$runner_bin" ]; then
                 need_build=1
                 break
@@ -364,8 +407,11 @@ run_contract_suite_in_group() {
         fail_cnt=1
         pass_cnt=0
         blocked_cnt=0
-    elif [ "$suite_rc" -ne 0 ] && [ "$fail_cnt" -eq 0 ]; then
+    elif [ "$suite_rc" -ne 0 ] && [ "$fail_cnt" -eq 0 ] && [ "$blocked_cnt" -eq 0 ]; then
         echo "  [FAIL-CONTRACT] $label (runner exit code: $suite_rc)"
+        fail_cnt=1
+    elif [ $((pass_cnt + fail_cnt + blocked_cnt)) -eq 0 ]; then
+        echo "  [FAIL-CONTRACT] $label (runner không thực thi test nào)"
         fail_cnt=1
     fi
 
@@ -389,7 +435,8 @@ run_ufcs_mc_target() {
                 local spill_out
                 if ! spill_out=$($VIRC "tests/strict_v2/ufcs_x86_fn_ptr_spill_e2e.vri" --target linux-x86_64 -o "$spill_bin" -q 2>&1) \
                     || [ ! -s "$spill_bin" ] \
-                    || ! objdump -d "$spill_bin" 2>/dev/null | grep -Eq 'movabsq[[:space:]]+\$0x[0-9a-f]+,[[:space:]]+%r10'; then
+                    || ! objdump -d "$spill_bin" 2>/dev/null | grep -Eq 'leaq[[:space:]]+-?0x[1-9a-f][0-9a-f]*\(%rip\),[[:space:]]+%(r10|rbx|rax|rcx|rdx|rsi|rdi|r8|r9|r11|r12|r13|r14|r15)' \
+                    || ! objdump -d "$spill_bin" 2>/dev/null | grep -Eq 'movq[[:space:]]+%(r10|rbx|rax|rcx|rdx|rsi|rdi|r8|r9|r11|r12|r13|r14|r15),[[:space:]]+-0x[0-9a-f]+\(%rbp\)'; then
                     echo "  [FAIL-MC] UFCS linux-x86_64 fn ptr spill"
                     if [ -n "$spill_out" ]; then echo "    $spill_out"; fi
                     GP_FAIL[$g]=$((GP_FAIL[$g]+1))
@@ -931,6 +978,46 @@ run_group_1() {
         GP_FAIL[1]=$((${GP_FAIL[1]} + 1))
         TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
+    local irc_runner="./tests/test_irc_contract.sh"
+    if [ -x "$irc_runner" ] && VIRC="$VIRC" "$irc_runner" >/dev/null 2>&1; then
+        echo "  [PASS-CONTRACT] LIR George–Appel iterated register coalescing contract"
+        GP_PASS[1]=$((${GP_PASS[1]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] LIR George–Appel iterated register coalescing contract"
+        GP_FAIL[1]=$((${GP_FAIL[1]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local o0_scale_runner="./tests/perf_contract/test_o0_regalloc_scalability.sh"
+    if [ -x "$o0_scale_runner" ] && VIRC="$VIRC" "$o0_scale_runner" >/dev/null 2>&1; then
+        echo "  [PASS-CONTRACT] LIR -O0 large-function linear-scan scalability and -O0..-O3 parity"
+        GP_PASS[1]=$((${GP_PASS[1]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] LIR -O0 large-function linear-scan scalability and -O0..-O3 parity"
+        GP_FAIL[1]=$((${GP_FAIL[1]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local arena_cg_runner="./tests/perf_contract/test_arena_and_codegen_perf.sh"
+    if [ -x "$arena_cg_runner" ] && VIRC="$VIRC" "$arena_cg_runner" >/dev/null 2>&1; then
+        echo "  [PASS-CONTRACT] Arena block runtime/promotion algorithms & codegen latency budget"
+        GP_PASS[1]=$((${GP_PASS[1]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] Arena block runtime/promotion algorithms & codegen latency budget"
+        GP_FAIL[1]=$((${GP_FAIL[1]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local typed_hir_runner="./tests/typed_hir_contract/verify_typed_hir_contract.sh"
+    if [ -x "$typed_hir_runner" ] && "$typed_hir_runner" "$VIRC" >/dev/null 2>&1; then
+        echo "  [PASS-CONTRACT] VIRC-ISS-0121 canonical Typed HIR, collision regressions (-O0..-O3), fail-closed mutations & streaming"
+        GP_PASS[1]=$((${GP_PASS[1]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] VIRC-ISS-0121 canonical Typed HIR, collision regressions (-O0..-O3), fail-closed mutations & streaming"
+        GP_FAIL[1]=$((${GP_FAIL[1]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
     if [ "$MODE" = "min" ]; then
         run_test_in_group 1 "tests/vri/test_48.vri"
         run_test_in_group 1 "tests/vri/test_add.vri"
@@ -939,6 +1026,12 @@ run_group_1() {
         run_test_in_group 1 "tests/opt_structural/pre_positive.vri"
         run_test_in_group 1 "tests/opt_structural/loop_fusion_positive.vri"
         run_test_in_group 1 "tests/opt_structural/loop_interchange_positive.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_briggs_positive.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_briggs_high_degree.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_george_positive.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_george_unshared.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_constrained_interference.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_spill_rewrite_positive.vri"
         run_test_in_group 1 "tests/strict_v2/test_spec1_separator_e2e.vri"
         run_test_in_group 1 "tests/strict_v2/test_spec1_pipeline_opt_tiers_e2e.vri"
         run_test_in_group 1 "tests/strict_v2/spec1_decl_comma_rejected.vri"
@@ -994,6 +1087,12 @@ run_group_1() {
         run_test_in_group 1 "tests/opt_structural/pre_positive.vri"
         run_test_in_group 1 "tests/opt_structural/loop_fusion_positive.vri"
         run_test_in_group 1 "tests/opt_structural/loop_interchange_positive.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_briggs_positive.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_briggs_high_degree.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_george_positive.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_george_unshared.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_constrained_interference.vri"
+        run_test_in_group 1 "tests/opt_structural/irc_spill_rewrite_positive.vri"
         run_test_in_group 1 "tests/strict_v2/test_spec1_separator_e2e.vri"
         run_test_in_group 1 "tests/strict_v2/test_spec1_pipeline_opt_tiers_e2e.vri"
         run_test_in_group 1 "tests/strict_v2/spec1_decl_comma_rejected.vri"
@@ -1036,6 +1135,15 @@ run_group_3() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  3: Hệ thống Module (include, import, export)"
     echo "──────────────────────────────────────────────────────────────────────────"
+    if bash tests/test_viron_web.sh; then
+        echo "  [PASS-CONTRACT] VIRON-ISS-0004 registry and dual OAuth flows"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] VIRON-ISS-0004 registry and dual OAuth flows"
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
     local mod_runner="./bin/module-resolver-test"
     local mod_src="tests/module/resolver_test.vri"
     if [ ! -x "$mod_runner" ] || [ "$mod_src" -nt "$mod_runner" ]; then
@@ -1077,7 +1185,8 @@ run_group_3() {
             rm -f "$tmp_chk"
         fi
     fi
-    if [ -x "$pass_chk" ] && "$pass_chk" >/dev/null 2>&1; then
+    if [ -x "$pass_chk" ] && "$pass_chk" >/dev/null 2>&1 &&
+       PASS_CHECK="$pass_chk" bash tests/test_compiler_dependency_hygiene.sh >/dev/null 2>&1; then
         echo "  [PASS-CONTRACT] pass architecture orchestrators, stdlib boundary, and module dependency hygiene"
         GP_PASS[3]=$((${GP_PASS[3]} + 1))
         TOTAL_PASS=$((TOTAL_PASS + 1))
@@ -1128,6 +1237,73 @@ run_group_3() {
         GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
         TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
+    local stdlib_conf_neg_out
+    if stdlib_conf_neg_out=$(VIR_STDLIB_CHECK=./bin/vir-stdlib-check bash tests/stdlib_contract/test_conformance_negative.sh 2>&1); then
+        echo "  [PASS-CONTRACT] stdlib conformance negative and security-tier promotion gates"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] stdlib conformance negative and security-tier promotion gates"
+        echo "$stdlib_conf_neg_out" | sed 's/^/    /' | tail -25
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local stdlib_tls_sec_out
+    if stdlib_tls_sec_out=$(VIRC="$VIRC" bash tests/stdlib_contract/test_security_tls_backend_contract.sh 2>&1); then
+        echo "  [PASS-CONTRACT] TLS native backend fail-closed and missing-backend security gates"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] TLS native backend fail-closed and missing-backend security gates"
+        echo "$stdlib_tls_sec_out" | sed 's/^/    /' | tail -25
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    run_contract_suite_in_group 3 "stdlib security and fail-closed contracts" "tests/stdlib_contract/manifest.tsv" "tests/stdlib_contract" "macos-arm64" "" "" 1
+    local single_form_out
+    local language_boundary_out
+    if language_boundary_out=$(bash tests/test_language_library_boundary.sh 2>&1); then
+        echo "  [PASS-CONTRACT] VIR-ISS-0012 bilingual language/library boundary"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] VIR-ISS-0012 bilingual language/library boundary"
+        echo "$language_boundary_out" | sed 's/^/    /' | tail -20
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    if single_form_out=$(VIRC="$VIRC" tests/test_module_single_form_dependency.sh 2>&1); then
+        echo "  [PASS-CONTRACT] single dependency form enforcement (E2115 early failure)"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] single dependency form enforcement (E2115 early failure)"
+        echo "$single_form_out" | sed 's/^/    /' | tail -35
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local scope_iso_out
+    if scope_iso_out=$(VIRC="$VIRC" tests/test_module_scope_isolation.sh 2>&1); then
+        echo "  [PASS-CONTRACT] uniform module scope isolation, order permutation, and runtime symbol binding"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] uniform module scope isolation, order permutation, or runtime symbol binding"
+        echo "$scope_iso_out" | sed 's/^/    /' | tail -35
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local lowering_diagnostic_out
+    if lowering_diagnostic_out=$(VIRC="$VIRC" tests/test_lowering_enum_diagnostic.sh 2>&1); then
+        echo "  [PASS-CONTRACT] lowering enum diagnostic provenance and fail-closed output"
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] lowering enum diagnostic provenance or fail-closed output"
+        echo "$lowering_diagnostic_out" | sed 's/^/    /' | tail -25
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
     local registry_naming_out
     if registry_naming_out=$(python3 tools/check_registry_naming.py 2>&1); then
         echo "  [PASS-CONTRACT] stdlib registry naming conformance and negative gate"
@@ -1150,8 +1326,28 @@ run_group_3() {
         run_test_in_group 3 "tests/strict_v2/package_toposort_cycle_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/collections_vec_consumer_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/canonical_vec_facade_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/canonical_option_namespace_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/canonical_result_direct_compat_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/canonical_string_namespace_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/string_legacy_compat_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/string_legacy_public_import_rejected.vri"
+        run_test_in_group 3 "tests/strict_v2/vec_json_push_vec_first_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/vec_json_push_json_first_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/rand_canonical_consumer_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/crypto_rng_canonical_consumer_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/crypto_hash_sha256_known_answers_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/crypto_hash_sha512_known_answers_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/net_socket_address_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/env_platform_ffi_target_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/env_legacy_module_removed_rejected.vri"
+        run_test_in_group 3 "tests/strict_v2/time_linux_sysclock_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/time_clock_wall_sleep_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/sys_clock_gettime_target_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/ffi_wrong_target_branch_repro.vri"
+        run_test_in_group 3 "tests/strict_v2/ffi_wrong_target_local_or_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/json_canonical_consumer_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/json_compat_consumer_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/json_raw_helpers_rejected.vri"
         run_test_in_group 3 "tests/modules/test_flat_include.vri"
         run_test_in_group 3 "tests/modules/test_include_only.vri"
         run_test_in_group 3 "tests/modules/test_multi_include_positive.vri"
@@ -1199,7 +1395,18 @@ run_group_3() {
         run_test_in_group 3 "tests/modules/test_whole_module_private_entity_rejected.vri"
         run_test_in_group 3 "tests/modules/test_whole_module_shadowing_e2e.vri"
         run_test_in_group 3 "tests/modules/test_mixed_include_import_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_include_selective_import_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_selective_import_preceding_include_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_selective_import_alias_include_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_selective_import_spelling_convergence_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_transitive_mixed_include_selective_import_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_selective_import_valid_closure_positive.vri"
         run_test_in_group 3 "tests/modules/test_include_duplicate_decl_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_selective_positive.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_whole_positive.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_alias_positive.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_private_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_whole_private_rejected.vri"
     else
         run_test_in_group 3 "tests/bootstrap_codegen/cg_include_basic.vri"
         run_test_in_group 3 "tests/bootstrap_codegen/cg_include_nested.vri"
@@ -1211,8 +1418,28 @@ run_group_3() {
         run_test_in_group 3 "tests/strict_v2/package_toposort_cycle_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/collections_vec_consumer_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/canonical_vec_facade_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/canonical_option_namespace_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/canonical_result_direct_compat_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/canonical_string_namespace_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/string_legacy_compat_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/string_legacy_public_import_rejected.vri"
+        run_test_in_group 3 "tests/strict_v2/vec_json_push_vec_first_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/vec_json_push_json_first_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/rand_canonical_consumer_e2e.vri"
         run_test_in_group 3 "tests/strict_v2/crypto_rng_canonical_consumer_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/crypto_hash_sha256_known_answers_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/crypto_hash_sha512_known_answers_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/net_socket_address_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/env_platform_ffi_target_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/env_legacy_module_removed_rejected.vri"
+        run_test_in_group 3 "tests/strict_v2/time_linux_sysclock_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/time_clock_wall_sleep_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/sys_clock_gettime_target_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/ffi_wrong_target_branch_repro.vri"
+        run_test_in_group 3 "tests/strict_v2/ffi_wrong_target_local_or_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/json_canonical_consumer_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/json_compat_consumer_e2e.vri"
+        run_test_in_group 3 "tests/strict_v2/json_raw_helpers_rejected.vri"
         run_test_in_group 3 "tests/test_module_system.vri"
         run_test_in_group 3 "tests/test_vir_pkg_native.vri"
         run_test_in_group 3 "tests/vri/test_expose.vri"
@@ -1263,7 +1490,25 @@ run_group_3() {
         run_test_in_group 3 "tests/modules/test_whole_module_private_entity_rejected.vri"
         run_test_in_group 3 "tests/modules/test_whole_module_shadowing_e2e.vri"
         run_test_in_group 3 "tests/modules/test_mixed_include_import_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_include_selective_import_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_selective_import_preceding_include_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_selective_import_alias_include_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_selective_import_spelling_convergence_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_transitive_mixed_include_selective_import_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_selective_import_valid_closure_positive.vri"
         run_test_in_group 3 "tests/modules/test_include_duplicate_decl_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_selective_positive.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_whole_positive.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_alias_positive.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_private_rejected.vri"
+        run_test_in_group 3 "tests/modules/test_imported_closure_whole_private_rejected.vri"
+    fi
+    if bash tests/test_no_raw_struct_offsets.sh; then
+        GP_PASS[3]=$((${GP_PASS[3]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
     local pass_cnt=${GP_PASS[3]}
     local fail_cnt=${GP_FAIL[3]}
@@ -1273,6 +1518,29 @@ run_group_3() {
 }
 
 run_group_4() {
+    if BOOTSTRAP_VIRC="$BOOTSTRAP_VIRC" bash tests/test_semantic_identity.sh; then
+        GP_PASS[4]=$((${GP_PASS[4]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        GP_FAIL[4]=$((${GP_FAIL[4]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    if VIRC="$VIRC" BOOTSTRAP_VIRC="$BOOTSTRAP_VIRC" bash tests/test_generic_migration.sh; then
+        GP_PASS[4]=$((${GP_PASS[4]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        GP_FAIL[4]=$((${GP_FAIL[4]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local generic_opt
+    for generic_opt in -O0 -O1 -O2 -O3; do
+        run_contract_suite_in_group 4 "VIR-ISS-0001 canonical generic rejection $generic_opt" \
+            "tests/language_closure/generics.tsv" "tests/language_closure" \
+            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$generic_opt"
+        run_contract_suite_in_group 4 "VIR-ISS-0002 type identity $generic_opt" \
+            "tests/language_closure/typeIdentity.tsv" "tests/language_closure" \
+            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$generic_opt"
+    done
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  4: Kiểu dữ liệu (Primitives, Casts, Nil-safety)"
     echo "──────────────────────────────────────────────────────────────────────────"
@@ -1306,6 +1574,8 @@ run_group_4() {
         run_test_in_group 4 "tests/test_adv_009_bool_chain.vri"
         run_test_in_group 4 "tests/test_cast_probe.vri"
         run_test_in_group 4 "tests/strict_v2/float_int_cast_e2e.vri"
+        run_test_in_group 4 "tests/strict_v2/float_int_cast_boundaries_e2e.vri"
+        run_test_in_group 4 "tests/strict_v2/float_int_cast_nan_trap_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_int_cast_variable_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_int_cast_call_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_int_cast_spill_e2e.vri"
@@ -1316,6 +1586,7 @@ run_group_4() {
         run_test_in_group 4 "tests/strict_v2/float_i16_cast_range_trap_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_i32_cast_range_trap_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_i64_cast_range_trap_e2e.vri"
+        run_test_in_group 4 "tests/strict_v2/float_negative_comparison_e2e.vri"
         # Generic Monomorphization & Type System (GENERIC-001 -> GENERIC-012)
         run_test_in_group 4 "tests/spec_gap_contract/generic_identity.vri"
         run_test_in_group 4 "tests/spec_gap_contract/generic_mismatch_negative.vri"
@@ -1335,6 +1606,8 @@ run_group_4() {
         run_test_in_group 4 "tests/test_adv_009_bool_chain.vri"
         run_test_in_group 4 "tests/test_cast_probe.vri"
         run_test_in_group 4 "tests/strict_v2/float_int_cast_e2e.vri"
+        run_test_in_group 4 "tests/strict_v2/float_int_cast_boundaries_e2e.vri"
+        run_test_in_group 4 "tests/strict_v2/float_int_cast_nan_trap_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_int_cast_variable_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_int_cast_call_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_int_cast_spill_e2e.vri"
@@ -1345,6 +1618,7 @@ run_group_4() {
         run_test_in_group 4 "tests/strict_v2/float_i16_cast_range_trap_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_i32_cast_range_trap_e2e.vri"
         run_test_in_group 4 "tests/strict_v2/float_i64_cast_range_trap_e2e.vri"
+        run_test_in_group 4 "tests/strict_v2/float_negative_comparison_e2e.vri"
         run_test_in_group 4 "tests/test_float.vri"
         run_test_in_group 4 "tests/test_float2.vri"
         run_test_in_group 4 "tests/test_float3.vri"
@@ -1386,6 +1660,7 @@ run_group_5() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  5: Biến & Hằng số (var, let, const, Scoping)"
     echo "──────────────────────────────────────────────────────────────────────────"
+    run_contract_suite_in_group 5 "Declaration boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "DECLEDGE"
     run_test_in_group 5 "tests/bootstrap_codegen/cg_function_type_scope_isolation.vri"
     if [ "$MODE" = "min" ]; then
         run_test_in_group 5 "tests/test_10vars.vri"
@@ -1398,6 +1673,11 @@ run_group_5() {
         run_test_in_group 5 "tests/strict_v2/decl_group_structural_oracle_e2e.vri"
         run_test_in_group 5 "tests/strict_v2/decl_group_semicolon_call_e2e.vri"
         run_test_in_group 5 "tests/strict_v2/decl_group_semicolon_destruct_long_e2e.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_unindented_e2e.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_unindented_const_reassign_rejected.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_unindented_let_reassign_rejected.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_later_global_source_order_rejected.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_same_line_later_global_source_order_rejected.vri"
     else
         run_test_in_group 5 "tests/test_10vars.vri"
         run_test_in_group 5 "tests/test_1p_novar.vri"
@@ -1444,7 +1724,15 @@ run_group_5() {
         run_test_in_group 5 "tests/strict_v2/decl_group_structural_oracle_e2e.vri"
         run_test_in_group 5 "tests/strict_v2/decl_group_semicolon_call_e2e.vri"
         run_test_in_group 5 "tests/strict_v2/decl_group_semicolon_destruct_long_e2e.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_unindented_e2e.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_unindented_const_reassign_rejected.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_unindented_let_reassign_rejected.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_later_global_source_order_rejected.vri"
+        run_test_in_group 5 "tests/strict_v2/decl_group_same_line_later_global_source_order_rejected.vri"
     fi
+    # VIRC-ISS-0126: parameter & local names must not shadow global namespaces across functions/modules.
+    run_test_in_group 5 "tests/strict_v2/param_no_shadow_global_namespace_e2e.vri"
+    run_test_in_group 5 "tests/strict_v2/param_shadow_inside_own_func_rejected.vri"
     local pass_cnt=${GP_PASS[5]}
     local fail_cnt=${GP_FAIL[5]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -1456,6 +1744,7 @@ run_group_6() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  6: Hàm (Functions, out, Recursion, TCO)"
     echo "──────────────────────────────────────────────────────────────────────────"
+    run_contract_suite_in_group 6 "Parameter group boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "PARAMEDGE"
     local tco_runner="./bin/tail-call-test"
     local tco_src="tests/opt/tail_call_test.vri"
     if [ ! -x "$tco_runner" ] || [ "$tco_src" -nt "$tco_runner" ]; then
@@ -1533,6 +1822,7 @@ run_group_7() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  7: Entity & Packed Entity (Structs, Fields, Methods)"
     echo "──────────────────────────────────────────────────────────────────────────"
+    run_contract_suite_in_group 7 "Packed layout and reference boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "PACKEDGE"
     if [ "$MODE" = "min" ]; then
         run_test_in_group 7 "tests/vri/test_3vars.vri"
         run_test_in_group 7 "tests/vri/test_6vars.vri"
@@ -1609,6 +1899,12 @@ run_group_7() {
 }
 
 run_group_8() {
+    local selector_opt
+    for selector_opt in -O0 -O1 -O2 -O3; do
+        run_contract_suite_in_group 8 "VIR-ISS-0016 contextual selectors $selector_opt" \
+            "tests/language_closure/selectors.tsv" "tests/language_closure" \
+            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$selector_opt"
+    done
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  8: Enum (Tagged unions, Variants)"
     echo "──────────────────────────────────────────────────────────────────────────"
@@ -1723,6 +2019,14 @@ run_group_9() {
         run_test_in_group 9 "tests/vri/test_while.vri"
         run_test_in_group 9 "tests/vri/test_while_simple.vri"
     fi
+    local edge_opt
+    for edge_opt in -O0 -O3; do
+        run_contract_suite_in_group 9 \
+            "Control-flow edge cases $edge_opt" \
+            "tests/control_precedence/control.tsv" \
+            "tests/control_precedence" \
+            "${CONTROL_PRECEDENCE_TARGET:-macos-arm64}" "" "$edge_opt" 1
+    done
     local pass_cnt=${GP_PASS[9]}
     local fail_cnt=${GP_FAIL[9]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -1834,6 +2138,9 @@ run_group_10() {
         run_test_in_group 10 "tests/vri/test_shift_debug.vri"
         run_test_in_group 10 "tests/vri/test_adv_006_mod_neg.vri"
     fi
+    # VIRC-ISS-0125: logical `&` must short-circuit while bitwise `and`/`or` stay eager.
+    run_test_in_group 10 "tests/strict_v2/logical_and_short_circuit_e2e.vri"
+    run_test_in_group 10 "tests/strict_v2/logical_and_invalid_operand_rejected.vri"
     local pass_cnt=${GP_PASS[10]}
     local fail_cnt=${GP_FAIL[10]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -1957,6 +2264,10 @@ run_group_11() {
         run_test_in_group 11 "tests/strict_v2/type_receiver_generic_missing_args_rejected.vri"
         run_test_in_group 11 "tests/vri/test_ufcs.vri"
     fi
+    run_test_in_group 11 "tests/strict_v2/payload_enum_free_direct_control_e2e.vri"
+    run_test_in_group 11 "tests/strict_v2/payload_enum_free_ufcs_repro.vri"
+    run_test_in_group 11 "tests/strict_v2/ufcs_payload_enum_receiver_type_mismatch_rejected.vri"
+    run_test_in_group 11 "tests/strict_v2/canonical_result_receiver_ufcs_e2e.vri"
     local span_runner="./bin/source-map-test"
     local span_src="tests/debug/source_map_test.vri"
     if [ ! -x "$span_runner" ] || [ "$span_src" -nt "$span_runner" ]; then
@@ -1998,6 +2309,36 @@ run_group_12() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 12: Nội suy chuỗi & Thao tác chuỗi"
     echo "──────────────────────────────────────────────────────────────────────────"
+    run_contract_suite_in_group 12 "Interpolation lexical boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "INTERPEDGE"
+    run_test_in_group 12 "tests/strict_v2/sql_value_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/sql_parser_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/sql_builder_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/sql_security_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/sql_growth_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/sql_import_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/sql_include_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/sql_namespace_e2e.vri"
+    run_test_in_group 12 "tests/sqlite/sqlite_varint_e2e.vri"
+    run_test_in_group 12 "tests/sqlite/sqlite_codec_e2e.vri"
+    run_test_in_group 12 "tests/sqlite/sqlite_engine_e2e.vri"
+    run_test_in_group 12 "tests/sqlite/edges.vri"
+    run_test_in_group 12 "tests/sqlite/include_smoke.vri"
+    run_test_in_group 12 "tests/strict_v2/html_processing_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/html_dom_api_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/html_growth_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/html_large_file_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/html_entities_corpus_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/html_node_bounds_trap_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/html_selector_syntax_trap_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/string_utf8_contract_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/string_utf8_boundary_trap_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/unicode_invalid_scalar_trap_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/unicode_buffer_growth_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/unicode_algorithms_consumer_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/error_text_dependency_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/string_equality_content_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/string_embedded_nul_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/fs_string_bridge_e2e.vri"
     if [ "$MODE" = "min" ]; then
         run_test_in_group 12 "tests/test_adv_024_branch_stress.vri"
         run_test_in_group 12 "tests/test_adv_028_strength_reduce.vri"
@@ -2028,6 +2369,9 @@ run_group_12() {
         run_test_in_group 12 "tests/vri/test_str_multi.vri"
         run_test_in_group 12 "tests/vri/test_str_var.vri"
     fi
+    # STLB-ISS-0068: read-only Slice & String namespace methods borrow without moving (E5001 preserved on free).
+    run_test_in_group 12 "tests/strict_v2/slice_string_readonly_borrow_e2e.vri"
+    run_test_in_group 12 "tests/strict_v2/string_free_use_after_move_rejected.vri"
     local pass_cnt=${GP_PASS[12]}
     local fail_cnt=${GP_FAIL[12]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -2036,6 +2380,45 @@ run_group_12() {
 }
 
 run_group_13() {
+    local saga_migration_out
+    if saga_migration_out=$(bash tests/test_saga_migration.sh 2>&1); then
+        echo "  [PASS-CONTRACT] VIR-ISS-0003 native token-aware Saga migration"
+        GP_PASS[13]=$((${GP_PASS[13]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] VIR-ISS-0003 native token-aware Saga migration"
+        echo "$saga_migration_out" | sed 's/^/    /' | tail -20
+        GP_FAIL[13]=$((${GP_FAIL[13]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local saga_diagnostic_out
+    if saga_diagnostic_out=$(bash tests/test_saga_diagnostics.sh 2>&1); then
+        echo "  [PASS-CONTRACT] VIR-ISS-0003 source-located legacy Saga warnings"
+        GP_PASS[13]=$((${GP_PASS[13]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] VIR-ISS-0003 source-located legacy Saga warnings"
+        echo "$saga_diagnostic_out" | sed 's/^/    /' | tail -20
+        GP_FAIL[13]=$((${GP_FAIL[13]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local saga_lsp_out
+    if saga_lsp_out=$(bash tests/test_lsp_saga_completion.sh 2>&1); then
+        echo "  [PASS-CONTRACT] VLSP-ISS-0003 canonical Saga completion and version"
+        GP_PASS[13]=$((${GP_PASS[13]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] VLSP-ISS-0003 canonical Saga completion or version"
+        echo "$saga_lsp_out" | sed 's/^/    /' | tail -25
+        GP_FAIL[13]=$((${GP_FAIL[13]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    local saga_opt
+    for saga_opt in -O0 -O1 -O2 -O3; do
+        run_contract_suite_in_group 13 "VIR-ISS-0003 canonical Saga transfers $saga_opt" \
+            "tests/language_closure/saga.tsv" "tests/language_closure" \
+            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$saga_opt"
+    done
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 13: Xử lý lỗi (throw, try, ensure, revert)"
     echo "──────────────────────────────────────────────────────────────────────────"
@@ -2073,6 +2456,11 @@ run_group_13() {
         run_test_in_group 13 "tests/vri/test_try_isolate_retry.vri"
         run_test_in_group 13 "tests/vri/test_try_timeout.vri"
     fi
+    # VIRC-ISS-0079: ordinary callable `error` and retired-register diagnostics.
+    # Keep these regressions in min, full, and standalone Group 13 alike.
+    run_test_in_group 13 "tests/strict_v2/legacy_error_keyword_function_call_repro.vri"
+    run_test_in_group 13 "tests/strict_v2/legacy_error_keyword_unbound_call_rejected.vri"
+    run_test_in_group 13 "tests/strict_v2/legacy_error_keyword_unbound_ident_rejected.vri"
     local pass_cnt=${GP_PASS[13]}
     local fail_cnt=${GP_FAIL[13]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -2084,6 +2472,12 @@ run_group_14() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 14: Tham số (in, ref, out)"
     echo "──────────────────────────────────────────────────────────────────────────"
+    local default_opt
+    for default_opt in -O0 -O1 -O2 -O3; do
+        run_contract_suite_in_group 14 "VIR-ISS-0015 declaration defaults $default_opt" \
+            "tests/language_closure/defaults.tsv" "tests/language_closure" \
+            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$default_opt"
+    done
     if [ "$MODE" = "min" ]; then
         run_test_in_group 14 "tests/strict_v2/param_in_value_isolation_e2e.vri"
         run_test_in_group 14 "tests/strict_v2/param_ref_parenthesized_e2e.vri"
@@ -2143,6 +2537,9 @@ run_group_14() {
         run_test_in_group 14 "tests/vri/test_ref.vri"
         run_test_in_group 14 "tests/vri/test_var_2param.vri"
     fi
+    # VIRC-ISS-0127: passing global Vec/entity/scalar variables by ref/out must load & write back the global slot.
+    run_test_in_group 14 "tests/strict_v2/global_entity_vec_ref_e2e.vri"
+    run_test_in_group 14 "tests/strict_v2/global_immutable_ref_rejected.vri"
     local pass_cnt=${GP_PASS[14]}
     local fail_cnt=${GP_FAIL[14]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -2154,6 +2551,14 @@ run_group_15() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 15: FFI & Tương tác Hệ điều hành (@bind, syscall, OS)"
     echo "──────────────────────────────────────────────────────────────────────────"
+    if BOOTSTRAP_VIRC="$BOOTSTRAP_VIRC" bash tests/test_ffi_oracle.sh; then
+        GP_PASS[15]=$((${GP_PASS[15]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        GP_FAIL[15]=$((${GP_FAIL[15]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    run_contract_suite_in_group 15 "FFI attribute and signed ABI boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "FFIEDGE"
     if [ "$MODE" = "min" ]; then
         run_test_in_group 15 "tests/strict_v2/test_ffi_macos.vri"
         run_test_in_group 15 "tests/strict_v2/test_ffi_multi.vri"
@@ -2184,6 +2589,7 @@ run_group_16() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 16: Register & Mold (Bit structures, pack)"
     echo "──────────────────────────────────────────────────────────────────────────"
+    run_contract_suite_in_group 16 "Register and mold boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "REGEDGE"
     local narrow_runner="./bin/narrow-cast-test"
     local narrow_src="tests/types/narrow_cast_test.vri"
     if [ ! -x "$narrow_runner" ] || [ "$narrow_src" -nt "$narrow_runner" ]; then
@@ -2331,6 +2737,7 @@ run_group_18() {
         run_test_in_group 18 "tests/test_arg_count.vri"
         run_test_in_group 18 "tests/strict_v2/stdio_cli_e2e.vri"
         run_test_in_group 18 "tests/strict_v2/stdio_full_api_e2e.vri"
+        run_test_in_group 18 "tests/strict_v2/stdin_string_bridge_e2e.vri"
         run_test_in_group 18 "tests/test_entry.vri"
         run_test_in_group 18 "tests/vri/test_entry.vri"
         run_test_in_group 18 "tests/test_entry_user_repro.vri"
@@ -2344,6 +2751,7 @@ run_group_18() {
         run_test_in_group 18 "tests/test_arg_count.vri"
         run_test_in_group 18 "tests/strict_v2/stdio_cli_e2e.vri"
         run_test_in_group 18 "tests/strict_v2/stdio_full_api_e2e.vri"
+        run_test_in_group 18 "tests/strict_v2/stdin_string_bridge_e2e.vri"
         run_test_in_group 18 "tests/test_helper_argc.vri"
         run_test_in_group 18 "tests/vri/test_adv_071_exit_code.vri"
         run_test_in_group 18 "tests/test_argc.vri"
@@ -2409,6 +2817,12 @@ run_group_19() {
         run_test_in_group 19 "tests/vri/test_arr_after_var.vri"
         run_test_in_group 19 "tests/vri/test_array_basic.vri"
     fi
+    run_test_in_group 19 "tests/strict_v2/array_growth_guard_e2e.vri"
+    run_test_in_group 19 "tests/strict_v2/array_growth_field_receiver_e2e.vri"
+    run_test_in_group 19 "tests/strict_v2/array_growth_zero_capacity_e2e.vri"
+    run_test_in_group 19 "tests/strict_v2/array_growth_many_e2e.vri"
+    run_test_in_group 19 "tests/strict_v2/array_new_negative_capacity_trap_e2e.vri"
+    run_test_in_group 19 "tests/strict_v2/array_new_large_capacity_trap_e2e.vri"
     local pass_cnt=${GP_PASS[19]}
     local fail_cnt=${GP_FAIL[19]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -2527,28 +2941,53 @@ run_group_21() {
     echo ""
 }
 
+run_async_semantic_in_group() {
+    local g="$1"
+    local category="$2"
+    local output result pass_count fail_count
+    output=$(VIRC="$VIRC" bash tests/async_contract/testSemanticRejections.sh "$category" -O0 2>&1)
+    result=$?
+    echo "$output" | sed 's/^/  /'
+    pass_count=$(printf '%s\n' "$output" | sed -n 's/^Semantic rejection summary: PASS=\([0-9][0-9]*\) FAIL=[0-9][0-9]*$/\1/p')
+    fail_count=$(printf '%s\n' "$output" | sed -n 's/^Semantic rejection summary: PASS=[0-9][0-9]* FAIL=\([0-9][0-9]*\)$/\1/p')
+    if [ -z "$pass_count" ] || [ -z "$fail_count" ] ||
+       [ $((pass_count + fail_count)) -eq 0 ] ||
+       { [ "$result" -ne 0 ] && [ "$fail_count" -eq 0 ]; }; then
+        echo "  [FAIL-CONTRACT] async semantic rejection summary/exit status"
+        pass_count=0
+        fail_count=1
+    fi
+    GP_PASS[$g]=$((GP_PASS[$g] + pass_count))
+    GP_FAIL[$g]=$((GP_FAIL[$g] + fail_count))
+    TOTAL_PASS=$((TOTAL_PASS + pass_count))
+    TOTAL_FAIL=$((TOTAL_FAIL + fail_count))
+}
+
 run_group_22() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 22: Async & Task (Concurrency)"
     echo "──────────────────────────────────────────────────────────────────────────"
-    if [ "$MODE" = "min" ]; then
-        run_test_in_group 22 "tests/test_async_call.vri"
-        run_test_in_group 22 "tests/test_await.vri"
-        run_test_in_group 22 "tests/test_await_pass_main.vri"
+    echo "  Compile checks do not certify coroutine execution; worker cases use the native pool."
+    run_contract_suite_in_group 22 "Async static contracts, multi-executor and native workers" \
+        "tests/async_contract/manifest.tsv" "tests/async_contract" "macos-arm64" \
+        '| :( ASYNCCHECK | ASYNCNEG | ASYNCEXEC | WORKER :) $- @0!3 |' "-O0" 1
+    run_async_semantic_in_group 22 ASYNCNEG
+    run_contract_suite_in_group 22 "Executable serial executor and quiet lifecycle contracts (VIRC-ISS-0105)" \
+        "tests/spec_gap_contract/manifest.tsv" "tests/spec_gap_contract" "macos-arm64" \
+        '| ASYNC $- @0!3 |' "-O0" 1
+    if VIRC="$VIRC" bash tests/async_contract/testZeroCostAndTargets.sh; then
+        GP_PASS[22]=$((GP_PASS[22] + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
     else
-        run_test_in_group 22 "tests/test_async_call.vri"
-        run_test_in_group 22 "tests/test_await.vri"
-        run_test_in_group 22 "tests/test_await_pass_main.vri"
-        run_test_in_group 22 "tests/vri/test_async_call.vri"
-        run_test_in_group 22 "tests/vri/test_async_min.vri"
-        run_test_in_group 22 "tests/vri/test_await.vri"
-        run_test_in_group 22 "tests/vri/test_await_pass.vri"
-        run_test_in_group 22 "tests/vri/test_await_simple.vri"
-        run_test_in_group 22 "tests/vri/test_await_v2.vri"
-        run_test_in_group 22 "tests/test_async_min.vri"
-        run_test_in_group 22 "tests/test_await_pass.vri"
-        run_test_in_group 22 "tests/test_await_simple.vri"
-        run_test_in_group 22 "tests/test_await_v2.vri"
+        GP_FAIL[22]=$((GP_FAIL[22] + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
+    if bash tests/async_contract/testOracleControls.sh; then
+        GP_PASS[22]=$((GP_PASS[22] + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        GP_FAIL[22]=$((GP_FAIL[22] + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
     local pass_cnt=${GP_PASS[22]}
     local fail_cnt=${GP_FAIL[22]}
@@ -2561,11 +3000,10 @@ run_group_23() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 23: Port & Worker Channels (send, recv)"
     echo "──────────────────────────────────────────────────────────────────────────"
-    if [ "$MODE" = "min" ]; then
-        run_test_in_group 23 "tests/bootstrap_codegen/cg_mod_import.vri"
-    else
-        run_test_in_group 23 "tests/bootstrap_codegen/cg_mod_import.vri"
-    fi
+    run_contract_suite_in_group 23 "Typed port, suspension and integer-queue compatibility contracts" \
+        "tests/async_contract/manifest.tsv" "tests/async_contract" "macos-arm64" \
+        '| :( PORTCHECK | PORTNEG | PORTCOMPAT | PORTGAP :) $- @0!3 |' "-O0" 1
+    run_async_semantic_in_group 23 PORTNEG
     local pass_cnt=${GP_PASS[23]}
     local fail_cnt=${GP_FAIL[23]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -2580,9 +3018,14 @@ run_group_24() {
     if [ "$MODE" = "min" ]; then
         run_test_in_group 24 "tests/test_atomic_isolate.vri"
         run_test_in_group 24 "tests/test_atomic_var.vri"
+        run_test_in_group 24 "tests/gpu/test_gpu_vulkan_fail_closed.vri"
+        run_test_in_group 24 "tests/strict_v2/simd_loop_post_iv_e2e.vri"
     else
         run_test_in_group 24 "tests/test_atomic_isolate.vri"
         run_test_in_group 24 "tests/test_atomic_var.vri"
+        run_test_in_group 24 "tests/gpu/test_gpu_vulkan_fail_closed.vri"
+        run_test_in_group 24 "tests/strict_v2/simd_loop_post_iv_e2e.vri"
+        run_test_in_group 24 "tests/strict_v2/canonical_swizzle_e2e.vri"
     fi
     run_contract_suite_in_group 24 \
         "SIMD semantic rejection contracts" \
@@ -2628,6 +3071,7 @@ run_group_26() {
         run_test_in_group 26 "tests/strict_v2/test_spec26_ai_huge_proof.vri"
         run_test_in_group 26 "tests/strict_v2/fma_tensor_e2e.vri"
         run_test_in_group 26 "tests/strict_v2/fma_float_rectangular_e2e.vri"
+        run_test_in_group 26 "tests/strict_v2/fma_f64_cancellation_e2e.vri"
         run_test_in_group 26 "tests/strict_v2/test_float_matmul_e2e.vri"
         run_test_in_group 26 "tests/test_adv_030_fma.vri"
         run_test_in_group 26 "tests/test_adv_033_matmul.vri"
@@ -2635,6 +3079,7 @@ run_group_26() {
         run_test_in_group 26 "tests/strict_v2/test_spec26_ai_huge_proof.vri"
         run_test_in_group 26 "tests/strict_v2/fma_tensor_e2e.vri"
         run_test_in_group 26 "tests/strict_v2/fma_float_rectangular_e2e.vri"
+        run_test_in_group 26 "tests/strict_v2/fma_f64_cancellation_e2e.vri"
         run_test_in_group 26 "tests/strict_v2/test_autodiff_e2e.vri"
         run_test_in_group 26 "tests/strict_v2/test_autodiff_aot_graph.vri"
         run_test_in_group 26 "tests/strict_v2/autodiff_dynamic_control_negative.vri"
@@ -2781,6 +3226,12 @@ run_group_26() {
 }
 
 run_group_27() {
+    local lifetime_opt
+    for lifetime_opt in -O0 -O1 -O2 -O3; do
+        run_contract_suite_in_group 27 "VIR-ISS-0022 lexical lifetime $lifetime_opt" \
+            "tests/language_closure/memory.tsv" "tests/language_closure" \
+            "${MEMORY_CONTRACT_TARGET:-macos-arm64}" "" "$lifetime_opt"
+    done
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 27: Intrinsics hệ thống (Memory read/write, low-level)"
     echo "──────────────────────────────────────────────────────────────────────────"
@@ -2789,11 +3240,17 @@ run_group_27() {
         run_test_in_group 27 "tests/test_native_read_u8.vri"
         run_test_in_group 27 "tests/test_rw64.vri"
         run_test_in_group 27 "tests/strict_v2/alloc_spill_pressure_e2e.vri"
+        run_test_in_group 27 "tests/strict_v2/allocator_realloc_growth_e2e.vri"
+        run_test_in_group 27 "tests/strict_v2/entity_field_name_collision_e2e.vri"
+        run_test_in_group 27 "tests/strict_v2/pass8_callee_disambiguation_e2e.vri"
     else
         run_test_in_group 27 "tests/test_intrinsics.vri"
         run_test_in_group 27 "tests/test_native_read_u8.vri"
         run_test_in_group 27 "tests/test_rw64.vri"
         run_test_in_group 27 "tests/strict_v2/alloc_spill_pressure_e2e.vri"
+        run_test_in_group 27 "tests/strict_v2/allocator_realloc_growth_e2e.vri"
+        run_test_in_group 27 "tests/strict_v2/entity_field_name_collision_e2e.vri"
+        run_test_in_group 27 "tests/strict_v2/pass8_callee_disambiguation_e2e.vri"
         run_test_in_group 27 "tests/test_volatile.vri"
         run_test_in_group 27 "tests/vri/test_intrinsics.vri"
     fi
@@ -2859,6 +3316,23 @@ run_group_28() {
         run_test_in_group 28 "tests/strict_v2/test_virgex_lexer_parser.vri"
         run_test_in_group 28 "tests/strict_v2/test_virgex_e2e_compiler.vri"
         run_test_in_group 28 "tests/strict_v2/test_virgex_multilingual_integration.vri"
+    fi
+    local unicode_level
+    for unicode_level in 0 1 2 3; do
+        run_contract_suite_in_group 28 \
+            "VPS canonical Unicode bytes (-O$unicode_level)" \
+            "tests/virgex_unicode/manifest.tsv" \
+            "tests/virgex_unicode" \
+            "macos-arm64" "" "-O$unicode_level"
+    done
+    if VIRC="$VIRC" bash tests/virgex_unicode/testExport.sh >/dev/null 2>&1; then
+        echo "  [PASS-CONTRACT] pinned Unicode regex export across O0-O3"
+        GP_PASS[28]=$((${GP_PASS[28]} + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        echo "  [FAIL-CONTRACT] pinned Unicode regex export across O0-O3"
+        GP_FAIL[28]=$((${GP_FAIL[28]} + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
     if tests/test_vps_parser_full_consumption.sh >/dev/null 2>&1; then
         echo "  [PASS-CONTRACT] VPS full-token consumption and valid-form preservation"
@@ -2934,6 +3408,14 @@ run_group_30() {
         run_test_in_group 30 "tests/vri/test_adv_073_deep_expr.vri"
         run_test_in_group 30 "tests/strict_v2/test_percent_combination_e2e.vri"
     fi
+    local edge_opt
+    for edge_opt in -O0 -O3; do
+        run_contract_suite_in_group 30 \
+            "Operator-precedence edge cases $edge_opt" \
+            "tests/control_precedence/precedence.tsv" \
+            "tests/control_precedence" \
+            "${CONTROL_PRECEDENCE_TARGET:-macos-arm64}" "" "$edge_opt" 1
+    done
     local pass_cnt=${GP_PASS[30]}
     local fail_cnt=${GP_FAIL[30]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -2945,6 +3427,14 @@ run_group_31() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 31: Thay đổi so với v1.2 (Strict v2.0 Conformance)"
     echo "──────────────────────────────────────────────────────────────────────────"
+    run_contract_suite_in_group 31 "Runner integrity positive control" "tests/boundary_contract/runner_control.tsv" "tests/boundary_contract" "macos-arm64"
+    if VIRC="$VIRC" bash tests/boundary_contract/test_runner_integrity.sh; then
+        GP_PASS[31]=$((GP_PASS[31] + 1))
+        TOTAL_PASS=$((TOTAL_PASS + 1))
+    else
+        GP_FAIL[31]=$((GP_FAIL[31] + 1))
+        TOTAL_FAIL=$((TOTAL_FAIL + 1))
+    fi
     if [ "$MODE" = "min" ]; then
         run_test_in_group 31 "tests/strict_v2/e2e_interp_matrix.vri"
         run_test_in_group 31 "tests/strict_v2/e2e_string_interpolation.vri"
@@ -2974,6 +3464,81 @@ run_group_31() {
     local fail_cnt=${GP_FAIL[31]}
     local total_cnt=$((pass_cnt + fail_cnt))
     echo "  ↳ Kết quả Nhóm 31: $pass_cnt/$total_cnt PASS"
+    echo ""
+}
+
+run_group_32() {
+    echo "──────────────────────────────────────────────────────────────────────────"
+    echo "► Nhóm 32: Audio, Resona, Muxera & Flexion (Stdlib DSP & Media)"
+    echo "──────────────────────────────────────────────────────────────────────────"
+    run_test_in_group 32 "tests/audio/testAudioFoundation.vri"
+    run_test_in_group 32 "tests/audio/testResonaParity.vri"
+    run_test_in_group 32 "tests/audio/testResonaAdvanced.vri"
+    run_test_in_group 32 "tests/audio/testResonaPhase3.vri"
+    run_test_in_group 32 "tests/audio/testResonaPhase4.vri"
+    run_test_in_group 32 "tests/audio/testMuxeraPipeline.vri"
+    run_test_in_group 32 "tests/audio/testMuxeraAdvanced.vri"
+    run_test_in_group 32 "tests/audio/testMuxeraPhase3.vri"
+    run_test_in_group 32 "tests/audio/testMuxeraPhase4.vri"
+    run_test_in_group 32 "tests/audio/testFlexionR3.vri"
+    run_test_in_group 32 "tests/audio/testFlexionAdvanced.vri"
+    run_test_in_group 32 "tests/audio/testFlexionPhase3.vri"
+    run_test_in_group 32 "tests/audio/testFlexionPhase4.vri"
+    run_test_in_group 32 "tests/audio/testAudioArenaStress.vri"
+    run_test_in_group 32 "tests/audio/testCompilerNeonInline.vri"
+    run_test_in_group 32 "tests/audio/testResonaEffectsAndEdgeCases.vri"
+    run_test_in_group 32 "tests/audio/testMuxeraFullContract.vri"
+    run_test_in_group 32 "tests/audio/testFlexionFullContract.vri"
+    run_test_in_group 32 "tests/audio/testAudioParallelContract.vri"
+    run_test_in_group 32 "tests/audio/testAudioGpuContract.vri"
+    rm -f /tmp/muxera_test_roundtrip.wav /tmp/muxera_test_roundtrip.flac /tmp/muxera_p3_compressed.flac /tmp/muxera_p4_test.oga
+    local pass_cnt=${GP_PASS[32]}
+    local fail_cnt=${GP_FAIL[32]}
+    local total_cnt=$((pass_cnt + fail_cnt))
+    echo "  ↳ Kết quả Nhóm 32: $pass_cnt/$total_cnt PASS"
+    echo ""
+}
+
+run_group_33() {
+    echo "──────────────────────────────────────────────────────────────────────────"
+    echo "► Nhóm 33: Pictura, Glyphora, Scaena, Cinera & Muxera MP4 (Multimedia)"
+    echo "──────────────────────────────────────────────────────────────────────────"
+    if [ "$(uname -s)" = "Darwin" ] && [ ! -f "bin/libvir_media_apple.dylib" ] && [ -x "tools/media_apple/build.sh" ]; then
+        bash tools/media_apple/build.sh >/dev/null 2>&1 || true
+    fi
+    run_test_in_group 33 "tests/multimedia/testPicturaContract.vri"
+    run_test_in_group 33 "tests/multimedia/testPicturaTensorContract.vri"
+    run_test_in_group 33 "tests/multimedia/testGlyphoraContract.vri"
+    run_test_in_group 33 "tests/multimedia/testCineraMuxeraMp4Contract.vri"
+    run_test_in_group 33 "tests/multimedia/testScaenaContract.vri"
+    run_test_in_group 33 "tests/multimedia/testMultimediaPortableCrossTarget.vri"
+    run_test_in_group 33 "tests/multimedia/testMultimedia1080pEndToEnd.vri"
+    local cross_target
+    for cross_target in linux-x86_64 linux-arm64 windows-x86_64; do
+        local tmp_cross="/tmp/vir_multimedia_cross_${cross_target}_$$"
+        rm -f "$tmp_cross"
+        if "$VIRC" "tests/multimedia/testMultimediaPortableCrossTarget.vri" --target "$cross_target" -o "$tmp_cross" >/dev/null 2>&1 && [ -f "$tmp_cross" ]; then
+            if strings "$tmp_cross" | grep -qi "libvir_media_apple\|Metal.framework\|objc_msgSend"; then
+                echo "  [FAIL-MC] Multimedia portable cross-compile ($cross_target leaked macOS symbols)"
+                GP_FAIL[33]=$((${GP_FAIL[33]} + 1))
+                TOTAL_FAIL=$((TOTAL_FAIL + 1))
+            else
+                echo "  [PASS-MC] Multimedia portable cross-compile ($cross_target, 0 macOS leaks)"
+                GP_PASS[33]=$((${GP_PASS[33]} + 1))
+                TOTAL_PASS=$((TOTAL_PASS + 1))
+            fi
+        else
+            echo "  [FAIL-MC] Multimedia portable cross-compile ($cross_target)"
+            GP_FAIL[33]=$((${GP_FAIL[33]} + 1))
+            TOTAL_FAIL=$((TOTAL_FAIL + 1))
+        fi
+        rm -f "$tmp_cross"
+    done
+    rm -f /tmp/vir_pictura_test.png /tmp/vir_zero_ffmpeg_h264.mp4 /tmp/vir_zero_ffmpeg_hevc.mp4 /tmp/vir_1080p_lyric_demo.mp4 /tmp/vir_scaena_iosurface_test.mp4
+    local pass_cnt=${GP_PASS[33]}
+    local fail_cnt=${GP_FAIL[33]}
+    local total_cnt=$((pass_cnt + fail_cnt))
+    echo "  ↳ Kết quả Nhóm 33: $pass_cnt/$total_cnt PASS"
     echo ""
 }
 
@@ -3011,6 +3576,8 @@ else
     run_group_29
     run_group_30
     run_group_31
+    run_group_32
+    run_group_33
 fi
 
 echo "=========================================================================="
@@ -3110,6 +3677,12 @@ if [ "$MODE" != "single" ] || [ "$TARGET_GROUP" = "30" ]; then
 fi
 if [ "$MODE" != "single" ] || [ "$TARGET_GROUP" = "31" ]; then
     printf "§%-3d | %-52s | %-5d | %-5d | %-5d\n" 31 "Thay đổi so với v1.2 (Strict v2.0 Conformance)" ${GP_PASS[31]} ${GP_FAIL[31]} $((GP_PASS[31] + GP_FAIL[31]))
+fi
+if [ "$MODE" != "single" ] || [ "$TARGET_GROUP" = "32" ]; then
+    printf "§%-3d | %-52s | %-5d | %-5d | %-5d\n" 32 "Audio, Resona, Muxera & Flexion (Stdlib DSP & Media)" ${GP_PASS[32]} ${GP_FAIL[32]} $((GP_PASS[32] + GP_FAIL[32]))
+fi
+if [ "$MODE" != "single" ] || [ "$TARGET_GROUP" = "33" ]; then
+    printf "§%-3d | %-52s | %-5d | %-5d | %-5d\n" 33 "Pictura, Glyphora, Cinera & Muxera MP4 (Multimedia)" ${GP_PASS[33]} ${GP_FAIL[33]} $((GP_PASS[33] + GP_FAIL[33]))
 fi
 echo "-----+------------------------------------------------------+-------+-------+------"
 printf "TỔNG | %-52s | %-5d | %-5d | %-5d\n" "Tất cả các nhóm kiểm thử" "$TOTAL_PASS" "$TOTAL_FAIL" "$((TOTAL_PASS + TOTAL_FAIL))"

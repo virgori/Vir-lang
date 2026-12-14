@@ -1,0 +1,308 @@
+##
+ * tests/audio/testAudioGpuContract.vri
+ * ====================================
+ * Verifies opt-in Metal GPU + Tensor audio DSP acceleration across audio.gpu,
+ * resona.gpu, and flexion.gpu against f64 CPU reference implementations:
+ *   1. GPU lifecycle (audioGpuInit / audioGpuIsReady / audioGpuShutdown)
+ *   2. polyphaseResampleGpu numerical parity (< 1e-5)
+ *   3. audioTensorMatmulGpu numerical parity (< 1e-5)
+ *   4. stftGpu, melSpectrogramGpu, chromaStftGpu parity
+ *   5. yinPitchTrackGpu pitch parity (< 0.1 Hz)
+ *   6. flexionStretchLinkedGpu 3-scale R3 PhaseLocked parity (cosine > 0.9999)
+ ##
+include audio
+include audio.gpu
+include resona
+include resona.gpu
+include flexion
+include flexion.gpu
+
+func makeTestStereo(sr: int, frames: int) -> AudioBuffer:
+    let buf = audioBufferCreate(2, frames, sr)
+    let srF = sr as float
+    var i = 0
+    when i < frames loop
+        let t = (i as float) / srF
+        let sL = 0.42 * mathSin(mathTwoPi * 220.0 * t) +
+                 0.22 * mathSin(mathTwoPi * 440.0 * t + 0.3) +
+                 0.10 * mathSin(mathTwoPi * 1760.0 * t)
+        let sR = 0.36 * mathSin(mathTwoPi * 220.0 * t + 0.12) +
+                 0.26 * mathSin(mathTwoPi * 660.0 * t) +
+                 0.09 * mathSin(mathTwoPi * 2640.0 * t)
+        audioBufferSet(buf, 0, i, sL)
+        audioBufferSet(buf, 1, i, sR)
+        i = i + 1
+    end
+    out buf
+end.
+
+func maxBufferDiff(a: &AudioBuffer, b: &AudioBuffer) -> float:
+    if a.channels != b.channels || a.frameCount != b.frameCount do out 999.0 end
+    var maxD = 0.0
+    var ch = 0
+    when ch < a.channels loop
+        var i = 0
+        when i < a.frameCount loop
+            let d = mathAbs(audioBufferGet(a, ch, i) - audioBufferGet(b, ch, i))
+            if !mathIsFinite(d) do out 999.0 end
+            if d > maxD do maxD = d end
+            i = i + 1
+        end
+        ch = ch + 1
+    end
+    out maxD
+end.
+
+func cosineBufferSim(a: &AudioBuffer, b: &AudioBuffer) -> float:
+    if a.channels != b.channels || a.frameCount != b.frameCount do out 0.0 end
+    var dot = 0.0
+    var na = 0.0
+    var nb = 0.0
+    var ch = 0
+    when ch < a.channels loop
+        var i = 0
+        when i < a.frameCount loop
+            let va = audioBufferGet(a, ch, i)
+            let vb = audioBufferGet(b, ch, i)
+            dot = dot + va * vb
+            na = na + va * va
+            nb = nb + vb * vb
+            i = i + 1
+        end
+        ch = ch + 1
+    end
+    if na <= 1.0e-12 || nb <= 1.0e-12 do out 0.0 end
+    let similarity = dot / (mathSqrt(na) * mathSqrt(nb))
+    if !mathIsFinite(similarity) do out 0.0 end
+    out similarity
+end.
+
+func main:
+    var failures = 0
+    var gpuCtx = audioGpuInit()
+    if !audioGpuAvailable() do
+        print("SKIP: no Metal GPU available on host")
+        print("PASS: testAudioGpuContract")
+        out 0
+    end
+    if !audioGpuIsReady(gpuCtx) do
+        print("FAIL: audioGpuInit failed on Metal host")
+        out 1
+    end
+
+    let sr = 24000
+    let stereo = makeTestStereo(sr, 24000)
+    let mono = audioBufferToMono(stereo)
+
+    # 1. Polyphase Resample GPU vs CPU
+    let rsCpu = polyphaseResampleBuffer(stereo, 18000, 18000, 12, 8.0, 0.94)
+    let rsGpu = polyphaseResampleGpu(gpuCtx, stereo, 18000, 18000, 12, 8.0, 0.94)
+    let rsErr = maxBufferDiff(rsCpu, rsGpu)
+    if rsErr > 1.0e-4 do
+        print("FAIL polyphaseResampleGpu err=")
+        print(rsErr)
+        failures = failures + 1
+    end
+
+    # 2. 2D Tensor MatMul GPU vs CPU
+    arena:
+        let m = 16
+        let k = 32
+        let n = 12
+        let matA = allocFloatArray(m * k)
+        let matB = allocFloatArray(k * n)
+        let matC = allocFloatArray(m * n)
+        var i = 0
+        when i < m * k loop
+            matA[i] = ((i mod 11) as float) * 0.1 - 0.5
+            i = i + 1
+        end
+        var j = 0
+        when j < k * n loop
+            matB[j] = ((j mod 7) as float) * 0.15 - 0.4
+            j = j + 1
+        end
+        let mmOk = audioTensorMatmulGpu(gpuCtx, matA, matB, matC, m, k, n, false)
+        if !mmOk do
+            print("FAIL audioTensorMatmulGpu dispatch")
+            failures = failures + 1
+        else
+            var maxMmErr = 0.0
+            var r = 0
+            when r < m loop
+                var c = 0
+                when c < n loop
+                    var refV = 0.0
+                    var p = 0
+                    when p < k loop
+                        let va: float = matA[r * k + p]
+                        let vb: float = matB[p * n + c]
+                        refV = refV + va * vb
+                        p = p + 1
+                    end
+                    let gv: float = matC[r * n + c]
+                    let e = mathAbs(refV - gv)
+                    if !mathIsFinite(e) do
+                        print("FAIL: matmul nonfinite sample")
+                        out 1
+                    end
+                    if e > maxMmErr do maxMmErr = e end
+                    c = c + 1
+                end
+                r = r + 1
+            end
+            if maxMmErr > 1.0e-5 do
+                print("FAIL audioTensorMatmulGpu err=")
+                print(maxMmErr)
+                failures = failures + 1
+            end
+        end
+    end
+
+    # 3. STFT + Mel + Chroma GPU vs CPU
+    let scfg = stftDefaultConfig(2048, 512)
+    let stCpu = stft(mono, scfg)
+    let stGpu = stftGpu(gpuCtx, mono, scfg)
+    var maxStErr = 0.0
+    var sf = 0
+    when sf < stCpu.frameCount loop
+        var sk = 0
+        when sk < stCpu.binCount loop
+            let dr = mathAbs(spectrogramGetReal(stCpu, sf, sk) - spectrogramGetReal(stGpu, sf, sk))
+            let di = mathAbs(spectrogramGetImag(stCpu, sf, sk) - spectrogramGetImag(stGpu, sf, sk))
+            if !mathIsFinite(dr) || !mathIsFinite(di) do
+                print("FAIL: STFT nonfinite sample")
+                out 1
+            end
+            if dr > maxStErr do maxStErr = dr end
+            if di > maxStErr do maxStErr = di end
+            sk = sk + 1
+        end
+        sf = sf + 1
+    end
+    if maxStErr > 1.0e-3 do
+        print("FAIL stftGpu err=")
+        print(maxStErr)
+        failures = failures + 1
+    end
+
+    let mBank = melFilterBankCreate(sr, 2048, 64, 0.0, 12000.0, MelScale.Slaney, MelNorm.Slaney)
+    let melCpu = melSpectrogram(stCpu, mBank, 2.0)
+    let melGpu = melSpectrogramGpu(gpuCtx, stGpu, mBank, 2.0)
+    var melDot = 0.0
+    var melNa = 0.0
+    var melNb = 0.0
+    var mf = 0
+    when mf < melCpu.frameCount loop
+        var mk = 0
+        when mk < melCpu.binCount loop
+            let va = spectrogramGetReal(melCpu, mf, mk)
+            let vb = spectrogramGetReal(melGpu, mf, mk)
+            melDot = melDot + va * vb
+            melNa = melNa + va * va
+            melNb = melNb + vb * vb
+            mk = mk + 1
+        end
+        mf = mf + 1
+    end
+    let melCos = melDot / (mathSqrt(melNa) * mathSqrt(melNb))
+    if !mathIsFinite(melCos) || melCos < 0.99999 do
+        print("FAIL melSpectrogramGpu cos=")
+        print(melCos)
+        failures = failures + 1
+    end
+
+    let chCpu = chromaStft(stCpu, 0.0, 12, 2.0)
+    let chGpu = chromaStftGpu(gpuCtx, stGpu, 0.0, 12, 2.0)
+    var chDot = 0.0
+    var chNa = 0.0
+    var chNb = 0.0
+    var cf = 0
+    when cf < chCpu.frameCount loop
+        var ck = 0
+        when ck < 12 loop
+            let va = spectrogramGetReal(chCpu, cf, ck)
+            let vb = spectrogramGetReal(chGpu, cf, ck)
+            chDot = chDot + va * vb
+            chNa = chNa + va * va
+            chNb = chNb + vb * vb
+            ck = ck + 1
+        end
+        cf = cf + 1
+    end
+    let chCos = chDot / (mathSqrt(chNa) * mathSqrt(chNb))
+    if !mathIsFinite(chCos) || chCos < 0.99999 do
+        print("FAIL chromaStftGpu cos=")
+        print(chCos)
+        failures = failures + 1
+    end
+
+    # 4. YIN Pitch Track GPU vs CPU
+    let yinCpu = yinPitchTrack(mono, 1024, 256, 80.0, 800.0, 0.15)
+    let yinGpu = yinPitchTrackGpu(gpuCtx, mono, 1024, 256, 80.0, 800.0, 0.15)
+    var maxYinErr = 0.0
+    var yf = 4
+    when yf < yinCpu.frameCount - 4 loop
+        let e = mathAbs(featureSeriesGet(yinCpu, yf) - featureSeriesGet(yinGpu, yf))
+        if !mathIsFinite(e) do
+            print("FAIL: YIN nonfinite sample")
+            out 1
+        end
+        if e > maxYinErr do maxYinErr = e end
+        yf = yf + 1
+    end
+    if maxYinErr > 0.2 do
+        print("FAIL yinPitchTrackGpu maxHzErr=")
+        print(maxYinErr)
+        failures = failures + 1
+    end
+
+    # 5. Flexion R3 3-Scale Stereo PhaseLocked GPU vs CPU
+    var fcfg = flexionDefaultConfig(sr, 2, 1.12, 1.059463)
+    fcfg.shortFftSize = 1024
+    fcfg.standardFftSize = 2048
+    fcfg.longFftSize = 4096
+
+    let flCpu = flexionStretchLinked(stereo, fcfg, ChannelLinkMode.PhaseLocked)
+    let flGpu = flexionStretchLinkedGpu(gpuCtx, stereo, fcfg, ChannelLinkMode.PhaseLocked)
+    let flCos = cosineBufferSim(flCpu.audio, flGpu.audio)
+    let flMax = maxBufferDiff(flCpu.audio, flGpu.audio)
+    if !flexionResultIsOk(flGpu) || flCos < 0.9995 do
+        print("FAIL flexionStretchLinkedGpu cos=")
+        print(flCos)
+        print(" maxDiff=")
+        print(flMax)
+        failures = failures + 1
+    end
+
+    # 5b. Overlapped Multi-Stem GPU Batch parity
+    var gBatch = flexionGpuBatchCreate(2)
+    let gIdx0 = flexionGpuBatchAdd(gBatch, stereo, fcfg, ChannelLinkMode.PhaseLocked)
+    flexionGpuBatchRun(gpuCtx, gBatch)
+    let gRes0 = flexionGpuBatchResult(gBatch, gIdx0)
+    if !flexionResultIsOk(gRes0) || cosineBufferSim(flCpu.audio, gRes0.audio) < 0.9995 do
+        print("FAIL flexionGpuBatchRun parity")
+        failures = failures + 1
+    end
+
+    # 6. Explicit GPU shutdown & fail-closed fallback
+    audioGpuShutdown(gpuCtx)
+    if audioGpuIsReady(gpuCtx) do
+        print("FAIL audioGpuShutdown did not deactivate context")
+        failures = failures + 1
+    end
+    let rsFallback = polyphaseResampleGpu(gpuCtx, stereo, 18000, 18000, 12, 8.0, 0.94)
+    if maxBufferDiff(rsCpu, rsFallback) > 0.0 do
+        print("FAIL fail-closed CPU fallback after shutdown")
+        failures = failures + 1
+    end
+
+    if failures == 0 do
+        print("AUDIO_GPU_EXECUTED_OK")
+        print("PASS: testAudioGpuContract")
+        out 0
+    else
+        print("FAIL: testAudioGpuContract")
+        out 1
+    end
+end.

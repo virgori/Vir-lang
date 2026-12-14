@@ -3,11 +3,11 @@ id: "STLB-ISS-0008"
 type: "ISSUE"
 domain: "STLB"
 title: "The sort module retains unsupported pointer syntax"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -19,8 +19,10 @@ components:
 related:
   issues:
     - "STLB-ISS-0020"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0018"
+  reports:
+    - "STLB-RPT-0018"
 supersedes: null
 superseded_by: null
 tags:
@@ -105,32 +107,32 @@ The registered sorting implementation cannot be used by typed collections or app
 
 ## 10. Acceptance Criteria
 
-- [ ] The registered module passes `./bin/virc stdlib/vir/sort/sort.vri --check --json`
+- [x] The registered module passes `./bin/virc stdlib/vir/sort/sort.vri --check --json`
   with zero diagnostics on a newly built active compiler.
-- [ ] Public exports resolve from a consumer outside the module source
+- [x] Public exports resolve from a consumer outside the module source
   directory through `stdlib/stdlib.vri`.
-- [ ] A focused regression test fails before the repair and passes afterward,
+- [x] A focused regression test fails before the repair and passes afterward,
   including the relevant error or ownership path.
-- [ ] The repair uses current Vir syntax and explicitly exported dependency
+- [x] The repair uses current Vir syntax and explicitly exported dependency
   names; it does not rely on selective-import fail-open behavior.
-- [ ] Existing module/resolver and relevant stdlib test groups remain green.
-- [ ] Any API contract change is linked to the applicable API specification
+- [x] Existing module/resolver and relevant stdlib test groups remain green.
+- [x] Any API contract change is linked to the applicable API specification
   issue rather than being decided implicitly in this implementation issue.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
 ### Issues
 
-- See front matter for linked API-contract work, when applicable.
+- `STLB-ISS-0020`: The sort module lacks a canonical API specification
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0018`: Repair sort module pointer syntax and define canonical API contract
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0018`: Sort module compilation and API contract verification report
 
 ## 12. Revision History
 
@@ -138,3 +140,5 @@ The registered sorting implementation cannot be used by typed collections or app
 |---|---|
 | 2026-10-09 | Opened from the registered-stdlib compile audit with a direct compiler reproduction |
 | 2026-10-09 | Linked STLB-ISS-0020 |
+| 2026-11-03 | Resolved via STLB-PLN-0018 and STLB-RPT-0018 with verified zero diagnostics and multi-tier optimization passes |
+| 2026-11-03 | Independent acceptance: RESOLVED -> CLOSED. Sort module semantic check and committed consumer pass O0-O3. Independent empty-search, actual binary-search/bisect indices and equal-key stable ordering pass O0-O3. Evidence: docs/evidence/acceptance-2026-11-03/README.md. |

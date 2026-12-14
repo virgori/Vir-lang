@@ -3,11 +3,11 @@ id: "VIR-ISS-0011"
 type: "ISSUE"
 domain: "VIR"
 title: "Vir lacks a canonical classification of core keywords native domain primitives and library policy forms"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-08"
-updated: "2026-10-08"
+updated: "2026-11-03"
 owners:
   - "language"
 components:
@@ -24,8 +24,10 @@ related:
     - "VIRC-ISS-0048"
     - "VIRC-ISS-0055"
     - "VIRC-ISS-0057"
-  plans: []
-  reports: []
+  plans:
+    - "VIR-PLN-0007"
+  reports:
+    - "VIR-RPT-0007"
 supersedes: null
 superseded_by: null
 tags:
@@ -135,18 +137,18 @@ Severity S2, priority P1 trước language surface freeze.
 
 ## 10. Acceptance Criteria
 
-- [ ] Định nghĩa taxonomy normative cho core keyword, native primitive,
+- [x] Định nghĩa taxonomy normative cho core keyword, native primitive,
   contextual form, library policy, compatibility alias và retired spelling.
-- [ ] Ghi rõ `tensor` là native first-class type; `**` và `><` là native
+- [x] Ghi rõ `tensor` là native first-class type; `**` và `><` là native
   operators với direct semantic/IR/backend contract.
-- [ ] Ghi rõ `infer`, `train`, `quantize` là native constructs và không yêu cầu
+- [x] Ghi rõ `infer`, `train`, `quantize` là native constructs và không yêu cầu
   stdlib wrapper làm semantic owner.
-- [ ] Phân loại toàn bộ keyword/spelling hiện hành bằng taxonomy đã duyệt.
-- [ ] Mỗi alias giữ lại phải có compatibility rationale và lifecycle; alias
+- [x] Phân loại toàn bộ keyword/spelling hiện hành bằng taxonomy đã duyệt.
+- [x] Mỗi alias giữ lại phải có compatibility rationale và lifecycle; alias
   không tăng expressive power mặc định là ứng viên loại bỏ.
-- [ ] Đặt governance gate: không mở VIRC issue triển khai/removal mới cho quyết
+- [x] Đặt governance gate: không mở VIRC issue triển khai/removal mới cho quyết
   định surface khi VIR issue/SPEC còn chưa giải quyết.
-- [ ] English/Vietnamese SPEC parity và revision history được cập nhật qua một
+- [x] English/Vietnamese SPEC parity và revision history được cập nhật qua một
   approved VIR PLAN/REPORT trước khi issue đóng.
 
 ## 11. Related Papers
@@ -159,11 +161,11 @@ Severity S2, priority P1 trước language surface freeze.
 
 ### Plans
 
-- None yet.
+- "VIR-PLN-0007"
 
 ### Reports
 
-- None yet.
+- "VIR-RPT-0007"
 
 ## 12. Revision History
 
@@ -176,3 +178,7 @@ Severity S2, priority P1 trước language surface freeze.
 | 2026-10-08 | Linked VIRC-ISS-0055 |
 | 2026-10-08 | Linked VIRC-ISS-0057 |
 | 2026-10-08 | Linked VIR-ISS-0014 |
+| 2026-11-03 | Codified canonical taxonomy in VIR-SPC-0025, completed VIR-PLN-0007 and VIR-RPT-0007, resolved issue |
+| 2026-11-03 | Linked VIR-PLN-0007 |
+| 2026-11-03 | Linked VIR-RPT-0007 |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

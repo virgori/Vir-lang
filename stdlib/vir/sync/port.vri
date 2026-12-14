@@ -1,90 +1,379 @@
 ##
- * vir/sync/port.vri — MPSC Signal Coordination Port (Pure Vir)
- * ==============================================================
- * Spec §23: Typed signal passing between asynchronous workers.
- *
- * Multi-Producer Single-Consumer (MPSC) Ring Buffer Channel.
- * Features:
- *   - Non-blocking lock-free send
- *   - Cooperative recv polling / wait
- *   - Configurable bounded capacity (backpressure)
- *   - Timeout handling
+ * vir/sync/port.vri — Typed MPSC Port & Legacy SPSC Compatibility (Pure Vir)
+ * ==========================================================================
+ * Implements VIR-SPC-0028 §2.5–2.6 & VIRC-SPC-0010 §2.5:
+ *   - Unified 96-byte MpscPortHeader ABI shared with compiler port/send/recv
+ *   - Public camelCase API: createPort, trySend, tryRecv, closePort, portLen,
+ *     portCapacity, portIsClosed, freePort, selectTwoPorts
+ *   - Non-blocking trySend returning SendOutcome(status, payload) preserving
+ *     Move ownership on SEND_FULL / SEND_CLOSED (never drops or invalidates)
+ *   - Dynamic unbounded growth beyond 64/1024; thread-safe MPSC spinlock for
+ *     O(1) queue commit; wakes waiters on their OWN bound executor affiliation
+ *   - Preserves legacy port_new/port_send/port_recv for PORTCOMPAT-001..004
  ##
 
 include types
+include alloc
+include string_rt
 include ring_buffer
-import RingBuffer, rb_new, rb_push, rb_pop, rb_is_empty, rb_is_full, rb_count, rb_free from ring_buffer
 
 # ═══════════════════════════════════════════════════════
-# Port Structure
+# Unified MpscPortHeader Offsets (96 Bytes, VIRC-SPC-0010)
+# ═══════════════════════════════════════════════════════
+
+const PORT_ABI_MAGIC: int        = 6217593840562552833
+const PORT_HEADER_SIZE: int      = 96
+const PORT_OFF_MAGIC: int        = 0
+const PORT_OFF_CAP: int          = 8
+const PORT_OFF_BUF: int          = 16
+const PORT_OFF_BUF_CAP: int      = 24
+const PORT_OFF_HEAD: int         = 32
+const PORT_OFF_TAIL: int         = 40
+const PORT_OFF_LEN: int          = 48
+const PORT_OFF_CLOSED: int       = 56
+const PORT_OFF_LOCK: int         = 64
+const PORT_OFF_RECV_WAITER: int  = 72
+const PORT_OFF_SEND_WAITERS: int = 80
+const PORT_OFF_FLAGS: int        = 88
+
+const SEND_OK: int        = 0
+const SEND_FULL: int      = 1
+const SEND_CLOSED: int    = 2
+const SEND_ERR_ALLOC: int = 3
+
+const RECV_OK: int     = 0
+const RECV_EMPTY: int  = 1
+const RECV_CLOSED: int = 2
+
+const _PORT_CORO_OFF_EXECUTOR: int = 56
+const _PORT_CORO_OFF_GEN: int      = 72
+const _PORT_EXEC_OFF_WAKE: int     = 32
+
+entity SendOutcome:
+    status:  int,
+    payload: int
+end.
+
+entity RecvOutcome:
+    status:  int,
+    payload: int
+end.
+
+# ═══════════════════════════════════════════════════════
+# Internal MPSC Lock, Growth & Affiliation Wake Helpers
+# ═══════════════════════════════════════════════════════
+
+func _mpsc_lock(p: int):
+    when atomic_cas(p + PORT_OFF_LOCK, 0, 1) == 0 loop
+    end
+end.
+
+func _mpsc_unlock(p: int):
+    atomic_store(p + PORT_OFF_LOCK, 0)
+end.
+
+func _mpsc_wake_waiter(waiter: int):
+    if waiter == 0 do out end
+    let exec = native_read_i64(waiter, _PORT_CORO_OFF_EXECUTOR)
+    if exec == 0 do out end
+    let wake_fn = native_read_i64(exec, _PORT_EXEC_OFF_WAKE)
+    if wake_fn == 0 do out end
+    let gen = atomic_load(waiter + _PORT_CORO_OFF_GEN)
+    wake_fn(exec, waiter, gen)
+end.
+
+func _mpsc_pop_send_waiter_locked(p: int) -> int:
+    let sw = native_read_i64(p, PORT_OFF_SEND_WAITERS)
+    if sw == 0 do out 0 end
+    let sw_len = native_read_i64(sw, 0)
+    if sw_len <= 0 do out 0 end
+    let w0 = native_read_i64(sw, 16)
+    let new_len = sw_len - 1
+    native_write_i64(sw, 0, new_len)
+    var i = 0
+    when i < new_len loop
+        native_write_i64(sw, 16 + i * 8, native_read_i64(sw, 16 + (i + 1) * 8))
+        i = i + 1
+    end
+    out w0
+end.
+
+func _mpsc_grow_locked(p: int) -> bool:
+    let old_buf = native_read_i64(p, PORT_OFF_BUF)
+    let old_cap = native_read_i64(p, PORT_OFF_BUF_CAP)
+    let old_head = native_read_i64(p, PORT_OFF_HEAD)
+    let old_len = native_read_i64(p, PORT_OFF_LEN)
+    if old_cap > 576460752303423487 do out false end
+    let new_cap = old_cap * 2
+    let new_buf = alloc(new_cap * 8)
+    if new_buf == 0 do out false end
+    var i = 0
+    when i < old_len loop
+        let idx = (old_head + i) mod old_cap
+        native_write_i64(new_buf, i * 8, native_read_i64(old_buf, idx * 8))
+        i = i + 1
+    end
+    native_write_i64(p, PORT_OFF_BUF, new_buf)
+    native_write_i64(p, PORT_OFF_BUF_CAP, new_cap)
+    native_write_i64(p, PORT_OFF_HEAD, 0)
+    native_write_i64(p, PORT_OFF_TAIL, old_len)
+    out true
+end.
+
+# ═══════════════════════════════════════════════════════
+# Canonical Public MPSC Port API (camelCase, VIR-SPC-0028)
+# ═══════════════════════════════════════════════════════
+
+# capacity == 0 -> unbounded dynamic growth; capacity > 0 -> bounded backpressure
+func createPort(capacity: int) -> int:
+    if capacity < 0 || capacity > 1152921504606846974 do out 0 end
+    var init_cap = capacity
+    if init_cap == 0 do init_cap = 16 end
+    let p = alloc(PORT_HEADER_SIZE)
+    if p == 0 do out 0 end
+    let buf = alloc(init_cap * 8)
+    if buf == 0 do
+        out 0
+    end
+    native_write_i64(p, PORT_OFF_MAGIC, PORT_ABI_MAGIC)
+    native_write_i64(p, PORT_OFF_CAP, capacity)
+    native_write_i64(p, PORT_OFF_BUF, buf)
+    native_write_i64(p, PORT_OFF_BUF_CAP, init_cap)
+    native_write_i64(p, PORT_OFF_HEAD, 0)
+    native_write_i64(p, PORT_OFF_TAIL, 0)
+    native_write_i64(p, PORT_OFF_LEN, 0)
+    native_write_i64(p, PORT_OFF_CLOSED, 0)
+    native_write_i64(p, PORT_OFF_LOCK, 0)
+    native_write_i64(p, PORT_OFF_RECV_WAITER, 0)
+    native_write_i64(p, PORT_OFF_SEND_WAITERS, 0)
+    native_write_i64(p, PORT_OFF_FLAGS, 0)
+    out p
+end.
+
+# Non-blocking trySend: safe in sync & async; returns unconsumed payload on Full/Closed
+func trySend(channel: int, payload: int) -> SendOutcome:
+    if channel == 0 || native_read_i64(channel, PORT_OFF_MAGIC) != PORT_ABI_MAGIC do
+        out SendOutcome(status: SEND_CLOSED, payload: payload)
+    end
+    _mpsc_lock(channel)
+    if native_read_i64(channel, PORT_OFF_CLOSED) != 0 do
+        _mpsc_unlock(channel)
+        out SendOutcome(status: SEND_CLOSED, payload: payload)
+    end
+    let cap = native_read_i64(channel, PORT_OFF_CAP)
+    let len = native_read_i64(channel, PORT_OFF_LEN)
+    if cap > 0 & len >= cap do
+        _mpsc_unlock(channel)
+        out SendOutcome(status: SEND_FULL, payload: payload)
+    end
+    let bcap = native_read_i64(channel, PORT_OFF_BUF_CAP)
+    if cap == 0 & len >= bcap do
+        if not _mpsc_grow_locked(channel) do
+            _mpsc_unlock(channel)
+            out SendOutcome(status: SEND_ERR_ALLOC, payload: payload)
+        end
+    end
+    let buf = native_read_i64(channel, PORT_OFF_BUF)
+    let cur_bcap = native_read_i64(channel, PORT_OFF_BUF_CAP)
+    let tail = native_read_i64(channel, PORT_OFF_TAIL)
+    native_write_i64(buf, tail * 8, payload)
+    native_write_i64(channel, PORT_OFF_TAIL, (tail + 1) mod cur_bcap)
+    native_write_i64(channel, PORT_OFF_LEN, len + 1)
+    let rw = native_read_i64(channel, PORT_OFF_RECV_WAITER)
+    native_write_i64(channel, PORT_OFF_RECV_WAITER, 0)
+    _mpsc_unlock(channel)
+    _mpsc_wake_waiter(rw)
+    out SendOutcome(status: SEND_OK, payload: 0)
+end.
+
+# Non-blocking FIFO receive; wakes one waiting bounded sender on its own executor
+func tryRecv(channel: int) -> RecvOutcome:
+    if channel == 0 || native_read_i64(channel, PORT_OFF_MAGIC) != PORT_ABI_MAGIC do
+        out RecvOutcome(status: RECV_CLOSED, payload: 0)
+    end
+    _mpsc_lock(channel)
+    let len = native_read_i64(channel, PORT_OFF_LEN)
+    if len <= 0 do
+        let closed = native_read_i64(channel, PORT_OFF_CLOSED)
+        _mpsc_unlock(channel)
+        if closed != 0 do out RecvOutcome(status: RECV_CLOSED, payload: 0) end
+        out RecvOutcome(status: RECV_EMPTY, payload: 0)
+    end
+    let buf = native_read_i64(channel, PORT_OFF_BUF)
+    let bcap = native_read_i64(channel, PORT_OFF_BUF_CAP)
+    let head = native_read_i64(channel, PORT_OFF_HEAD)
+    let msg = native_read_i64(buf, head * 8)
+    native_write_i64(channel, PORT_OFF_HEAD, (head + 1) mod bcap)
+    native_write_i64(channel, PORT_OFF_LEN, len - 1)
+    let sw = _mpsc_pop_send_waiter_locked(channel)
+    _mpsc_unlock(channel)
+    _mpsc_wake_waiter(sw)
+    out RecvOutcome(status: RECV_OK, payload: msg)
+end.
+
+# Close port: rejects new sends, allows draining buffered messages, wakes all waiters
+func closePort(channel: int):
+    if channel == 0 || native_read_i64(channel, PORT_OFF_MAGIC) != PORT_ABI_MAGIC do out end
+    _mpsc_lock(channel)
+    native_write_i64(channel, PORT_OFF_CLOSED, 1)
+    let rw = native_read_i64(channel, PORT_OFF_RECV_WAITER)
+    native_write_i64(channel, PORT_OFF_RECV_WAITER, 0)
+    # Collect all waiting senders to wake after releasing spinlock
+    let sw = native_read_i64(channel, PORT_OFF_SEND_WAITERS)
+    var sw_copy = 0
+    var sw_cnt = 0
+    if sw != 0 do
+        sw_cnt = native_read_i64(sw, 0)
+        if sw_cnt > 0 do
+            sw_copy = alloc(sw_cnt * 8)
+            var i = 0
+            when i < sw_cnt loop
+                native_write_i64(sw_copy, i * 8, native_read_i64(sw, 16 + i * 8))
+                i = i + 1
+            end
+            native_write_i64(sw, 0, 0)
+        end
+    end
+    _mpsc_unlock(channel)
+    _mpsc_wake_waiter(rw)
+    if sw_copy != 0 do
+        var j = 0
+        when j < sw_cnt loop
+            _mpsc_wake_waiter(native_read_i64(sw_copy, j * 8))
+            j = j + 1
+        end
+    end
+end.
+
+func portLen(channel: int) -> int:
+    if channel == 0 || native_read_i64(channel, PORT_OFF_MAGIC) != PORT_ABI_MAGIC do out 0 end
+    _mpsc_lock(channel)
+    let n = native_read_i64(channel, PORT_OFF_LEN)
+    _mpsc_unlock(channel)
+    out n
+end.
+
+func portCapacity(channel: int) -> int:
+    if channel == 0 || native_read_i64(channel, PORT_OFF_MAGIC) != PORT_ABI_MAGIC do out 0 end
+    out native_read_i64(channel, PORT_OFF_CAP)
+end.
+
+func portIsClosed(channel: int) -> bool:
+    if channel == 0 || native_read_i64(channel, PORT_OFF_MAGIC) != PORT_ABI_MAGIC do out true end
+    out native_read_i64(channel, PORT_OFF_CLOSED) != 0
+end.
+
+# Single-winner non-consuming port select: returns (winnerArm: 0=none/1=A/2=B, status, payload)
+# Never consumes a message from the losing port!
+func selectTwoPorts(portA: int, portB: int) -> (int, int, int):
+    let rA = tryRecv(portA)
+    if rA.status == RECV_OK do
+        out (1, RECV_OK, rA.payload)
+    end
+    let rB = tryRecv(portB)
+    if rB.status == RECV_OK do
+        out (2, RECV_OK, rB.payload)
+    end
+    if rA.status == RECV_CLOSED & rB.status == RECV_CLOSED do
+        out (0, RECV_CLOSED, 0)
+    end
+    out (0, RECV_EMPTY, 0)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Legacy SPSC Compatibility Surface (PORTCOMPAT-001..004)
 # ═══════════════════════════════════════════════════════
 
 entity Port:
-    buf:        RingBuffer,
+    buf:        int,
     cap:        int,
     is_closed:  bool,
     send_count: int,
     recv_count: int
 end.
 
-# ═══════════════════════════════════════════════════════
-# Port Operations
-# ═══════════════════════════════════════════════════════
-
 func port_new(capacity: int):
     var actual_cap = capacity
     if actual_cap <= 0 do
         actual_cap = 64
     end
+    if actual_cap > 1152921504606846974 do
+        out Port (
+            buf: 0,
+            cap: 0,
+            is_closed: true,
+            send_count: 0,
+            recv_count: 0
+        )
+    end
+    var rb = ring_buffer_new(actual_cap + 1)
+    if rb == 0 do
+        out Port (
+            buf: 0,
+            cap: 0,
+            is_closed: true,
+            send_count: 0,
+            recv_count: 0
+        )
+    end
     out Port (
-        buf = rb_new(actual_cap),
-        cap = actual_cap,
-        is_closed = false,
-        send_count = 0,
-        recv_count = 0
+        buf: rb,
+        cap: actual_cap,
+        is_closed: false,
+        send_count: 0,
+        recv_count: 0
     )
 end.
 
-# Non-blocking send: returns true on success, false if full or closed
 func port_send(p: Port, msg: int):
-    if p.is_closed do
+    if p.is_closed || p.buf == 0 do
         out false
     end
-    var ok = rb_push(p.buf, msg)
-    if ok do
+    var ok = ring_buffer_push(p.buf, msg)
+    if ok == 1 do
         p.send_count = p.send_count + 1
+        out true
     end
-    out ok
+    out false
 end.
 
-# Cooperative receive: pops a message, returns (msg, ok)
 func port_recv(p: Port):
-    if rb_is_empty(p.buf) do
+    if p.buf == 0 || ring_buffer_is_empty(p.buf) == 1 do
         out (0, false)
     end
-    var msg = rb_pop(p.buf)
+    var msg = ring_buffer_pop(p.buf)
     p.recv_count = p.recv_count + 1
     out (msg, true)
 end.
 
-# Try receive without blocking
 func port_try_recv(p: Port):
     out port_recv(p)
 end.
 
-# Number of messages currently buffered
 func port_count(p: Port):
-    out rb_count(p.buf)
+    if p.buf == 0 do
+        out 0
+    end
+    out ring_buffer_len(p.buf)
 end.
 
-# Close the port
 func port_close(p: Port):
     p.is_closed = true
 end.
 
-# Free port resources
 func port_free(p: Port):
-    rb_free(p.buf)
+    if p.buf != 0 do
+        var buf_ptr = native_read_i64(p.buf, 24)
+        if buf_ptr != 0 do
+            free(buf_ptr)
+        end
+        free(p.buf)
+        p.buf = 0
+    end
 end.
 
-export Port, port_new, port_send, port_recv, port_try_recv, port_count, port_close, port_free
+export PORT_ABI_MAGIC, SEND_OK, SEND_FULL, SEND_CLOSED, SEND_ERR_ALLOC,
+    RECV_OK, RECV_EMPTY, RECV_CLOSED, SendOutcome, RecvOutcome,
+    createPort, trySend, tryRecv, closePort, portLen, portCapacity,
+    portIsClosed, selectTwoPorts,
+    Port, port_new, port_send, port_recv, port_try_recv, port_count, port_close, port_free

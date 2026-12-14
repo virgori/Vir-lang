@@ -15,11 +15,14 @@ include rt_string_rt
 include rt_alloc
 import print_ln, print_str from rt_io
 import sys_exit from rt_syscall
+import set_rvv_feature_enabled, set_simd_feature_enabled, get_rvv_feature_enabled, get_simd_feature_enabled, set_avx2_feature_enabled, get_avx2_feature_enabled, set_fma_feature_enabled, get_fma_feature_enabled from target
 include mc
 include mc_module
 include mc_verify
 include mc_printer
 include mc_encoder
+include elf
+include lir_to_mc_x86_label_map
 
 func cstr_matches_exact:
     in
@@ -27,7 +30,7 @@ func cstr_matches_exact:
         expected: int
         expected_len: int
 
-    if actual == 0 or expected == 0 or expected_len <= 0 do out 0 end
+    if actual == 0 || expected == 0 || expected_len <= 0 do out 0 end
     if rt_strlen(actual as i64) != expected_len do out 0 end
     var index = 0
     when index < expected_len loop
@@ -42,18 +45,18 @@ end.
 func bvec_contains_cstr_exact:
     in
         buffer: int
-        expected: int
+        expected: i64
         expected_len: int
 
     let buffer_len = bvec_len(buffer)
-    if buffer == 0 or expected == 0 or expected_len <= 0 or buffer_len < expected_len do
+    if buffer == 0 || expected == 0 || expected_len <= 0 || buffer_len < expected_len do
         out 0
     end
     var start = 0
     when start + expected_len <= buffer_len loop
         var index = 0
         var matches = 1
-        when index < expected_len and matches == 1 loop
+        when index < expected_len & matches == 1 loop
             if bvec_get(buffer, start + index) != native_read_u8(expected, index) do
                 matches = 0
             end
@@ -63,6 +66,58 @@ func bvec_contains_cstr_exact:
         start = start + 1
     end
     out 0
+end.
+
+func test_x86_block_label_identity() -> int:
+    var block_ids = vec_new_rt()
+        block_labels = vec_new_rt()
+    let first = x86_mc_new_block_label()
+        high_block = x86_mc_new_block_label()
+        stack_guard = x86_mc_new_block_label()
+        next_function = x86_mc_new_block_label()
+    block_ids = vec_push_rt(block_ids, 0)
+    block_labels = vec_push_rt(block_labels, first)
+    block_ids = vec_push_rt(block_ids, 10000)
+    block_labels = vec_push_rt(block_labels, high_block)
+    if x86_mc_label_for_block(block_ids, block_labels, 0) != first ||
+       x86_mc_label_for_block(block_ids, block_labels, 10000) != high_block ||
+       x86_mc_label_for_block(block_ids, block_labels, 10001) != 0 ||
+       first == high_block || high_block == stack_guard ||
+       stack_guard == next_function do out 0 end
+    # The next function may reuse block ID zero without reusing an MC label.
+    let next_ids = vec_push_rt(vec_new_rt(), 0)
+        next_labels = vec_push_rt(vec_new_rt(), next_function)
+    if x86_mc_label_for_block(next_ids, next_labels, 0) != next_function do out 0 end
+
+    # Cross the former 9999 split with actual allocator growth.
+    var previous = next_function
+        grown = 0
+    when grown < 10002 loop
+        let current = x86_mc_new_block_label()
+        if current <= previous do out 0 end
+        previous = current
+        grown = grown + 1
+    end
+    print_ln("PASS: x86 branch, stack and cross-function labels remain distinct beyond 10000")
+    out 1
+end.
+
+func test_x86_missing_branch_label() -> int:
+    let m = mc_module_new(TargetArch.X86_64, TargetOS.Linux, TargetABI.SysV_AMD64, ObjectFormat.ELF, AsmDialect.Intel_X86)
+        empty = mc_opnd_none()
+    var insts = vec_new_rt()
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_JMP, mc_opnd_imm(10000), empty, empty, empty, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_RET, empty, empty, empty, empty, 0) as i64)
+    let f = mc_function_new("missing_branch", insts, 1, 16)
+    mc_module_add_function(m, f)
+    if mc_verify_function(insts, TargetArch.X86_64) != 0 do out 0 end
+    if (mc_encode_module(m) as int) != 0 do out 0 end
+    var duplicate = vec_new_rt()
+    duplicate = vec_push_rt(duplicate, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(10000), empty, empty, empty, 0) as i64)
+    duplicate = vec_push_rt(duplicate, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(10000), empty, empty, empty, 0) as i64)
+    if mc_verify_function(duplicate, TargetArch.X86_64) != 0 do out 0 end
+    print_ln("PASS: x86 verifier rejects duplicate labels; encoder rejects missing branch labels")
+    out 1
 end.
 
 func test_arm64_roundtrip() -> int:
@@ -87,9 +142,12 @@ func test_arm64_roundtrip() -> int:
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_FMUL_V2D, op_v0, op_v1, op_v2, op_n0, 0) as i64)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_DUP_2D, op_v0, op_x1, op_n0, op_n0, 0) as i64)
 
-    # Scalar FP instructions
+    # Scalar FP & jump-table instructions (VIRC-ISS-0135)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_FADD_DDD, op_v0, op_v1, op_v2, op_n0, 0) as i64)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_SCVTF_DX, op_v0, op_x1, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_ADR, mc_opnd_reg(16), mc_opnd_imm(10001), op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BR, mc_opnd_reg(16), op_n0, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(10001), op_n0, op_n0, op_n0, 0) as i64)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n0, op_n0, op_n0, op_n0, 0) as i64)
 
     let f = mc_function_new("test_kernel", insts, 1, 4)
@@ -159,21 +217,21 @@ func test_negative_mutations() -> int:
     print_ln("PASS: mutation 2 (verifier rejects cross-architecture opcode) verified")
 
     # Mutation 3: Encoder must fail closed on illegal opcode
-    let cb = codebuf_new(TargetArch.ARM64)
+    let cb = mc_encoder_codebuf_new(TargetArch.ARM64)
     if mc_encode_inst(cb, bad_inst, TargetArch.ARM64) != 0 do
         print_ln("FAIL: mc_encode_inst accepted illegal opcode 9999")
         out 0
     end
     print_ln("PASS: mutation 3 (encoder fails closed on unmapped opcode) verified")
 
-    # Mutation 4: Printer emits error diagnostic on unmapped opcode
+    # Mutation 4: Printer must reject an unmapped opcode, not emit a comment
     var b = bvec_new()
     b = print_mc_inst(bad_inst, AsmDialect.DarwinAsm, b)
-    if bvec_len(b) <= 0 do
-        print_ln("FAIL: print_mc_inst did not output diagnostic for bad opcode")
+    if b != 0 do
+        print_ln("FAIL: print_mc_inst accepted an unmapped opcode")
         out 0
     end
-    print_ln("PASS: mutation 4 (printer catches unmapped opcode with diagnostic) verified")
+    print_ln("PASS: mutation 4 (printer fails closed on unmapped opcode) verified")
 
     # Mutation 5: Verifier must reject ARM64 immediate out of 12-bit range (> 4095)
     let op_bad_imm = mc_opnd_imm(4096)
@@ -219,6 +277,7 @@ func test_riscv64_roundtrip() -> int:
     let op_x11 = mc_opnd_reg(11)
     let op_x12 = mc_opnd_reg(12)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_ADD, op_x10, op_x11, op_x12, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_SLTU, op_x10, op_x11, op_x12, op_n0, 0) as i64)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_ADDI, op_x10, op_x10, mc_opnd_imm(16), op_n0, 0) as i64)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_ANDI, op_x10, op_x10, mc_opnd_imm(255), op_n0, 0) as i64)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_ORI, op_x10, op_x10, mc_opnd_imm(1), op_n0, 0) as i64)
@@ -250,6 +309,10 @@ func test_riscv64_roundtrip() -> int:
         print_ln("FAIL: print_mc_module emitted empty RISCV64 assembly")
         out 0
     end
+    if bvec_contains_cstr_exact(asm_b, "sltu", 4) == 0 do
+        print_ln("FAIL: RISCV64 assembly omitted sltu")
+        out 0
+    end
 
     # 3. Encoding test
     let em = mc_encode_module(m)
@@ -262,8 +325,232 @@ func test_riscv64_roundtrip() -> int:
         print_ln("FAIL: encoded RISCV64 module missing required sections")
         out 0
     end
+    let code = encoded_section_data(vec_get_rt(secs, 0) as EncodedSection)
+    if bvec_len(code) < 8 || bvec_get(code, 4) != 0x33 || bvec_get(code, 5) != 0xB5 || bvec_get(code, 6) != 0xC5 || bvec_get(code, 7) != 0 do
+        print_ln("FAIL: RISCV64 sltu encoding is not 0x00c5b533")
+        out 0
+    end
+    let rv_elf = elf_from_encoded_module(em)
+    if (rv_elf as int) == 0 do out 0 end
+    let rendered = elf_emit(rv_elf)
+    if bvec_len(rendered.buf) < 52 || bvec_get(rendered.buf, 48) != 4 || bvec_get(rendered.buf, 49) != 0 || bvec_get(rendered.buf, 50) != 0 || bvec_get(rendered.buf, 51) != 0 do
+        print_ln("FAIL: RISCV64 ELF does not advertise the RV64D double-float ABI")
+        out 0
+    end
 
     print_ln("PASS: RISCV64 MCModule roundtrip (verify, print, encode) successful")
+    out 1
+end.
+
+func test_riscv64_rvv_roundtrip() -> int:
+    let prev_rvv = get_rvv_feature_enabled()
+    let prev_simd = get_simd_feature_enabled()
+
+    let m = mc_module_new(TargetArch.RISCV64, TargetOS.Linux, TargetABI.RV64D, ObjectFormat.ELF, AsmDialect.GNU_RISCV)
+    var insts = vec_new_rt()
+    let op_n0 = mc_opnd_none()
+    let op_x28 = mc_opnd_reg(28)
+    let op_x29 = mc_opnd_reg(29)
+    let op_x10 = mc_opnd_reg(10)
+    let op_x31 = mc_opnd_reg(31)
+    let op_f1 = mc_opnd_reg(1)
+    let op_v2 = mc_opnd_reg(2)
+    let op_v3 = mc_opnd_reg(3)
+    let op_v4 = mc_opnd_reg(4)
+
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VSETIVLI, op_x31, mc_opnd_imm(2), op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VLE64_V, op_v2, op_x28, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VFADD_VV, op_v4, op_v2, op_v3, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VFMACC_VV, op_v4, op_v2, op_v3, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VSE64_V, op_v4, op_x29, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VADD_VV, op_v4, op_v2, op_v3, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VSUB_VV, op_v4, op_v2, op_v3, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VMUL_VV, op_v4, op_v2, op_v3, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VFSUB_VV, op_v4, op_v2, op_v3, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VFMUL_VV, op_v4, op_v2, op_v3, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VMV_V_X, op_v2, op_x10, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_VFMV_V_F, op_v2, op_f1, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.RISCV_RET, op_n0, op_n0, op_n0, op_n0, 0) as i64)
+    mc_module_add_function(m, mc_function_new("test_riscv_rvv_kernel", insts, 1, 4))
+
+    # 1. Negative feature gate: RVV opcodes must fail verification when RVV is disabled
+    set_rvv_feature_enabled(0)
+    set_simd_feature_enabled(1)
+    if mc_verify_module(m) != 0 do
+        print_ln("FAIL: mc_verify_module accepted RVV opcodes while --enable-rvv was disabled")
+        set_rvv_feature_enabled(prev_rvv)
+        set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    # 2. Negative AVL range gate: vsetivli AVL=32 must fail when RVV is enabled
+    set_rvv_feature_enabled(1)
+    let bad_vset = mc_inst_new(MCOpcode.RISCV_VSETIVLI, op_x31, mc_opnd_imm(32), op_n0, op_n0, 0)
+    if mc_verify_inst(bad_vset, TargetArch.RISCV64, 0) != 0 do
+        print_ln("FAIL: mc_verify_inst accepted RVV vsetivli with out-of-range AVL 32")
+        set_rvv_feature_enabled(prev_rvv)
+        set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    # 3. Positive RVV verify + asm print + binary encode checks
+    if mc_verify_module(m) == 0 do
+        print_ln("FAIL: mc_verify_module rejected valid RISCV64 RVV MCModule")
+        set_rvv_feature_enabled(prev_rvv)
+        set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    let asm_b = print_mc_module(m)
+    if bvec_len(asm_b) <= 0 ||
+       bvec_contains_cstr_exact(asm_b, "vsetivli", 8) == 0 ||
+       bvec_contains_cstr_exact(asm_b, "vle64.v", 7) == 0 ||
+       bvec_contains_cstr_exact(asm_b, "vfmacc.vv", 9) == 0 ||
+       bvec_contains_cstr_exact(asm_b, "vse64.v", 7) == 0 do
+        print_ln("FAIL: print_mc_module omitted expected RVV mnemonics")
+        set_rvv_feature_enabled(prev_rvv)
+        set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    let em = mc_encode_module(m)
+    if (em as i64) == 0 do
+        print_ln("FAIL: mc_encode_module failed for valid RISCV64 RVV MCModule")
+        set_rvv_feature_enabled(prev_rvv)
+        set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+    let secs = encoded_module_sections(em)
+    let code = encoded_section_data(vec_get_rt(secs, 0) as EncodedSection)
+    if bvec_len(code) < 20 ||
+       bvec_get(code, 0) != 0xD7 || bvec_get(code, 1) != 0x7F || bvec_get(code, 2) != 0x81 || bvec_get(code, 3) != 0xCD ||
+       bvec_get(code, 4) != 0x07 || bvec_get(code, 5) != 0x71 || bvec_get(code, 6) != 0x0E || bvec_get(code, 7) != 0x02 ||
+       bvec_get(code, 8) != 0x57 || bvec_get(code, 9) != 0x92 || bvec_get(code, 10) != 0x21 || bvec_get(code, 11) != 0x02 ||
+       bvec_get(code, 12) != 0x57 || bvec_get(code, 13) != 0x12 || bvec_get(code, 14) != 0x31 || bvec_get(code, 15) != 0xB2 ||
+       bvec_get(code, 16) != 0x27 || bvec_get(code, 17) != 0xF2 || bvec_get(code, 18) != 0x0E || bvec_get(code, 19) != 0x02 do
+        print_ln("FAIL: RISCV64 RVV encoded 32-bit machine words do not match RVV 1.0 spec")
+        set_rvv_feature_enabled(prev_rvv)
+        set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    set_rvv_feature_enabled(prev_rvv)
+    set_simd_feature_enabled(prev_simd)
+    print_ln("PASS: RISCV64 RVV MCModule roundtrip (feature-gate negative, verify, asm, encode) successful")
+    out 1
+end.
+
+func test_x86_64_avx2_fma_roundtrip() -> int:
+    let prev_avx2 = get_avx2_feature_enabled()
+    let prev_fma = get_fma_feature_enabled()
+    let prev_simd = get_simd_feature_enabled()
+
+    let m = mc_module_new(TargetArch.X86_64, TargetOS.Linux, TargetABI.SysV_AMD64, ObjectFormat.ELF, AsmDialect.Intel_X86)
+    var insts = vec_new_rt()
+    let op_n0 = mc_opnd_none()
+    let op_y0 = mc_opnd_reg(0)
+    let op_y1 = mc_opnd_reg(1)
+    let op_y2 = mc_opnd_reg(2)
+
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VMOVUPD_LOAD, op_y0, mc_opnd_mem(0, 16), op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VADDPD_YMM, op_y0, op_y0, op_y1, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VSUBPD_YMM, op_y0, op_y0, op_y1, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VMULPD_YMM, op_y0, op_y0, op_y1, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VPADDQ_YMM, op_y0, op_y0, op_y1, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VPSUBQ_YMM, op_y0, op_y0, op_y1, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VBROADCASTSD_YMM, op_y0, op_y0, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VFMADD213PD_XMM, op_y0, op_y1, op_y2, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VFMADD213PD_YMM, op_y0, op_y1, op_y2, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VMOVUPD_STORE, mc_opnd_mem(0, 16), op_y0, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_VZEROUPPER, op_n0, op_n0, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_RET, op_n0, op_n0, op_n0, op_n0, 0) as i64)
+    mc_module_add_function(m, mc_function_new("test_x86_avx2_fma_kernel", insts, 1, 4))
+    mc_module_add_symbol(m, mc_symbol_new("test_x86_avx2_fma_kernel", 1, 1, 0, 0))
+    mc_module_set_entry(m, "test_x86_avx2_fma_kernel")
+
+    # 1. Negative gate: SSE2 baseline (avx2=0, fma=0) must reject AVX2/FMA3
+    set_simd_feature_enabled(1)
+    set_avx2_feature_enabled(0)
+    set_fma_feature_enabled(0)
+    if mc_verify_module(m) != 0 do
+        print_ln("FAIL: mc_verify_module accepted AVX2/FMA3 opcodes under SSE2 baseline")
+        set_avx2_feature_enabled(prev_avx2); set_fma_feature_enabled(prev_fma); set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    # 2. Negative gate: AVX2 without FMA must reject VFMADD213PD
+    set_avx2_feature_enabled(1)
+    set_fma_feature_enabled(0)
+    if mc_verify_inst(mc_inst_new(MCOpcode.X86_64_VFMADD213PD_YMM, op_y0, op_y1, op_y2, op_n0, 0), TargetArch.X86_64, 0) != 0 do
+        print_ln("FAIL: mc_verify_inst accepted VFMADD213PD without --enable-fma")
+        set_avx2_feature_enabled(prev_avx2); set_fma_feature_enabled(prev_fma); set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    # 3. Negative gate: FMA without AVX2 must reject 256-bit VFMADD213PD_YMM
+    set_avx2_feature_enabled(0)
+    set_fma_feature_enabled(1)
+    if mc_verify_inst(mc_inst_new(MCOpcode.X86_64_VFMADD213PD_YMM, op_y0, op_y1, op_y2, op_n0, 0), TargetArch.X86_64, 0) != 0 do
+        print_ln("FAIL: mc_verify_inst accepted 256-bit VFMADD213PD_YMM without --enable-avx2")
+        set_avx2_feature_enabled(prev_avx2); set_fma_feature_enabled(prev_fma); set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    # 4. Positive gate: AVX2 + FMA enabled -> verify, print, and check exact VEX3 bytes
+    set_avx2_feature_enabled(1)
+    set_fma_feature_enabled(1)
+    if mc_verify_module(m) == 0 do
+        print_ln("FAIL: mc_verify_module rejected valid x86-64 AVX2/FMA3 MCModule")
+        set_avx2_feature_enabled(prev_avx2); set_fma_feature_enabled(prev_fma); set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    let asm_b = print_mc_module(m)
+    if bvec_len(asm_b) <= 0 ||
+       bvec_contains_cstr_exact(asm_b, "vmovupd", 7) == 0 ||
+       bvec_contains_cstr_exact(asm_b, "vaddpd", 6) == 0 ||
+       bvec_contains_cstr_exact(asm_b, "vpaddq", 6) == 0 ||
+       bvec_contains_cstr_exact(asm_b, "vbroadcastsd", 12) == 0 ||
+       bvec_contains_cstr_exact(asm_b, "vfmadd213pd", 11) == 0 ||
+       bvec_contains_cstr_exact(asm_b, "vzeroupper", 10) == 0 do
+        print_ln("FAIL: print_mc_module omitted expected AVX2/FMA3 mnemonics")
+        set_avx2_feature_enabled(prev_avx2); set_fma_feature_enabled(prev_fma); set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    let em = mc_encode_module(m)
+    if (em as i64) == 0 do
+        print_ln("FAIL: mc_encode_module failed for valid x86-64 AVX2/FMA3 MCModule")
+        set_avx2_feature_enabled(prev_avx2); set_fma_feature_enabled(prev_fma); set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+    let secs = encoded_module_sections(em)
+    let code = encoded_section_data(vec_get_rt(secs, 0) as EncodedSection)
+    # Scan encoded .text for exact VEX3 bytes:
+    #   vmovupd ymm0, [rax+16] = C4 E1 7D 10 40 10
+    #   vaddpd ymm0, ymm0, ymm1 = C4 E1 7D 58 C1
+    var found_vex = 0
+    var ci = 0
+    let clen = bvec_len(code)
+    when ci + 11 <= clen loop
+        if bvec_get(code, ci) == 0xC4 & bvec_get(code, ci + 1) == 0xE1 & bvec_get(code, ci + 2) == 0x7D &
+           bvec_get(code, ci + 3) == 0x10 & bvec_get(code, ci + 4) == 0x40 & bvec_get(code, ci + 5) == 0x10 &
+           bvec_get(code, ci + 6) == 0xC4 & bvec_get(code, ci + 7) == 0xE1 & bvec_get(code, ci + 8) == 0x7D &
+           bvec_get(code, ci + 9) == 0x58 & bvec_get(code, ci + 10) == 0xC1 do
+            found_vex = 1
+        end
+        ci = ci + 1
+    end
+    if found_vex == 0 do
+        print_ln("FAIL: x86-64 AVX2 VEX3 encoded bytes do not match Intel SDM")
+        set_avx2_feature_enabled(prev_avx2); set_fma_feature_enabled(prev_fma); set_simd_feature_enabled(prev_simd)
+        out 0
+    end
+
+    set_avx2_feature_enabled(prev_avx2)
+    set_fma_feature_enabled(prev_fma)
+    set_simd_feature_enabled(prev_simd)
+    print_ln("PASS: x86-64 AVX2/FMA3 MCModule roundtrip (feature-gate negative, verify, asm, encode) successful")
     out 1
 end.
 
@@ -288,8 +575,11 @@ func test_x86_64_roundtrip() -> int:
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MULPD_XX, op_xmm0, op_xmm1, op_n0, op_n0, 0) as i64)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_PXOR_XX, op_xmm0, op_xmm0, op_n0, op_n0, 0) as i64)
 
-    # Scalar FP instructions
+    # Scalar FP & jump-table instructions (VIRC-ISS-0135)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_ADDSD_XX, op_xmm0, op_xmm1, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_LEA_RIP, mc_opnd_reg(11), mc_opnd_imm(10002), op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_JMP_R, mc_opnd_reg(11), op_n0, op_n0, op_n0, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(10002), op_n0, op_n0, op_n0, 0) as i64)
     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_RET, op_n0, op_n0, op_n0, op_n0, 0) as i64)
 
     let f = mc_function_new("test_x86_kernel", insts, 1, 16)
@@ -333,6 +623,53 @@ func test_x86_64_roundtrip() -> int:
     end
 
     print_ln("PASS: x86_64 MCModule roundtrip (verify, print, encode) successful")
+    out 1
+end.
+
+func test_x86_function_address_case(backward: bool) -> int:
+    let
+        m = mc_module_new(TargetArch.X86_64, TargetOS.Linux, TargetABI.SysV_AMD64, ObjectFormat.ELF, AsmDialect.Intel_X86)
+        empty = mc_opnd_none()
+    var caller = vec_new_rt()
+    caller = vec_push_rt(caller, mc_inst_new(MCOpcode.X86_64_LEA_RIP, mc_opnd_reg(10), mc_opnd_symbol_cstr("address_target", RelocKind.X86_64_PC32, 0), empty, empty, 0) as i64)
+    caller = vec_push_rt(caller, mc_inst_new(MCOpcode.X86_64_MOV_STORE, mc_opnd_mem(5, -8), mc_opnd_reg(10), empty, empty, 0) as i64)
+    caller = vec_push_rt(caller, mc_inst_new(MCOpcode.X86_64_RET, empty, empty, empty, empty, 0) as i64)
+    var target = vec_new_rt()
+    target = vec_push_rt(target, mc_inst_new(MCOpcode.X86_64_RET, empty, empty, empty, empty, 0) as i64)
+    if backward do
+        mc_module_add_function(m, mc_function_new("address_target", target, 1, 16))
+        mc_module_add_function(m, mc_function_new("address_caller", caller, 1, 16))
+    else
+        mc_module_add_function(m, mc_function_new("address_caller", caller, 1, 16))
+        mc_module_add_function(m, mc_function_new("address_target", target, 1, 16))
+    end
+    mc_module_set_entry(m, "address_target")
+    let encoded = mc_encode_module(m)
+    if (encoded as i64) == 0 do out 0 end
+    let section = vec_get_rt(encoded_module_sections(encoded), 0) as EncodedSection
+    let bytes = encoded_section_bytes(section)
+    # The target-first control prepends one RET byte before the 7-byte LEA.
+    var
+        site = 3
+        displacement = 0
+    if backward do site = 4 end
+    displacement = bvec_get(bytes, site) or (bvec_get(bytes, site + 1) shl 8) or (bvec_get(bytes, site + 2) shl 16) or (bvec_get(bytes, site + 3) shl 24)
+    if displacement >= 2147483648 do displacement = displacement - 4294967296 end
+    if displacement + site + 4 != encoded_module_entry_offset(encoded) do
+        print_ln("FAIL: x86 function address still points at the LEA's next instruction")
+        out 0
+    end
+    if vec_len_rt(encoded_module_relocations(encoded)) != 0 do
+        print_ln("FAIL: resolved function address incorrectly deferred to the container")
+        out 0
+    end
+    out 1
+end.
+
+func test_x86_function_address_relocation() -> int:
+    if test_x86_function_address_case(false) == 0 do out 0 end
+    if test_x86_function_address_case(true) == 0 do out 0 end
+    print_ln("PASS: forward/backward x86 PC32 function addresses resolve exactly before frame spill")
     out 1
 end.
 
@@ -465,15 +802,142 @@ func test_long_symbol_boundary() -> int:
     out 1
 end.
 
+func elf_relocation_fixture() -> &EncodedModule:
+    let em = encoded_module_new(TargetArch.X86_64, TargetOS.Linux, ObjectFormat.ELF)
+    var text = bvec_new()
+    when bvec_len(text) < 16 loop text = bvec_push(text, 170) end
+    var data = bvec_new()
+    when bvec_len(data) < 8 loop data = bvec_push(data, 85) end
+    encoded_module_add_section(em, encoded_section_new(".text", text, 16, 1, 0))
+    encoded_module_add_section(em, encoded_section_new(".data.fixture", data, 8, 0, 1))
+    encoded_module_add_symbol(em, mc_symbol_new("target", 1, 1, 12, 0))
+    out em
+end.
+
+func test_elf_relocation_case:
+    in
+        kind: int
+        site: int
+        symbol_offset: int
+        symbol_section: int
+        addend: int
+        expected_valid: int
+        expected_disp: int
+
+    let em = elf_relocation_fixture()
+    native_write_i64(em as int, 32, vec_new_rt())
+    encoded_module_add_symbol(em, mc_symbol_new("target", 1, 1, symbol_offset, symbol_section))
+    let rel = mc_reloc_new(site, "target", kind, addend)
+    native_write_i64(em as int, 40, vec_push_rt(encoded_module_relocations(em), rel as i64))
+    let eb = elf_from_encoded_module(em)
+    if expected_valid == 0 do
+        if (eb as int) != 0 do
+            print_ln("FAIL: ELF accepted an invalid relocation")
+            out 0
+        end
+    else
+        if (eb as int) == 0 do out 0 end
+        var actual = 0
+        var byte_index = 0
+        when byte_index < 4 loop
+            actual = actual or (bvec_get(eb.text_code, site + byte_index) shl (byte_index * 8))
+            byte_index = byte_index + 1
+        end
+        if actual != (expected_disp and 4294967295) do
+            print_ln("FAIL: ELF PC32 bytes differ from exact oracle")
+            out 0
+        end
+    end
+    let source_section = vec_get_rt(encoded_module_sections(em), 0) as EncodedSection
+    if bvec_get(encoded_section_bytes(source_section), 0) != 170 do
+        print_ln("FAIL: ELF writer mutated EncodedModule input")
+        out 0
+    end
+    out 1
+end.
+
+func test_elf_relocation_boundary() -> int:
+    # Signed PC32 bounds are ISA limits, not arbitrary compiler capacities.
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 12, 0, 0, 1, 8) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 12, 0, 0, 0, 1, -16) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 16, 0, 0, 1, 12) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 8, 1, 0, 1, 4100) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 0, 1, 0, 1, 4092) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 12, 0, 2147483639, 1, 2147483647) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 12, 0, -2147483656, 1, -2147483648) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 12, 0, 2147483640, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 12, 0, -2147483657, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 12, 0, 9223372036854775807, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 12, 0, -9223372036854775807 - 1, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PLT32, 0, 12, 0, 0, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.ARM64_CALL26, 0, 12, 0, 0, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(999, 0, 12, 0, 0, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, -1, 12, 0, 0, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 13, 12, 0, 0, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, -1, 0, 0, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 17, 0, 0, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 9, 1, 0, 0, 0) == 0 do out 0 end
+    if test_elf_relocation_case(RelocKind.X86_64_PC32, 0, 0, 2, 0, 0, 0) == 0 do out 0 end
+    let missing = elf_relocation_fixture()
+    let first_valid = mc_reloc_new(0, "target", RelocKind.X86_64_PC32, 0)
+    let unresolved = mc_reloc_new(4, "missing", RelocKind.X86_64_PC32, 0)
+    var mixed = vec_push_rt(encoded_module_relocations(missing), first_valid as i64)
+    mixed = vec_push_rt(mixed, unresolved as i64)
+    native_write_i64(missing as int, 40, mixed)
+    if (elf_from_encoded_module(missing) as int) != 0 do
+        print_ln("FAIL: ELF accepted an unresolved relocation")
+        out 0
+    end
+    let original = vec_get_rt(encoded_module_sections(missing), 0) as EncodedSection
+    var byte_index = 0
+    when byte_index < 16 loop
+        if bvec_get(encoded_section_bytes(original), byte_index) != 170 do
+            print_ln("FAIL: a late relocation error left partially patched input")
+            out 0
+        end
+        byte_index = byte_index + 1
+    end
+    if elf_write_to_file(0 as ElfBuilder, "scratch/vir-0073-elf-invalid-should-not-exist" as int) != 0 do out 0 end
+    print_ln("PASS: ELF exact PC32 bounds, invalid relocations, immutable input and null-write guard")
+    out 1
+end.
+
 func main:
     print_ln("=== Starting MCModule Roundtrip & Coverage Tests ===")
+    if test_x86_block_label_identity() == 0 do
+        print_ln("FAIL: x86 block label identity")
+        sys_exit(1)
+    end
+    if test_x86_missing_branch_label() == 0 do
+        print_ln("FAIL: x86 unresolved branch mutation")
+        sys_exit(1)
+    end
+    let empty = mc_opnd_none()
+    var label_text = bvec_new()
+    label_text = print_mc_inst(mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(-1), empty, empty, empty, 0), AsmDialect.Intel_X86, label_text)
+    label_text = print_mc_inst(mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), empty, empty, empty, 0), AsmDialect.Intel_X86, label_text)
+    if bvec_contains_cstr_exact(label_text, ".LBB_aux_1:" as int, 11) == 0 ||
+       bvec_contains_cstr_exact(label_text, ".LBB_0_1:" as int, 9) == 0 do
+        print_ln("FAIL: positive and auxiliary labels collide in assembly")
+        sys_exit(1)
+    end
+    if test_elf_relocation_boundary() == 0 do sys_exit(1) end
     if test_arm64_roundtrip() == 0 do
         sys_exit(1)
     end
     if test_x86_64_roundtrip() == 0 do
         sys_exit(1)
     end
+    if test_x86_function_address_relocation() == 0 do
+        sys_exit(1)
+    end
     if test_riscv64_roundtrip() == 0 do
+        sys_exit(1)
+    end
+    if test_riscv64_rvv_roundtrip() == 0 do
+        sys_exit(1)
+    end
+    if test_x86_64_avx2_fma_roundtrip() == 0 do
         sys_exit(1)
     end
     if test_negative_mutations() == 0 do

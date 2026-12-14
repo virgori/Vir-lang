@@ -1,0 +1,611 @@
+##
+ * compiler/src/lower/lir_to_mc/arm64/alu_mem.vri — ARM64 Mov, ALU, Memory & Compare Lowering
+ ##
+
+include types_prelude
+include rt_vec_rt
+include lir
+include mc
+include lir_to_mc_common
+include lir_to_mc_arm64_helpers
+
+# Signed division rounds toward zero. Add (divisor - 1) only for negative
+# inputs before the arithmetic shift, including for the minimum signed value.
+func emitArm64SignedPowerOfTwoDivision:
+    in instructions: int
+       destination: int
+       numerator: int
+       divisor: int
+    let
+        dst = mc_opnd_reg(destination)
+        src = mc_opnd_reg(numerator)
+        scratch = mc_opnd_reg(10)
+        none0 = mc_opnd_none()
+        none1 = mc_opnd_none()
+    var
+        log = 0
+        rest = divisor
+    when rest > 1 loop
+        rest = rest shr 1
+        log = log + 1
+    end
+    if log == 1 do
+        mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_LSR_IMM, scratch, src, mc_opnd_imm(63), none1, 0) as int)
+    else
+        mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_ASR_IMM, scratch, src, mc_opnd_imm(63), none1, 0) as int)
+        mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_LSR_IMM, scratch, scratch, mc_opnd_imm(64 - log), none1, 0) as int)
+    end
+    mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_ADD_RRR, scratch, src, scratch, none0, 0) as int)
+    mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_ASR_IMM, dst, scratch, mc_opnd_imm(log), none1, 0) as int)
+end.
+
+func tryArm64ScaledWordLoad(instructions: int, register: int) -> bool:
+    let
+        code = mc_inst_buf_get(instructions)
+        count = vec_len_rt(code)
+    if count < 2 || register < 0 || register >= 31 do out false end
+    let
+        shift = vec_get_rt(code, count - 2) as MCInst
+        add = vec_get_rt(code, count - 1) as MCInst
+    if mc_inst_opc(shift) != MCOpcode.ARM64_LSL_IMM || mc_inst_opc(add) != MCOpcode.ARM64_ADD_RRR do out false end
+    if mc_opnd_imm_val(mc_inst_op2(shift)) != 3 || mc_opnd_reg_val(mc_inst_op0(shift)) != register || mc_opnd_reg_val(mc_inst_op0(add)) != register do out false end
+    let
+        left = mc_opnd_reg_val(mc_inst_op1(add))
+        right = mc_opnd_reg_val(mc_inst_op2(add))
+        index = mc_inst_op1(shift)
+    var base = -1
+    if left == register & right != register do base = right end
+    if right == register & left != register do base = left end
+    if base < 0 || base >= 31 do out false end
+    # The shift, address, and load result use the same physical register.
+    # The load overwrites both intermediates, so neither survives the fold.
+    let folded = mc_inst_new(MCOpcode.ARM64_LDR_REG_LSL3, mc_opnd_reg(register), mc_opnd_reg(base), index, mc_opnd_none(), 0)
+    vec_set_rt(code, count - 2, folded as int)
+    vec_pop_rt(code)
+    out true
+end.
+
+func tryArm64CompareBitZero(instructions: int, register: int) -> bool:
+    let
+        code = mc_inst_buf_get(instructions)
+        count = vec_len_rt(code)
+    if count < 2 || register < 0 || register >= 31 do out false end
+    let
+        immediate = vec_get_rt(code, count - 2) as MCInst
+        masked = vec_get_rt(code, count - 1) as MCInst
+    if mc_inst_opc(immediate) != MCOpcode.ARM64_MOVZ || mc_inst_opc(masked) != MCOpcode.ARM64_AND_RRR do out false end
+    if mc_opnd_imm_val(mc_inst_op1(immediate)) != 1 || mc_opnd_imm_val(mc_inst_op2(immediate)) != 0 do out false end
+    let scratch = mc_opnd_reg_val(mc_inst_op0(immediate))
+    if scratch != 10 || mc_opnd_reg_val(mc_inst_op2(masked)) != scratch || mc_opnd_reg_val(mc_inst_op0(masked)) != register do out false end
+    let source = mc_inst_op1(masked)
+    if mc_opnd_reg_val(source) == scratch do out false end
+    let noneOperand = mc_opnd_none()
+    # The AND result dies at its compare. EQ and NE only observe the Z flag.
+    let test = mc_inst_new(MCOpcode.ARM64_TST_BIT0, source, noneOperand, noneOperand, noneOperand, 0)
+    vec_set_rt(code, count - 2, test as int)
+    vec_pop_rt(code)
+    out true
+end.
+
+func arm64SelectRegister(instructions: int, operand: &LirOperand, assigned: int, scratch: int):
+    if is_stack_mem(operand) do
+        let slot = mc_opnd_mem(29, stack_mem_off(operand))
+        let noneOp = mc_opnd_none()
+        mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, mc_opnd_reg(scratch), slot, noneOp, noneOp, 0) as int)
+        out scratch
+    end
+    if lir_opnd_type(operand) == LirOperandType.Imm do
+        emit_arm64_movz_imm64(instructions, scratch, lir_opnd_imm_val(operand))
+        out scratch
+    end
+    out resolve_mc_reg(operand, assigned)
+end.
+
+func emitArm64Select:
+    in instructions: int
+       destination: &LirOperand
+       onTrue: &LirOperand
+       onFalse: &LirOperand
+       condition: &LirOperand
+       assigned: int
+       predicate: int
+    var
+        conditionCode = 1
+        rd = resolve_mc_reg(destination, assigned)
+    let noneOp = mc_opnd_none()
+    if predicate < 0 do
+        let test = arm64SelectRegister(instructions, condition, assigned, 11)
+        mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_CMP_UIMM, mc_opnd_reg(test), mc_opnd_imm(0), noneOp, noneOp, 0) as int)
+    eif predicate == LIR_CMP_EQ do conditionCode = 0
+    eif predicate == LIR_CMP_GT do conditionCode = 12
+    eif predicate == LIR_CMP_LT do conditionCode = 11
+    eif predicate == LIR_CMP_GE do conditionCode = 10
+    eif predicate == LIR_CMP_LE do conditionCode = 13 end
+    let
+        left = arm64SelectRegister(instructions, onTrue, assigned, 9)
+        right = arm64SelectRegister(instructions, onFalse, assigned, 10)
+    if is_stack_mem(destination) do rd = 9 end
+    let result = mc_opnd_reg(rd)
+    mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_CSEL, result, mc_opnd_reg(left), mc_opnd_reg(right), mc_opnd_imm(conditionCode), 0) as int)
+    if is_stack_mem(destination) do
+        let slot = mc_opnd_mem(29, stack_mem_off(destination))
+        mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_STR_UOFF, result, slot, noneOp, noneOp, 0) as int)
+    end
+end.
+
+func emitArm64MultiplyByThree(instructions: int, destination: &LirOperand, rd: int, source: int):
+    var resultReg = rd
+    if is_stack_mem(destination) do resultReg = 9 end
+    let
+        result = mc_opnd_reg(resultReg)
+        input = mc_opnd_reg(source)
+        noneOp = mc_opnd_none()
+    mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_ADD_LSL1, result, input, input, noneOp, 0) as int)
+    if is_stack_mem(destination) do
+        let slot = mc_opnd_mem(29, stack_mem_off(destination))
+        mc_emit_inst(instructions, mc_inst_new(MCOpcode.ARM64_STR_UOFF, result, slot, noneOp, noneOp, 0) as int)
+    end
+end.
+
+func emit_arm64_alu_mem_mc(insts_slot: i64, op: i64, ins: &LirInstr, d: &LirOperand, s1: &LirOperand, s2: &LirOperand, rd: i64, rs1: i64, rs2: i64, flagsOnly: bool) -> int:
+    let op_n0 = mc_opnd_none()
+    let op_n1 = mc_opnd_none()
+    var last_cmp_cond = 0 - 1
+    if op == LirOp.Mov do
+        if is_stack_mem(d) do
+            if is_stack_mem(s1) do
+                let op_x9 = mc_opnd_reg(9)
+                let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x9, op_ms, op_n0, op_n1, 0) as i64)
+                let op_md = mc_opnd_mem(29, stack_mem_off(d))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_x9, op_md, op_n0, op_n1, 0) as i64)
+            eif (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+                let imm = lir_opnd_imm_val(s1)
+                emit_arm64_movz_imm64(insts_slot, 9, imm)
+                let op_x9 = mc_opnd_reg(9)
+                let op_md = mc_opnd_mem(29, stack_mem_off(d))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_x9, op_md, op_n0, op_n1, 0) as i64)
+            eif rs1 >= 0 do
+                let op_s = mc_opnd_reg(rs1)
+                let op_md = mc_opnd_mem(29, stack_mem_off(d))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_s, op_md, op_n0, op_n1, 0) as i64)
+            end
+        eif rd >= 0 do
+            if is_stack_mem(s1) do
+                let op_d = mc_opnd_reg(rd)
+                let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_d, op_ms, op_n0, op_n1, 0) as i64)
+            eif (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+                let imm = lir_opnd_imm_val(s1)
+                emit_arm64_movz_imm64(insts_slot, rd, imm)
+            eif rs1 >= 0 & rd != rs1 do
+                let op_d = mc_opnd_reg(rd)
+                let op_s = mc_opnd_reg(rs1)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_MOV_RR, op_d, op_s, op_n0, op_n1, 0) as i64)
+            end
+        end
+        last_cmp_cond = 0 - 1
+    eif op == LirOp.Add || op == LirOp.Sub do
+        let ins_typ = lir_instr_typ(ins)
+        if ins_typ == (LirType.F64 as i64) || ins_typ == (LirType.F32 as i64) do
+            let op_d0 = mc_opnd_reg(0)
+            let op_d1 = mc_opnd_reg(1)
+            if is_stack_mem(s1) do
+                let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_D_UOFF, op_d0, op_ms, op_n0, op_n1, 0) as i64)
+            eif (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+                emit_arm64_movz_imm64(insts_slot, 9, lir_opnd_imm_val(s1))
+                let op_x9 = mc_opnd_reg(9)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d0, op_x9, op_n0, op_n1, 0) as i64)
+            else
+                let op_s1_reg = mc_opnd_reg(rs1)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d0, op_s1_reg, op_n0, op_n1, 0) as i64)
+            end
+            if is_stack_mem(s2) do
+                let op_ms2 = mc_opnd_mem(29, stack_mem_off(s2))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_D_UOFF, op_d1, op_ms2, op_n0, op_n1, 0) as i64)
+            eif (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
+                emit_arm64_movz_imm64(insts_slot, 10, lir_opnd_imm_val(s2))
+                let op_x10 = mc_opnd_reg(10)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d1, op_x10, op_n0, op_n1, 0) as i64)
+            else
+                let op_s2_reg = mc_opnd_reg(rs2)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d1, op_s2_reg, op_n0, op_n1, 0) as i64)
+            end
+            var f_opc = MCOpcode.ARM64_FADD_DDD
+            if op == LirOp.Sub do f_opc = MCOpcode.ARM64_FSUB_DDD end
+            mc_emit_inst(insts_slot, mc_inst_new(f_opc, op_d0, op_d0, op_d1, op_n1, 0) as i64)
+            if is_stack_mem(d) do
+                let op_md = mc_opnd_mem(29, stack_mem_off(d))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_D_UOFF, op_d0, op_md, op_n0, op_n1, 0) as i64)
+            else
+                let op_dst_reg = mc_opnd_reg(rd)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_XD, op_dst_reg, op_d0, op_n0, op_n1, 0) as i64)
+            end
+        else
+            var r_s1 = rs1
+            if (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+                let imm = lir_opnd_imm_val(s1)
+                emit_arm64_movz_imm64(insts_slot, 9, imm)
+                r_s1 = 9
+            eif is_stack_mem(s1) do
+                let op_x9 = mc_opnd_reg(9)
+                let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x9, op_ms, op_n0, op_n1, 0) as i64)
+                r_s1 = 9
+            end
+            var is_imm = 0
+            var imm_val = 0
+            var r_s2 = rs2
+            if (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
+                imm_val = lir_opnd_imm_val(s2)
+                if imm_val >= 0 & imm_val <= 4095 do
+                    is_imm = 1
+                else
+                    emit_arm64_movz_imm64(insts_slot, 10, imm_val)
+                    r_s2 = 10
+                end
+            eif is_stack_mem(s2) do
+                let op_x10 = mc_opnd_reg(10)
+                let op_ms2 = mc_opnd_mem(29, stack_mem_off(s2))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x10, op_ms2, op_n0, op_n1, 0) as i64)
+                r_s2 = 10
+            end
+            var r_dst = rd
+            if is_stack_mem(d) do r_dst = 9 end
+            if is_imm == 1 do
+                var opc = MCOpcode.ARM64_ADD_IMM
+                if op == LirOp.Sub do opc = MCOpcode.ARM64_SUB_IMM end
+                let op_d = mc_opnd_reg(r_dst)
+                let op_s = mc_opnd_reg(r_s1)
+                let op_i = mc_opnd_imm(imm_val)
+                mc_emit_inst(insts_slot, mc_inst_new(opc, op_d, op_s, op_i, op_n0, 0) as i64)
+            else
+                var opc = MCOpcode.ARM64_ADD_RRR
+                if op == LirOp.Sub do opc = MCOpcode.ARM64_SUB_RRR end
+                let op_d = mc_opnd_reg(r_dst)
+                let op_s1 = mc_opnd_reg(r_s1)
+                let op_s2 = mc_opnd_reg(r_s2)
+                mc_emit_inst(insts_slot, mc_inst_new(opc, op_d, op_s1, op_s2, op_n0, 0) as i64)
+            end
+            if is_stack_mem(d) do
+                let op_d = mc_opnd_reg(r_dst)
+                let op_md = mc_opnd_mem(29, stack_mem_off(d))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_d, op_md, op_n0, op_n1, 0) as i64)
+            end
+        end
+        last_cmp_cond = 0 - 1
+    eif op == LirOp.Mul || op == LirOp.Div || op == LirOp.And || op == LirOp.Or || op == LirOp.Xor || op == LirOp.Shl || op == LirOp.Shr do
+        let ins_typ = lir_instr_typ(ins)
+        if (op == LirOp.Mul || op == LirOp.Div) & (ins_typ == (LirType.F64 as i64) || ins_typ == (LirType.F32 as i64)) do
+            let op_d0 = mc_opnd_reg(0)
+            let op_d1 = mc_opnd_reg(1)
+            if is_stack_mem(s1) do
+                let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_D_UOFF, op_d0, op_ms, op_n0, op_n1, 0) as i64)
+            eif (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+                emit_arm64_movz_imm64(insts_slot, 9, lir_opnd_imm_val(s1))
+                let op_x9 = mc_opnd_reg(9)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d0, op_x9, op_n0, op_n1, 0) as i64)
+            else
+                let op_s1_reg = mc_opnd_reg(rs1)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d0, op_s1_reg, op_n0, op_n1, 0) as i64)
+            end
+            if is_stack_mem(s2) do
+                let op_ms2 = mc_opnd_mem(29, stack_mem_off(s2))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_D_UOFF, op_d1, op_ms2, op_n0, op_n1, 0) as i64)
+            eif (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
+                emit_arm64_movz_imm64(insts_slot, 10, lir_opnd_imm_val(s2))
+                let op_x10 = mc_opnd_reg(10)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d1, op_x10, op_n0, op_n1, 0) as i64)
+            else
+                let op_s2_reg = mc_opnd_reg(rs2)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d1, op_s2_reg, op_n0, op_n1, 0) as i64)
+            end
+            var f_opc = MCOpcode.ARM64_FMUL_DDD
+            if op == LirOp.Div do f_opc = MCOpcode.ARM64_FDIV_DDD end
+            mc_emit_inst(insts_slot, mc_inst_new(f_opc, op_d0, op_d0, op_d1, op_n1, 0) as i64)
+            if is_stack_mem(d) do
+                let op_md = mc_opnd_mem(29, stack_mem_off(d))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_D_UOFF, op_d0, op_md, op_n0, op_n1, 0) as i64)
+            else
+                let op_dst_reg = mc_opnd_reg(rd)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_XD, op_dst_reg, op_d0, op_n0, op_n1, 0) as i64)
+            end
+        else
+            if op == LirOp.Mul & (s1 as int) > 4096 & lir_opnd_type(s1) == LirOperandType.Imm & lir_opnd_imm_val(s1) == 3 & rs2 >= 0 & (rd >= 0 || is_stack_mem(d)) do
+                emitArm64MultiplyByThree(insts_slot, d, rd, rs2)
+                out -1
+            end
+            var r_s1 = rs1
+            if (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+                let imm = lir_opnd_imm_val(s1)
+                emit_arm64_movz_imm64(insts_slot, 9, imm)
+                r_s1 = 9
+            eif is_stack_mem(s1) do
+                let op_x9 = mc_opnd_reg(9)
+                let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x9, op_ms, op_n0, op_n1, 0) as i64)
+                r_s1 = 9
+            end
+            var powerOfTwoDivisor = 0
+            if op == LirOp.Div & (s2 as int) > 4096 & lir_opnd_type(s2) == 5 & r_s1 >= 0 & r_s1 != 10 & (rd >= 0 || is_stack_mem(d)) do
+                let divisor = lir_opnd_imm_val(s2)
+                if divisor > 1 & (divisor and (divisor - 1)) == 0 do powerOfTwoDivisor = divisor end
+            end
+            if powerOfTwoDivisor > 0 do
+                var resultReg = rd
+                if is_stack_mem(d) do resultReg = 9 end
+                emitArm64SignedPowerOfTwoDivision(insts_slot, resultReg, r_s1, powerOfTwoDivisor)
+                if is_stack_mem(d) do
+                    let slot = mc_opnd_mem(29, stack_mem_off(d))
+                    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, mc_opnd_reg(resultReg), slot, op_n0, op_n1, 0) as int)
+                end
+                out 0 - 1
+            end
+            var r_s2 = rs2
+            if (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
+                let imm = lir_opnd_imm_val(s2)
+                if op == LirOp.Mul & imm == 3 & r_s1 >= 0 & (rd >= 0 || is_stack_mem(d)) do
+                    emitArm64MultiplyByThree(insts_slot, d, rd, r_s1)
+                    out 0 - 1
+                end
+                if (op == LirOp.Shl || op == LirOp.Shr) & imm >= 0 & imm < 64 & r_s1 >= 0 & (rd >= 0 || is_stack_mem(d)) do
+                    var shift = MCOpcode.ARM64_LSL_IMM
+                    if op == LirOp.Shr do shift = MCOpcode.ARM64_LSR_IMM end
+                    var resultReg = rd
+                    if is_stack_mem(d) do resultReg = 9 end
+                    let result = mc_opnd_reg(resultReg)
+                    mc_emit_inst(insts_slot, mc_inst_new(shift, result, mc_opnd_reg(r_s1), mc_opnd_imm(imm), op_n1, 0) as int)
+                    if is_stack_mem(d) do
+                        let slot = mc_opnd_mem(29, stack_mem_off(d))
+                        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, result, slot, op_n0, op_n1, 0) as int)
+                    end
+                    out 0 - 1
+                end
+                emit_arm64_movz_imm64(insts_slot, 10, imm)
+                r_s2 = 10
+            eif is_stack_mem(s2) do
+                let op_x10 = mc_opnd_reg(10)
+                let op_ms2 = mc_opnd_mem(29, stack_mem_off(s2))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x10, op_ms2, op_n0, op_n1, 0) as i64)
+                r_s2 = 10
+            end
+            var r_dst = rd
+            if is_stack_mem(d) do r_dst = 9 end
+            let op_d = mc_opnd_reg(r_dst)
+            var opc = MCOpcode.ARM64_MUL_RRR
+            if op == LirOp.Div do opc = MCOpcode.ARM64_SDIV_RRR end
+            if op == LirOp.And do opc = MCOpcode.ARM64_AND_RRR end
+            if op == LirOp.Or  do opc = MCOpcode.ARM64_ORR_RRR end
+            if op == LirOp.Xor do opc = MCOpcode.ARM64_EOR_RRR end
+            if op == LirOp.Shl do opc = MCOpcode.ARM64_LSL_RRR end
+            if op == LirOp.Shr do opc = MCOpcode.ARM64_LSR_RRR end
+            let op_op_s1 = mc_opnd_reg(r_s1)
+            let op_op_s2 = mc_opnd_reg(r_s2)
+            mc_emit_inst(insts_slot, mc_inst_new(opc, op_d, op_op_s1, op_op_s2, op_n0, 0) as i64)
+            if is_stack_mem(d) do
+                let op_md = mc_opnd_mem(29, stack_mem_off(d))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_d, op_md, op_n0, op_n1, 0) as i64)
+            end
+        end
+        last_cmp_cond = 0 - 1
+    eif op == LirOp.Rem do
+        var r_s1 = rs1
+        if (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+            let imm = lir_opnd_imm_val(s1)
+            emit_arm64_movz_imm64(insts_slot, 9, imm)
+            r_s1 = 9
+        eif is_stack_mem(s1) do
+            let op_x9 = mc_opnd_reg(9)
+            let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x9, op_ms, op_n0, op_n1, 0) as i64)
+            r_s1 = 9
+        end
+        var r_s2 = rs2
+        if (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
+            let imm = lir_opnd_imm_val(s2)
+            emit_arm64_movz_imm64(insts_slot, 10, imm)
+            r_s2 = 10
+        eif is_stack_mem(s2) do
+            let op_x10 = mc_opnd_reg(10)
+            let op_ms2 = mc_opnd_mem(29, stack_mem_off(s2))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x10, op_ms2, op_n0, op_n1, 0) as i64)
+            r_s2 = 10
+        end
+        var r_dst = rd
+        if is_stack_mem(d) do r_dst = 9 end
+        let op_tmp = mc_opnd_reg(16)
+        let op_s1_reg = mc_opnd_reg(r_s1)
+        let op_s2_reg = mc_opnd_reg(r_s2)
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_SDIV_RRR, op_tmp, op_s1_reg, op_s2_reg, op_n0, 0) as i64)
+        let op_d = mc_opnd_reg(r_dst)
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_MSUB_RRRR, op_d, op_tmp, op_s2_reg, op_s1_reg, 0) as i64)
+        if is_stack_mem(d) do
+            let op_md = mc_opnd_mem(29, stack_mem_off(d))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_d, op_md, op_n0, op_n1, 0) as i64)
+        end
+        last_cmp_cond = 0 - 1
+    eif op == LirOp.Load do
+        if lir_instr_aux(ins) == 8 & not is_stack_mem(d) & not is_stack_mem(s1) & rd == rs1 do
+            if tryArm64ScaledWordLoad(insts_slot, rd) do out 0 - 1 end
+        end
+        var r_base = rs1
+        if is_stack_mem(s1) do
+            let op_x9 = mc_opnd_reg(9)
+            let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x9, op_ms, op_n0, op_n1, 0) as i64)
+            r_base = 9
+        end
+        let aux = lir_instr_aux(ins)
+        if lir_is_valid_typed_mem_aux(aux) == 0 do
+            print_ln("virc: error: invalid typed memory aux in ARM64 Load lowering")
+            out 0
+        end
+        var load_opc = MCOpcode.ARM64_LDR_UOFF
+        if aux == 1 do load_opc = MCOpcode.ARM64_LDRB_UOFF
+        eif aux == 0 - 1 do load_opc = MCOpcode.ARM64_LDRSB_UOFF
+        eif aux == 2 do load_opc = MCOpcode.ARM64_LDRH_UOFF
+        eif aux == 0 - 2 do load_opc = MCOpcode.ARM64_LDRSH_UOFF
+        eif aux == 4 do load_opc = MCOpcode.ARM64_LDRW_UOFF
+        eif aux == 0 - 4 do load_opc = MCOpcode.ARM64_LDRSW_UOFF
+        end
+        if is_stack_mem(d) do
+            if r_base < 0 do out 0 end
+            let op_d = mc_opnd_reg(10)
+            let op_m = mc_opnd_mem(r_base, 0)
+            mc_emit_inst(insts_slot, mc_inst_new(load_opc, op_d, op_m, op_n0, op_n1, 0) as i64)
+            let op_d = mc_opnd_reg(10)
+            let op_md = mc_opnd_mem(29, stack_mem_off(d))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_d, op_md, op_n0, op_n1, 0) as i64)
+        eif rd >= 0 & r_base >= 0 do
+            let op_d = mc_opnd_reg(rd)
+            let op_m = mc_opnd_mem(r_base, 0)
+            mc_emit_inst(insts_slot, mc_inst_new(load_opc, op_d, op_m, op_n0, op_n1, 0) as i64)
+        end
+        last_cmp_cond = 0 - 1
+    eif op == LirOp.Store do
+        var r_val = rs1
+        if (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+            emit_arm64_movz_imm64(insts_slot, 9, lir_opnd_imm_val(s1))
+            r_val = 9
+        eif is_stack_mem(s1) do
+            let op_x9 = mc_opnd_reg(9)
+            let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x9, op_ms, op_n0, op_n1, 0) as i64)
+            r_val = 9
+        end
+        var r_base = rs2
+        if is_stack_mem(s2) do
+            let op_x10 = mc_opnd_reg(10)
+            let op_ms2 = mc_opnd_mem(29, stack_mem_off(s2))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x10, op_ms2, op_n0, op_n1, 0) as i64)
+            r_base = 10
+        end
+        let aux = lir_instr_aux(ins)
+        if lir_is_valid_typed_mem_aux(aux) == 0 do
+            print_ln("virc: error: invalid typed memory aux in ARM64 Store lowering")
+            out 0
+        end
+        var store_opc = MCOpcode.ARM64_STR_UOFF
+        if aux == 1 || aux == 0 - 1 do store_opc = MCOpcode.ARM64_STRB_UOFF
+        eif aux == 2 || aux == 0 - 2 do store_opc = MCOpcode.ARM64_STRH_UOFF
+        eif aux == 4 || aux == 0 - 4 do store_opc = MCOpcode.ARM64_STRW_UOFF
+        end
+        if r_val >= 0 & r_base >= 0 do
+            let op_s = mc_opnd_reg(r_val)
+            let op_m = mc_opnd_mem(r_base, 0)
+            mc_emit_inst(insts_slot, mc_inst_new(store_opc, op_s, op_m, op_n0, op_n1, 0) as i64)
+        end
+        last_cmp_cond = 0 - 1
+    eif op == LirOp.Not do
+        var r_s1 = rs1
+        if is_stack_mem(s1) do
+            let op_x9 = mc_opnd_reg(9)
+            let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x9, op_ms, op_n0, op_n1, 0) as i64)
+            r_s1 = 9
+        end
+        var r_dst = rd
+        if is_stack_mem(d) do r_dst = 9 end
+        let op_d = mc_opnd_reg(r_dst)
+        let op_s1_reg = mc_opnd_reg(r_s1)
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_MVN_RR, op_d, op_s1_reg, op_n0, op_n1, 0) as i64)
+        if is_stack_mem(d) do
+            let op_md = mc_opnd_mem(29, stack_mem_off(d))
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_d, op_md, op_n0, op_n1, 0) as i64)
+        end
+        last_cmp_cond = 0 - 1
+    eif op == LirOp.Cmp do
+        let ins_typ = lir_instr_typ(ins)
+        let is_float = (ins_typ == (LirType.F64 as i64) || ins_typ == (LirType.F32 as i64))
+        last_cmp_cond = lir_instr_aux(ins) and 255
+        if is_float do
+            let op_d0 = mc_opnd_reg(0)
+            let op_d1 = mc_opnd_reg(1)
+            if is_stack_mem(s1) do
+                let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_D_UOFF, op_d0, op_ms, op_n0, op_n1, 0) as i64)
+            eif (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+                emit_arm64_movz_imm64(insts_slot, 9, lir_opnd_imm_val(s1))
+                let op_x9 = mc_opnd_reg(9)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d0, op_x9, op_n0, op_n1, 0) as i64)
+            else
+                let op_s1_reg = mc_opnd_reg(rs1)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d0, op_s1_reg, op_n0, op_n1, 0) as i64)
+            end
+            if is_stack_mem(s2) do
+                let op_ms2 = mc_opnd_mem(29, stack_mem_off(s2))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_D_UOFF, op_d1, op_ms2, op_n0, op_n1, 0) as i64)
+            eif (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
+                emit_arm64_movz_imm64(insts_slot, 10, lir_opnd_imm_val(s2))
+                let op_x10 = mc_opnd_reg(10)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d1, op_x10, op_n0, op_n1, 0) as i64)
+            else
+                let op_s2_reg = mc_opnd_reg(rs2)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FMOV_DX, op_d1, op_s2_reg, op_n0, op_n1, 0) as i64)
+            end
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_FCMP_DD, op_d0, op_d1, op_n0, op_n1, 0) as i64)
+        else
+            var r_s1 = rs1
+            if (s1 as i64) > 4096 & lir_opnd_type(s1) == 5 do
+                let imm = lir_opnd_imm_val(s1)
+                emit_arm64_movz_imm64(insts_slot, 9, imm)
+                r_s1 = 9
+            eif is_stack_mem(s1) do
+                let op_x9 = mc_opnd_reg(9)
+                let op_ms = mc_opnd_mem(29, stack_mem_off(s1))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x9, op_ms, op_n0, op_n1, 0) as i64)
+                r_s1 = 9
+            end
+            let op_s1_reg = mc_opnd_reg(r_s1)
+            var compareImmediate = -1
+            if (s2 as int) > 4096 & lir_opnd_type(s2) == 5 & r_s1 >= 0 & r_s1 < 31 do
+                let imm = lir_opnd_imm_val(s2)
+                if imm >= 0 & imm <= 4095 do compareImmediate = imm end
+            end
+            if compareImmediate >= 0 do
+                if flagsOnly & r_s1 == rd & compareImmediate == 0 & (last_cmp_cond == LIR_CMP_EQ || last_cmp_cond == LIR_CMP_NE) do
+                    if tryArm64CompareBitZero(insts_slot, rd) do out last_cmp_cond end
+                end
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_CMP_UIMM, op_s1_reg, mc_opnd_imm(compareImmediate), op_n0, op_n1, 0) as int)
+            else
+                var r_s2 = rs2
+                if (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
+                    emit_arm64_movz_imm64(insts_slot, 10, lir_opnd_imm_val(s2))
+                    r_s2 = 10
+                eif is_stack_mem(s2) do
+                    let op_x10 = mc_opnd_reg(10)
+                    let op_ms2 = mc_opnd_mem(29, stack_mem_off(s2))
+                    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, op_x10, op_ms2, op_n0, op_n1, 0) as i64)
+                    r_s2 = 10
+                end
+                let op_s2_reg = mc_opnd_reg(r_s2)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_CMP_RR, op_s1_reg, op_s2_reg, op_n0, op_n1, 0) as i64)
+            end
+        end
+        if not flagsOnly & (rd >= 0 || is_stack_mem(d)) do
+            var r_dst = rd
+            if is_stack_mem(d) do r_dst = 9 end
+            var cset_opc = MCOpcode.ARM64_CSET_EQ
+            if last_cmp_cond == LIR_CMP_EQ do cset_opc = MCOpcode.ARM64_CSET_EQ end
+            if last_cmp_cond == LIR_CMP_NE do cset_opc = MCOpcode.ARM64_CSET_NE end
+            if last_cmp_cond == LIR_CMP_GT do cset_opc = MCOpcode.ARM64_CSET_GT end
+            if last_cmp_cond == LIR_CMP_GE do cset_opc = MCOpcode.ARM64_CSET_GE end
+            if is_float do
+                if last_cmp_cond == LIR_CMP_LT do cset_opc = MCOpcode.ARM64_CSET_MI end
+                if last_cmp_cond == LIR_CMP_LE do cset_opc = MCOpcode.ARM64_CSET_LS end
+            else
+                if last_cmp_cond == LIR_CMP_LT do cset_opc = MCOpcode.ARM64_CSET_LT end
+                if last_cmp_cond == LIR_CMP_LE do cset_opc = MCOpcode.ARM64_CSET_LE end
+            end
+            let op_d = mc_opnd_reg(r_dst)
+            mc_emit_inst(insts_slot, mc_inst_new(cset_opc, op_d, op_n0, op_n0, op_n1, 0) as i64)
+            if is_stack_mem(d) do
+                let op_md = mc_opnd_mem(29, stack_mem_off(d))
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.ARM64_STR_UOFF, op_d, op_md, op_n0, op_n1, 0) as i64)
+            end
+        end
+    end
+    out last_cmp_cond
+end.

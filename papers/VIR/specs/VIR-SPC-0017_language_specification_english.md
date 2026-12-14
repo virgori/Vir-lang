@@ -2,13 +2,13 @@
 id: "VIR-SPC-0017"
 type: "SPEC"
 domain: "VIR"
-title: "Vir Language Specification v3.6.0"
+title: "Vir Language Specification v3.11.0"
 status: "ACTIVE"
-version: "3.6.0"
+version: "3.11.0"
 language: "en"
 spec_class: "SPECIFICATION"
 created: "2026-05-12"
-updated: "2026-10-10"
+updated: "2026-12-13"
 owners:
   - "VIR"
 components: []
@@ -16,6 +16,11 @@ aliases:
   - "docs/vir_language_spec_v2.0_en.md"
 related:
   issues:
+    - "VIR-ISS-0012"
+    - "VIR-ISS-0015"
+    - "VIR-ISS-0016"
+    - "VIR-ISS-0021"
+    - "VIR-ISS-0022"
     - "VIR-ISS-0003"
     - "VIR-ISS-0004"
     - "VIR-ISS-0005"
@@ -26,23 +31,34 @@ related:
     - "VIR-ISS-0017"
     - "VIR-ISS-0018"
     - "VIR-ISS-0019"
+    - "VIR-ISS-0020"
     - "VIRC-ISS-0046"
     - "VIRC-ISS-0065"
+    - "VIR-ISS-0023"
+    - "VIR-ISS-0024"
+    - "VIR-ISS-0025"
+    - "VIR-ISS-0027"
   plans:
+    - "VIR-PLN-0016"
     - "VIR-PLN-0001"
     - "VIR-PLN-0003"
+    - "VIR-PLN-0005"
+    - "VIR-PLN-0017"
+    - "VIR-PLN-0018"
   reports:
     - "VIR-RPT-0001"
     - "VIR-RPT-0003"
+    - "VIR-RPT-0005"
+    - "VIR-RPT-0018"
 supersedes: null
 superseded_by: null
 tags:
   - "migrated-from-docs"
 ---
 
-# VIR-SPC-0017 — Vir Language Specification v3.6.0
+# VIR-SPC-0017 — Vir Language Specification v3.11.0
 
-*Version: 3.6.0 | Date: October 10, 2026 | Status: Living Document*
+*Version: 3.11.0 | Date: December 13, 2026 | Status: Living Document*
 *Supersedes: v1.2 (March 2026)*
 
 ---
@@ -76,7 +92,7 @@ tags:
 25. [UI / Reactive](#25-ui--reactive)
 26. [AI / Machine Learning](#26-ai--machine-learning)
 27. [System Intrinsics](#27-system-intrinsics)
-28. [Multilingual Support](#28-multilingual-support)
+28. [Single Canonical Syntax](#28-single-canonical-syntax)
 29. [Keyword Reference](#29-keyword-reference)
 30. [Operator Precedence Table](#30-operator-precedence-table)
 31. [Changes from v1.2](#31-changes-from-v12)
@@ -119,7 +135,9 @@ list      := item (separator item)*
 **Rules:**
 1. A separator is `;` **or** a newline.
 2. Multiple items on the **same line** → `;` is required between them.
-3. End of list / group = next **keyword**, `end` / `end.`, or end of block context — **not** “missing `;` closes the group”.
+3. End of a list/group is determined by the owning construct's grammar, never
+   by indentation or a “missing `;`”. Declaration-group boundaries and
+   symbol-directed candidates are defined in §5.1.1.
 4. **A trailing `;` before a newline is still accepted** (redundant but valid). Multi-line `var` with `;` on each line is fine — not required, not an error:
 
 ```vir
@@ -308,6 +326,24 @@ Codegen → machine code (ARM64, …)
 
 Borrow checking and ownership analyses run on this pipeline (typically once a CFG-capable IR exists — see §4.8). Historical names **Q-IR** / **QIR-H/M/L** are not the official architecture.
 
+The canonical **AST → HIR → MIR → LIR** chain is mandatory for every function.
+Semantic analysis produces canonical structural TypeId facts in side-tables
+keyed by NodeId/BindingId. Before MIR, the compiler MUST construct and validate
+actual normalized Typed HIR with resolved operations/calls/conversions, generic
+instantiation identities, source provenance and control/ownership/cleanup
+obligations. It MUST NOT re-infer required types from strings or call raw AST
+a HIR stage. Missing, stale, unresolved or poison facts fail closed.
+
+The selected implementation architecture streams normalized HIR per function
+into MIR to reduce live IR memory. Whole-program HIR retention is not required;
+dependencies and semantic barriers still apply. Physical stage fusion MUST
+preserve the actual HIR representation/validation and every stage invariant,
+not permit AST→MIR bypass. Required optimization/debug/JIT metadata MUST move
+to a sufficiently long-lived owner before HIR/scratch reclamation.
+Parallel module/dependency and function jobs preserve this order per dependency;
+compiler-host work-stealing is not an implicit program executor. See
+VIR-SPC-0001/0002/0003 §3 and VIR-SPC-0007 §2.1.
+
 #### 1.2.1 Vir Compiler Optimization System (26 Standard Compiler Passes)
 
 The Vir compiler implements a complete suite of 26 industry-standard optimization algorithms structured into 6 continuous tiers across the SSA / MIR / LIR pipeline:
@@ -337,7 +373,7 @@ The Vir compiler implements a complete suite of 26 industry-standard optimizatio
    │   12. George–Appel Iterated Register Coalescing (IRC Coalescing)
    │   13. Bounds Check Elimination (BCE)
    │   14. Escape Analysis & Stack/Arena Promotion
-   │   15. Bacon–Rajan Concurrent Cycle Collection (Trial Deletion ARC)
+   │   15. Linear Sub-Arena Watermark Reset & Stack/Caller Promotion
    │   16. Multi-Pass Pipeline Orchestrator (O1, O2, O3 iterative convergence)
    │
    ├── Tier-4: Advanced Inter-block & Inter-procedural Optimizations (IPA/SSA)
@@ -356,6 +392,26 @@ The Vir compiler implements a complete suite of 26 industry-standard optimizatio
        25. Dead Argument Elimination & Arg Promotion (DAE - Lean ABI calling convention)
        26. Devirtualization (Monomorphic indirect vtable call to direct branch & inline)
 ```
+
+#### 1.2.2 Opt-in JIT Generation Transitions
+
+VIR-SPC-0001/0002/0003 §8 defines separate fixed-ABI publication, ABI/layout
+evolution and supported-safepoint OSR capabilities. Published code is immutable;
+batch/call/frame/callback users retain valid generation/dependency leases.
+ABI/layout evolution builds and validates the complete affected group, then
+uses a cooperative session safepoint pause to commit code/data/frame changes
+as one observable transaction. Old callers and typed function values MUST NOT
+silently receive an incompatible new ABI.
+
+Automatic migration requires proven compatibility; added fields/types require
+explicit initialization/migration. OSR requires complete final code/state/
+ownership maps; unsupported FFI/frames or untracked roots defer/reject.
+Pre-commit failure must preserve the valid old state; post-commit rollback
+requires verified compatibility/reverse migration and does not undo external
+side effects. Callable typing, full-arity defaults (§11.4, §14.1.1), lexical
+lifetimes and exactly-once cleanup remain unchanged. §4.6.2 and VIR-SPC-0005
+§2.4 govern native reference relocation/pinning. These are source/host safety
+contracts, not evidence that every backend already supports the capabilities.
 
 #### Principle: the compiler must not know that a scheduler exists
 
@@ -385,13 +441,9 @@ vir/thread/spin        # kernel / bare-metal
 vir/thread/none        # embedded — serialize all parallel regions
 ```
 
-Users select via `include`, for example:
-
-```vir
-include std.thread.pthread
-# or
-include std.thread.worksteal
-```
+Importing a provider only makes it available. Executor selection is explicit
+under VIR-SPC-0028; import/link order MUST NOT choose a provider or alter a
+task's affiliation. The paths above illustrate architecture, not registered APIs.
 
 The language stays the same. The compiler stays the same. Only the implementation changes.
 
@@ -431,6 +483,64 @@ If a minimal binary still contains a thread scheduler, work-stealing runtime, as
 When a better scheduler appears (Rayon, Tokio, TBB, …), Vir only needs a new library — no language change, no compiler change, and no mandatory tax on every program. Full specification: [`VIR_EXECUTION_MODEL.md`](VIR-SPC-0008_execution_model.md). Short EN note: [`RUNTIME_SEPARATION.md`](VIR-SPC-0007_runtime_separation.md).
 
 ---
+
+#### Approved ownership boundary (VIR-ISS-0012)
+
+This contract governs the ownership of the forms described in §§22–25 and
+overrides any wording there that would mandate one scheduler, UI framework or
+GPU resource provider. It does not assert that the current compiler implements
+every form. The three governing principles are:
+
+1. **Native Type Guarantee.** A type recognized by this specification retains
+   compiler typing, representation, ownership and native lowering. Moving policy
+   into a library MUST NOT box or erase native vector, `flux`, tensor or other
+   specified type metadata merely to reduce grammar.
+2. **Library Utility Principle.** Policy/utilities belong in libraries when
+   typing, lifetime, observable semantics and optimization remain available.
+   Intrinsics may bridge native lowering; unused providers MUST be absent.
+3. **ECMAScript capability parity.** Parity claims refer to the ECMAScript
+   language and its specified built-ins, including async functions, `await` and
+   Promise capability. Native capability need not introduce a separate keyword.
+   Browser/Node APIs and framework conventions do not independently create a
+   language requirement. Vir's task/port/cancellation contracts stand on their
+   own specification, not on an assumed equivalence to Web APIs.
+
+| Forms | Language/compiler responsibility | Library/framework/tooling responsibility |
+|---|---|---|
+| `async`, `await`, `await pass` | Typed suspension, frame lifetime, ownership/borrow barriers, completion and cleanup | Poll driving, ready queues, reactor and fairness |
+| `task`, `wait`, `cancel`, `quiet`, timeout | Typed task/result transfer, cooperative cancellation, one terminal outcome, cleanup; quiet does not propagate errors | Explicit executor binding, scheduling, supervision, shutdown and error observation |
+| `select` | Typed suspension; commit one ready arm; do not implicitly cancel losers | Readiness registration, wake delivery and documented tie-breaking |
+| `port`, `send`, `recv` | Typed endpoints and complete owned-message transfer, suspension/close outcomes | Queue allocation/capacity policy, synchronization and executor/thread capabilities |
+| `flux`, swizzle `~` | Native SIMD type/layout and typed vector operations | Optional convenience APIs; no opaque replacement wrapper |
+| `lock`, postfix `!!` | Existing native atomic memory semantics and target lowering; neither spelling is removed by this revision | Multi-operation mutex/resource protocols and provider policy |
+| `deck` | Preserve specified native type/layout and ownership guarantees at the typed boundary | GPU mapping, resource allocation, synchronization and backend selection |
+| `reactive`, `morph`, block `isolate` (§25.5) | Ordinary type/ownership checks for values crossing the framework boundary | Reactive graph, UI mapping and sandbox policy; no mandatory UI runtime |
+| `bundle`, `expose` | Type-check any generated Vir source and its declared FFI boundary | Resource packaging, endpoint generation, web authentication, deployment and host integration |
+
+The parity inventory for this review scope is:
+
+| Capability | External category | Vir decision |
+|---|---|---|
+| Async function and `await` | ECMAScript language syntax/semantics ([ECMA-262](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-async-function-definitions)) | Native suspension capability |
+| Deferred result, Promise/Job capability | ECMAScript built-ins ([Promise Objects](https://tc39.es/ecma262/multipage/control-abstraction-objects.html#sec-promise-objects)) | Native typed task/result capability; no claim that Vir task scheduling, cancellation or ownership equals JavaScript Promise behavior |
+| AbortController and MessagePort | Host Web APIs ([DOM](https://dom.spec.whatwg.org/#interface-abortcontroller), [HTML](https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports)) | No automatic parity obligation; Vir cancel/port/select follow their independently approved contracts |
+| Reactive hooks, UI mapping, resource bundling and web endpoints | Framework/build/host capabilities | Framework/tooling ownership; no mandatory native framework |
+
+`tensor`, `**`, `><`, `infer`, `train` and `quantize` remain native under their
+focused contracts. `desk` is not a language feature. The block `isolate` in
+§25.5 does not redefine the native Saga `try(isolate: ...)` clause.
+
+The source forms in §§22–25 remain compatibility surface; classification alone
+does not remove or silently reinterpret an existing form. Provider-independent
+capabilities require explicit executor affiliation, compatible cross-executor
+operations, no binding by import order, exclusive frame polling and safe late
+wake handling, as specified by
+[VIR-SPC-0028](VIR-SPC-0028_extensible_concurrency_executor_and_port_policy_contract.md).
+Concrete protocol ABI/API and provider qualification are implementation work;
+an unavailable capability MUST produce an explicit diagnostic rather than a
+synchronous fallback or unsafe behavior. Replacement APIs and migration tools
+must exist before deprecation/removal under VIR-ISS-0013. API names are not
+declared by examples in this boundary matrix.
 
 ## 2. Comments
 
@@ -577,7 +687,7 @@ is a compile-time error; Vir 3.0 has no deferred type-only module exception.
 | **String** | `string` | Pointer + length | Immutable, Arena-allocated |
 | **Pointer** | `ptr` | Platform word | Raw pointer, FFI-compatible |
 
-### 4.2 String Memory Model
+#### 4.1.1 String Memory Model
 
 Strings in Vir are **immutable, length-prefixed byte sequences** stored in an arena allocator.
 
@@ -604,7 +714,7 @@ Strings in Vir are **immutable, length-prefixed byte sequences** stored in an ar
 
 ```vir
 var s = "Hello"
-var t = s :~ " World"       # concatenation → new string "Hello World"
+var t = "$s World"           # interpolation → new string "Hello World"
 print len(s)                 # → 5  (byte length)
 print s[0]                   # → 72 (ASCII 'H', returns u8)
 ```
@@ -737,7 +847,12 @@ Vir uses three memory regions with no garbage collector:
 
 ### 4.6 Sub-arena Block — `arena:`
 
-Long-running loops (servers, event loops, stream processors) would exhaust the default arena because the bump pointer never rewinds. The `arena:` block creates a **temporary sub-arena** that is destroyed automatically on every iteration or block exit.
+Ordinary lexical scopes and loop iterations are lifetime boundaries; normal
+programs do not need an `arena:` wrapper to obtain automatic memory management.
+An explicit `arena:` establishes an optional narrower scratch lifetime or an
+explicit capacity budget. It follows the same ownership and escape rules as
+ordinary scopes. The following example deliberately isolates a scratch phase;
+it is not a required pattern for every server loop.
 
 ```vir
 func serve_forever:
@@ -794,11 +909,11 @@ keyword.
   its lifetime; if it later escapes the function, §4.8.5 promotion applies again.
 
 ```vir
-func build_result() -> [i32]:
+func buildResult() -> [int]:
     var result = [0]
 
     arena:
-        var temporary = [1, 2, 3]
+        let temporary = [1, 2, 3]
         result = temporary          # move; allocation belongs to function arena
     end                             # sub-arena resets; result remains valid
 
@@ -809,6 +924,92 @@ end.
 Escape does not extend the lifetime of the entire sub-arena: only the owned
 graph reachable from the moved value is promoted; all remaining temporaries are
 still reclaimed in bulk at `end`.
+
+#### 4.6.1 Implicit Loop Lifetimes and Reclamation
+
+The following requirements apply to `when ... loop`, `loop`, and `for ... do`
+and refine `VIR-SPC-0005` §§2.3, 3.2, and 3.5:
+
+They concern compiler-managed owned storage. Low-level raw allocations and
+explicit arena handles retain their allocator API's ownership/release
+obligations; iteration exit does not invent ownership or automatic `free` for
+an unowned raw pointer.
+
+1. **Per-iteration lifetime.** Each iteration is a lexical lifetime boundary.
+   Non-escaping temporary allocations MUST be reclaimed or reused after their
+   last use on every exit path: fallthrough, `skip`, `break`, `out`, and error
+   propagation. Required `ensure`/`revert` work MUST run while its data remains
+   live. An implementation MAY elide a physical mark/reset when it proves that
+   no allocation or observable lifetime effect requires one.
+2. **Live owned escape.** An owned value moved to an outer binding or returned
+   with `out` MUST remain valid under the destination owner's lifetime. Prefer
+   placement in the nearest sufficiently long-lived region; otherwise preserve
+   its complete reachable owned graph before resetting the child region.
+   Escaping one graph MUST NOT make all unrelated iteration temporaries live
+   until function exit. Borrows and raw pointers do not extend source lifetime.
+3. **Memory bounds.** With bounded temporary work per iteration and a bounded
+   live set retained by the program, temporary arena usage MUST NOT grow merely
+   with the number of completed iterations. Retaining one new result on every
+   iteration legitimately grows the live set. This is not an unconditional
+   O(1) RSS promise: allocator retention, mappings, fragmentation, stacks and
+   external resources require separate measurement and policies.
+4. **Cost and resources.** A single-segment watermark reset has O(1) bookkeeping,
+   not zero elapsed time. Promotion may cost time/space proportional to the
+   graph preserved; OS operations and resource cleanup have their own costs.
+   Arena reset does not close files, sockets or locks. Use ordinary resource
+   cleanup, including `ensure`, independently of memory reclamation.
+5. **Explicit arenas.** `arena:` MAY isolate a narrower scratch phase and
+   `arena(capacity: N):` MAY impose a byte budget. Neither is a prerequisite for
+   ordinary loop lifetimes, and neither bypasses ownership or permits a borrow
+   to survive invalidation of its referent.
+
+**Implementation status, not language semantics (2026-11-12).** The current
+`scan_has_local_arena_alloc` recursively detects `AstType.ArrayLiteral`; it
+does not establish an allocation-effect summary for helper calls, strings,
+entities, or explicit allocator APIs. `stmt_control/loops.vri` suppresses
+per-iteration reset when its escape scan finds a loop-carried value. That is a
+conservative preservation mechanism, not proof of graph-selective reclamation
+or bounded retention. These limitations remain conformance work under
+`VIR-ISS-0021` / `VIR-ISS-0022`; they MUST NOT redefine the source contract.
+Unsupported lifetime/escape cases MUST receive an explicit diagnostic rather
+than a shallow copy, invalid reset, or a claim of complete support.
+
+Verification MUST cover allocation through helpers, nested graphs, replacement
+of an outer accumulator, alias/borrow negatives, all exit paths, O0–O3 and each
+advertised backend. Inspect memory IR or machine code and measure live memory
+or OS RSS independently. A stdout-only loop test does not establish reclamation.
+
+#### 4.6.2 JIT Relocation, Pinning and OSR
+
+Opt-in JIT generation transitions obey VIR-SPC-0001/0002/0003 §8 and the focused
+memory rules in VIR-SPC-0005 §2.4. They do not create exceptions to §4.6.1:
+
+- Worker/job scratch, artifact storage, code/metadata leases, application-owned
+  graphs and suspended task frames have distinct owners/lifetimes. Handoff
+  MUST complete before reset; code retention does not own user data.
+- Native pointer relocation uses complete verified root/reference maps at
+  cooperative safepoints, preserving legal aliases/cycles/provenance and
+  shared/exclusive loans. Pointer-shaped scalars MUST NOT be rewritten as roots.
+  Missing or stale maps require defer/reject, never address-range guessing.
+- A pin prevents movement only within an existing valid ownership/borrow/FFI
+  lifetime. A raw pointer or pin MUST NOT create an owner, extend a lexical
+  lifetime, permit use after reset or retain an unrelated whole arena.
+  Untracked raw/FFI references require legal pinning or defer/reject; a pin
+  incompatible with the changed layout blocks the affected transaction.
+- Migration preserves the complete owned graph and Move/initialization state.
+  New fields/types need explicit initialization or migration; there is no
+  type-derived zero/null fallback or duplicated semantic resource ownership.
+- OSR is limited to supported safepoints with final code-location, locals/
+  register/stack, ownership/borrow/arena and continuation/cleanup maps.
+  It MUST NOT resurrect moved values, replay observable work, lose cleanup
+  or run ensure/revert/cancel obligations twice. FFI/unsupported frames defer
+  or reject; suspended frames and pending task payload/results remain live.
+- Native unboxed/flat representation (§4.8.10) remains required. Optional
+  out-of-band maps do not mandate object headers, boxing, handles or GC/ARC.
+  Scope bookkeeping cost does not bound migration cost, pause or retained RSS.
+- Thread-private scratch/arenas do not synchronize a shared heap. The actual
+  allocator provider MUST support the concurrency and release-owner protocol;
+  STLB-SPC-0002's native stdlib TLSF has no blanket thread-safety guarantee.
 
 ### 4.7 Allocator API
 
@@ -929,36 +1130,44 @@ func example:
 end.                          # arr dropped here (function arena reset)
 ```
 
-Objects that **escape** to the caller (via `out` or move-return) are promoted to the heap by escape analysis — the caller owns them and they are dropped when the caller's scope ends.
+Objects that escape through `out` or a move belong to the destination owner.
+The compiler must select a region that outlives every use, as defined by
+`VIR-SPC-0005` §2.3. Escape does not unconditionally select the general heap.
 
 #### 4.8.5 3-Tier Automatic Escape Analysis & Arena/Stack Promotion Engine
 
-The compiler integrates an advanced **Escape Analysis & Arena Promotion** optimizer pass (in conjunction with Pass 8 Semantic Borrow Analysis and Pass 23 SROA) to categorize all memory allocations into three tiers:
+The following classifications describe placement opportunities and ownership
+requirements, not guaranteed optimization or target-independent instruction
+costs. Compile-time analysis selects where allocation and release happen;
+required allocation, promotion and cleanup still execute at runtime.
 
-| Escape Classification | Allocation Target | Allocation Cost | Deallocation Cost |
-|:---|:---|:---:|:---:|
-| **Level 0 (`NoEscape`)** | **Stack / Scalar Registers (SROA)** | **0 ns** | **0 ns** |
-| **Level 1 (`ScopeEscape`)** | **Pinned Linear Arena (`X28` / `R15`)** | **1 CPU clock cycle** (`ADD X28, #sz`) | **$O(1)$ batch reset** (`MOV X28, Xt`) |
-| **Level 2 (`GlobalEscape`)** | **Thread-Safe Heap ARC** | Syscall / Heap | Automatic via Bacon–Rajan ARC |
+- **`NoEscape`:** eligible values may be scalarized, placed in registers or
+  stored on the stack. Address-taking, aliases, representation and backend
+  support can require allocated storage. There is no zero-instruction guarantee.
+- **`ScopeEscape`:** a value that crosses a child scope but not its destination
+  owner's lifetime may use an enclosing arena. Only the reachable owned graph
+  is preserved; unrelated child allocations are reclaimed under §4.6.1.
+- **`GlobalEscape`:** this compiler classification means that a value needs a
+  region beyond its creating function/scope; it does not by itself mean static
+  lifetime. Use a caller/ancestor-owned arena when sufficient, otherwise an
+  explicitly owned heap allocation with a defined release policy. Task/shared
+  lifetimes must also satisfy the relevant ownership/synchronization contract.
+
+There is no implicit ARC, cycle collector, or runtime reference counting in
+this model. A heap is an allocator/lifetime mechanism, not evidence of GC or
+RC. Placement/promotion must preserve the entire owned graph, alias relations
+and destination lifetime; a raw address does not create ownership. Reset/drop
+must not invalidate any still-live value. See `VIR-SPC-0005` for allocator costs
+and §4.6.1 for the current implementation boundary.
 
 ```vir
-# 3-Tier automatic memory promotion demonstration:
-func compute_pipeline(data: [i64]) -> [i64]:
-    # Level 0 (NoEscape): Local struct Point2D is decomposed directly into CPU registers X0-X3
-    let pt = Point(x: 10, y: 20)
-    let dot = pt.x * pt.y
-
-    # Level 1 (ScopeEscape): 10,000 temporary calculation nodes in loop are placed on Linear Arena (X28)
-    # Compiler inserts X28 watermark checkpoint before the loop and restores it in O(1) immediately after
-    var sum = 0
+func computePipeline(data: [int]) -> [int]:
+    var total = 0
     for item in data do
-        let tmp = [item, dot]       # 1-cycle bump allocation on X28
-        sum = sum + tmp[0] ^ tmp[1]
-    end                             # Batch resets all 10,000 allocations in 0 ns!
-
-    # Level 2 (GlobalEscape): Return value escapes to caller and is safely allocated on Heap ARC
-    let result = [sum, dot]
-    out result
+        let scratch = [item, item + 1]
+        total = total + scratch[0]
+    end                 # scratch does not escape its iteration
+    out [total]         # result belongs to the caller; placement is compiler work
 end.
 ```
 
@@ -1093,6 +1302,124 @@ var x = 10; y = 20; z = 30    # same line → must use ;
 
 Same rule as parameter groups (see [§14](#14-parameter-blocks--in--ref--out)).
 
+#### 5.1.1 Declaration-group candidates and assignment resolution
+
+`var`, `let`, or `const` opens an **active declaration mode**. The
+keyword-bearing head is an explicit declaration, whether it appears on the
+same line as the keyword or after one or more newlines.
+
+After the head, these forms are **binding candidates**:
+
+```ebnf
+bare-binding-candidate    := IDENT "=" expression
+typed-binding-candidate   := IDENT ":" type ["=" expression]
+pattern-binding-candidate := binding-pattern "=" expression
+```
+
+Candidates are separated by the unified separator (§1.0). Multiple candidates
+on the same line therefore require `;`. Blank lines and comments do not change
+declaration mode. **Indentation is formatting only:** changing columns MUST NOT
+change group membership, symbol kind, mutability, diagnostics, or runtime
+behavior.
+
+Classification is left-to-right and normative:
+
+1. The keyword-bearing head is always a declaration in the current scope. It
+   may explicitly shadow an outer binding.
+2. A typed or destructuring candidate is declaration-only and inherits the
+   active `var`, `let`, or `const` kind. Its ordinary duplicate/shadowing rules
+   apply; it is never interpreted as assignment.
+3. For a bare `name = expression`, resolve `name` in the lexical environment
+   visible at that exact source position.
+4. If an accessible symbol is found, the candidate is assignment. Mutability,
+   assignable-symbol-kind, ownership, and type rules apply normally.
+5. If no accessible symbol is found, the candidate is a declaration inheriting
+   the active `var`, `let`, or `const` kind.
+6. Once lookup selects assignment, any assignment error is terminal. The
+   compiler MUST NOT retry the candidate as a declaration.
+7. A candidate classified as assignment does not end the active declaration
+   mode; a later unresolved candidate still inherits the active kind.
+8. Resolve a new declaration's initializer before introducing that binding,
+   then make it visible to later candidates. Later source declarations MUST NOT
+   affect an earlier candidate merely because an implementation pre-registers
+   symbols.
+
+An active declaration mode ends before:
+
+- another `var`, `let`, or `const` keyword, which starts a new mode;
+- a logical statement that is not a binding candidate;
+- `end`, `end.`, end of the current block/module context, or end of file.
+
+Compound assignment (`+=`, `-=`, and peers), field assignment, index
+assignment, and swizzle assignment are assignment statements, not binding
+candidates. They terminate the active declaration mode before being parsed and
+never introduce a binding through this rule.
+
+Outside an active declaration mode, bare `name = expression` uses the same
+source-position lookup: an accessible symbol selects assignment; if none is
+found, Vir declares an implicit mutable `var` in the current lexical scope.
+This implicit form never inherits an earlier declaration keyword. A structured
+or compound assignment with an unresolved base is an error, not an implicit
+declaration.
+
+Consequently a bare reference to an accessible outer binding is assignment,
+not shadowing. To create a new binding with that name, use explicit declaration
+syntax: a new declaration keyword, or an unambiguous typed/pattern declaration
+where that form is allowed.
+
+These layouts are semantically identical:
+
+```vir
+var a = 10
+    b = 20
+    a = 30
+    c = 40
+```
+
+```vir
+var a = 10
+b = 20
+a = 30
+c = 40
+```
+
+Both declare mutable `a`, `b`, and `c`; `a = 30` assigns the first binding.
+The same classification applies to `let` and `const`: unresolved candidates
+inherit immutability/compile-time constness, while assignment to an accessible
+immutable binding fails without declaration fallback.
+
+Outer assignment and explicit shadowing are distinct:
+
+```vir
+func example:
+    var outer = 1
+    if true do
+        let first = 2
+        outer = 3       # assignment to the accessible outer var; let mode remains active
+        second = 4      # new immutable binding inherited from let
+        var outer = 6   # new explicit var group; shadows outer in this block
+    end
+end.
+```
+
+Assignment to an immutable candidate is terminal:
+
+```vir
+let first = 1
+first = 2           # error: assignment to first; never a new declaration
+```
+
+Typed and destructuring candidates are declaration-only; same-line groups use
+`;`:
+
+```vir
+var
+    count: int = 2
+    (left, right) = split()
+
+const MIN = 1; MAX = 10
+```
+
 ### 5.2 Constants
 
 ```vir
@@ -1113,7 +1440,9 @@ var
 
 Module-level variables are accessible by all functions within the module. Use `share` to expose them to other modules.
 
-**`var` groups use the unified separator (§1.0):** `;` or newline between members. End of group = next keyword / end of context — not “a line without `;`”.
+**`var` groups use the unified separator (§1.0):** `;` or newline between
+members. Group candidates, boundaries, assignment classification, and
+indentation independence follow §5.1.1.
 
 ```vir
 var
@@ -1128,6 +1457,11 @@ var x = 5
 x = x + 1         # reassign
 x = compute(x)    # reassign with function result
 ```
+
+Bare reassignment uses the source-position lookup in §5.1.1. A visible binding
+is assigned; an immutable or non-assignable target produces a terminal error.
+If no binding is visible and no declaration mode is active, the simple bare
+form introduces an implicit mutable `var` in the current lexical scope.
 
 ---
 
@@ -1580,8 +1914,8 @@ skip         # skip to next iteration (replaces 'continue')
 | `/` | Divide | 20 |
 | `%` | Percent (e.g. `10%` = 0.1) — **not** remainder | 18 |
 | `mod` | Remainder / modulo (e.g. `7 mod 3` = 1) | 18 |
-| `+` | Add | 10 |
-| `-` | Subtract | 10 |
+| `+` | Add | 16 |
+| `-` | Subtract | 16 |
 
 > **Note:** Use `mod` for remainder. `%` is the percent operator, not a modulo substitute.
 
@@ -1595,6 +1929,7 @@ skip         # skip to next iteration (replaces 'continue')
   equivalent to `1.0 / (x^abs(n))`. The magnitude is evaluated in the
   floating domain so an overflowing intermediate integer power cannot corrupt
   the result.
+- `^` (precedence 30) binds tighter than unary prefix operators (`-`, `!`, `&`, `&mut` at precedence 28): `-x^2` means `-(x^2)` and `!x^2` means `!(x^2)`. Right-hand unary exponents (`2^-3`) remain valid because `^` is right-associative and parses a unary exponent operand.
 - The exponent may be direct (`2^-3`), parenthesized (`2^(-3)`), a constant,
   or a constant expression. A negative base preserves the sign implied by
   exponent parity: `(-2)^-3 == -0.125`, `(-2)^-2 == 0.25`.
@@ -1622,19 +1957,21 @@ skip         # skip to next iteration (replaces 'continue')
 
 | Operator | Description | Precedence |
 |----------|-------------|------------|
-| `&` | Logical AND | 3 |
-| `\|\|` | Logical OR | 2 |
+| `&` | Logical AND (short-circuit) | 3 |
+| <code>&#124;&#124;</code> | Logical OR (short-circuit) | 2 |
 | `!` | Logical NOT (unary) | 28 |
+
+> **Contextual `&`:** `&` is resolved unambiguously by syntactic context — prefix `&expr` / `&mut expr` (borrow, level 28), type annotation `&T` (§4.8), and binary infix `a & b` (logical AND, level 3; with documented integer compatibility per compiler migration rules).
 
 ### 10.4 Bitwise
 
 | Keyword | Description | Precedence |
 |---------|-------------|------------|
-| `and` | Bitwise AND | 3 |
-| `or` | Bitwise OR | 2 |
-| `xor` | Bitwise XOR | 2 |
-| `shl` | Shift left | 12 |
-| `shr` | Shift right | 12 |
+| `shl` | Shift left | 14 |
+| `shr` | Shift right | 14 |
+| `and` | Bitwise AND | 12 |
+| `xor` | Bitwise XOR | 11 |
+| `or` | Bitwise OR | 10 |
 | `bnot(x)` | Bitwise NOT (unary, prefix call) | — |
 | `__not(x)` | Bitwise NOT — alias of `bnot`, kept for compiler compatibility | — |
 
@@ -1646,8 +1983,8 @@ skip         # skip to next iteration (replaces 'continue')
 | `?.` | Safe member access | 40 |
 | `?` | Existence check | — |
 | `:~` | Pattern match | 8 |
-| `>>` | Type cast | 12 |
-| `as` | Type conversion | 12 |
+| `>>` | Type cast | 26 |
+| `as` | Type conversion | 26 |
 
 ### 10.6 Assignment
 
@@ -2333,6 +2670,160 @@ func swap(ref a: Int, ref b: Int):
     b = tmp
 end.
 ```
+
+### 14.1.1 Trailing Default Arguments
+
+Named function and entity-method declarations may provide trailing by-value
+parameters with explicit default expressions using `= expression`. The rule
+also applies when a named free function is selected through UFCS. Defaults
+belong to the resolved declaration, not to the parameter's type.
+
+```vir
+func connect(host: string, port: int = 8080):
+    # ...
+end.
+
+connect("localhost")          # supplies the declared default 8080
+connect("localhost", 9000)    # default is not evaluated
+```
+
+#### Invariants & Semantic Rules
+1. **Declaration and arity.** A parameter is optional only if its declaration
+   contains `= expression`. Defaulted parameters MUST form a contiguous suffix;
+   a required parameter after one is rejected (`E3053`). `ref` and `out`
+   parameters MUST NOT have defaults (`E3055`). Omitting a required argument
+   is an error. No zero/null/type-derived default or `Default` trait is implied.
+2. **Declaration-scope binding.** Resolve every name in a default expression
+   in the declaration's lexical/module environment, using ordinary visibility
+   rules. Preserve those symbol identities through imports, specialization and
+   lowering; do not re-resolve text in the caller's scope. Caller shadowing MUST
+   NOT change a default's meaning. Formal value parameters, including earlier
+   parameters, and implicit `this` are not in default-expression scope in this
+   revision; referring to them is a declaration error. Declaration-visible
+   generic type parameters remain subject to the normal generic constraints.
+3. **Evaluation time and order.** Evaluate the callee/receiver once under the
+   ordinary call rules, then explicit argument expressions in source order,
+   then omitted defaults in parameter order. Each needed default is evaluated
+   exactly once per call, before entering the body. An explicit argument
+   suppresses its default completely. A default is not evaluated once at
+   declaration time, cached between calls, or implicitly made `precomp`.
+4. **Typing, effects and failure.** Type-check defaults at the declaration
+   under its generic constraints and validate the instantiated argument types.
+   Use normal Copy/move/borrow/lifetime rules. Omission MUST NOT introduce a
+   clone or lifetime extension beyond ordinary argument-passing semantics, or
+   permit repeated moves from the same owner. Side effects and errors follow ordinary
+   expression/call rules. If argument/default evaluation fails, do not evaluate
+   subsequent defaults or enter the body; clean up already-created temporaries
+   and propagate the error normally. Evaluation order does not waive ownership.
+5. **Generics and call selection.** Select the callee using the normal rules
+   before applying defaults. Infer generic arguments from explicit type
+   arguments, receiver and explicit value arguments under the existing generic
+   contract. Omitted defaults MUST NOT guess an otherwise unresolved type
+   parameter or introduce overload ranking. An unresolved required type is a
+   diagnostic. A default cannot rescue an invalid higher-priority method call.
+6. **Named calls, methods and UFCS.** When named arguments are supported by the
+   ordinary call grammar, map explicit arguments to parameters before deciding
+   which defaults are needed; the same evaluation order applies. For methods,
+   implicit `this` supplies the receiver; for free UFCS, the receiver supplies
+   argument zero. Neither may be omitted or supplied by a default. Normalize
+   written arguments and defaults to the selected declaration's full signature.
+7. **Function values and ABI.** There is one callable identity and one full-arity
+   ABI signature. Defaults are not part of structural `func(P...) -> R` types
+   and do not travel with a function value, alias variable or callable field.
+   Indirect/function-value calls MUST supply every argument, even if their
+   current target originated from a declaration with defaults. Named imported
+   declarations may use defaults only when resolved declaration/default
+   metadata is available; missing metadata requires a diagnostic for omission,
+   not guessed defaults or caller-scope lookup. This revision adds no automatic
+   partial-application wrapper, overload or abbreviated FFI entry point.
+
+For example, a declaration-visible `defaultValue` remains bound to that symbol
+even when the caller declares another `defaultValue`. If the declaration-visible
+symbol is mutable, its value is read at the required call-time evaluation, not
+captured as a constant. A default enum value is written with ordinary qualified
+syntax such as `OperationMode.Preserve`; declaration defaults are not contextual
+call-argument selector positions under §14.1.2.
+
+**Conformance boundary (2026-11-12).** Existing literal-default tests establish
+basic arity normalization, not the complete contract above. The current caller-
+context AST materialization in `ast_to_mir/calls.vri` permits caller shadowing
+to change a default. That is pending conformance work, not declaration-scope
+semantics. `VIR-ISS-0015` remains open for scope/effect/ownership/import/indirect-
+call and target verification; historical `VIRC-ISS-0062` evidence is narrower.
+
+### 14.1.2 Contextual Typed Operation Selectors
+
+Contextual selectors are a spelling convenience for existing nominal enum
+values, not a separate type, global constant facility or overload mechanism.
+At a call-argument position with a uniquely known expected enum type, an
+otherwise unresolved bare identifier may name a visible zero-payload variant
+of that type. This applies to ordinary, method, free-UFCS and structural
+function-value calls when their parameter signature is known.
+
+```vir
+enum OperationMode:
+    Swap
+    Preserve
+end.
+
+func readMode(operation: OperationMode) -> int:
+    out operation as int
+end.
+
+readMode(swap)       # resolves to OperationMode.Swap when no lexical swap exists
+readMode(OperationMode.Preserve)    # ordinary explicit qualification
+```
+
+#### Invariants & Resolution Contract
+1. **Resolve the call first.** Apply `VIR-SPC-0023` method/callable-field/free-UFCS
+   priority and terminal failure rules, or determine the structural call
+   signature. Obtain the parameter type after receiver normalization and any
+   generic substitution supported by ordinary inference. Factory results,
+   member accesses and chained receivers use their resolved types. Scanning
+   unrelated same-named methods is not callee resolution.
+2. **Ordinary binding wins.** Perform normal lexical/module identifier lookup
+   first, including imports. A resolved variable, constant, parameter or other
+   ordinary binding keeps its ordinary meaning. If that value has the wrong
+   type, report the error; do not retry it as a selector. Names such as `swap`
+   remain available for variables, fields, methods and functions.
+3. **One nominal expected type.** Fallback is available only for a concrete,
+   uniquely determined enum type, including a resolved nominal generic enum
+   instantiation. Never search all enum types to infer an unresolved generic
+   parameter or choose an overloaded callee from the selector spelling. With
+   no usable expected type, require ordinary binding or explicit qualification.
+4. **Visible zero-payload members.** Consider only variants of that expected
+   enum visible under the existing module/enum export rules. Importing the
+   expected type need not inject variant names into ordinary scope. This rule
+   grants no access to otherwise hidden declarations. A payload-bearing
+   variant requires its ordinary explicit constructor and payload expressions;
+   bare selector syntax MUST NOT synthesize zero/uninitialized payloads.
+5. **Deterministic matching and ambiguity.** Compare the bare spelling with
+   each visible zero-payload variant using exact equality or ASCII case-folded
+   equality (only `A`–`Z` fold to `a`–`z`; other bytes stay unchanged). Count
+   distinct matching members once each. Exactly one match succeeds; zero is an
+   unknown selector and more than one is ambiguous. Exact spelling does not
+   break a case-fold collision: an enum containing `North` and `NORTH` makes
+   bare `north`, `North` and `NORTH` ambiguous. Never choose the first declaration.
+6. **Qualification and other contexts.** Ordinary qualified `EnumType.Variant`
+   syntax is case-sensitive and selects that declared member without contextual
+   case folding; it also avoids lexical shadowing. Payload constructors retain
+   the existing enum syntax. Outside call-argument positions, including default
+   declarations, initializers and `out`, this revision adds no bare-selector
+   fallback. Use ordinary binding or qualified enum values there. Qualified
+   values may be stored, returned or matched under the ordinary enum contract.
+7. **Representation and diagnostics.** Lower a successful selector as the
+   ordinary typed enum construction, preserving nominal identity, tag, layout
+   and ABI (including tagged-union layout where applicable). It is not a new
+   string protocol, serialization format or implicit FFI integer conversion.
+   Diagnostics MUST be source-located and distinguish missing expected type,
+   unknown member, ambiguity and required payload; ambiguity should name the
+   competing qualified members. Missing support must not pick a magic tag.
+
+**Conformance boundary (2026-11-12).** The current resolver returns the first
+case-insensitive match and has incomplete receiver-type discovery. It therefore
+does not satisfy the ambiguity/receiver contract above. Four basic fixtures
+do not establish imported/generic/indirect/payload coverage. `VIR-ISS-0016` and
+the compiler work identified by `VIRC-ISS-0063` require further verification.
 
 **Wrong** — `in` inside `()` (redundant and not paren-form syntax):
 
@@ -3283,7 +3774,7 @@ See **§23 Port** for the full specification.
 
 ## 23. Port — Inter-worker Signal Coordination
 
-`port` is Vir's primitive for **message-based coordination between async workers**. It is distinct from `share`/`ref`, which provide direct memory access to raw data buffers (e.g., a Framebuffer). A `port` carries **typed signals** through an internal queue; the sender does not block, and the receiver awaits the next signal.
+`port` is Vir's primitive for **message-based coordination between async workers**. It is distinct from `share`/`ref`, which provide direct memory access to raw data buffers (e.g., a Framebuffer). A `port` carries **typed signals** through a queue; send/receive may cooperatively suspend the task as specified in §23.6, without blocking an OS thread to wait for queue capacity.
 
 **When to use `port` vs `share`/`ref`:**
 
@@ -3310,7 +3801,7 @@ send signals <- SatSignal(id: 7, lat: 21.03, lon: 105.8)
 send commands <- GatewayCmd.Ping
 ```
 
-`send <port> <- <value>` enqueues a message. This is **non-blocking** — the sender continues immediately.
+`send <port> <- <value>` enqueues a message without blocking an OS thread to wait for capacity. A bounded-full port cooperatively suspends the async task; synchronous code uses non-waiting `trySend` (§23.6, VIR-SPC-0028).
 
 ### 23.3 Receiving a Signal
 
@@ -3388,11 +3879,11 @@ end.
 |----------|-----------|
 | Queue model | MPSC — many producers, single consumer |
 | Message ownership | **Copy** on send (Move types are moved into queue; old binding invalid) |
-| Blocking | `send` never blocks; `recv` suspends until message or timeout |
+| Blocking | `send` never waits for capacity by blocking an OS thread; bounded-full send cooperatively suspends the async task. `recv` suspends until message, close or timeout |
 | Buffer capacity | Unbounded by default; bounded variant: `port(cap: N) name: T` |
-| Bounded full behaviour | Sender blocks until slot available (cooperative yield) |
+| Bounded full behaviour | Keep the pending payload owned by the send operation; suspend until capacity/close/cancel/timeout, and enqueue at most once. Synchronous code uses non-waiting `trySend` with distinct success/full/closed outcomes |
 | Type safety | Compile-time — type mismatch on `send` or `recv` is a type error |
-| Thread safety | Safe across async tasks; not safe across OS threads without `lock` |
+| Thread safety | Provider capability must explicitly cover same-executor, cross-executor or cross-thread use; a source `lock` alone does not establish complete queue/frame thread safety |
 
 ### 23.7 Comparison with `share` and `deck`
 
@@ -3850,19 +4341,13 @@ Vir provides low-level intrinsics for systems programming (available without `@b
 
 ---
 
-## 28. Multilingual Support
+## 28. Single Canonical Syntax
 
-Vir supports programming in multiple natural languages through the SubLib adapter system:
+Vir has **one** canonical, English-keyword source syntax, defined normatively by §29 (Keyword Reference) and the grammar in this specification. The compiler (`virc`) lexes exactly this keyword set.
 
-| Language | `if` | `func` | `out` | `eif` |
-|----------|------|--------|-------|-------|
-| English | `if` | `func` | `out` | `eif` |
-| Vietnamese | `nếu` | `hàm` | `trả về` | `còn nếu` |
-| Chinese | `若` | `函数` | `歸` | `又若` |
-| Japanese | `もし` | `関数` | `返す` | `それ以外もし` |
-| Korean | `만약` | `함수` | `반환` | `아니면 만약` |
+Localized keyword sets (Vietnamese, Chinese, Japanese, Korean), the SubLib natural-language adapter system, and the KeywordRegistry phrase-mapping layer are **not part of the language** and are not supported by the compiler. Source files are UTF-8: string literals and comments may contain any Unicode text, and Unicode scalar / CJK matching is provided by Virgex (see VIR-SPC-0019 and VIR-SPC-0027), not by alternative language keywords.
 
-All natural language phrases are mapped through the KeywordRegistry to canonical token values.
+This section number is retained so that cross-references to §29–§31 in other papers remain stable.
 
 ---
 
@@ -3989,7 +4474,7 @@ All natural language phrases are mapped through the KeywordRegistry to canonical
 | `select` | Event multiplexing — wait on first-completed among multiple tasks (§22.8) |
 | `quiet` | Spawn detached fire-and-forget task — no handle, no error propagation (§22.9) |
 | `port` | Declare a typed MPSC signal port for inter-worker coordination (§23) |
-| `send` | Enqueue a message to a port: `send port <- value` (non-blocking) (§23.2) |
+| `send` | Enqueue a message: `send port <- value`; bounded-full cooperatively suspends, without blocking an OS thread for capacity (§23.2) |
 | `recv` | Dequeue from a port: suspends until message arrives or timeout (§23.3) |
 
 ### UI / Reactive
@@ -4035,19 +4520,29 @@ From highest to lowest:
 | 40 | `.` `?.` | Left |
 | 39 | `~` (swizzle postfix) | Left |
 | 38 | `!!` (atomic postfix) | Left |
-| 28 | `!` `-` (unary) | Right |
-| 30 | `^` | Right |
+| 30 | `^` (power) | Right |
+| 28 | `!` `-` `&` `&mut` (unary prefix) | Right |
+| 26 | `as` `>>` (type conversion / cast) | Left |
 | 22 | `**` `><` | Left |
 | 20 | `*` `/` | Left |
 | 18 | `%` `mod` | Left |
-| 12 | Casts: `as`, `>>`; shifts: `shl`, `shr` | Left |
-| 10 | `+` `-` | Left |
-| 8 | `:~` | Left |
+| 16 | `+` `-` | Left |
+| 14 | `shl` `shr` (bitwise shifts) | Left |
+| 12 | `and` (bitwise AND) | Left |
+| 11 | `xor` (bitwise XOR) | Left |
+| 10 | `or` (bitwise OR) | Left |
+| 8 | `:~` (pattern match) | Left |
 | 6 | `>` `<` `>=` `<=` | Left |
 | 5 | `==` `!=` `?=` `?=/=` | Left |
-| 3 | `&` `and` | Left |
-| 2 | `\|\|` `or` `xor` | Left |
-| 1 | `=` | Right |
+| 3 | `&` (logical AND, short-circuit) | Left |
+| 2 | <code>&#124;&#124;</code> (logical OR, short-circuit) | Left |
+| 1 | `=` `+=` `-=` `*=` `/=` `%=` `&=` <code>&#124;=</code> `^=` | Right |
+
+> **Notes (v3.11.0 — `VIR-ISS-0027`, `VIR-PLN-0018`):**
+> - Casts (`as`, `>>` at 26) bind looser than unary prefix (`-1 as ptr` ≡ `(-1) as ptr`, `&x as ptr` ≡ `(&x) as ptr`) and tighter than multiplicative/additive operators (`a * b as i32` ≡ `a * (b as i32)`).
+> - Bitwise operators (`shl`/`shr` 14 > `and` 12 > `xor` 11 > `or` 10) bind tighter than comparisons (`flags and MASK == 0` ≡ `(flags and MASK) == 0`), while logical `&` (3) and `||` (2) bind looser than comparisons.
+> - `&` is syntactically disambiguated across prefix borrow (`&arr`), reference type (`&T`), and binary logical AND (`a & b`).
+> - Power `^` (30) binds tighter than all unary prefix operators (28): `-x^2` ≡ `-(x^2)` and `!x^2` ≡ `!(x^2)`, while direct unary exponents (`2^-3`) remain valid per §10.1. Compiler rollout and corpus migration are tracked by `VIRC-ISS-0146`.
 
 ---
 
@@ -4115,11 +4610,11 @@ From highest to lowest:
 | `train` | — | Native autodiff training block — `.backward()` (§26.4) |
 | `quantize` | — | Compress tensor precision INT8/INT4 — faster inference, less RAM (§26.5) |
 | `port` | — | `port name: T` — typed MPSC signal port for inter-worker coordination (§23) |
-| `send` / `recv` | — | `send port <- v` (non-blocking); `recv port` (async-suspending) (§23.2–23.3) |
+| `send` / `recv` | — | Bounded-full `send port <- v` and `recv port` may suspend the async task (§23.2–23.3) |
 
 ---
 
-*Vir Language Specification v3.6 — Systems programming language with zero-dependency native compilation.*
+*Vir Language Specification v3.7 — Systems programming language with zero-dependency native compilation.*
 *Targets: ARM64 (Mach-O), x86-64 (ELF), WebAssembly.*
 *Self-hosting compiler: virc.vri (written entirely in Vir).*
 
@@ -4127,6 +4622,8 @@ From highest to lowest:
 
 | Date | Version | Change |
 |---|---|---|
+| 2026-11-20 | 3.9.0 | Approved VIR-ISS-0012 native type/ECMAScript/library boundary and §§22–25 ownership matrix; activated provider-independent concurrency semantics, clarified bounded-full suspension and preserved compatibility pending explicit migration. |
+| 2026-10-14 | 3.7.0 | Defined source-order symbol-directed declaration-group candidates, inherited var/let/const kind, terminal assignment errors, explicit shadowing, indentation-independent boundaries, and outside-group implicit var behavior under VIR-ISS-0020 |
 | 2026-10-10 | 3.6.0 | Activated VIR-SPC-0021: include is alias-free same-module implementation composition, whole-module import alone binds an export-limited namespace, and implementation conformance remains tracked by VIRC-ISS-0065 |
 | 2026-10-10 | 3.5.0 | Added focused entity/method and UFCS references, made callable-only shadowing and terminal no-fallback resolution explicit, preserved non-callable-field UFCS fallthrough, and documented direct-call pinning and API compatibility risk under VIR-ISS-0019 |
 | 2026-10-10 | 3.4.0 | Made entity methods nested `end` blocks, reserved `end.` for their owning entity declaration, rejected module-scope `method`, and retained free-function UFCS as the standalone extension mechanism under VIR-ISS-0018 |
@@ -4138,3 +4635,7 @@ From highest to lowest:
 | 2026-10-06 | 3.0.0 | Standardized the registry-based module contract, multi-include and namespace/umbrella imports; unified selective imports across declaration kinds; removed untyped forward and deferred module forms; reserved exact stdlib Module IDs |
 | 2026-10-04 | 2.1.0 | Canonicalized local compensation transfers as `retry`/`rethrow` and separated typed callable fields from raw `ptr` |
 | 2026-10-02 | 2.0.0 | Migrated from `docs/vir_language_spec_v2.0_en.md` and assigned stable ID `VIR-SPC-0017` |
+| 2026-11-12 | 3.8.0 | Corrected declaration defaults, contextual selector ambiguity, lexical escape/reclamation and cost/evidence boundaries under VIR-ISS-0015/0016/0021/0022 and VIR-PLN-0015 |
+| 2026-12-03 | 3.10.0 | VIR-ISS-0023/0024/0025: mandatory normalized per-function Typed HIR with semantic side-tables/streaming; opt-in generation/ABI/layout/OSR and precise relocation/pinning/cleanup boundaries; preserved ordinary ownership/native representation and separate implementation qualification. |
+| 2026-12-12 | 3.10.1 | Removed the obsolete §28 "Multilingual Support" tables (Vietnamese/Chinese/Japanese/Korean keyword sets, SubLib adapters, KeywordRegistry mapping); §28 now states the single canonical English syntax, matching the compiler and the architecture papers (VIR-SPC-0001/0002). No change to the keyword set in §29. |
+| 2026-12-13 | 3.11.0 | VIR-ISS-0027 / VIR-PLN-0018: elevated casts (`as`, `>>`) to precedence 26 (below unary 28, above `**`/`*`/`/`/`+`/`-`); separated bitwise (`shl`/`shr` 14, `and` 12, `xor` 11, `or` 10) above comparisons from logical (`&` 3, `||` 2) below comparisons while explicitly retaining contextual `&`; fixed §30 row ordering (`^` 30 above unary `!`/`-`/`&`/`&mut` 28) and portable `||` table encoding; fixed EN duplicate `§4.2` (`#### 4.1.1 String Memory Model`) and corrected erroneous `s :~ " World"` example to string interpolation `"$s World"`. Compiler implementation & corpus migration tracked by `VIRC-ISS-0146`. |

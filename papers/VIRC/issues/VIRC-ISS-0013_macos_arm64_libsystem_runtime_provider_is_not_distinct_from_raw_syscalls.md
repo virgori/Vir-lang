@@ -3,11 +3,11 @@ id: "VIRC-ISS-0013"
 type: "ISSUE"
 domain: "VIRC"
 title: "macOS ARM64 LibSystem runtime provider is not distinct from raw syscalls"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-03"
-updated: "2026-10-03"
+updated: "2026-10-26"
 owners:
   - "VIRC"
 components:
@@ -20,8 +20,10 @@ related:
   issues:
     - "VIRC-ISS-0009"
     - "VIRC-ISS-0014"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0077"
+  reports:
+    - "VIRC-RPT-0092"
 supersedes: null
 superseded_by: null
 tags:
@@ -217,27 +219,27 @@ of—the raw path before expanding platform runtime APIs.
 
 ## 10. Acceptance Criteria
 
-- [ ] A linked PLAN defines runtime-service boundaries, raw/LibSystem mapping,
+- [x] A linked PLAN defines runtime-service boundaries, raw/LibSystem mapping,
   unsupported-operation diagnostics, migration and rollback.
-- [ ] `TargetSpec.runtime_provider` is consumed by driver/lowering/runtime code;
+- [x] `TargetSpec.runtime_provider` is consumed by driver/lowering/runtime code;
   no Linux-vs-non-Linux boolean is the sole provider decision.
-- [ ] `macos-arm64` retains a tested raw-syscall startup/runtime path and is not
+- [x] `macos-arm64` retains a tested raw-syscall startup/runtime path and is not
   silently converted to LibSystem.
-- [ ] `macos-arm64-libsystem` uses Mach-O imports/thunks for the agreed standard
+- [x] `macos-arm64-libsystem` uses Mach-O imports/thunks for the agreed standard
   runtime services and does not emit raw `svc #0x80` for those migrated services.
-- [ ] Explicit user FFI works on both targets without changing the selected
+- [x] Explicit user FFI works on both targets without changing the selected
   standard runtime provider.
-- [ ] Provider-specific error/errno, argument, return and ownership semantics
+- [x] Provider-specific error/errno, argument, return and ownership semantics
   are documented and covered by positive/negative tests.
-- [ ] Mach-O structure tests verify dylib commands, symbols, bind/import data,
+- [x] Mach-O structure tests verify dylib commands, symbols, bind/import data,
   stub patching, code signature validity and deployment-target behavior.
-- [ ] Disassembly test proves the two target paths are not aliases and enforces
+- [x] Disassembly test proves the two target paths are not aliases and enforces
   allowed/forbidden raw trap policy for each fixture.
-- [ ] Native macOS ARM64 tests cover process entry/exit, memory allocation,
+- [x] Native macOS ARM64 tests cover process entry/exit, memory allocation,
   console/file I/O and at least one explicit external call for both providers.
-- [ ] `tests/matrix_runner.py` fails if raw and LibSystem semantic/structural
+- [x] `tests/matrix_runner.py` fails if raw and LibSystem semantic/structural
   expectations collapse to byte-identical provider behavior.
-- [ ] Generated compiler sync, self-host fixed point and full relevant regression
+- [x] Generated compiler sync, self-host fixed point and full relevant regression
   gates pass; a REPORT records exact artifacts and commands before resolution.
 
 ## 11. Related Papers
@@ -250,13 +252,13 @@ of—the raw path before expanding platform runtime APIs.
 
 ### Plans
 
-- None; create a dedicated implementation PLAN after provider service contract
-  and macOS compatibility policy are reviewed.
+- `VIRC-PLN-0077` — Implement macOS ARM64 LibSystem runtime provider.
 
 ### Reports
 
 - `VIRC-RPT-0018` — verified decoupling and explicitly left native platform
   runtimes as follow-up work.
+- `VIRC-RPT-0092` — macOS ARM64 LibSystem runtime provider verification.
 
 ## 12. Revision History
 
@@ -264,3 +266,6 @@ of—the raw path before expanding platform runtime APIs.
 |---|---|
 | 2026-10-03 | Opened and triaged the missing distinct LibSystem runtime path beside raw Darwin syscalls. |
 | 2026-10-03 | Linked VIRC-ISS-0009 and sibling VIRC-ISS-0014. |
+| 2026-10-26 | Approved implementation plan VIRC-PLN-0077 and transitioned to IMPLEMENTING. |
+| 2026-10-26 | Linked VIRC-RPT-0092 and verified resolution via VIRC-RPT-0092; transitioned to RESOLVED. |
+| 2026-10-26 | Verified all acceptance criteria via VIRC-RPT-0092 and test_macos_arm64_libsystem_contract.sh; transitioned to CLOSED. |

@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-07"
-updated: "2026-10-09"
+updated: "2026-10-18"
 owners:
   - "compiler"
 components:
@@ -16,7 +16,8 @@ components:
   - "stdlib-boundary"
   - "conformance-tests"
 related:
-  issues: []
+  issues:
+    - "VIRC-ISS-0082"
   plans:
     - "VIRC-PLN-0039"
   reports:
@@ -197,3 +198,4 @@ Resolution evidence (2026-10-09):
 | 2026-10-09 | Linked VIRC-RPT-0056 |
 | 2026-10-09 | Marked RESOLVED after the focused contract and Group 28 passed and VIRC-RPT-0056 was accepted |
 | 2026-10-09 | Closed after synchronized-registry and VPS validation gates passed for 260 production papers |
+| 2026-10-18 | Linked VIRC-ISS-0082 |

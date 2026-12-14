@@ -1,0 +1,315 @@
+##
+ * tests/gpu/test_gpu_q8_gemv_comprehensive_matrix.vri — Q8_0 Metal GPU Comprehensive Suite
+ * ==========================================================================================
+ * Rigorous multi-shape, column/row tail, non-zero offset, and invalid input validation
+ * for the native Metal Q8_0 GEMV runtime kernel.
+ *
+ * Verifies Acceptance Criterion 3 of VIRC-ISS-0092 under VIRC-PLN-0069.
+ ##
+
+include types
+import gpu_init, gpu_shutdown, gpu_alloc, gpu_free, gpu_q8_gemv, gpu_q8_gemv_ext,
+       gpu_copy_to, gpu_copy_from, gpu_copy_to_offset, gpu_copy_from_offset,
+       gpu_buffer_copy, GpuBuffer from gpu
+
+func scale_to_f64_bits(scale_id: int) -> int:
+    if scale_id == 0 do out 0x3FE0000000000000 end # 0.5
+    if scale_id == 1 do out 0x3FD0000000000000 end # 0.25
+    if scale_id == 2 do out 0x3FC0000000000000 end # 0.125
+    out 0x3FF0000000000000 # 1.0
+end.
+
+func scale_to_f32(scale_id: int) -> float:
+    if scale_id == 0 do out 0.5 end
+    if scale_id == 1 do out 0.25 end
+    if scale_id == 2 do out 0.125 end
+    out 1.0
+end.
+
+func verify_shape_parity(rows: int, cols: int, offset_bytes: int, label: string) -> int:
+    print("--------------------------------------------------")
+    print("Testing Shape: ")
+    print(label)
+    print("  rows=")
+    print(rows)
+    print("  cols=")
+    print(cols)
+    print("  offset=")
+    print(offset_bytes)
+
+    let blocks_per_row = (cols + 31) / 32
+    let row_stride = blocks_per_row * 40
+    let total_matrix_bytes = offset_bytes + rows * row_stride
+
+    var matrix_buf = gpu_alloc(total_matrix_bytes)
+    var act_buf = gpu_alloc(cols * 4)
+    var out_buf = gpu_alloc(rows * 4)
+    var cpu_ref_buf = gpu_alloc(rows * 8)
+
+    let ptr_matrix = matrix_buf.device_ptr
+    let ptr_act = act_buf.device_ptr
+    let ptr_out = out_buf.device_ptr
+    let cpu_ref = cpu_ref_buf.device_ptr
+
+    # Activations: act[ci] = 1.0f (0x3F800000)
+    var ci = 0
+    when ci < cols loop
+        native_write_u8(ptr_act, ci * 4 + 0, 0x00)
+        native_write_u8(ptr_act, ci * 4 + 1, 0x00)
+        native_write_u8(ptr_act, ci * 4 + 2, 0x80)
+        native_write_u8(ptr_act, ci * 4 + 3, 0x3F)
+        ci = ci + 1
+    end
+
+    # Matrix setup + CPU reference calculation
+    var r = 0
+    when r < rows loop
+        var cpu_total: float = 0.0
+        var b = 0
+        when b < blocks_per_row loop
+            let blk_addr = ptr_matrix + offset_bytes + r * row_stride + b * 40
+            let scale_id = (r + b) mod 3
+            let scale_bits = scale_to_f64_bits(scale_id)
+            native_write_i64(blk_addr, 0, scale_bits)
+            let scale_val = scale_to_f32(scale_id)
+
+            var bsum: float = 0.0
+            var e = 0
+            var elems_in_block = 32
+            let rem_cols = cols - b * 32
+            if rem_cols < 32 do elems_in_block = rem_cols end
+            when e < elems_in_block loop
+                let q_val = ((r + b + e) mod 31) - 15
+                var q_u8 = q_val
+                if q_val < 0 do q_u8 = 256 + q_val end
+                native_write_u8(blk_addr, 8 + e, q_u8)
+                bsum = bsum + (q_val as float) * 1.0
+                e = e + 1
+            end
+            cpu_total = cpu_total + bsum * scale_val
+            b = b + 1
+        end
+        native_write_i64(cpu_ref, r * 8, (cpu_total * 1000.0) as int)
+        r = r + 1
+    end
+
+    # Dispatch GPU kernel
+    let dispatch_ok = gpu_q8_gemv_ext(&matrix_buf, offset_bytes, &act_buf, &out_buf, rows, cols, row_stride)
+    if dispatch_ok == 0 do
+        print("FAIL: gpu_q8_gemv_ext dispatch failed for shape")
+        gpu_free(&matrix_buf)
+        gpu_free(&act_buf)
+        gpu_free(&out_buf)
+        gpu_free(&cpu_ref_buf)
+        out 0
+    end
+
+    # Verify parity
+    var match_count = 0
+    var mismatch_count = 0
+
+    r = 0
+    when r < rows loop
+        let b0 = native_read_u8(ptr_out, r * 4 + 0)
+        let b1 = native_read_u8(ptr_out, r * 4 + 1)
+        let b2 = native_read_u8(ptr_out, r * 4 + 2)
+        let b3 = native_read_u8(ptr_out, r * 4 + 3)
+        let u32_bits = b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+
+        let sign = (u32_bits shr 31) and 1
+        let exp = ((u32_bits shr 23) and 0xFF) - 127
+        let frac = u32_bits and 0x7FFFFF
+        var gpu_val_x1000 = 0
+        if exp >= -20 & exp <= 20 do
+            let mant = 0x800000 or frac
+            if exp >= 0 do
+                gpu_val_x1000 = ((mant * 1000) shl exp) shr 23
+            else
+                let shift = 0 - exp
+                gpu_val_x1000 = ((mant * 1000) shr shift) shr 23
+            end
+            if sign == 1 do gpu_val_x1000 = 0 - gpu_val_x1000 end
+        end
+
+        let cpu_val_x1000 = native_read_i64(cpu_ref, r * 8)
+        let diff = gpu_val_x1000 - cpu_val_x1000
+        var abs_diff = diff
+        if abs_diff < 0 do abs_diff = 0 - abs_diff end
+
+        if abs_diff <= 2 do
+            match_count = match_count + 1
+        else
+            mismatch_count = mismatch_count + 1
+        end
+        r = r + 1
+    end
+
+    print("  Match: ")
+    print(match_count)
+    print("  Mismatch: ")
+    print(mismatch_count)
+
+    gpu_free(&matrix_buf)
+    gpu_free(&act_buf)
+    gpu_free(&out_buf)
+    gpu_free(&cpu_ref_buf)
+
+    if match_count == rows & mismatch_count == 0 do
+        print("  RESULT: PASS")
+        out 1
+    else
+        print("  RESULT: FAIL")
+        out 0
+    end
+end.
+
+func main:
+    print("=== Metal GPU Q8_0 Comprehensive Matrix & Tail Suite ===")
+    let ok = gpu_init()
+    if not ok do
+        print("FAIL: gpu_init failed")
+        out 1
+    end
+
+    var all_pass = 1
+
+    # Case 1: Standard aligned shape (64 x 128)
+    if verify_shape_parity(64, 128, 0, "Aligned 64x128") == 0 do all_pass = 0 end
+
+    # Case 2: Medium aligned shape (128 x 256)
+    if verify_shape_parity(128, 256, 0, "Aligned 128x256") == 0 do all_pass = 0 end
+
+    # Case 3: Larger aligned shape (256 x 512)
+    if verify_shape_parity(256, 512, 0, "Aligned 256x512") == 0 do all_pass = 0 end
+
+    # Case 4: Row tail (67 rows, not a multiple of 64 or 4)
+    if verify_shape_parity(67, 128, 0, "Row Tail 67x128") == 0 do all_pass = 0 end
+
+    # Case 5: Column tail (100 columns = 3 blocks of 32 + 4 elements)
+    if verify_shape_parity(64, 100, 0, "Col Tail 64x100") == 0 do all_pass = 0 end
+
+    # Case 6: Both Row & Column tail (67 x 100)
+    if verify_shape_parity(67, 100, 0, "Row+Col Tail 67x100") == 0 do all_pass = 0 end
+
+    # Case 7: Non-zero matrix offset (160 bytes offset into buffer)
+    if verify_shape_parity(64, 128, 160, "Offset 160B 64x128") == 0 do all_pass = 0 end
+
+    # Case 8: Invalid inputs fail-closed validation
+    print("--------------------------------------------------")
+    print("Testing Invalid Inputs (Fail-Closed Gate)")
+    var dummy_buf = gpu_alloc(64)
+    var null_buf = GpuBuffer(device_ptr: 0, size: 0, device: 0, raw_buffer: 0 as ptr)
+
+    let inv1 = gpu_q8_gemv_ext(&dummy_buf, 0, &dummy_buf, &dummy_buf, 0, 128, 160) # rows = 0
+    let inv2 = gpu_q8_gemv_ext(&dummy_buf, 0, &dummy_buf, &dummy_buf, 64, 0, 160) # cols = 0
+    let inv3 = gpu_q8_gemv_ext(&dummy_buf, -1, &dummy_buf, &dummy_buf, 64, 128, 160) # neg offset
+    let inv4 = gpu_q8_gemv_ext(&null_buf, 0, &dummy_buf, &dummy_buf, 64, 128, 160) # null matrix
+    let inv5 = gpu_q8_gemv_ext(&dummy_buf, 0, &null_buf, &dummy_buf, 64, 128, 160) # null act
+    let inv6 = gpu_q8_gemv_ext(&dummy_buf, 0, &dummy_buf, &null_buf, 64, 128, 160) # null out
+    let inv7 = gpu_q8_gemv_ext(&dummy_buf, 0, &dummy_buf, &dummy_buf, 64, 128, 40) # stride 40 < min_stride 160
+    let inv8 = gpu_q8_gemv_ext(&dummy_buf, 0, &dummy_buf, &dummy_buf, 64, 128, 160) # matrix size 64 < 10240
+
+    # Nonpositive descriptor sizes validation with valid control
+    var valid_m = gpu_alloc(10240)
+    var valid_a = gpu_alloc(512)
+    var valid_o = gpu_alloc(256)
+
+    let m_zero_buf = GpuBuffer(device_ptr: valid_m.device_ptr, size: 0, device: valid_m.device, raw_buffer: valid_m.raw_buffer)
+    let m_neg_buf = GpuBuffer(device_ptr: valid_m.device_ptr, size: 0 - 1, device: valid_m.device, raw_buffer: valid_m.raw_buffer)
+    let a_zero_buf = GpuBuffer(device_ptr: valid_a.device_ptr, size: 0, device: valid_a.device, raw_buffer: valid_a.raw_buffer)
+    let a_neg_buf = GpuBuffer(device_ptr: valid_a.device_ptr, size: 0 - 1, device: valid_a.device, raw_buffer: valid_a.raw_buffer)
+    let o_zero_buf = GpuBuffer(device_ptr: valid_o.device_ptr, size: 0, device: valid_o.device, raw_buffer: valid_o.raw_buffer)
+    let o_neg_buf = GpuBuffer(device_ptr: valid_o.device_ptr, size: 0 - 1, device: valid_o.device, raw_buffer: valid_o.raw_buffer)
+
+    let inv_m_zero = gpu_q8_gemv_ext(&m_zero_buf, 0, &valid_a, &valid_o, 64, 128, 160)
+    let inv_m_neg = gpu_q8_gemv_ext(&m_neg_buf, 0, &valid_a, &valid_o, 64, 128, 160)
+    let inv_a_zero = gpu_q8_gemv_ext(&valid_m, 0, &a_zero_buf, &valid_o, 64, 128, 160)
+    let inv_a_neg = gpu_q8_gemv_ext(&valid_m, 0, &a_neg_buf, &valid_o, 64, 128, 160)
+    let inv_o_zero = gpu_q8_gemv_ext(&valid_m, 0, &valid_a, &o_zero_buf, 64, 128, 160)
+    let inv_o_neg = gpu_q8_gemv_ext(&valid_m, 0, &valid_a, &o_neg_buf, 64, 128, 160)
+    let valid_ctrl = gpu_q8_gemv_ext(&valid_m, 0, &valid_a, &valid_o, 64, 128, 160)
+
+    gpu_free(&dummy_buf)
+    gpu_free(&valid_m)
+    gpu_free(&valid_a)
+    gpu_free(&valid_o)
+
+    var inv_sz_ok = 0
+    if inv_m_zero == 0 & inv_m_neg == 0 & inv_a_zero == 0 & inv_a_neg == 0 & inv_o_zero == 0 & inv_o_neg == 0 & valid_ctrl == 1 do
+        inv_sz_ok = 1
+    end
+
+    if inv1 == 0 & inv2 == 0 & inv3 == 0 & inv4 == 0 & inv5 == 0 & inv6 == 0 & inv7 == 0 & inv8 == 0 & inv_sz_ok == 1 do
+        print("  Invalid inputs correctly rejected (all returned 0, valid control returned 1): PASS")
+    else
+        print("  FAIL: Invalid input was not rejected cleanly")
+        all_pass = 0
+    end
+
+    # Case 9: Buffer copy bounds & fail-closed protection
+    print("--------------------------------------------------")
+    print("Testing Buffer Copy Bounds and Validation Gate")
+    let b_zero = gpu_alloc(0)
+    let b_neg = gpu_alloc(-16)
+    var alloc_zero_ok = 1
+    if b_zero.size != 0 || b_zero.device_ptr != 0 || b_neg.size != 0 || b_neg.device_ptr != 0 do
+        alloc_zero_ok = 0
+    end
+
+    let host_src = alloc(64)
+    let host_dst = alloc(64)
+    var hi = 0
+    when hi < 64 loop
+        native_write_u8(host_src, hi, 42)
+        native_write_u8(host_dst, hi, 99)
+        hi = hi + 1
+    end
+
+    var b8 = gpu_alloc(8)
+    var b8_dst = gpu_alloc(8)
+
+    let cp_over1 = gpu_copy_to(&b8, host_src as ptr, 16) # oversized 16 > 8
+    let cp_over2 = gpu_copy_from(host_dst as ptr, &b8, 16) # oversized 16 > 8
+    let cp_neg1 = gpu_copy_to(&b8, host_src as ptr, -1) # neg bytes
+    let cp_neg2 = gpu_copy_from(host_dst as ptr, &b8, 0) # zero bytes
+    let cp_off1 = gpu_copy_to_offset(&b8, 4, host_src as ptr, 8) # offset+bytes = 12 > 8
+    let cp_off2 = gpu_copy_from_offset(host_dst as ptr, &b8, 4, 8) # offset+bytes = 12 > 8
+    let cp_bcopy_over = gpu_buffer_copy(&b8_dst, 4, &b8, 0, 8) # dst_offset+bytes = 12 > 8
+
+    # Valid copy within bounds
+    let cp_valid_to = gpu_copy_to(&b8, host_src as ptr, 8)
+    let cp_valid_buf = gpu_buffer_copy(&b8_dst, 0, &b8, 0, 8)
+    let cp_valid_from = gpu_copy_from(host_dst as ptr, &b8_dst, 8)
+
+    var copy_bytes_ok = 1
+    var cpi = 0
+    when cpi < 8 loop
+        if native_read_u8(host_dst, cpi) != 42 do copy_bytes_ok = 0 end
+        cpi = cpi + 1
+    end
+    # Verify guard byte at index 8 was NOT overwritten
+    if native_read_u8(host_dst, 8) != 99 do copy_bytes_ok = 0 end
+
+    free(host_src)
+    free(host_dst)
+    gpu_free(&b8)
+    gpu_free(&b8_dst)
+
+    if alloc_zero_ok == 1 & cp_over1 == 0 & cp_over2 == 0 & cp_neg1 == 0 & cp_neg2 == 0 & cp_off1 == 0 & cp_off2 == 0 & cp_bcopy_over == 0 & cp_valid_to == 1 & cp_valid_buf == 1 & cp_valid_from == 1 & copy_bytes_ok == 1 do
+        print("  Buffer copy bounds verified (all out-of-bounds rejected, valid copied): PASS")
+    else
+        print("  FAIL: Buffer copy bounds verification failed")
+        all_pass = 0
+    end
+
+    gpu_shutdown()
+
+    print("--------------------------------------------------")
+    if all_pass == 1 do
+        print("ALL 9 COMPREHENSIVE GPU MATRIX, TAIL & COPY BOUNDS GATES PASSED (exit 0)")
+        out 0
+    else
+        print("FAIL: One or more matrix gates failed")
+        out 1
+    end
+end.

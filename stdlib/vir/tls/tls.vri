@@ -1,172 +1,246 @@
 ##
- * vir/tls/tls.vri — TLS / SSL Wrapper
- * ======================================
- * Inspired by Python: ssl
+ * vir/tls/tls.vri — Native-Backed TLS 1.2/1.3 Wrapper (Fail-Closed Policy)
+ * =========================================================================
+ * Security tier: sensitive / experimental (requires native TLS C backend).
  *
- * Phase C — wraps native TLS (OpenSSL / LibreSSL / BoringSSL)
+ * Security invariants enforced in source:
+ *   - Client TLS enables peer verification (`verify_peer = true`) and
+ *     mandatory hostname verification (`require_hostname = true`) by default.
+ *   - Minimum protocol version defaults to TLS 1.2; downgrades below TLS 1.2
+ *     are rejected (`Result.Failure`).
+ *   - `native_tls_ctx_set_verify` return code is checked; failure fails closed
+ *     and releases the native context.
+ *   - `tls_connect` rejects null contexts, empty/invalid hostnames (control
+ *     characters, whitespace, NUL), and unverified missing native backends.
+ *   - Missing native `native_tls_*` symbols fail closed at link time; this
+ *     module NEVER falls back to cleartext TCP.
  ##
 
-module vir.tls
-
 include types
-include option
-import Option, Some, None from option
-include result
 import Result, Success, Failure from result
-include string
-import String, str_new from string
-include net
 import TcpStream from net
+import tlsVersion12, tlsVersion13, tls_validate_hostname, tls_validate_client_policy from tls.policy
 
-# ═══════════════════════════════════════════════════════
-# TLS Context & Configuration
-# ═══════════════════════════════════════════════════════
-
-enum TlsVersion:
-    TLS_1_2 = 0x0303
-    TLS_1_3 = 0x0304
-end.
 entity TlsConfig:
-    _raw:            ptr    # native SSL_CTX*,
-        min_version:     TlsVersion,
-        verify_peer:     bool,
-        ca_file:         Option of (string),
-        cert_file:       Option of (string),
-        key_file:        Option of (string)
+    raw_ctx: ptr,
+    min_version: int,
+    verify_peer: bool,
+    require_hostname: bool,
+    ca_file: string,
+    cert_file: string,
+    key_file: string
+end.
+
+entity TlsStream:
+    raw_ssl: ptr,
+    tcp: TcpStream,
+    hostname: string
 end.
 
 extern func native_tls_ctx_new() -> ptr
 extern func native_tls_ctx_free(ctx: ptr)
 extern func native_tls_ctx_set_min_version(ctx: ptr, ver: int) -> int
 extern func native_tls_ctx_set_verify(ctx: ptr, verify: bool) -> int
-extern func native_tls_ctx_load_ca(ctx: ptr, path: ptr, path_len: int) -> int
-extern func native_tls_ctx_load_cert(ctx: ptr, path: ptr, path_len: int) -> int
-extern func native_tls_ctx_load_key(ctx: ptr, path: ptr, path_len: int) -> int
+extern func native_tls_ctx_load_ca(ctx: ptr, path: ptr, pathLen: int) -> int
+extern func native_tls_ctx_load_cert(ctx: ptr, path: ptr, pathLen: int) -> int
+extern func native_tls_ctx_load_key(ctx: ptr, path: ptr, pathLen: int) -> int
 
-func tls_config_new:
-    out TlsConfig (
-        _raw = native_tls_ctx_new(),
-        min_version = TlsVersion.TLS_1_2,
-        verify_peer = true,
-        ca_file = None,
-        cert_file = None,
-        key_file = None
-    )
-end.
-func tls_config_client:
-    cfg = tls_config_new()
-    cfg.verify_peer = true
-    out cfg
-end.
-func tls_config_server(cert_path: string, key_path: string):
-    cfg = tls_config_new()
-    cfg.cert_file = Some(cert_path)
-    cfg.key_file = Some(key_path)
-    
-    rc = native_tls_ctx_load_cert(cfg._raw, str_ptr(cert_path), str_byte_len(cert_path))
-    if rc != 0 do out Failure(str_new("failed to load certificate")) end
-    
-    rc = native_tls_ctx_load_key(cfg._raw, str_ptr(key_path), str_byte_len(key_path))
-    if rc != 0 do out Failure(str_new("failed to load private key")) end
-    
-    out Success(cfg)
-end.
-func tls_config_set_ca(cfg: TlsConfig, ca_path: string):
-    rc = native_tls_ctx_load_ca(cfg._raw, str_ptr(ca_path), str_byte_len(ca_path))
-    if rc != 0 do out Failure(str_new("failed to load CA file")) end
-    cfg.ca_file = Some(ca_path)
-    out Success(())
-end.
-func tls_config_free(cfg: TlsConfig):
-    native_tls_ctx_free(cfg._raw)
-end.
-# ═══════════════════════════════════════════════════════
-# TLS Stream (wraps TcpStream)
-# ═══════════════════════════════════════════════════════
-
-entity TlsStream:
-    _ssl:   ptr     # native SSL*,
-        _tcp:   TcpStream
-end.
-
-extern func native_tls_connect(ctx: ptr, fd: int, hostname: ptr, hostname_len: int) -> ptr
+extern func native_tls_connect(ctx: ptr, fd: int, hostname: ptr, hostnameLen: int) -> ptr
 extern func native_tls_accept(ctx: ptr, fd: int) -> ptr
-extern func native_tls_read(ssl: ptr, buf: ptr, len: int) -> int
-extern func native_tls_write(ssl: ptr, buf: ptr, len: int) -> int
+extern func native_tls_read(ssl: ptr, buffer: ptr, length: int) -> int
+extern func native_tls_write(ssl: ptr, buffer: ptr, length: int) -> int
 extern func native_tls_shutdown(ssl: ptr) -> int
 extern func native_tls_free(ssl: ptr)
-extern func native_tls_peer_cert_subject(ssl: ptr, buf: ptr, buf_len: int) -> int
-extern func native_tls_get_alpn(ssl: ptr, buf: ptr, buf_len: int) -> int
+extern func native_tls_peer_cert_subject(ssl: ptr, buffer: ptr, length: int) -> int
 
-# ─── Client ───────────────────────────────────────────
-
-func tls_connect:
-    in  cfg: TlsConfig
-        tcp: TcpStream
-        hostname: string
-    ssl = native_tls_connect(cfg._raw, tcp.fd, str_ptr(hostname), str_byte_len(hostname))
-    if ssl == ptr_null() do
-        out Failure(str_new("TLS handshake failed"))
+func _tlsCstrLen(addr: int) -> int:
+    if addr == 0 do out 0 end
+    var n = 0
+    when native_read_u8(addr, n) != 0 loop
+        n = n + 1
     end
-    out Success(TlsStream ( _ssl = ssl, _tcp = tcp ))
+    out n
 end.
-# ─── Server ───────────────────────────────────────────
 
-func tls_accept(cfg: TlsConfig, tcp: TcpStream):
-    ssl = native_tls_accept(cfg._raw, tcp.fd)
-    if ssl == ptr_null() do
-        out Failure(str_new("TLS accept failed"))
+func tls_config_client() -> Result of (TlsConfig, string):
+    let ctx = native_tls_ctx_new()
+    if ctx == null do
+        out Failure("tls: native TLS context initialization failed")
     end
-    out Success(TlsStream ( _ssl = ssl, _tcp = tcp ))
+    if native_tls_ctx_set_min_version(ctx, tlsVersion12) != 0 do
+        native_tls_ctx_free(ctx)
+        out Failure("tls: failed to enforce minimum TLS 1.2 version")
+    end
+    if native_tls_ctx_set_verify(ctx, true) != 0 do
+        native_tls_ctx_free(ctx)
+        out Failure("tls: failed to enable mandatory peer verification")
+    end
+    out Success(TlsConfig(
+        raw_ctx: ctx,
+        min_version: tlsVersion12,
+        verify_peer: true,
+        require_hostname: true,
+        ca_file: "",
+        cert_file: "",
+        key_file: ""
+    ))
 end.
-# ─── Read / Write ─────────────────────────────────────
 
-func tls_read:
-    in  stream: TlsStream
-        buf: [int]
-        len: int
-    n = native_tls_read(stream._ssl, buf, len)
-    if n < 0 do out Failure(str_new("TLS read error")) end
+func tls_config_set_min_version(ref cfg: TlsConfig, minVersion: int) -> Result of (bool, string):
+    if cfg.raw_ctx == null do
+        out Failure("tls: uninitialized TLS context")
+    end
+    if minVersion < tlsVersion12 do
+        out Failure("tls: protocol downgrade below TLS 1.2 rejected")
+    end
+    if native_tls_ctx_set_min_version(cfg.raw_ctx, minVersion) != 0 do
+        out Failure("tls: native backend rejected min_version")
+    end
+    cfg.min_version = minVersion
+    out Success(true)
+end.
+
+func tls_config_set_verify(ref cfg: TlsConfig, verify: bool) -> Result of (bool, string):
+    if cfg.raw_ctx == null do
+        out Failure("tls: uninitialized TLS context")
+    end
+    if native_tls_ctx_set_verify(cfg.raw_ctx, verify) != 0 do
+        out Failure("tls: native backend rejected verify_peer configuration")
+    end
+    cfg.verify_peer = verify
+    out Success(true)
+end.
+
+func tls_config_set_ca(ref cfg: TlsConfig, caPath: string) -> Result of (bool, string):
+    if cfg.raw_ctx == null do
+        out Failure("tls: uninitialized TLS context")
+    end
+    let
+        addr = (caPath as ptr) as int
+        n = _tlsCstrLen(addr)
+    if n == 0 do
+        out Failure("tls: empty CA path")
+    end
+    if native_tls_ctx_load_ca(cfg.raw_ctx, addr as ptr, n) != 0 do
+        out Failure("tls: failed to load CA bundle")
+    end
+    cfg.ca_file = caPath
+    out Success(true)
+end.
+
+func tls_config_server(certPath: string, keyPath: string) -> Result of (TlsConfig, string):
+    let
+        certAddr = (certPath as ptr) as int
+        keyAddr = (keyPath as ptr) as int
+        certLen = _tlsCstrLen(certAddr)
+        keyLen = _tlsCstrLen(keyAddr)
+    if certLen == 0 || keyLen == 0 do
+        out Failure("tls: server requires non-empty certificate and key paths")
+    end
+    let ctx = native_tls_ctx_new()
+    if ctx == null do
+        out Failure("tls: native TLS context initialization failed")
+    end
+    if native_tls_ctx_set_min_version(ctx, tlsVersion12) != 0 do
+        native_tls_ctx_free(ctx)
+        out Failure("tls: failed to enforce minimum TLS 1.2 version")
+    end
+    if native_tls_ctx_load_cert(ctx, certAddr as ptr, certLen) != 0 do
+        native_tls_ctx_free(ctx)
+        out Failure("tls: failed to load server certificate")
+    end
+    if native_tls_ctx_load_key(ctx, keyAddr as ptr, keyLen) != 0 do
+        native_tls_ctx_free(ctx)
+        out Failure("tls: failed to load server private key")
+    end
+    out Success(TlsConfig(
+        raw_ctx: ctx,
+        min_version: tlsVersion12,
+        verify_peer: true,
+        require_hostname: false,
+        ca_file: "",
+        cert_file: certPath,
+        key_file: keyPath
+    ))
+end.
+
+func tls_config_free(ref cfg: TlsConfig):
+    if cfg.raw_ctx != null do
+        native_tls_ctx_free(cfg.raw_ctx)
+        cfg.raw_ctx = null
+    end
+end.
+
+func tls_connect(cfg: &TlsConfig, tcp: TcpStream, hostname: string) -> Result of (TlsStream, string):
+    if cfg.raw_ctx == null do
+        out Failure("tls: uninitialized TLS context")
+    end
+    if cfg.min_version < tlsVersion12 do
+        out Failure("tls: protocol downgrade below TLS 1.2 rejected")
+    end
+    let
+        hostAddr = (hostname as ptr) as int
+        hostLen = _tlsCstrLen(hostAddr)
+    if cfg.require_hostname & !tls_validate_hostname(hostname) do
+        out Failure("tls: invalid or empty hostname for TLS peer verification")
+    end
+    let ssl = native_tls_connect(cfg.raw_ctx, tcp.fd, hostAddr as ptr, hostLen)
+    if ssl == null do
+        out Failure("tls: handshake or peer certificate verification failed")
+    end
+    out Success(TlsStream(raw_ssl: ssl, tcp: tcp, hostname: (hostAddr as ptr) as string))
+end.
+
+func tls_accept(cfg: &TlsConfig, tcp: TcpStream) -> Result of (TlsStream, string):
+    if cfg.raw_ctx == null do
+        out Failure("tls: uninitialized TLS context")
+    end
+    let ssl = native_tls_accept(cfg.raw_ctx, tcp.fd)
+    if ssl == null do
+        out Failure("tls: server handshake failed")
+    end
+    out Success(TlsStream(raw_ssl: ssl, tcp: tcp, hostname: ""))
+end.
+
+func tls_read(stream: &TlsStream, buffer: ptr, length: int) -> Result of (int, string):
+    if stream.raw_ssl == null || buffer == null || length < 0 do
+        out Failure("tls: invalid read arguments")
+    end
+    let n = native_tls_read(stream.raw_ssl, buffer, length)
+    if n < 0 do
+        out Failure("tls: read error")
+    end
     out Success(n)
 end.
-func tls_write:
-    in  stream: TlsStream
-        data: [int]
-        len: int
-    n = native_tls_write(stream._ssl, data, len)
-    if n < 0 do out Failure(str_new("TLS write error")) end
+
+func tls_write(stream: &TlsStream, buffer: ptr, length: int) -> Result of (int, string):
+    if stream.raw_ssl == null || buffer == null || length < 0 do
+        out Failure("tls: invalid write arguments")
+    end
+    let n = native_tls_write(stream.raw_ssl, buffer, length)
+    if n < 0 do
+        out Failure("tls: write error")
+    end
     out Success(n)
 end.
-func tls_write_all:
-    in  stream: TlsStream
-        data: [int]
-        len: int
-    written = 0
-    when written < len loop
-        n = native_tls_write(stream._ssl, &data[written], len - written)
-        if n <= 0 do out Failure(str_new("TLS write error")) end
-        written = written + n
+
+func tls_shutdown(ref stream: TlsStream):
+    if stream.raw_ssl != null do
+        native_tls_shutdown(stream.raw_ssl)
     end
-    out Success(())
-end.
-# ─── Shutdown / Info ──────────────────────────────────
-
-func tls_shutdown(stream: TlsStream):
-    native_tls_shutdown(stream._ssl)
-end.
-func tls_close(stream: TlsStream):
-    native_tls_shutdown(stream._ssl)
-    native_tls_free(stream._ssl)
-    native_socket_close(stream._tcp.fd)
-end.
-func tls_peer_subject(stream: TlsStream):
-    var buf: [int; 512]
-    n = native_tls_peer_cert_subject(stream._ssl, &buf, 512)
-    if n <= 0 do out None end
-    out Some(str_from_bytes(&buf, n))
 end.
 
-export TlsVersion, TlsConfig, TlsStream
-export tls_config_new, tls_config_client, tls_config_server
-export tls_config_set_ca, tls_config_free
-export tls_shutdown, tls_close, tls_peer_subject
+func tls_close(ref stream: TlsStream):
+    if stream.raw_ssl != null do
+        native_tls_shutdown(stream.raw_ssl)
+        native_tls_free(stream.raw_ssl)
+        stream.raw_ssl = null
+    end
+end.
+
+export tlsVersion12, tlsVersion13
+export TlsConfig, TlsStream
+export tls_validate_hostname, tls_validate_client_policy
+export tls_config_client, tls_config_server
+export tls_config_set_min_version, tls_config_set_verify, tls_config_set_ca, tls_config_free
+export tls_connect, tls_accept, tls_read, tls_write, tls_shutdown, tls_close

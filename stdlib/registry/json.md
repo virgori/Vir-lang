@@ -7,7 +7,10 @@ source:
     path: vir/json.vri
   - name: data.json
     path: vir/data/json.vri
-    notes: duplicate / alias path — public namespace is json
+    notes: internal implementation engine — public namespace is json
+  - name: json.json
+    path: vir/json/json.vri
+    notes: compatibility module preserving legacy raw helpers during deprecation window (STLB-ISS-0038)
   - name: json.slice
     path: vir/data/json_slice.vri
     notes: raw offset scanner only; never validates or serializes JSON
@@ -157,7 +160,8 @@ json
 | `json_stringify_pretty` | `json.pretty` | keep |
 | `json_null` … `json_object` | `json.null` … | keep |
 | `json_obj_get` / `set` | `json.get` / `set` | keep |
-| `json_arr_get` | `json.at` → `Option of (JsonValue)` | **behavior change** (D2) |
+| `json_obj_set` / `json_arr_push` | `json.set` / `json.push` | **relocated** to `json.json` compatibility module (STLB-ISS-0038) |
+| `json_arr_get` | `json.at` → `Option of (JsonValue)` | **behavior change** (D2); legacy `JsonValue` return preserved in `json.json` |
 | `as_int` … | `asInt` … | **rename** + snake alias |
 | `count` / `size` | `len` | **alias** → remove (D5) |
 | `json_obj_key_at` / `val_at` | `json.key` / `json.value` | **rename** + ns |

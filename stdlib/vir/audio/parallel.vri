@@ -1,0 +1,361 @@
+##
+ * stdlib/vir/audio/parallel.vri — VIR-SPC-0028 Opt-In Audio Executor & Parallel DSP
+ * =================================================================================
+ * Strictly adheres to VIR-SPC-0028 (explicit executor binding, serial reference
+ * executor parity, zero hidden global thread pool), VIR-SPC-0007 (pay-for-what-
+ * you-use: only linked when imported), VIR-SPC-0005 (explicit OS thread teardown,
+ * isolated per-worker bump arenas), and VIR-SPC-0020 (camelCase / PascalCase APIs).
+ ##
+module vir.audio.parallel
+
+include types
+include audio.math
+include audio.model
+include audio.resample
+import ThreadPool, thread_pool_new, thread_pool_submit,
+       thread_pool_wait_all, thread_pool_shutdown from thread.pool
+
+enum AudioExecutorKind:
+    Serial = 1,
+    ThreadPool = 2
+end.
+
+entity AudioExecutor:
+    kind: AudioExecutorKind,
+    workerCount: int,
+    pool: ThreadPool,
+    active: bool
+end.
+
+entity ParallelSliceTask:
+    startIdx: int,
+    endIdx: int,
+    workerId: int,
+    userCtx: int,
+    itemFn: int
+end.
+
+func emptyThreadPool() -> ThreadPool:
+    out ThreadPool(
+        num_workers: 0,
+        workers_buf: 0,
+        mtx: 0,
+        cv_work: 0,
+        cv_done: 0,
+        tasks_buf: 0,
+        queue_cap: 0,
+        queue_head: 0,
+        queue_tail: 0,
+        queue_len: 0,
+        active_tasks: 0,
+        total_done: 0,
+        shutdown: 1
+    )
+end.
+
+func audioExecutorSerial() -> AudioExecutor:
+    out AudioExecutor(
+        kind: AudioExecutorKind.Serial,
+        workerCount: 1,
+        pool: emptyThreadPool(),
+        active: true
+    )
+end.
+
+func audioExecutorCreate(workerCount: int) -> AudioExecutor:
+    if workerCount <= 1 do
+        out audioExecutorSerial()
+    end
+    var n = workerCount
+    if n > 16 do n = 16 end
+    let p = thread_pool_new(n)
+    if p.num_workers <= 0 do
+        out audioExecutorSerial()
+    end
+    out AudioExecutor(
+        kind: AudioExecutorKind.ThreadPool,
+        workerCount: p.num_workers,
+        pool: p,
+        active: true
+    )
+end.
+
+func audioExecutorWorkerCount(exec: &AudioExecutor) -> int:
+    if !exec.active do out 0 end
+    out exec.workerCount
+end.
+
+func audioExecutorIsParallel(exec: &AudioExecutor) -> bool:
+    out exec.active & exec.kind == AudioExecutorKind.ThreadPool & exec.workerCount > 1
+end.
+
+func audioExecutorSubmit:
+    ref exec: AudioExecutor
+    in  workFn: int
+        ctx: int
+    if !exec.active || workFn == 0 do out 0 end
+    if exec.kind == AudioExecutorKind.ThreadPool & exec.workerCount > 1 do
+        thread_pool_submit(exec.pool, workFn, ctx)
+    else
+        workFn(ctx)
+    end
+    out 0
+end.
+
+func audioExecutorWait(ref exec: AudioExecutor):
+    if !exec.active do out 0 end
+    if exec.kind == AudioExecutorKind.ThreadPool & exec.workerCount > 1 do
+        thread_pool_wait_all(exec.pool)
+    end
+    out 0
+end.
+
+func audioExecutorShutdown(ref exec: AudioExecutor):
+    if !exec.active do out 0 end
+    if exec.kind == AudioExecutorKind.ThreadPool & exec.workerCount > 1 do
+        thread_pool_shutdown(exec.pool)
+    end
+    exec.active = false
+    exec.workerCount = 0
+    out 0
+end.
+
+func audioParallelSliceEntry(rawTask: int) -> int:
+    let sliceTask = rawTask as ParallelSliceTask
+    let fn = sliceTask.itemFn
+    arena:
+        fn(sliceTask.startIdx, sliceTask.endIdx, sliceTask.workerId, sliceTask.userCtx)
+    end
+    out 0
+end.
+
+func audioParallelFor:
+    ref exec: AudioExecutor
+    in  totalItems: int
+        itemFn: int
+        userCtx: int
+    if !exec.active || totalItems <= 0 || itemFn == 0 do out 0 end
+    if exec.kind == AudioExecutorKind.Serial || exec.workerCount <= 1 || totalItems == 1 do
+        itemFn(0, totalItems, 0, userCtx)
+        out 0
+    end
+
+    var numSlices = exec.workerCount
+    if numSlices > totalItems do numSlices = totalItems end
+    let baseChunk = totalItems / numSlices
+    let rem = totalItems mod numSlices
+
+    arena:
+        var pos = 0
+        var w = 0
+        when w < numSlices loop
+            var sz = baseChunk
+            if w < rem do sz = sz + 1 end
+            let sliceTask = ParallelSliceTask(
+                startIdx: pos,
+                endIdx: pos + sz,
+                workerId: w,
+                userCtx: userCtx,
+                itemFn: itemFn
+            )
+            thread_pool_submit(exec.pool, audioParallelSliceEntry as int, sliceTask as int)
+            pos = pos + sz
+            w = w + 1
+        end
+        thread_pool_wait_all(exec.pool)
+    end
+    out 0
+end.
+
+entity ResampleParallelCtx:
+    srcSamples: ptr,
+    dstSamples: ptr,
+    lut: ptr,
+    channels: int,
+    srcFrames: int,
+    srcStride: int,
+    dstStride: int,
+    invRatio: float,
+    phasesF: float,
+    numPhases: int,
+    supportInt: int,
+    taps: int
+end.
+
+func resampleParallelSliceWorker:
+    in  startIdx: int
+        endIdx: int
+        workerId: int
+        rawCtx: int
+    let ctx = rawCtx as ResampleParallelCtx
+    let srcSamples = ctx.srcSamples
+    let dstSamples = ctx.dstSamples
+    let lut = ctx.lut
+    let srcFrames = ctx.srcFrames
+    let srcStride = ctx.srcStride
+    let dstStride = ctx.dstStride
+    let invRatio = ctx.invRatio
+    let phasesF = ctx.phasesF
+    let numPhases = ctx.numPhases
+    let supportInt = ctx.supportInt
+    let taps = ctx.taps
+
+    var ch = 0
+    when ch < ctx.channels loop
+        let srcChBase = ch * srcStride
+        let dstChBase = ch * dstStride
+        var outIdx = startIdx
+        when outIdx < endIdx loop
+            let srcPos = (outIdx as float) * invRatio
+            let center = mathFloor(srcPos) as int
+            let frac = srcPos - (center as float)
+            let phaseScaled = frac * phasesF
+            var p0 = mathFloor(phaseScaled) as int
+            if p0 < 0 do p0 = 0 end
+            if p0 >= numPhases do p0 = numPhases - 1 end
+            let alpha = phaseScaled - (p0 as float)
+            let base0 = p0 * taps
+            let base1 = (p0 + 1) * taps
+            let startK = center - supportInt
+
+            if startK >= 0 & startK + taps <= srcFrames do
+                # NEON f64x2 MIR_INTR_VEC_LERP_DOT_F64 inside every OS worker thread!
+                let sOff = srcChBase + startK
+                var acc = 0.0
+                var t = 0
+                when t < taps loop
+                    let w0: float = lut[base0 + t]
+                    let w1: float = lut[base1 + t]
+                    let sv: float = srcSamples[sOff + t]
+                    acc = acc + sv * (w0 + alpha * (w1 - w0))
+                    t = t + 1
+                end
+                dstSamples[dstChBase + outIdx] = acc
+            else
+                var acc = 0.0
+                var wSum = 0.0
+                var t = 0
+                when t < taps loop
+                    let k = startK + t
+                    if k >= 0 & k < srcFrames do
+                        let w0: float = lut[base0 + t]
+                        let w1: float = lut[base1 + t]
+                        let w = w0 + alpha * (w1 - w0)
+                        let sv: float = srcSamples[srcChBase + k]
+                        acc = acc + sv * w
+                        wSum = wSum + w
+                    end
+                    t = t + 1
+                end
+                if mathAbs(wSum) > 1.0e-12 do
+                    dstSamples[dstChBase + outIdx] = acc / wSum
+                else
+                    dstSamples[dstChBase + outIdx] = 0.0
+                end
+            end
+            outIdx = outIdx + 1
+        end
+        ch = ch + 1
+    end
+    out 0
+end.
+
+func polyphaseResampleParallel:
+    ref exec: AudioExecutor
+    in  src: &AudioBuffer
+        targetFrames: int
+        targetSampleRate: int
+        halfTaps: int
+        kaiserBeta: float
+        cutoffRatio: float
+    if !audioBufferIsValid(src) || src.frameCount <= 0 || targetFrames <= 0 || targetSampleRate <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if !audioExecutorIsParallel(exec) || targetFrames < 2048 do
+        out polyphaseResampleBuffer(src, targetFrames, targetSampleRate, halfTaps, kaiserBeta, cutoffRatio)
+    end
+    if targetFrames == src.frameCount do
+        let copy = audioBufferClone(src)
+        out AudioBuffer(
+            samples: copy.samples,
+            channels: copy.channels,
+            frameCount: copy.frameCount,
+            frameStride: copy.frameStride,
+            sampleRate: targetSampleRate,
+            layout: copy.layout
+        )
+    end
+
+    let dst = audioBufferCreate(src.channels, targetFrames, targetSampleRate)
+    let ratio = (targetFrames as float) / (src.frameCount as float)
+    let invRatio = (src.frameCount as float) / (targetFrames as float)
+    var cutoff = cutoffRatio
+    if ratio < 1.0 do cutoff = ratio * cutoffRatio end
+    if cutoff < 0.05 do cutoff = 0.05 end
+    if cutoff > 1.0 do cutoff = 1.0 end
+
+    var half = halfTaps
+    if half < 4 do half = 4 end
+    let support = (half as float) / cutoff
+    let supportInt = (mathCeil(support) as int) + 1
+    let taps = 2 * supportInt + 2
+    let numPhases = 256
+    let phasesF = numPhases as float
+    let invI0 = 1.0 / mathBesselI0(kaiserBeta)
+
+    arena:
+        let lut = allocFloatArray((numPhases + 1) * taps)
+        var p = 0
+        when p <= numPhases loop
+            let frac = (p as float) / phasesF
+            let rowBase = p * taps
+            var wSum = 0.0
+            var t = 0
+            when t < taps loop
+                let dist = frac - ((t - supportInt) as float)
+                let norm = dist / support
+                var w = 0.0
+                if mathAbs(norm) < 1.0 do
+                    let arg = kaiserBeta * mathSqrt(1.0 - norm * norm)
+                    let win = mathBesselI0(arg) * invI0
+                    w = cutoff * mathSinc(dist * cutoff) * win
+                end
+                lut[rowBase + t] = w
+                wSum = wSum + w
+                t = t + 1
+            end
+            if mathAbs(wSum) > 1.0e-12 do
+                let invSum = 1.0 / wSum
+                var t2 = 0
+                when t2 < taps loop
+                    let v: float = lut[rowBase + t2]
+                    lut[rowBase + t2] = v * invSum
+                    t2 = t2 + 1
+                end
+            end
+            p = p + 1
+        end
+
+        let ctx = ResampleParallelCtx(
+            srcSamples: src.samples,
+            dstSamples: dst.samples,
+            lut: lut,
+            channels: src.channels,
+            srcFrames: src.frameCount,
+            srcStride: src.frameStride,
+            dstStride: dst.frameStride,
+            invRatio: invRatio,
+            phasesF: phasesF,
+            numPhases: numPhases,
+            supportInt: supportInt,
+            taps: taps
+        )
+        audioParallelFor(exec, targetFrames, resampleParallelSliceWorker as int, ctx as int)
+    end
+    out dst
+end.
+
+export AudioExecutorKind, AudioExecutor
+export audioExecutorSerial, audioExecutorCreate, audioExecutorWorkerCount, audioExecutorIsParallel
+export audioExecutorSubmit, audioExecutorWait, audioExecutorShutdown
+export audioParallelFor, polyphaseResampleParallel

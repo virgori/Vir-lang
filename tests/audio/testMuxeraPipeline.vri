@@ -1,0 +1,142 @@
+##
+ * tests/audio/testMuxeraPipeline.vri — Muxera Native Pipeline & Negative Tests
+ * =============================================================================
+ * Verifies PCM codecs (U8/S16Le/S24Le/S32Le/F32Le), RIFF/WAV mux/probe/demux,
+ * rational TimeBase rescaling, Kaiser resampler accuracy, channel remixing,
+ * end-to-end transcodeWav, and malformed/truncated container guards.
+ ##
+include types
+include muxera
+
+func assertClose(actual: float, expected: float, tol: float, label: &string):
+    let diff = mathAbs(actual - expected)
+    if !mathIsFinite(actual) || !mathIsFinite(expected) || !mathIsFinite(tol) || tol < 0.0 || diff > tol do
+        print("FAIL ")
+        print(label)
+        print("\n")
+        panic(label)
+    end
+end.
+
+func assertTrue(cond: bool, label: &string):
+    if !cond do
+        print("FAIL ")
+        print(label)
+        print("\n")
+        panic(label)
+    end
+end.
+
+func checkWavCodecRoundtrip(src: &AudioBuffer, codec: MediaCodec, tol: float, label: &string):
+    var wav = wavMux(src, codec)
+    assertTrue(wav.length > 44, label)
+    let probe = wavProbe(wav)
+    assertTrue(probe.errorKind == MediaErrorKind.None, label)
+    assertTrue(probe.stream.codec == codec, label)
+    assertTrue(probe.stream.sampleRate == src.sampleRate, label)
+    assertTrue(probe.stream.channels == src.channels, label)
+    assertTrue(probe.stream.frameCount == src.frameCount, label)
+
+    var frame = wavDemux(wav)
+    assertTrue(mediaFrameIsOk(frame), label)
+    assertTrue(frame.audio.frameCount == src.frameCount, label)
+
+    var maxErr = 0.0
+    var ch = 0
+    when ch < src.channels loop
+        var f = 0
+        when f < src.frameCount loop
+            let e = mathAbs(audioBufferGet(src, ch, f) - audioBufferGet(frame.audio, ch, f))
+            if e > maxErr do maxErr = e end
+            f = f + 1
+        end
+        ch = ch + 1
+    end
+    assertClose(maxErr, 0.0, tol, label)
+end.
+
+func main:
+    # 1. Rational TimeBase rescaling
+    let tb48k = TimeBase(num: 1, den: 48000)
+    let tbMs = TimeBase(num: 1, den: 1000)
+    assertTrue(timeBaseRescale(48000, tb48k, tbMs) == 1000, "tb_1s_ms")
+    assertTrue(timeBaseRescale(24000, tb48k, tbMs) == 500, "tb_half_s_ms")
+
+    # 2. Build stereo 16 kHz test signal
+    let sr = 16000
+    let frames = 640
+    var stereo = audioBufferCreate(2, frames, sr)
+    var i = 0
+    when i < frames loop
+        let t = (i as float) / (sr as float)
+        let left = 0.75 * mathSin(mathTwoPi * 440.0 * t)
+        let right = -0.50 * mathCos(mathTwoPi * 660.0 * t)
+        audioBufferSet(stereo, 0, i, left)
+        audioBufferSet(stereo, 1, i, right)
+        i = i + 1
+    end
+
+    # 3. All 5 PCM codecs round-trip through RIFF/WAV
+    checkWavCodecRoundtrip(stereo, MediaCodec.PcmU8, 0.02, "wav_u8")
+    checkWavCodecRoundtrip(stereo, MediaCodec.PcmS16Le, 1.0e-4, "wav_s16le")
+    checkWavCodecRoundtrip(stereo, MediaCodec.PcmS24Le, 1.0e-6, "wav_s24le")
+    checkWavCodecRoundtrip(stereo, MediaCodec.PcmS32Le, 1.0e-8, "wav_s32le")
+    checkWavCodecRoundtrip(stereo, MediaCodec.PcmF32Le, 1.0e-6, "wav_f32le")
+
+    # 4. Kaiser windowed-sinc resampler: 16 kHz -> 24 kHz sine wave fidelity
+    let rCfg = resampleDefaultConfig(24000)
+    var up = resampleAudio(stereo, rCfg)
+    assertTrue(up.sampleRate == 24000, "resample_rate")
+    assertTrue(up.frameCount == 960, "resample_frame_count")
+    var interiorMaxErr = 0.0
+    var k = 64
+    when k < 896 loop
+        let t = (k as float) / 24000.0
+        let expectedLeft = 0.75 * mathSin(mathTwoPi * 440.0 * t)
+        let actualLeft = audioBufferGet(up, 0, k)
+        let err = mathAbs(actualLeft - expectedLeft)
+        if err > interiorMaxErr do interiorMaxErr = err end
+        k = k + 1
+    end
+    assertClose(interiorMaxErr, 0.0, 2.0e-3, "resample_sinc_accuracy")
+
+    # 5. End-to-end transcodeWav: stereo 16 kHz S16Le -> mono 24 kHz F32Le
+    var srcWav = wavMux(stereo, MediaCodec.PcmS16Le)
+    let plan = AudioTranscodePlan(
+        targetSampleRate: 24000,
+        targetChannels: 1,
+        targetCodec: MediaCodec.PcmF32Le,
+        resampleHalfTaps: 16,
+        kaiserBeta: 7.0
+    )
+    var tx = transcodeWav(srcWav, plan)
+    assertTrue(tx.errorKind == MediaErrorKind.None, "transcode_ok")
+    assertTrue(tx.outputStream.sampleRate == 24000, "transcode_sr")
+    assertTrue(tx.outputStream.channels == 1, "transcode_mono")
+    assertTrue(tx.outputStream.codec == MediaCodec.PcmF32Le, "transcode_codec")
+    var txFrame = wavDemux(tx.wavBytes)
+    assertTrue(mediaFrameIsOk(txFrame), "transcode_demux_ok")
+    assertTrue(txFrame.audio.channels == 1 & txFrame.audio.frameCount == 960, "transcode_demux_shape")
+
+    # 6. Negative tests: truncated WAV, corrupted RIFF magic, unsupported format tag
+    var shortBuf = byteBufferCreate(20)
+    let shortProbe = wavProbe(shortBuf)
+    assertTrue(shortProbe.errorKind == MediaErrorKind.TruncatedData, "neg_truncated_wav")
+
+    var badMagic = wavMux(stereo, MediaCodec.PcmS16Le)
+    byteBufferWriteU8(badMagic, 0, 88)
+    let magicProbe = wavProbe(badMagic)
+    assertTrue(magicProbe.errorKind == MediaErrorKind.MalformedHeader, "neg_bad_magic")
+
+    var badFmt = wavMux(stereo, MediaCodec.PcmS16Le)
+    byteBufferWriteU16Le(badFmt, 20, 7)
+    let fmtProbe = wavProbe(badFmt)
+    assertTrue(fmtProbe.errorKind == MediaErrorKind.UnsupportedFormat, "neg_unsupported_codec")
+
+    var badTx = transcodeWav(badMagic, plan)
+    assertTrue(badTx.errorKind == MediaErrorKind.MalformedHeader, "neg_transcode_rejects_bad")
+
+    # Cleanup
+    print("MUXERA_PIPELINE_PASS\n")
+    out 0
+end.

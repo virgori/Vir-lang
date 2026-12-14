@@ -1,0 +1,641 @@
+##
+ * vir/gpu/metal.vri — Native Metal GPU Compute Provider
+ * ====================================================
+ * Verified native Metal execution provider for Apple Silicon (macOS arm64).
+ * Interacts directly with Metal framework and Objective-C runtime via FFI.
+ * Zero external C wrapper dependencies.
+ *
+ * Implements VIRC-PLN-0069 and resolves VIRC-ISS-0092.
+ ##
+
+include types
+import String, str_new from string.legacy
+
+extern from "/System/Library/Frameworks/Metal.framework/Metal" func MTLCreateSystemDefaultDevice() -> ptr
+extern from "/usr/lib/libobjc.A.dylib" func sel_registerName(name: ptr) -> ptr
+extern from "/usr/lib/libobjc.A.dylib" func objc_getClass(name: ptr) -> ptr
+extern from "/usr/lib/libobjc.A.dylib" func objc_msgSend(obj: ptr, sel: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr) -> ptr
+extern from "/usr/lib/libSystem.B.dylib" func puts(s: ptr) -> int
+
+entity MetalDevice:
+    device_ptr: ptr,
+    queue_ptr:  ptr,
+    name:       string
+end.
+
+entity MetalBuffer:
+    buf_ptr:  ptr,
+    data_ptr: ptr,
+    size:     int
+end.
+
+entity MetalPipeline:
+    pipeline_ptr: ptr,
+    name:         string
+end.
+
+entity MetalSize:
+    width:  int,
+    height: int,
+    depth:  int
+end.
+
+var g_metal_initialized: bool = false
+var g_metal_device: MetalDevice
+var g_sel_queue: ptr = 0 as ptr
+var g_sel_new_buf: ptr = 0 as ptr
+var g_sel_contents: ptr = 0 as ptr
+var g_sel_cmd_buf: ptr = 0 as ptr
+var g_sel_encoder: ptr = 0 as ptr
+var g_sel_set_pipe: ptr = 0 as ptr
+var g_sel_set_buf: ptr = 0 as ptr
+var g_sel_set_bytes: ptr = 0 as ptr
+var g_sel_dispatch: ptr = 0 as ptr
+var g_sel_end_enc: ptr = 0 as ptr
+var g_sel_commit: ptr = 0 as ptr
+var g_sel_wait: ptr = 0 as ptr
+var g_sel_utf8: ptr = 0 as ptr
+var g_sel_new_lib: ptr = 0 as ptr
+var g_sel_new_fn: ptr = 0 as ptr
+var g_sel_new_pipe: ptr = 0 as ptr
+var g_sel_release: ptr = 0 as ptr
+var g_sel_new_buf_no_copy: ptr = 0 as ptr
+var g_cls_nsstring: ptr = 0 as ptr
+
+func _metal_init_selectors:
+    if g_sel_queue != (0 as ptr) do out 0 end
+    g_sel_queue = sel_registerName("newCommandQueue\0" as ptr)
+    g_sel_new_buf = sel_registerName("newBufferWithLength:options:\0" as ptr)
+    g_sel_contents = sel_registerName("contents\0" as ptr)
+    g_sel_cmd_buf = sel_registerName("commandBuffer\0" as ptr)
+    g_sel_encoder = sel_registerName("computeCommandEncoder\0" as ptr)
+    g_sel_set_pipe = sel_registerName("setComputePipelineState:\0" as ptr)
+    g_sel_set_buf = sel_registerName("setBuffer:offset:atIndex:\0" as ptr)
+    g_sel_set_bytes = sel_registerName("setBytes:length:atIndex:\0" as ptr)
+    g_sel_dispatch = sel_registerName("dispatchThreads:threadsPerThreadgroup:\0" as ptr)
+    g_sel_end_enc = sel_registerName("endEncoding\0" as ptr)
+    g_sel_commit = sel_registerName("commit\0" as ptr)
+    g_sel_wait = sel_registerName("waitUntilCompleted\0" as ptr)
+    g_sel_utf8 = sel_registerName("stringWithUTF8String:\0" as ptr)
+    g_sel_new_lib = sel_registerName("newLibraryWithSource:options:error:\0" as ptr)
+    g_sel_new_fn = sel_registerName("newFunctionWithName:\0" as ptr)
+    g_sel_new_pipe = sel_registerName("newComputePipelineStateWithFunction:error:\0" as ptr)
+    g_sel_release = sel_registerName("release\0" as ptr)
+    g_sel_new_buf_no_copy = sel_registerName("newBufferWithBytesNoCopy:length:options:deallocator:\0" as ptr)
+    g_cls_nsstring = objc_getClass("NSString\0" as ptr)
+    out 0
+end.
+
+var g_metal_avail_checked: bool = false
+var g_metal_avail_result: bool = false
+
+# Check if Metal GPU runtime is available on host
+func metal_is_available() -> bool:
+    if g_metal_avail_checked do
+        out g_metal_avail_result
+    end
+    let dev = MTLCreateSystemDefaultDevice()
+    g_metal_avail_result = dev != (0 as ptr)
+    g_metal_avail_checked = true
+    out g_metal_avail_result
+end.
+
+# Initialize primary Metal device and command queue
+func metal_init() -> &MetalDevice:
+    if g_metal_initialized do
+        out &g_metal_device
+    end
+
+    _metal_init_selectors()
+    let dev = MTLCreateSystemDefaultDevice()
+    if dev == (0 as ptr) do
+        out &g_metal_device
+    end
+
+    let queue = objc_msgSend(dev, g_sel_queue, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    g_metal_device = MetalDevice(device_ptr: dev, queue_ptr: queue, name: "Apple Metal GPU")
+    g_metal_initialized = true
+
+    out &g_metal_device
+end.
+
+# Allocate shared unified memory buffer on GPU
+func metal_alloc_buffer(dev: &MetalDevice, size_bytes: int) -> MetalBuffer:
+    _metal_init_selectors()
+    if dev.device_ptr == (0 as ptr) do
+        out MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: size_bytes)
+    end
+
+    let buf = objc_msgSend(dev.device_ptr, g_sel_new_buf, size_bytes as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let contents = objc_msgSend(buf, g_sel_contents, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    out MetalBuffer(buf_ptr: buf, data_ptr: contents, size: size_bytes)
+end.
+
+# Wrap existing host/mmap memory into a shared unified memory buffer on GPU without copying
+func metal_alloc_buffer_no_copy(dev: &MetalDevice, host_ptr: ptr, size_bytes: int) -> MetalBuffer:
+    _metal_init_selectors()
+    if dev.device_ptr == (0 as ptr) || host_ptr == (0 as ptr) || size_bytes <= 0 do
+        out MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    end
+
+    # Apple contract for newBufferWithBytesNoCopy: pointer and length must be page-aligned
+    # (16 KiB on Apple Silicon). Enforce it fail-closed instead of relying on driver leniency.
+    if ((host_ptr as int) mod 16384) != 0 || (size_bytes mod 16384) != 0 do
+        out MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    end
+
+    let buf = objc_msgSend(dev.device_ptr, g_sel_new_buf_no_copy, host_ptr, size_bytes as ptr, 0 as ptr, 0 as ptr)
+    if buf == (0 as ptr) do
+        out MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    end
+    let contents = objc_msgSend(buf, g_sel_contents, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    # Zero-copy guarantee: the buffer must alias the caller's memory. If the driver silently
+    # substituted a copy, host writes would be invisible to the GPU, so reject it.
+    if contents != host_ptr do
+        objc_msgSend(buf, g_sel_release, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        out MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+    end
+    out MetalBuffer(buf_ptr: buf, data_ptr: contents, size: size_bytes)
+end.
+
+# Free Metal device buffer according to Apple ownership rules ([MTLBuffer release])
+func metal_free_buffer(buf_ptr: ptr):
+    if buf_ptr != (0 as ptr) do
+        _metal_init_selectors()
+        objc_msgSend(buf_ptr, g_sel_release, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+end.
+
+# Compile MSL compute source into an MTLLibrary
+func metal_compile_library(dev: &MetalDevice, msl_source_ptr: ptr) -> ptr:
+    _metal_init_selectors()
+    if dev.device_ptr == (0 as ptr) || msl_source_ptr == (0 as ptr) do out 0 as ptr end
+
+    let ns_src = objc_msgSend(g_cls_nsstring, g_sel_utf8, msl_source_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    var err: ptr = 0 as ptr
+    let lib = objc_msgSend(dev.device_ptr, g_sel_new_lib, ns_src, 0 as ptr, (&err) as ptr, 0 as ptr)
+    if lib == (0 as ptr) & err != (0 as ptr) do
+        let sel_loc = sel_registerName("localizedDescription\0" as ptr)
+        let sel_cStr = sel_registerName("UTF8String\0" as ptr)
+        let desc = objc_msgSend(err, sel_loc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        let c_str = objc_msgSend(desc, sel_cStr, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        puts(c_str)
+    end
+    out lib
+end.
+
+# Create a compute pipeline state from library and kernel function name
+func metal_create_pipeline(dev: &MetalDevice, lib: ptr, func_name_ptr: ptr) -> MetalPipeline:
+    _metal_init_selectors()
+    if dev.device_ptr == (0 as ptr) || lib == (0 as ptr) || func_name_ptr == (0 as ptr) do
+        out MetalPipeline(pipeline_ptr: 0 as ptr, name: "none")
+    end
+
+    let ns_fn = objc_msgSend(g_cls_nsstring, g_sel_utf8, func_name_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let fn = objc_msgSend(lib, g_sel_new_fn, ns_fn, 0 as ptr, 0 as ptr, 0 as ptr)
+    if fn == (0 as ptr) do
+        out MetalPipeline(pipeline_ptr: 0 as ptr, name: "none")
+    end
+
+    var err: ptr = 0 as ptr
+    let p = objc_msgSend(dev.device_ptr, g_sel_new_pipe, fn, 0 as ptr, (&err) as ptr, 0 as ptr)
+    objc_msgSend(fn, g_sel_release, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    out MetalPipeline(pipeline_ptr: p, name: "q8_0_gemv_metal")
+end.
+
+func metal_get_q8_msl_source() -> ptr:
+    out "
+#include <metal_stdlib>
+using namespace metal;
+
+inline float f64_bits_to_f32(ulong u) {
+    if (u == 0) return 0.0f;
+    uint sign = (u >> 63) & 1;
+    uint raw_exp = uint((u >> 52) & 0x7FF);
+    ulong frac = u & 0x000FFFFFFFFFFFFFul;
+    if (raw_exp == 0x7FF) {
+        if (frac != 0) {
+            uint f32_frac = uint(frac >> 29);
+            uint f32_bits = (sign << 31) | (0xFF << 23) | (f32_frac ? f32_frac : (1 << 22));
+            return as_type<float>(f32_bits);
+        }
+        return sign ? -INFINITY : INFINITY;
+    }
+    int exp = int(raw_exp) - 1023;
+    if (exp < -126) return 0.0f;
+    if (exp > 127) return sign ? -INFINITY : INFINITY;
+    uint f32_exp = uint(exp + 127);
+    uint f32_frac = uint(frac >> 29);
+    uint f32_bits = (sign << 31) | (f32_exp << 23) | f32_frac;
+    return as_type<float>(f32_bits);
+}
+
+kernel void q8_0_gemv_metal(
+    device const uchar* matrix       [[buffer(0)]],
+    device const float* activations [[buffer(1)]],
+    device float* output            [[buffer(2)]],
+    constant uint& rows             [[buffer(3)]],
+    constant uint& columns          [[buffer(4)]],
+    constant uint& row_stride_bytes [[buffer(5)]],
+    constant ulong& matrix_offset   [[buffer(6)]],
+    uint row                        [[thread_position_in_grid]]
+) {
+    if (row >= rows) return;
+    device const uchar* row_ptr = matrix + ulong(matrix_offset) + ulong(row) * ulong(row_stride_bytes);
+    uint block_count = columns / 32;
+    float total = 0.0f;
+
+    for (uint b = 0; b < block_count; b++) {
+        device const uchar* blk = row_ptr + b * 40;
+        ulong scale_u = *(device const ulong*)blk;
+        float scale = f64_bits_to_f32(scale_u);
+        float bsum = 0.0f;
+        uint act_base = b * 32;
+
+        for (uint e = 0; e < 32; e++) {
+            char q = (char)blk[8 + e];
+            bsum += (float)q * activations[act_base + e];
+        }
+        total += bsum * scale;
+    }
+
+    uint rem = columns % 32;
+    if (rem > 0) {
+        device const uchar* blk = row_ptr + block_count * 40;
+        ulong scale_u = *(device const ulong*)blk;
+        float scale = f64_bits_to_f32(scale_u);
+        float bsum = 0.0f;
+        uint act_base = block_count * 32;
+
+        for (uint e = 0; e < rem; e++) {
+            char q = (char)blk[8 + e];
+            bsum += (float)q * activations[act_base + e];
+        }
+        total += bsum * scale;
+    }
+
+    output[row] = total;
+}
+
+inline ulong f32_to_f64_bits(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7FFFFFFF) == 0) {
+        return (ulong(u) << 32);
+    }
+    ulong sign = (ulong(u >> 31) & 1ul);
+    uint exp_field = (u >> 23) & 0xFF;
+    ulong frac = ulong(u & 0x7FFFFFul);
+    if (exp_field == 0xFF) {
+        return (sign << 63) | (0x7FFul << 52) | (frac << 29);
+    }
+    int exp = int(exp_field) - 127;
+    ulong f64_exp = ulong(exp + 1023);
+    ulong f64_frac = frac << 29;
+    return (sign << 63) | (f64_exp << 52) | f64_frac;
+}
+
+kernel void q8_0_gemv_f64_metal(
+    device const uchar* matrix       [[buffer(0)]],
+    device const ulong* activations [[buffer(1)]],
+    device ulong* output            [[buffer(2)]],
+    constant uint& rows             [[buffer(3)]],
+    constant uint& columns          [[buffer(4)]],
+    constant uint& row_stride_bytes [[buffer(5)]],
+    constant ulong& matrix_offset   [[buffer(6)]],
+    uint row                        [[thread_position_in_grid]]
+) {
+    if (row >= rows) return;
+    device const uchar* row_ptr = matrix + ulong(matrix_offset) + ulong(row) * ulong(row_stride_bytes);
+    uint block_count = columns / 32;
+    float total = 0.0f;
+
+    for (uint b = 0; b < block_count; b++) {
+        device const uchar* blk = row_ptr + b * 40;
+        ulong scale_u = *(device const ulong*)blk;
+        float scale = f64_bits_to_f32(scale_u);
+        float bsum = 0.0f;
+        uint act_base = b * 32;
+
+        for (uint e = 0; e < 32; e++) {
+            char q = (char)blk[8 + e];
+            float act = f64_bits_to_f32(activations[act_base + e]);
+            bsum += (float)q * act;
+        }
+        total += bsum * scale;
+    }
+
+    uint rem = columns % 32;
+    if (rem > 0) {
+        device const uchar* blk = row_ptr + block_count * 40;
+        ulong scale_u = *(device const ulong*)blk;
+        float scale = f64_bits_to_f32(scale_u);
+        float bsum = 0.0f;
+        uint act_base = block_count * 32;
+
+        for (uint e = 0; e < rem; e++) {
+            char q = (char)blk[8 + e];
+            float act = f64_bits_to_f32(activations[act_base + e]);
+            bsum += (float)q * act;
+        }
+        total += bsum * scale;
+    }
+
+    output[row] = f32_to_f64_bits(total);
+}
+\0" as ptr
+end.
+
+var g_metal_q8_pipeline: MetalPipeline
+var g_metal_q8_ready: bool = false
+
+func metal_get_q8_pipeline(dev: &MetalDevice) -> &MetalPipeline:
+    if g_metal_q8_ready do
+        out &g_metal_q8_pipeline
+    end
+    let src = metal_get_q8_msl_source()
+    let lib = metal_compile_library(dev, src)
+    g_metal_q8_pipeline = metal_create_pipeline(dev, lib, "q8_0_gemv_metal\0" as ptr)
+    if lib != (0 as ptr) do
+        objc_msgSend(lib, g_sel_release, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+    g_metal_q8_ready = g_metal_q8_pipeline.pipeline_ptr != (0 as ptr)
+    out &g_metal_q8_pipeline
+end.
+
+var g_metal_q8_f64_pipeline: MetalPipeline
+var g_metal_q8_f64_ready: bool = false
+
+func metal_get_q8_f64_pipeline(dev: &MetalDevice) -> &MetalPipeline:
+    if g_metal_q8_f64_ready do
+        out &g_metal_q8_f64_pipeline
+    end
+    let src = metal_get_q8_msl_source()
+    let lib = metal_compile_library(dev, src)
+    g_metal_q8_f64_pipeline = metal_create_pipeline(dev, lib, "q8_0_gemv_f64_metal\0" as ptr)
+    if lib != (0 as ptr) do
+        objc_msgSend(lib, g_sel_release, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
+    g_metal_q8_f64_ready = g_metal_q8_f64_pipeline.pipeline_ptr != (0 as ptr)
+    out &g_metal_q8_f64_pipeline
+end.
+
+# Release all Metal GPU runtime contexts according to Apple ownership rules
+func metal_shutdown():
+    if !g_metal_initialized do out 0 end
+    _metal_init_selectors()
+    if g_metal_q8_ready do
+        if g_metal_q8_pipeline.pipeline_ptr != (0 as ptr) do
+            objc_msgSend(g_metal_q8_pipeline.pipeline_ptr, g_sel_release, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+            g_metal_q8_pipeline.pipeline_ptr = 0 as ptr
+        end
+        g_metal_q8_ready = false
+    end
+    if g_metal_q8_f64_ready do
+        if g_metal_q8_f64_pipeline.pipeline_ptr != (0 as ptr) do
+            objc_msgSend(g_metal_q8_f64_pipeline.pipeline_ptr, g_sel_release, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+            g_metal_q8_f64_pipeline.pipeline_ptr = 0 as ptr
+        end
+        g_metal_q8_f64_ready = false
+    end
+    if g_metal_device.queue_ptr != (0 as ptr) do
+        objc_msgSend(g_metal_device.queue_ptr, g_sel_release, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        g_metal_device.queue_ptr = 0 as ptr
+    end
+    if g_metal_device.device_ptr != (0 as ptr) do
+        g_metal_device.device_ptr = 0 as ptr
+    end
+    g_metal_initialized = false
+    out 0
+end.
+
+# Dispatch Q8_0 GEMV with offset and input validation on Metal GPU
+func metal_dispatch_q8_gemv_ext:
+    in
+        dev:           &MetalDevice
+        matrix_buf:    &MetalBuffer
+        matrix_offset: int
+        act_buf:       &MetalBuffer
+        out_buf:       &MetalBuffer
+        rows:          int
+        cols:          int
+        stride_bytes:  int
+
+    if rows <= 0 || cols <= 0 || stride_bytes <= 0 || matrix_offset < 0 do
+        out 0
+    end
+    if matrix_buf.buf_ptr == (0 as ptr) || act_buf.buf_ptr == (0 as ptr) || out_buf.buf_ptr == (0 as ptr) do
+        out 0
+    end
+    if matrix_buf.size <= 0 || act_buf.size <= 0 || out_buf.size <= 0 do
+        out 0
+    end
+    # Metal uint32 argument narrowing constraint (passed via setBytes:length:4)
+    if rows > 4294967295 || cols > 4294967295 || stride_bytes > 4294967295 do
+        out 0
+    end
+
+    if cols > (9223372036854775807 - 31) do out 0 end
+    let blocks_per_row = (cols + 31) / 32
+    if blocks_per_row > (9223372036854775807 / 40) do out 0 end
+    let min_stride = blocks_per_row * 40
+    if stride_bytes < min_stride do out 0 end
+
+    if rows > (9223372036854775807 / stride_bytes) do out 0 end
+    let total_matrix_bytes = rows * stride_bytes
+    if matrix_offset >= matrix_buf.size do out 0 end
+    if total_matrix_bytes > (matrix_buf.size - matrix_offset) do out 0 end
+    if cols * 4 > act_buf.size do out 0 end
+    if rows * 4 > out_buf.size do out 0 end
+
+    _metal_init_selectors()
+    if dev.queue_ptr == (0 as ptr) do out 0 end
+
+    let pipe = metal_get_q8_pipeline(dev)
+    if pipe.pipeline_ptr == (0 as ptr) do out 0 end
+
+    let cmd_buf = objc_msgSend(dev.queue_ptr, g_sel_cmd_buf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let encoder = objc_msgSend(cmd_buf, g_sel_encoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(encoder, g_sel_set_pipe, pipe.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, matrix_buf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, act_buf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, out_buf.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+
+    var c_rows = rows
+    var c_cols = cols
+    var c_stride = stride_bytes
+    var c_offset = matrix_offset
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_rows) as ptr, 4 as ptr, 3 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_cols) as ptr, 4 as ptr, 4 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_stride) as ptr, 4 as ptr, 5 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_offset) as ptr, 8 as ptr, 6 as ptr, 0 as ptr)
+
+    var grid = MetalSize(width: rows, height: 1, depth: 1)
+    var group = MetalSize(width: 64, height: 1, depth: 1)
+    if rows < 64 do
+        if rows > 0 do
+            group.width = rows
+        else
+            group.width = 1
+        end
+    end
+
+    objc_msgSend(encoder, g_sel_dispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_end_enc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmd_buf, g_sel_commit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmd_buf, g_sel_wait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    out 1
+end.
+
+# Dispatch Q8_0 GEMV on Metal GPU (convenience wrapper with 0 offset)
+func metal_dispatch_q8_gemv:
+    in
+        dev:          &MetalDevice
+        matrix_buf:   &MetalBuffer
+        act_buf:      &MetalBuffer
+        out_buf:      &MetalBuffer
+        rows:         int
+        cols:         int
+        stride_bytes: int
+
+    out metal_dispatch_q8_gemv_ext(dev, matrix_buf, 0, act_buf, out_buf, rows, cols, stride_bytes)
+end.
+
+# Dispatch Q8_0 GEMV with Float64 activations and outputs on Metal GPU
+func metal_dispatch_q8_gemv_f64_ext:
+    in
+        dev:           &MetalDevice
+        matrix_buf:    &MetalBuffer
+        matrix_offset: int
+        act_buf:       &MetalBuffer
+        out_buf:       &MetalBuffer
+        rows:          int
+        cols:          int
+        stride_bytes:  int
+
+    if rows <= 0 || cols <= 0 || stride_bytes <= 0 || matrix_offset < 0 do
+        out 0
+    end
+    if matrix_buf.buf_ptr == (0 as ptr) || act_buf.buf_ptr == (0 as ptr) || out_buf.buf_ptr == (0 as ptr) do
+        out 0
+    end
+    if matrix_buf.size <= 0 || act_buf.size <= 0 || out_buf.size <= 0 do
+        out 0
+    end
+    # Metal uint32 argument narrowing constraint (passed via setBytes:length:4)
+    if rows > 4294967295 || cols > 4294967295 || stride_bytes > 4294967295 do
+        out 0
+    end
+
+    if cols > (9223372036854775807 - 31) do out 0 end
+    let blocks_per_row = (cols + 31) / 32
+    if blocks_per_row > (9223372036854775807 / 40) do out 0 end
+    let min_stride = blocks_per_row * 40
+    if stride_bytes < min_stride do out 0 end
+
+    if rows > (9223372036854775807 / stride_bytes) do out 0 end
+    let total_matrix_bytes = rows * stride_bytes
+    if matrix_offset >= matrix_buf.size do out 0 end
+    if total_matrix_bytes > (matrix_buf.size - matrix_offset) do out 0 end
+    if cols * 8 > act_buf.size do out 0 end
+    if rows * 8 > out_buf.size do out 0 end
+
+    _metal_init_selectors()
+    if dev.queue_ptr == (0 as ptr) do out 0 end
+
+    let pipe = metal_get_q8_f64_pipeline(dev)
+    if pipe.pipeline_ptr == (0 as ptr) do out 0 end
+
+    let cmd_buf = objc_msgSend(dev.queue_ptr, g_sel_cmd_buf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let encoder = objc_msgSend(cmd_buf, g_sel_encoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(encoder, g_sel_set_pipe, pipe.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, matrix_buf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, act_buf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, out_buf.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+
+    var c_rows = rows
+    var c_cols = cols
+    var c_stride = stride_bytes
+    var c_offset = matrix_offset
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_rows) as ptr, 4 as ptr, 3 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_cols) as ptr, 4 as ptr, 4 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_stride) as ptr, 4 as ptr, 5 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_offset) as ptr, 8 as ptr, 6 as ptr, 0 as ptr)
+
+    var grid = MetalSize(width: rows, height: 1, depth: 1)
+    var group = MetalSize(width: 64, height: 1, depth: 1)
+    if rows < 64 do
+        if rows > 0 do
+            group.width = rows
+        else
+            group.width = 1
+        end
+    end
+
+    objc_msgSend(encoder, g_sel_dispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_end_enc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmd_buf, g_sel_commit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmd_buf, g_sel_wait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    out 1
+end.
+
+# Dispatch Q8_0 GEMV with Float64 activations and outputs on Metal GPU (convenience wrapper with 0 offset)
+func metal_dispatch_q8_gemv_f64:
+    in
+        dev:          &MetalDevice
+        matrix_buf:   &MetalBuffer
+        act_buf:      &MetalBuffer
+        out_buf:      &MetalBuffer
+        rows:         int
+        cols:         int
+        stride_bytes: int
+
+    out metal_dispatch_q8_gemv_f64_ext(dev, matrix_buf, 0, act_buf, out_buf, rows, cols, stride_bytes)
+end.
+
+# Dispatch a 2D Compute Kernel on Metal GPU (e.g., Framebuffer Raymarching / Image Processing)
+func metalDispatchKernel2d:
+    in
+        dev:    &MetalDevice
+        pipe:   &MetalPipeline
+        buf0:   &MetalBuffer
+        width:  int
+        height: int
+
+    _metal_init_selectors()
+    if dev.queue_ptr == (0 as ptr) || pipe.pipeline_ptr == (0 as ptr) || buf0.buf_ptr == (0 as ptr) do
+        out 0
+    end
+
+    let cmd_buf = objc_msgSend(dev.queue_ptr, g_sel_cmd_buf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let encoder = objc_msgSend(cmd_buf, g_sel_encoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(encoder, g_sel_set_pipe, pipe.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, buf0.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    var c_width = width
+    var c_height = height
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_width) as ptr, 4 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_height) as ptr, 4 as ptr, 2 as ptr, 0 as ptr)
+
+    var grid = MetalSize(width: width, height: height, depth: 1)
+    var group = MetalSize(width: 16, height: 16, depth: 1)
+    objc_msgSend(encoder, g_sel_dispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_end_enc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmd_buf, g_sel_commit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmd_buf, g_sel_wait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    out 1
+end.
+
+export MetalDevice, MetalBuffer, MetalPipeline, MetalSize
+export metal_is_available, metal_init, metal_alloc_buffer, metal_alloc_buffer_no_copy, metal_free_buffer, metal_shutdown
+export metal_compile_library, metal_create_pipeline
+export metal_get_q8_pipeline, metal_get_q8_f64_pipeline
+export metal_dispatch_q8_gemv, metal_dispatch_q8_gemv_ext
+export metal_dispatch_q8_gemv_f64, metal_dispatch_q8_gemv_f64_ext, metalDispatchKernel2d
+export metal_get_q8_msl_source

@@ -1,0 +1,409 @@
+# Parameterized construction. All non-raw identifiers pass an allow-list.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import str_byte_len, str_from_bytes, str_free from string.legacy
+import Result from result
+import utf8_is_valid from str.unicode
+import SqlDialect, SqlType, SqlErrorCode, SqlError, SqlValue, SqlStatement from sql.core
+import sqlCopy, sqlAppend, sqlTake, sqlIntegerText, sqlPayload, sqlCloneValue, sqlReleaseValue, sqlReleaseParameters, sqlQuoteIdentifier from sql.core
+import SqlAst, sqlRender, sqlTokenSlot from sql.syntax
+import sqlParseWithDepth from sql.parser
+
+enum SqlOperator:
+    Equal = 1
+    NotEqual = 2
+    Less = 3
+    LessEqual = 4
+    Greater = 5
+    GreaterEqual = 6
+    Like = 7
+    NotLike = 8
+end.
+
+enum SqlOrder:
+    Ascending = 1
+    Descending = 2
+end.
+
+entity SqlBuilder:
+    operation: int
+    tableName: string
+    projection: Buffer
+    assignments: Buffer
+    insertValues: Buffer
+    predicates: Buffer
+    ordering: Buffer
+    joins: Buffer
+    returned: Buffer
+    definitions: Buffer
+    parameters: Buffer
+    limitCount: int
+    offsetCount: int
+    errorNumber: int
+    errorText: string
+    nestingBudget: int
+    temporaryTable: bool
+
+    method column(name: string):
+        if this.operation != 1 do sqlBuilderError(this, 7, "column is only valid on SELECT"); out end
+        if !sqlBuilderColumn(this.projection, name, true) do sqlBuilderError(this, 6, "invalid column identifier") end
+    end
+    method set(name: string, value: SqlValue):
+        sqlBuilderSet(this, name, value)
+    end
+    method where:
+        in column: string; operation: SqlOperator; value: SqlValue
+        sqlBuilderWhere(this, column, operation, value, false)
+    end
+    method whereEqual(column: string, value: SqlValue):
+        sqlBuilderWhere(this, column, SqlOperator.Equal, value, false)
+    end
+    method orWhere:
+        in column: string; operation: SqlOperator; value: SqlValue
+        sqlBuilderWhere(this, column, operation, value, true)
+    end
+    method orderBy(column: string, direction: SqlOrder):
+        if this.operation != 1 do sqlBuilderError(this, 7, "orderBy is only valid on SELECT"); out end
+        let selected = direction as int
+        if selected != 1 & selected != 2 do sqlBuilderError(this, 7, "invalid sort direction"); out end
+        if !sqlBuilderColumn(this.ordering, column, false) do sqlBuilderError(this, 6, "invalid ordering identifier") end
+        if selected == 1 do sqlAppend(this.ordering, " ASC") else sqlAppend(this.ordering, " DESC") end
+    end
+    method limit(count: int):
+        if this.operation != 1 || count < 0 do sqlBuilderError(this, 7, "limit requires SELECT and a nonnegative count"); out end
+        this.limitCount = count
+    end
+    method offset(count: int):
+        if this.operation != 1 || count < 0 do sqlBuilderError(this, 7, "offset requires SELECT and a nonnegative count"); out end
+        this.offsetCount = count
+    end
+    method returning(column: string):
+        if this.operation < 2 || this.operation > 4 do sqlBuilderError(this, 7, "returning requires INSERT UPDATE or DELETE"); out end
+        if !sqlBuilderColumn(this.returned, column, true) do sqlBuilderError(this, 6, "invalid returning identifier") end
+    end
+    method join:
+        in table: string; left: string; right: string
+        sqlBuilderJoin(this, table, left, right, false)
+    end
+    method leftJoin:
+        in table: string; left: string; right: string
+        sqlBuilderJoin(this, table, left, right, true)
+    end
+    method define:
+        in column: string; kind: SqlType; nullable: bool
+        sqlBuilderDefine(this, column, kind, nullable)
+    end
+    method temporary():
+        if this.operation != 5 do sqlBuilderError(this, 7, "temporary requires CREATE TABLE"); out end
+        this.temporaryTable = true
+    end
+    method bind(value: SqlValue):
+        if this.operation != 0 do sqlReleaseValue(value.storage); sqlBuilderError(this, 7, "bind is only valid on explicitly raw SQL"); out end
+        sqlBuilderBind(this, value)
+    end
+    method compile(dialect: SqlDialect) -> Result of (SqlStatement, SqlError):
+        out sqlBuilderCompile(this, dialect)
+    end
+    method build(dialect: SqlDialect) -> SqlStatement:
+        case sqlBuilderCompile(this, dialect)
+            Result.Success(value): out value as SqlStatement
+            Result.Failure(_): panic("sql: invalid query; use compile for recoverable errors")
+        end
+        out 0 as SqlStatement
+    end
+    method maxDepth(limit: int):
+        if limit <= 0 do sqlBuilderError(this, 7, "SQL nesting budget must be positive"); out end
+        this.nestingBudget = limit
+    end
+    method free():
+        sqlBuilderFree(this)
+    end
+end.
+
+func sqlBuilderError:
+    ref query: SqlBuilder
+    in code: int; message: string
+    if query.errorNumber == 0 do query.errorNumber = code; query.errorText = message end
+end.
+
+func sqlBuilderNew(operation: int, table: string) -> SqlBuilder:
+    var query = SqlBuilder(operation: operation, tableName: sqlCopy(table), projection: buffer_new(64), assignments: buffer_new(64),
+        insertValues: buffer_new(64), predicates: buffer_new(64), ordering: buffer_new(64), joins: buffer_new(64), returned: buffer_new(64),
+        definitions: buffer_new(64), parameters: buffer_new(64), limitCount: -1, offsetCount: -1, errorNumber: 0, errorText: "", nestingBudget: 128, temporaryTable: false)
+    if operation != 0 do
+        case sqlQuoteIdentifier(((query.tableName as ptr) as int) as string)
+            Result.Success(name): str_free(name as string)
+            Result.Failure(_): sqlBuilderError(query, 6, "invalid table identifier")
+        end
+    end
+    out query
+end.
+
+func sqlBuilderQuoted:
+    ref target: Buffer
+    in name: string; wildcard: bool
+    let address = (name as ptr) as int
+    if wildcard & str_byte_len(address as string) == 1 & native_read_u8(address, 0) == 42 do sqlAppend(target, "*"); out true end
+    case sqlQuoteIdentifier(address as string)
+        Result.Success(quoted):
+            let quotedAddress = (quoted as ptr) as int
+            sqlAppend(target, quotedAddress as string)
+            str_free(quotedAddress as string)
+            out true
+        Result.Failure(_): out false
+    end
+    out false
+end.
+
+func sqlBuilderColumn:
+    ref target: Buffer
+    in name: string; wildcard: bool
+    if target.len > 0 do sqlAppend(target, ", ") end
+    out sqlBuilderQuoted(target, name, wildcard)
+end.
+
+func sqlBuilderBind(ref query: SqlBuilder, value: SqlValue) -> int:
+    if query.errorNumber != 0 do sqlReleaseValue(value.storage); out 0 end
+    let item = sqlPayload(value.storage)
+    if item.tag < 0 || item.tag > 5 do sqlReleaseValue(value.storage); sqlBuilderError(query, 5, "invalid parameter type"); out 0 end
+    buffer_push_u64(query.parameters, value.storage)
+    out query.parameters.len / 8
+end.
+
+func sqlBuilderPlaceholder(ref target: Buffer, index: int):
+    buffer_push(target, 63)
+    sqlIntegerText(target, index)
+end.
+
+func sqlBuilderSet:
+    ref query: SqlBuilder
+    in name: string; value: SqlValue
+    if query.operation != 2 & query.operation != 3 do sqlReleaseValue(value.storage); sqlBuilderError(query, 7, "set requires INSERT or UPDATE"); out end
+    let nameAddress = (name as ptr) as int
+    var nameIndex = 0
+    when nameIndex < str_byte_len(nameAddress as string) loop
+        if native_read_u8(nameAddress, nameIndex) == 46 do sqlReleaseValue(value.storage); sqlBuilderError(query, 6, "assignment column must be unqualified"); out end
+        nameIndex = nameIndex + 1
+    end
+    let index = sqlBuilderBind(query, value)
+    if query.assignments.len > 0 do sqlAppend(query.assignments, ", "); sqlAppend(query.insertValues, ", ") end
+    if !sqlBuilderQuoted(query.assignments, nameAddress as string, false) do sqlBuilderError(query, 6, "invalid assignment identifier") end
+    if query.operation == 3 do sqlAppend(query.assignments, " = "); sqlBuilderPlaceholder(query.assignments, index)
+    else sqlBuilderPlaceholder(query.insertValues, index) end
+end.
+
+func sqlBuilderWhere:
+    ref query: SqlBuilder
+    in column: string; operation: SqlOperator; value: SqlValue; disjunction: bool
+    if query.operation != 1 & query.operation != 3 & query.operation != 4 do sqlReleaseValue(value.storage); sqlBuilderError(query, 7, "where requires SELECT UPDATE or DELETE"); out end
+    let selected = operation as int; item = sqlPayload(value.storage)
+    if selected < 1 || selected > 8 do sqlReleaseValue(value.storage); sqlBuilderError(query, 7, "invalid comparison operator"); out end
+    if query.predicates.len > 0 do
+        if disjunction do sqlAppend(query.predicates, " OR ") else sqlAppend(query.predicates, " AND ") end
+    end
+    if !sqlBuilderQuoted(query.predicates, column, false) do sqlBuilderError(query, 6, "invalid predicate identifier") end
+    if item.tag == 0 do
+        sqlReleaseValue(value.storage)
+        if selected == 1 do sqlAppend(query.predicates, " IS NULL")
+        eif selected == 2 do sqlAppend(query.predicates, " IS NOT NULL")
+        else sqlBuilderError(query, 7, "NULL comparison requires Equal or NotEqual") end
+        out
+    end
+    if selected == 1 do sqlAppend(query.predicates, " = ")
+    eif selected == 2 do sqlAppend(query.predicates, " <> ")
+    eif selected == 3 do sqlAppend(query.predicates, " < ")
+    eif selected == 4 do sqlAppend(query.predicates, " <= ")
+    eif selected == 5 do sqlAppend(query.predicates, " > ")
+    eif selected == 6 do sqlAppend(query.predicates, " >= ")
+    eif selected == 7 do sqlAppend(query.predicates, " LIKE ")
+    else sqlAppend(query.predicates, " NOT LIKE ") end
+    let index = sqlBuilderBind(query, value)
+    sqlBuilderPlaceholder(query.predicates, index)
+end.
+
+func sqlBuilderJoin:
+    ref query: SqlBuilder
+    in table: string; left: string; right: string; outer: bool
+    if query.operation != 1 do sqlBuilderError(query, 7, "join requires SELECT"); out end
+    if outer do sqlAppend(query.joins, " LEFT JOIN ") else sqlAppend(query.joins, " INNER JOIN ") end
+    if !sqlBuilderQuoted(query.joins, table, false) do sqlBuilderError(query, 6, "invalid join table") end
+    sqlAppend(query.joins, " ON ")
+    if !sqlBuilderQuoted(query.joins, left, false) do sqlBuilderError(query, 6, "invalid join column") end
+    sqlAppend(query.joins, " = ")
+    if !sqlBuilderQuoted(query.joins, right, false) do sqlBuilderError(query, 6, "invalid join column") end
+end.
+
+func sqlBuilderDefine:
+    ref query: SqlBuilder
+    in column: string; kind: SqlType; nullable: bool
+    if query.operation != 5 || (kind as int) < 1 || (kind as int) > 5 do sqlBuilderError(query, 7, "invalid CREATE TABLE definition"); out end
+    let nameAddress = (column as ptr) as int
+    var nameIndex = 0
+    when nameIndex < str_byte_len(nameAddress as string) loop
+        if native_read_u8(nameAddress, nameIndex) == 46 do sqlBuilderError(query, 6, "definition column must be unqualified"); out end
+        nameIndex = nameIndex + 1
+    end
+    case sqlQuoteIdentifier(nameAddress as string)
+        Result.Success(name):
+            buffer_push_u64(query.definitions, (name as ptr) as int)
+            buffer_push_u64(query.definitions, kind as int)
+            var optional = 0
+            if nullable do optional = 1 end
+            buffer_push_u64(query.definitions, optional)
+        Result.Failure(_): sqlBuilderError(query, 6, "invalid column identifier")
+    end
+end.
+
+func sqlBuilderSource(ref query: SqlBuilder, dialect: SqlDialect) -> string:
+    if query.operation == 0 do out sqlCopy(((query.tableName as ptr) as int) as string) end
+    var target = buffer_new(256)
+    if query.operation == 1 do
+        sqlAppend(target, "SELECT ")
+        if query.projection.len == 0 do sqlAppend(target, "*")
+        else buffer_write_bytes(target, query.projection.data, query.projection.len) end
+        sqlAppend(target, " FROM ")
+    eif query.operation == 2 do sqlAppend(target, "INSERT INTO ")
+    eif query.operation == 3 do sqlAppend(target, "UPDATE ")
+    eif query.operation == 4 do sqlAppend(target, "DELETE FROM ")
+    eif query.temporaryTable do sqlAppend(target, "CREATE TEMPORARY TABLE ")
+    else sqlAppend(target, "CREATE TABLE ") end
+    if !sqlBuilderQuoted(target, ((query.tableName as ptr) as int) as string, false) do sqlBuilderError(query, 6, "invalid table identifier") end
+    if query.operation == 2 do
+        if query.assignments.len == 0 do sqlBuilderError(query, 7, "INSERT requires at least one set value") end
+        sqlAppend(target, " (")
+        buffer_write_bytes(target, query.assignments.data, query.assignments.len)
+        sqlAppend(target, ") VALUES (")
+        buffer_write_bytes(target, query.insertValues.data, query.insertValues.len)
+        sqlAppend(target, ")")
+    eif query.operation == 3 do
+        if query.assignments.len == 0 do sqlBuilderError(query, 7, "UPDATE requires at least one set value") end
+        sqlAppend(target, " SET ")
+        buffer_write_bytes(target, query.assignments.data, query.assignments.len)
+    eif query.operation == 5 do
+        if query.definitions.len == 0 do sqlBuilderError(query, 7, "CREATE TABLE requires columns") end
+        sqlAppend(target, " (")
+        var offset = 0
+        when offset < query.definitions.len loop
+            if offset > 0 do sqlAppend(target, ", ") end
+            let column = native_read_i64(query.definitions.data, offset)
+                kind = native_read_i64(query.definitions.data, offset + 8)
+            sqlAppend(target, column as string)
+            if kind == 1 do sqlAppend(target, " BIGINT")
+            eif kind == 2 do sqlAppend(target, " DOUBLE PRECISION")
+            eif kind == 3 do sqlAppend(target, " TEXT")
+            eif kind == 4 do
+                if (dialect as int) == 1 do sqlAppend(target, " BYTEA") else sqlAppend(target, " BLOB") end
+            else sqlAppend(target, " BOOLEAN") end
+            if native_read_i64(query.definitions.data, offset + 16) == 0 do sqlAppend(target, " NOT NULL") end
+            offset = offset + 24
+        end
+        sqlAppend(target, ")")
+    end
+    buffer_write_bytes(target, query.joins.data, query.joins.len)
+    if query.predicates.len > 0 do sqlAppend(target, " WHERE "); buffer_write_bytes(target, query.predicates.data, query.predicates.len) end
+    if query.ordering.len > 0 do sqlAppend(target, " ORDER BY "); buffer_write_bytes(target, query.ordering.data, query.ordering.len) end
+    if query.limitCount >= 0 do sqlAppend(target, " LIMIT "); sqlIntegerText(target, query.limitCount) end
+    if query.offsetCount >= 0 do
+        if query.limitCount < 0 do sqlBuilderError(query, 7, "offset requires an explicit limit in the portable profile") end
+        sqlAppend(target, " OFFSET "); sqlIntegerText(target, query.offsetCount)
+    end
+    if query.returned.len > 0 do
+        if (dialect as int) == 3 do sqlBuilderError(query, 8, "RETURNING is not supported by the MySQL profile") end
+        sqlAppend(target, " RETURNING "); buffer_write_bytes(target, query.returned.data, query.returned.len)
+    end
+    out sqlTake(target)
+end.
+
+func sqlCompileAst:
+    ref tree: SqlAst; values: Buffer
+    in dialect: SqlDialect
+    let count = values.len / 8
+    if tree.maximumParameter != count do
+        out Result.Failure(SqlError(code: SqlErrorCode.Parameter, offset: 0, message: "SQL parameter count does not match bound values"))
+    end
+    var
+        seen = buffer_new(count)
+        index = 0
+    when index < count loop buffer_push(seen, 0); index = index + 1 end
+    var cloned = buffer_new(values.len)
+    index = 0
+    when index < tree.tokens.len / 32 - 1 loop
+        if sqlTokenSlot(tree, index, 0) == 5 do
+            let parameter = sqlTokenSlot(tree, index, 3) - 1
+            if parameter < 0 || parameter >= count do buffer_free(seen); sqlReleaseParameters(cloned); out Result.Failure(SqlError(code: SqlErrorCode.Parameter, offset: sqlTokenSlot(tree, index, 1), message: "parameter index out of range")) end
+            native_write_u8(seen.data, parameter, 1)
+            if (dialect as int) == 3 do buffer_push_u64(cloned, sqlCloneValue(native_read_i64(values.data, parameter * 8))) end
+        end
+        index = index + 1
+    end
+    index = 0
+    when index < count loop
+        if native_read_u8(seen.data, index) == 0 do buffer_free(seen); sqlReleaseParameters(cloned); out Result.Failure(SqlError(code: SqlErrorCode.Parameter, offset: 0, message: "unused bound parameter or gap in parameter indexes")) end
+        let item = sqlPayload(native_read_i64(values.data, index * 8)); content = (item.content as ptr) as int
+            size = str_byte_len(content as string)
+        if item.tag == 3 do
+            if !utf8_is_valid(content as ptr, size) do buffer_free(seen); sqlReleaseParameters(cloned); out Result.Failure(SqlError(code: SqlErrorCode.Encoding, offset: 0, message: "text parameter must be UTF-8; use blob for binary data")) end
+            var part = 0
+            when (dialect as int) == 1 & part < size loop
+                if native_read_u8(content, part) == 0 do buffer_free(seen); sqlReleaseParameters(cloned); out Result.Failure(SqlError(code: SqlErrorCode.Encoding, offset: 0, message: "PostgreSQL text cannot contain NUL; use blob")) end
+                part = part + 1
+            end
+        end
+        if (dialect as int) != 3 do buffer_push_u64(cloned, sqlCloneValue(native_read_i64(values.data, index * 8))) end
+        index = index + 1
+    end
+    buffer_free(seen)
+    case sqlRender(tree, dialect)
+        Result.Success(rendered): out Result.Success(SqlStatement(text: rendered as string, parameters: cloned))
+        Result.Failure(problem): sqlReleaseParameters(cloned); out Result.Failure(problem)
+    end
+end.
+
+func sqlBuilderCompile(ref query: SqlBuilder, dialect: SqlDialect) -> Result of (SqlStatement, SqlError):
+    let selected = dialect as int
+    if selected < 1 || selected > 3 do out Result.Failure(SqlError(code: SqlErrorCode.Dialect, offset: 0, message: "unsupported SQL dialect")) end
+    if query.errorNumber != 0 do out Result.Failure(SqlError(code: query.errorNumber as SqlErrorCode, offset: 0, message: query.errorText)) end
+    if query.operation < 0 do out Result.Failure(SqlError(code: SqlErrorCode.State, offset: 0, message: "SQL builder already freed")) end
+    let source = (sqlBuilderSource(query, selected as SqlDialect) as ptr) as int
+    if query.errorNumber != 0 do
+        let problem = SqlError(code: query.errorNumber as SqlErrorCode, offset: 0, message: query.errorText)
+        query.errorNumber = 0
+        query.errorText = ""
+        str_free(source as string)
+        out Result.Failure(problem)
+    end
+    let parsed = sqlParseWithDepth(source as string, query.nestingBudget)
+    str_free(source as string)
+    case parsed
+        Result.Success(value):
+            var tree: SqlAst = value as SqlAst
+            let compiled = sqlCompileAst(tree, query.parameters, selected as SqlDialect)
+            tree.free()
+            out compiled
+        Result.Failure(problem): out Result.Failure(problem)
+    end
+    out Result.Failure(SqlError(code: SqlErrorCode.State, offset: 0, message: "invalid parser result"))
+end.
+
+func sqlBuilderFree(ref query: SqlBuilder):
+    if query.operation < 0 do out end
+    str_free(query.tableName)
+    query.tableName = 0 as string
+    buffer_free(query.projection)
+    buffer_free(query.assignments)
+    buffer_free(query.insertValues)
+    buffer_free(query.predicates)
+    buffer_free(query.ordering)
+    buffer_free(query.joins)
+    buffer_free(query.returned)
+    var offset = 0
+    when offset < query.definitions.len loop
+        str_free(native_read_i64(query.definitions.data, offset) as string)
+        offset = offset + 24
+    end
+    buffer_free(query.definitions)
+    sqlReleaseParameters(query.parameters)
+    query.operation = -1
+end.
+
+export SqlBuilder, SqlOperator, SqlOrder, sqlBuilderNew

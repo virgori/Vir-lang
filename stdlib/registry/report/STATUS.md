@@ -6,7 +6,7 @@ migration aliases. No claim of API `stable`.
 
 | Module | Registry | Canonical source | Progress | Notes |
 |---|---|---|---|---|
-| env | [`../env.md`](../env.md) | `stdlib/vir/env.vri` (+ sync `env/env.vri`) | **done (wave)** | `unwrapOr` (SPEC `or` = keyword); `int`/`bool`/`get`/`require` → `Option of` / `Result of` |
+| env | [`../env.md`](../env.md) | `stdlib/vir/env.vri` | **done (wave)** | `unwrapOr` (SPEC `or` = keyword); `int`/`bool`/`get`/`require` → `Option of` / `Result of` |
 | http | [`../http.md`](../http.md) | `stdlib/vir/http/http.vri` | **stable** | Wave + e2e PASS |
 | url | [`../url.md`](../url.md) | `stdlib/vir/url.vri` + `net/url.vri` | **stable** | Wave PASS |
 | csv | [`../csv.md`](../csv.md) | `stdlib/vir/csv.vri` | **stable** | Wave PASS |

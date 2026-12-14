@@ -1,0 +1,206 @@
+##
+ * stdlib/vir/resona/gpu.vri — Opt-In Metal GPU & Tensor Resona Analysis APIs
+ * =============================================================================
+ * Accelerates STFT, Mel Spectrogram (Fused Tiled 16x16 GPU Spectral Projection),
+ * Chroma STFT (Fused Tiled 16x16 GPU Spectral Projection), and YIN CMND pitch
+ * tracking on Apple Silicon Metal GPU with fail-closed fallback to CPU.
+ ##
+module vir.resona.gpu
+
+include audio.math
+include audio.model
+include audio.window
+include audio.gpu
+include resona.transform
+include resona.filter
+include resona.feature
+include resona.chroma
+include resona.pitch
+
+func stftGpu:
+    ref ctx: AudioGpuContext
+    in  buf: &AudioBuffer
+        cfg: &StftConfig
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || !stftConfigIsValid(cfg) || buf.frameCount <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Complex)
+    end
+    let nFft = cfg.fftSize
+    let hop = cfg.hopLength
+    let frames = stftFrameCount(buf.frameCount, nFft, hop, cfg.center)
+    if !audioGpuIsReady(ctx) || frames < 16 || nFft > 4096 || cfg.padMode != PadMode.Reflect do
+        out stft(buf, cfg)
+    end
+    let bins = (nFft / 2) + 1
+    let spec = spectrogramCreate(frames, bins, nFft, hop, buf.sampleRate, cfg.center, SpectrogramKind.Complex)
+    if frames <= 0 do out spec end
+
+    var ok = false
+    arena:
+        let paddedWin = allocFloatArray(nFft)
+        let rawWin = makeWindow(cfg.winLength, cfg.windowKind, true, cfg.kaiserBeta)
+        let leftPad = (nFft - cfg.winLength) / 2
+        var wi = 0
+        when wi < cfg.winLength loop
+            paddedWin[leftPad + wi] = rawWin[wi]
+            wi = wi + 1
+        end
+        ok = audioStftBatchGpu(
+            ctx,
+            buf.samples,
+            buf.frameCount,
+            nFft,
+            hop,
+            paddedWin,
+            cfg.center,
+            frames,
+            spec.realData,
+            spec.imagData
+        )
+    end
+    if !ok do
+        out stft(buf, cfg)
+    end
+    out spec
+end.
+
+func melSpectrogramGpu:
+    ref ctx: AudioGpuContext
+    in  spec: &Spectrogram
+        bank: &MelFilterBank
+        powerExp: float
+    if spec.frameCount <= 0 || spec.binCount <= 0 || bank.melCount <= 0 || bank.binCount != spec.binCount do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Power)
+    end
+    if !audioGpuIsReady(ctx) || spec.frameCount < 16 do
+        out melSpectrogram(spec, bank, powerExp)
+    end
+
+    let frames = spec.frameCount
+    let bins = spec.binCount
+    let nMels = bank.melCount
+    let melSpec = spectrogramCreate(frames, nMels, spec.fftSize, spec.hopLength, spec.sampleRate, spec.centered, SpectrogramKind.Power)
+
+    # Fast fused tiled 16x16 GPU path (zero CPU energy loop!) for standard power=2.0 or Power spectrogram
+    let isPow2 = mathAbs(powerExp - 2.0) < 1.0e-9
+    if (spec.kind == SpectrogramKind.Complex & isPow2) || spec.kind == SpectrogramKind.Power do
+        var mode = 0
+        if spec.kind == SpectrogramKind.Power do mode = 2 end
+        let ok = audioSpectralProjGpu(ctx, spec.realData, spec.imagData, bank.weights, melSpec.realData, frames, bins, nMels, mode)
+        if ok do out melSpec end
+    end
+
+    # Generic fallback for arbitrary powerExp
+    out melSpectrogram(spec, bank, powerExp)
+end.
+
+func chromaStftGpu:
+    ref ctx: AudioGpuContext
+    in  spec: &Spectrogram
+        tuningOffset: float
+        nChroma: int
+        normPower: float
+    if spec.frameCount <= 0 || spec.binCount <= 0 || spec.fftSize <= 0 || nChroma <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Magnitude)
+    end
+    if !audioGpuIsReady(ctx) || spec.frameCount < 16 do
+        out chromaStft(spec, tuningOffset, nChroma, normPower)
+    end
+
+    let frames = spec.frameCount
+    let bins = spec.binCount
+    let outSpec = spectrogramCreate(frames, nChroma, spec.fftSize, spec.hopLength, spec.sampleRate, spec.centered, SpectrogramKind.Magnitude)
+
+    var ok = false
+    arena:
+        let weights = chromaWeightMatrix(spec.sampleRate, spec.fftSize, nChroma, tuningOffset)
+        var mode = 1
+        if spec.kind == SpectrogramKind.Power do
+            mode = 2
+        eif spec.kind != SpectrogramKind.Complex do
+            mode = 3
+        end
+        ok = audioSpectralProjGpu(ctx, spec.realData, spec.imagData, weights, outSpec.realData, frames, bins, nChroma, mode)
+    end
+    if !ok do
+        out chromaStft(spec, tuningOffset, nChroma, normPower)
+    end
+
+    if normPower > 0.0 do
+        let outRe = outSpec.realData
+        let isL2 = mathAbs(normPower - 2.0) < 1.0e-9
+        var nf = 0
+        when nf < frames loop
+            let row = nf * nChroma
+            var maxVal = 0.0
+            var l2Sum = 0.0
+            var c = 0
+            when c < nChroma loop
+                let v: float = outRe[row + c]
+                if v > maxVal do maxVal = v end
+                l2Sum = l2Sum + v * v
+                c = c + 1
+            end
+            var denom = maxVal
+            if isL2 do denom = mathSqrt(l2Sum) end
+            if denom > 1.0e-12 do
+                let invDen = 1.0 / denom
+                var c2 = 0
+                when c2 < nChroma loop
+                    let v2: float = outRe[row + c2]
+                    outRe[row + c2] = v2 * invDen
+                    c2 = c2 + 1
+                end
+            end
+            nf = nf + 1
+        end
+    end
+    out outSpec
+end.
+
+func yinPitchTrackGpu:
+    ref ctx: AudioGpuContext
+    in  buf: &AudioBuffer
+        frameLength: int
+        hopLength: int
+        fMin: float
+        fMax: float
+        threshold: float
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 || frameLength < 16 || hopLength <= 0 || fMin <= 0.0 || fMax <= fMin do
+        out featureSeriesCreate(0, 0, 0)
+    end
+    let frames = stftFrameCount(buf.frameCount, frameLength, hopLength, true)
+    let halfLen = frameLength / 2
+    var minTau = mathFloor((buf.sampleRate as float) / fMax) as int
+    var maxTau = mathCeil((buf.sampleRate as float) / fMin) as int
+    if minTau < 2 do minTau = 2 end
+    if maxTau >= halfLen do maxTau = halfLen - 1 end
+    if !audioGpuIsReady(ctx) || frames < 16 || maxTau <= minTau || maxTau > 4096 do
+        out yinPitchTrack(buf, frameLength, hopLength, fMin, fMax, threshold)
+    end
+
+    let series = featureSeriesCreate(frames, hopLength, buf.sampleRate)
+    var ok = false
+    arena:
+        let voicedTmp = allocFloatArray(frames)
+        ok = audioYinBatchGpu(
+            ctx,
+            buf.samples,
+            buf.frameCount,
+            frameLength,
+            hopLength,
+            frames,
+            minTau,
+            maxTau,
+            buf.sampleRate,
+            threshold,
+            series.values,
+            voicedTmp
+        )
+    end
+    if !ok do
+        out yinPitchTrack(buf, frameLength, hopLength, fMin, fMax, threshold)
+    end
+    out series
+end.
+
+export stftGpu, melSpectrogramGpu, chromaStftGpu, yinPitchTrackGpu

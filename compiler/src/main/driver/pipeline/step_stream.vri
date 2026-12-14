@@ -1,0 +1,603 @@
+##
+ * compiler/src/main/driver/pipeline/step_stream.vri — Per-Function Streaming Lowering & Inline ARM64 Encoding
+ ##
+
+func virc_verify_single_lir_func_typed_memory(f: i64) -> int:
+    let blocks = lir_func_blocks(f)
+    let nb = vec_len_rt(blocks)
+    var bi = 0
+    when bi < nb loop
+        let b = vec_get_rt(blocks, bi)
+        let instrs = lir_block_instrs(b)
+        let ni = vec_len_rt(instrs)
+        var ii = 0
+        when ii < ni loop
+            let ins = vec_get_rt(instrs, ii)
+            let op = lir_instr_op(ins)
+            if op == (LirOp.Load as int) || op == (LirOp.Store as int) do
+                let aux = lir_instr_aux(ins)
+                if lir_is_valid_typed_mem_aux(aux) == 0 do
+                    print_ln("virc: error: invalid typed memory aux in LIR Load/Store instruction")
+                    out 0
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    out 1
+end.
+
+func virc_verify_lir_funcs_typed_memory(lir_funcs: i64) -> int:
+    let nf = vec_len_rt(lir_funcs)
+    var fi = 0
+    when fi < nf loop
+        let f = vec_get_rt(lir_funcs, fi)
+        if virc_verify_single_lir_func_typed_memory(f) == 0 do
+            out 0
+        end
+        fi = fi + 1
+    end
+    out 1
+end.
+
+func virc_release_mir_func_vecs(mf_cur: i64, mb_list: i64):
+    if mb_list > 0 do
+        let n_mb = vec_len_rt(mb_list)
+        var mbi = 0
+        when mbi < n_mb loop
+            let mb_cur = vec_get_rt(mb_list, mbi)
+            let mb_phis = mir_block_phis(mb_cur)
+            if mb_phis > 0 do
+                let n_mp = vec_len_rt(mb_phis)
+                var mpi = 0
+                when mpi < n_mp loop
+                    let mp = vec_get_rt(mb_phis, mpi)
+                    let mp_vs = mir_phi_incoming_values(mp)
+                    let mp_bs = mir_phi_incoming_blocks(mp)
+                    if mp_vs > 0 do vec_free_rt(mp_vs) end
+                    if mp_bs > 0 do vec_free_rt(mp_bs) end
+                    if mp > 0 & rt_ptr_in_bump_arena(mp) == 0 do vir_free(mp) end
+                    mpi = mpi + 1
+                end
+                vec_free_rt(mb_phis)
+            end
+            let mb_head = mir_block_head(mb_cur)
+            if mb_head > 0 do vec_free_rt(mb_head) end
+            let mb_succs = mir_block_successors(mb_cur)
+            if mb_succs > 0 do vec_free_rt(mb_succs) end
+            let mb_preds = mir_block_preds(mb_cur)
+            if mb_preds > 0 do vec_free_rt(mb_preds) end
+            let mb_domc = mir_block_dom_children(mb_cur)
+            if mb_domc > 0 do vec_free_rt(mb_domc) end
+            let mb_df = mir_block_df(mb_cur)
+            if mb_df > 0 do vec_free_rt(mb_df) end
+            mbi = mbi + 1
+        end
+        vec_free_rt(mb_list)
+    end
+    let mf_du = mir_func_def_uses(mf_cur)
+    if mf_du > 0 do vec_free_rt(mf_du) end
+    mir_func_release_string_buckets(mf_cur)
+end.
+
+func virc_release_lir_func_vecs(f_obj: i64):
+    let dead_lblocks = lir_func_blocks(f_obj)
+    if dead_lblocks > 0 do
+        let n_dlb = vec_len_rt(dead_lblocks)
+        var dlbi = 0
+        when dlbi < n_dlb loop
+            let dlb = vec_get_rt(dead_lblocks, dlbi)
+            let dlins = lir_block_instrs(dlb)
+            if dlins > 0 do vec_free_rt(dlins) end
+            dlbi = dlbi + 1
+        end
+        vec_free_rt(dead_lblocks)
+        lir_func_set_blocks(f_obj, 0)
+    end
+    let f_strs = lir_func_strings(f_obj)
+    if f_strs > 0 do
+        vec_free_rt(f_strs)
+    end
+end.
+
+func virc_finalize_and_verify_mc_module(mc_mod: &MCModule, target_spec: &TargetSpec) -> int:
+    let target_arch = target_spec_arch(target_spec) as int
+    if target_arch == TargetArch.ARM64 || target_arch == 2 || target_arch == 0 do
+        let trace_env = cliEnvironmentGet("VIR_MC_TRACE_BRANCH_RELAX" as int)
+        if trace_env > 0 & rt_streq(trace_env, "0" as int) == 0 do
+            mc_arm64_set_trace_branch_relax(1)
+        else
+            mc_arm64_set_trace_branch_relax(0)
+        end
+        if mc_arm64_relax_module(mc_mod) == 0 do
+            compilerFailure(0, "ARM64 conditional branch relaxation failed" as int, "virc: error: ARM64 conditional branch relaxation failed" as int)
+            out 0
+        end
+    end
+
+    let v_ok = mc_verify_module(mc_mod)
+    if v_ok == 0 do
+        print_ln("virc: linker error: unresolved direct function call")
+        print_ln("virc: linker error: unresolved function address")
+        compilerFailure(0, "MCInst verification failed" as int, "virc: error: MCInst verification failed" as int)
+        out 0
+    end
+    out 1
+end.
+
+func virc_preregister_ast_symbols(ast: &AstNode):
+    mc_verify_ensure_init()
+    mc_verify_register_symbol_cstr("__vir_global_init" as int)
+    var cur_mod = fat_str_new("")
+    let child_count = ast_node_child_count(ast)
+    var i = 0
+    when i < child_count loop
+        var child = ast_node_child(ast, i)
+        var nt = ast_node_type_of(child)
+        if nt == AstType.ModuleStmt do
+            if fat_str_len(ast_node_name(child)) > 0 do
+                cur_mod = ast_node_name(child)
+            end
+        end
+        var is_entry_attr = 0
+        if nt == AstType.BindAttr || nt == AstType.ExposeAttr do
+            if nt == AstType.BindAttr & fat_cstr_eq(ast_node_name(child), "entry") == 1 do
+                is_entry_attr = 1
+            end
+            if ast_node_child_count(child) > 0 do
+                child = ast_node_child(child, 0)
+                nt = ast_node_type_of(child)
+            end
+        end
+        if nt == AstType.FuncDef do
+            if fat_cstr_eq(ast_node_name2(child), "precomp") == 0 do
+                if g_disable_specialization == 1 || child.builtin_id == 0 do
+                    let old_name = child.name
+                    if is_isolated_module(cur_mod) == 1 & fat_cstr_eq(old_name, "main") == 0 & is_entry_attr == 0 do
+                        let qn = fat_str_concat(fat_str_concat(cur_mod, fat_str_new(".")), old_name)
+                        mc_verify_register_symbol(qn)
+                        if (child.int_val and AST_FUNC_ASYNC) != 0 do
+                            mc_verify_register_symbol(fat_str_concat(fat_str_new("__vir_poll_"), qn))
+                        end
+                    else
+                        mc_verify_register_symbol(old_name)
+                        if (child.int_val and AST_FUNC_ASYNC) != 0 do
+                            mc_verify_register_symbol(fat_str_concat(fat_str_new("__vir_poll_"), old_name))
+                        end
+                    end
+                end
+            end
+        end
+        if (nt == AstType.EntityDef || nt == AstType.PackedDef) & fat_cstr_eq(ast_node_name2(child), "interface") == 0 & child.builtin_id == 0 do
+            let n_ech = ast_node_child_count(child)
+            var j = 0
+            when j < n_ech loop
+                let m_node = ast_node_child(child, j)
+                if ast_node_type_of(m_node) == AstType.FuncDef do
+                    let qm = qualified_member_name(ast_node_name(child), ast_node_name(m_node))
+                    mc_verify_register_symbol(qm)
+                end
+                j = j + 1
+            end
+        end
+        i = i + 1
+    end
+    let n_ffi = ffi_import_count()
+    var ffi_i = 0
+    when ffi_i < n_ffi loop
+        let ffi_raw = ffi_import_name(ffi_i)
+        if (ffi_raw as int) != 0 do
+            mc_verify_register_symbol(ffi_raw)
+        end
+        ffi_i = ffi_i + 1
+    end
+end.
+
+func virc_stream_one_func_to_mc(mc_mod: &MCModule, target_arch: int, target_abi: int, target_fmt: int,
+                                fid: int, ast_fn: i64, is_global_init: int, encode_arm64_inline: int) -> int:
+    var ok = 1
+    arena:
+        var mf: i64 = 0
+        if is_global_init == 1 do
+            mf = ast_build_global_init_func() as i64
+        eif is_global_init == 2 do
+            mf = coro_lower_ctor(fid, ast_fn as AstNode) as i64
+        eif is_global_init == 3 do
+            mf = ast_lower_coro_poll(fid, ast_fn as AstNode) as i64
+        else
+            mf = ast_lower_func(fid, ast_fn as AstNode) as i64
+        end
+        let blocks1 = mir_build_cfg(mir_func_blocks(mf))
+        var entry_idx = mir_func_entry_block(mf)
+        if entry_idx < 0 || entry_idx >= vec_len_rt(blocks1) do
+            entry_idx = 0
+        end
+        let blocks2 = mir_compute_dominators(blocks1, entry_idx)
+        let blocks3 = mir_insert_phi_nodes(mf, blocks2)
+        var (mf2, blocks4) = mir_rename_variables(mf, blocks3)
+        if mir_verify_memory_contract(blocks4) == false do
+            pipeline_report_mir_verify_failure("before optimizer")
+            sys_exit(1)
+        end
+        mir_opt_set_current_func(mf2)
+        var blocks5 = blocks4
+        let opt_level = g_mir_opt_level
+        if opt_level >= 1 & not bind_no_opt_contains(mir_func_name(mf2)) do
+            blocks5 = mir_opt_run_spec_pipeline(blocks4, opt_level)
+            blocks5 = opt_backend_run_mir_post(blocks5, target_arch, opt_level)
+            if mir_verify_memory_contract(blocks5) == false do
+                pipeline_report_mir_verify_failure("after optimizer")
+                sys_exit(1)
+            end
+        end
+
+        var lf = lir_lower_func(mf2, blocks5) as i64
+        virc_release_mir_func_vecs(mf2 as i64, blocks5)
+
+        let skip_optional_opt = bind_no_opt_contains(lir_func_name(lf))
+        if not skip_optional_opt do
+            lf = optBackendRunLirPreLevel(lf, target_arch, opt_level) as i64
+        end
+
+        var lf2 = lf
+        let intervals = lir_compute_liveness(lf)
+        if opt_level == 0 & get_lir_regalloc_mutate_mode() == 0 & not skip_optional_opt do
+            var (colored_lf, phys_map, stack_map) = lir_allocate_registers_linear_scan(lf, intervals)
+            lf2 = colored_lf as i64
+            if phys_map > 0 do vec_free_rt(phys_map) end
+            if stack_map > 0 do vec_free_rt(stack_map) end
+        else
+            var (colored_lf, phys_map, stack_map) = lir_allocate_registers_color(lf, intervals)
+            lf2 = colored_lf as i64
+            if phys_map > 0 do vec_free_rt(phys_map) end
+            if stack_map > 0 do vec_free_rt(stack_map) end
+        end
+        if intervals > 0 do lir_free_intervals(intervals) end
+        if lf2 != lf do
+            let old_blks = lir_func_blocks(lf)
+            let new_blks = lir_func_blocks(lf2)
+            if old_blks > 0 & old_blks != new_blks do
+                let n_ob = vec_len_rt(old_blks)
+                var obi = 0
+                when obi < n_ob loop
+                    let ob = vec_get_rt(old_blks, obi)
+                    let oins = lir_block_instrs(ob)
+                    if oins > 0 do vec_free_rt(oins) end
+                    obi = obi + 1
+                end
+                vec_free_rt(old_blks)
+            end
+        end
+
+        if not skip_optional_opt do
+            lf2 = opt_backend_run_lir_post(lf2, target_arch, opt_level) as i64
+        end
+
+        if virc_verify_single_lir_func_typed_memory(lf2) == 0 do
+            compilerFailure(0, "invalid typed memory metadata in LIR" as int, "virc: error: invalid typed memory metadata in LIR" as int)
+            virc_release_lir_func_vecs(lf2)
+            ok = 0
+        else
+            let raw_fname = lir_func_name(lf2)
+            if (raw_fname as int) != 0 do
+                mc_verify_register_symbol(raw_fname)
+            end
+            let f_name = fat_str_to_cstr(raw_fname as int)
+            var is_foreign = 0
+            if target_fmt == ObjectFormat.ELF &
+               (target_arch == TargetArch.X86_64 || target_arch == TargetArch.ARM64) do
+                var ffi_i = 0
+                when ffi_i < ffi_import_count() loop
+                    if ffi_import_kind(ffi_i) == FFI_KIND_FOREIGN &
+                       fat_cstr_eq(ffi_import_name(ffi_i) as int, f_name as string) == 1 do
+                        is_foreign = 1
+                        break
+                    end
+                    ffi_i = ffi_i + 1
+                end
+            end
+
+            if is_foreign == 0 do
+                let mc_insts = lir_func_to_mc(lf2, 0 - 1, target_arch, target_abi)
+                if mc_insts == 0 do
+                    compilerFailure(0, "unresolved symbol during MCInst lowering" as int, "virc: error: unresolved symbol during MCInst lowering" as int)
+                    virc_release_lir_func_vecs(lf2)
+                    ok = 0
+                else
+                    let f_strs = lir_func_strings(lf2)
+                    if f_strs != 0 do
+                        let n_strs = vec_len_rt(f_strs)
+                        var s_i = 0
+                        let lfid = lir_func_id(lf2)
+                        when s_i < n_strs loop
+                            let str_sym = lir_mc_string_symbol(lfid, s_i)
+                            if str_sym != 0 do
+                                mc_verify_register_symbol_cstr(str_sym)
+                            end
+                            let s_val = vec_get_rt(f_strs, s_i)
+                            let s_len = fat_str_len(s_val)
+                            var str_b = bvec_new_cap(s_len + 9)
+                            str_b = bvec_push(str_b, s_len and 255)
+                            str_b = bvec_push(str_b, (s_len shr 8) and 255)
+                            str_b = bvec_push(str_b, (s_len shr 16) and 255)
+                            str_b = bvec_push(str_b, (s_len shr 24) and 255)
+                            str_b = bvec_push(str_b, (s_len shr 32) and 255)
+                            str_b = bvec_push(str_b, (s_len shr 40) and 255)
+                            str_b = bvec_push(str_b, (s_len shr 48) and 255)
+                            str_b = bvec_push(str_b, (s_len shr 56) and 255)
+                            var sbi = 0
+                            when sbi < s_len loop
+                                str_b = bvec_push(str_b, fat_str_byte_at(s_val, sbi))
+                                sbi = sbi + 1
+                            end
+                            str_b = bvec_push(str_b, 0)
+                            let str_sym_name = str_sym as string
+                            let df = mc_data_fragment_new(str_sym_name, str_b, 8, 1, 0)
+                            mc_module_add_data(mc_mod, df)
+                            mc_module_add_symbol(mc_mod, mc_symbol_new(str_sym_name, 0, 0, 8, 1))
+                            s_i = s_i + 1
+                        end
+                    end
+
+                    mc_module_add_symbol(mc_mod, mc_symbol_new(f_name as string, 1, 1, 0, 0))
+                    if encode_arm64_inline == 1 do
+                        let tmp_fn = MCFunction(name: f_name as string, instructions: mc_insts, is_global: 1, align: 4)
+                        let enc_rc = mc_arm64_stream_encode_func(tmp_fn)
+                        let final_insts = mc_function_instructions(tmp_fn)
+                        if final_insts > 0 do vec_free_rt(final_insts) end
+                        if enc_rc == (0 - 1) do
+                            compilerFailure(0, "ARM64 conditional branch relaxation failed" as int, "virc: error: ARM64 conditional branch relaxation failed" as int)
+                            ok = 0
+                        eif enc_rc == (0 - 2) do
+                            print_ln("virc: linker error: unresolved direct function call")
+                            print_ln("virc: linker error: unresolved function address")
+                            compilerFailure(0, "MCInst verification failed" as int, "virc: error: MCInst verification failed" as int)
+                            ok = 0
+                        eif enc_rc == 0 do
+                            compilerFailure("E-CODEGEN-EMPTY" as int, "target backend emitted no machine code" as int, "virc: error [E-CODEGEN-EMPTY]: target backend emitted no machine code" as int)
+                            ok = 0
+                        end
+                    else
+                        let mc_fn = mc_function_new(f_name as string, mc_insts, 1, 4)
+                        mc_module_add_function(mc_mod, mc_fn)
+                    end
+                    virc_release_lir_func_vecs(lf2)
+                end
+            else
+                virc_release_lir_func_vecs(lf2)
+            end
+        end
+    end
+    out ok
+end.
+
+func virc_step_lower_streaming_to_mc(input_path: int, ast: &AstNode, target_spec: &TargetSpec, verbose: int, encode_arm64_inline: int):
+    let target_arch = target_spec_arch(target_spec) as int
+    let target_os = target_spec_os(target_spec) as int
+    let target_abi = target_spec_abi(target_spec) as int
+    let target_fmt = target_spec_format(target_spec) as int
+    let dialect = target_spec_dialect(target_spec) as int
+
+    set_codegen_spec(target_spec)
+    set_codegen_target(target_arch)
+    g_lir_target_is_linux = 0
+    if target_os == TargetOS.Linux do g_lir_target_is_linux = 1 end
+
+    let provider = target_spec_provider(target_spec as i64)
+    g_lir_target_is_darwin_libsystem = 0
+    if provider == RuntimeProvider.DarwinLibSystem do
+        g_lir_target_is_darwin_libsystem = 1
+        ffi_register_darwin_libsystem_runtime()
+    end
+
+    cliUiPhaseBegin(6)
+    if verbose == 1 do
+        print_ln("virc: lowering via streaming per-function MIR/SSA/LIR/MC arena pipeline...")
+    end
+
+    mc_verify_reset()
+    let mc_mod = mc_module_new(target_arch, target_os, target_abi, target_fmt, dialect)
+    mc_module_set_provider(mc_mod, provider)
+
+    ast_lower_program_prepare(ast)
+    pipeline_validate_ffi_target_contract()
+
+    if encode_arm64_inline == 1 do
+        let trace_env = cliEnvironmentGet("VIR_MC_TRACE_BRANCH_RELAX" as int)
+        if trace_env > 0 & rt_streq(trace_env, "0" as int) == 0 do
+            mc_arm64_set_trace_branch_relax(1)
+        else
+            mc_arm64_set_trace_branch_relax(0)
+        end
+        virc_preregister_ast_symbols(ast)
+        mc_arm64_stream_begin(mc_mod)
+        mc_set_bump_mode(1)
+    end
+
+    var fid = 0
+    if virc_stream_one_func_to_mc(mc_mod, target_arch, target_abi, target_fmt, 0, 0, 1, encode_arm64_inline) == 0 do
+        mc_set_bump_mode(0)
+        out (0 as MCModule, 1)
+    end
+    fid = 1
+
+    var has_main = 0
+    var has_custom = 0
+    var emitted_method_names = vec_new_rt()
+    let emitted_method_hash = hash_table_new()
+    let child_count = ast_node_child_count(ast)
+    var lowered = 0
+    var i = 0
+    when i < child_count loop
+        var child = ast_node_child(ast, i)
+        var is_func = 0
+        var nt = ast_node_type_of(child)
+        if nt == AstType.ModuleStmt do
+            if fat_str_len(ast_node_name(child)) > 0 do
+                g_ast_to_mir_cur_module = ast_node_name(child)
+            end
+        end
+        var is_entry_attr = 0
+        var is_no_opt_attr = 0
+        if nt == AstType.BindAttr || nt == AstType.ExposeAttr do
+            if nt == AstType.BindAttr & fat_cstr_eq(ast_node_name(child), "entry") == 1 do
+                is_entry_attr = 1
+            end
+            if nt == AstType.BindAttr & fat_cstr_eq(ast_node_name2(child), "asm") == 1 do
+                is_no_opt_attr = 1
+            end
+            if ast_node_child_count(child) > 0 do
+                child = ast_node_child(child, 0)
+                nt = ast_node_type_of(child)
+            end
+        end
+        if nt == AstType.FuncDef do
+            if fat_cstr_eq(ast_node_name2(child), "precomp") == 0 do
+                if g_disable_specialization == 1 || child.builtin_id == 0 do
+                    is_func = 1
+                end
+            end
+        end
+        if is_func == 1 do
+            let old_name = child.name
+            var is_renamed = 0
+            if is_entry_attr == 1 do
+                g_has_custom_entry = 1
+                g_entry_function_name = old_name
+                has_custom = 1
+            end
+            if fat_cstr_eq(old_name, "main") == 1 do
+                has_main = 1
+            end
+            if is_isolated_module(g_ast_to_mir_cur_module) == 1 & fat_cstr_eq(old_name, "main") == 0 & is_entry_attr == 0 do
+                child.name = fat_str_concat(fat_str_concat(g_ast_to_mir_cur_module, fat_str_new(".")), old_name)
+                is_renamed = 1
+            end
+            if is_no_opt_attr == 1 do
+                bind_no_opt_register(ast_node_name(child))
+            end
+            if verbose == 1 & ((lowered + 1) == 1 || ((lowered + 1) mod 250) == 0) do
+                arena:
+                    var sb = sb_new_arena()
+                    sb = sb_append(sb, "virc: pipeline — stream func ")
+                    sb = sb_append_int(sb, lowered + 1)
+                    sb = sb_append(sb, " : ")
+                    sb = sb_append(sb, fat_str_data(ast_node_name(child)))
+                    print_ln(sb_to_string(sb))
+                end
+            end
+            var ok_fn = 1
+            if (child.int_val and AST_FUNC_ASYNC) != 0 do
+                ok_fn = virc_stream_one_func_to_mc(mc_mod, target_arch, target_abi, target_fmt, fid, child as i64, 2, encode_arm64_inline)
+                if ok_fn != 0 do
+                    fid = fid + 1
+                    lowered = lowered + 1
+                    ok_fn = virc_stream_one_func_to_mc(mc_mod, target_arch, target_abi, target_fmt, fid, child as i64, 3, encode_arm64_inline)
+                end
+            else
+                ok_fn = virc_stream_one_func_to_mc(mc_mod, target_arch, target_abi, target_fmt, fid, child as i64, 0, encode_arm64_inline)
+            end
+            if is_renamed == 1 do
+                child.name = old_name
+            end
+            if ok_fn == 0 do
+                mc_set_bump_mode(0)
+                out (0 as MCModule, 1)
+            end
+            fid = fid + 1
+            lowered = lowered + 1
+        end
+        if (nt == AstType.EntityDef || nt == AstType.PackedDef) & fat_cstr_eq(ast_node_name2(child), "interface") == 0 & child.builtin_id == 0 do
+            g_current_entity_name = ast_node_name(child) as i64
+            let n_ech = ast_node_child_count(child)
+            var j = 0
+            when j < n_ech loop
+                var m_node = ast_node_child(child, j)
+                if ast_node_type_of(m_node) == AstType.FuncDef do
+                    let old_method_name = ast_node_name(m_node)
+                    let old_method_meta = ast_node_name2(m_node)
+                    let qual_mname = qualified_member_name(ast_node_name(child), old_method_name)
+                    if hash_table_lookup(emitted_method_hash, emitted_method_names, qual_mname) < 0 do
+                        let em_idx = vec_len_rt(emitted_method_names)
+                        emitted_method_names = vec_push_rt(emitted_method_names, qual_mname as i64)
+                        hash_table_insert(emitted_method_hash, emitted_method_names, qual_mname, em_idx)
+                        m_node.name = qual_mname
+                        m_node.name2 = fat_str_new("method")
+                        let ok_m = virc_stream_one_func_to_mc(mc_mod, target_arch, target_abi, target_fmt, fid, m_node as i64, 0, encode_arm64_inline)
+                        m_node.name = old_method_name
+                        m_node.name2 = old_method_meta
+                        if ok_m == 0 do
+                            g_current_entity_name = 0
+                            mc_set_bump_mode(0)
+                            out (0 as MCModule, 1)
+                        end
+                        fid = fid + 1
+                        lowered = lowered + 1
+                    end
+                end
+                j = j + 1
+            end
+            g_current_entity_name = 0
+        end
+        i = i + 1
+    end
+    mc_set_bump_mode(0)
+
+    let n_ffi = ffi_import_count()
+    var ffi_i = 0
+    when ffi_i < n_ffi loop
+        let ffi_raw = ffi_import_name(ffi_i)
+        if (ffi_raw as int) != 0 do
+            mc_verify_register_symbol(ffi_raw)
+        end
+        let ffi_name = fat_str_to_cstr(ffi_raw as int)
+        mc_module_add_symbol(mc_mod, mc_symbol_new(ffi_name as string, 0, 1, 0, 0))
+        ffi_i = ffi_i + 1
+    end
+
+    cliUiPhaseEnd(6, fid, "funcs" as int)
+    hir_print_stats_if_enabled()
+
+    if fid <= 0 do
+        compilerFailure(0, "pipeline produced no LIR functions" as int, "virc: error: pipeline produced no LIR functions" as int)
+        out (0 as MCModule, 1)
+    end
+
+    if verbose == 1 do
+        arena:
+            var sb = sb_new_arena()
+            sb = sb_append(sb, "virc: ")
+            sb = sb_append_int(sb, fid)
+            sb = sb_append(sb, " function(s) streamed to MC")
+            print_ln(sb_to_string(sb))
+        end
+    end
+
+    var entry_sym = "main" as string
+    var entry_ok = has_main
+    if g_has_custom_entry == 1 & fat_str_len(g_entry_function_name) > 0 do
+        entry_sym = fat_str_to_cstr(g_entry_function_name as int) as string
+        entry_ok = has_custom
+    end
+    if entry_ok == 0 do
+        if g_has_custom_entry == 1 do
+            arena:
+                var sb = sb_new_arena()
+                sb = sb_append(sb, "virc: error: executable has no ")
+                sb = sb_append(sb, g_entry_function_name)
+                sb = sb_append(sb, " function in LIR")
+                let msg = sb_to_string(sb)
+                compilerFailure(0, "executable has no entry function in LIR" as int, msg as int)
+            end
+        else
+            compilerFailure(0, "executable has no main function in LIR" as int, "virc: error: executable has no main function in LIR" as int)
+        end
+        out (0 as MCModule, 1)
+    end
+
+    mc_module_set_entry(mc_mod, entry_sym)
+    mc_module_set_standalone_runtime(mc_mod, 1)
+    out (mc_mod, 0)
+end.
+

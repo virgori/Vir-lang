@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# tests/stdlib_contract/test_security_tls_backend_contract.sh
+# ==============================================================================
+# Verifies STLB-ISS-0036 TLS backend fail-closed invariants:
+#   1. Deterministic native TLS FFI harness across -O0..-O3:
+#      - default verify_peer=true + min_version=TLS 1.2 wired to native backend
+#      - valid handshake succeeds; bad-chain, wrong-host, expired-cert fail closed
+#      - empty/malformed hostname & TLS <1.2 downgrade fail closed
+#      - unsupported verify_peer setter fails closed & frees context (0 leaks)
+#   2. Missing native TLS backend negative:
+#      - binary without native_tls_* fails closed (non-zero exit, never cleartext)
+# ==============================================================================
+set -euo pipefail
+
+ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT_DIR"
+
+VIRC="${VIRC:-./bin/virc}"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/vir-tls-sec.XXXXXX")
+cleanup() {
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+EXPECTED=$(printf 'true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue')
+
+for level in 0 1 2 3; do
+    "$VIRC" "-O$level" -q -S tests/stdlib_contract/test_security_tls_backend_harness.vri -o "$WORK/harness_O$level.s"
+    clang -Wl,-e,_start -o "$WORK/harness_O$level" "$WORK/harness_O$level.s" tests/stdlib_contract/mock_tls_backend.c
+    actual=$("$WORK/harness_O$level")
+    if [ "$actual" != "$EXPECTED" ]; then
+        echo "FAIL: TLS mock backend harness mismatch at -O$level" >&2
+        echo "Expected: $EXPECTED" >&2
+        echo "Actual:   $actual" >&2
+        exit 1
+    fi
+    echo "PASS: SEC-TLS-BACKEND (-O$level)"
+done
+
+# Negative: missing native TLS backend MUST fail closed (never cleartext fallback)
+"$VIRC" -q tests/stdlib_contract/test_security_tls_missing_backend_negative.vri -o "$WORK/missing_backend"
+if [ "$(uname -s)" = "Darwin" ]; then
+    codesign -s - -f "$WORK/missing_backend" >/dev/null 2>&1 || true
+fi
+
+set +e
+neg_out=$("$WORK/missing_backend" 2>&1)
+neg_rc=$?
+set -e
+
+if [ "$neg_rc" -eq 0 ]; then
+    echo "FAIL: missing TLS backend exited 0 (expected fail-closed non-zero exit)" >&2
+    exit 1
+fi
+if ! echo "$neg_out" | grep -q "native_tls_ctx_new"; then
+    echo "FAIL: missing TLS backend failed without native_tls_ctx_new symbol diagnostic" >&2
+    echo "$neg_out" >&2
+    exit 1
+fi
+echo "PASS: SEC-TLS-MISSING-BACKEND (fail-closed rc=$neg_rc)"

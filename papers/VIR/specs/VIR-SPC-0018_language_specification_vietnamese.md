@@ -2,13 +2,13 @@
 id: "VIR-SPC-0018"
 type: "SPEC"
 domain: "VIR"
-title: "Đặc tả Ngôn ngữ Vir v3.6.0"
+title: "Đặc tả Ngôn ngữ Vir v3.11.0"
 status: "ACTIVE"
-version: "3.6.0"
+version: "3.11.0"
 language: "vi"
 spec_class: "SPECIFICATION"
 created: "2026-05-12"
-updated: "2026-10-10"
+updated: "2026-12-13"
 owners:
   - "VIR"
 components: []
@@ -16,6 +16,11 @@ aliases:
   - "docs/vir_language_spec_v2.0_vi.md"
 related:
   issues:
+    - "VIR-ISS-0012"
+    - "VIR-ISS-0015"
+    - "VIR-ISS-0016"
+    - "VIR-ISS-0021"
+    - "VIR-ISS-0022"
     - "VIR-ISS-0003"
     - "VIR-ISS-0004"
     - "VIR-ISS-0005"
@@ -27,23 +32,34 @@ related:
     - "VIR-ISS-0017"
     - "VIR-ISS-0018"
     - "VIR-ISS-0019"
+    - "VIR-ISS-0020"
     - "VIRC-ISS-0046"
     - "VIRC-ISS-0065"
+    - "VIR-ISS-0023"
+    - "VIR-ISS-0024"
+    - "VIR-ISS-0025"
+    - "VIR-ISS-0027"
   plans:
+    - "VIR-PLN-0016"
     - "VIR-PLN-0001"
     - "VIR-PLN-0003"
+    - "VIR-PLN-0005"
+    - "VIR-PLN-0017"
+    - "VIR-PLN-0018"
   reports:
     - "VIR-RPT-0001"
     - "VIR-RPT-0003"
+    - "VIR-RPT-0005"
+    - "VIR-RPT-0018"
 supersedes: null
 superseded_by: null
 tags:
   - "migrated-from-docs"
 ---
 
-# VIR-SPC-0018 — Đặc tả Ngôn ngữ Vir v3.6.0
+# VIR-SPC-0018 — Đặc tả Ngôn ngữ Vir v3.11.0
 
-*Phiên bản: 3.6.0 | Ngày: 10 tháng 10, 2026 | Trạng thái: Tài liệu sống*
+*Phiên bản: 3.11.0 | Ngày: 13 tháng 12, 2026 | Trạng thái: Tài liệu sống*
 *Thay thế: v1.2 (Tháng 3, 2026)*
 
 ---
@@ -77,7 +93,7 @@ tags:
 25. [UI / Reactive](#25-ui--reactive)
 26. [AI / Học máy](#26-ai--học-máy)
 27. [Intrinsics hệ thống](#27-intrinsics-hệ-thống)
-28. [Hỗ trợ đa ngôn ngữ](#28-hỗ-trợ-đa-ngôn-ngữ)
+28. [Cú pháp chuẩn duy nhất](#28-cú-pháp-chuẩn-duy-nhất)
 29. [Từ khoá tham chiếu](#29-từ-khoá-tham-chiếu)
 30. [Bảng ưu tiên toán tử](#30-bảng-ưu-tiên-toán-tử)
 31. [Thay đổi so với v1.2](#31-thay-đổi-so-với-v12)
@@ -118,7 +134,9 @@ list      := item (separator item)*
 **Luật nhớ:**
 1. Separator = `;` **hoặc** xuống dòng.
 2. Nhiều phần tử trên **cùng một dòng** → bắt buộc `;` giữa chúng.
-3. Hết danh sách / hết nhóm = gặp **keyword tiếp theo**, `end` / `end.`, hoặc hết ngữ cảnh khối — **không** phải “thiếu `;` để đóng”.
+3. Ranh giới kết thúc danh sách/nhóm do grammar của construct sở hữu quyết định,
+   tuyệt đối không dựa vào indentation hay “thiếu `;`”. Ranh giới nhóm khai
+   báo và candidate phân giải theo symbol được định nghĩa tại §5.1.1.
 4. **`;` trước xuống dòng vẫn chấp nhận** (thừa nhưng hợp lệ). Ví dụ `var` nhiều dòng có `;` cuối mỗi dòng vẫn đúng — không bắt buộc, không lỗi:
 
 ```vir
@@ -305,6 +323,22 @@ Codegen → mã máy (ARM64, …)
 
 Borrow check và các phân tích ownership chạy trên pipeline này (thường sau khi đã có dạng IR có CFG — xem §4.8). Tên lịch sử **Q-IR** / **QIR-H/M/L** không còn là kiến trúc chính thức.
 
+Chuỗi **AST → HIR → MIR → LIR** bắt buộc với mọi hàm. Semantic tạo canonical
+structural TypeId facts trong side-table theo NodeId/BindingId. Trước MIR,
+compiler PHẢI tạo và xác thực Typed HIR chuẩn hóa thực sự, chứa operation/call/
+conversion đã resolve, identity generic instantiation, source provenance và
+nghĩa vụ control/ownership/cleanup. Không suy lại required types từ chuỗi hoặc
+gọi raw AST là HIR. Facts thiếu, stale, unresolved hoặc poison phải fail closed.
+
+Kiến trúc đã chọn tạo HIR chuẩn hóa từng hàm rồi chuyển cuốn chiếu sang MIR để
+giảm live IR. Không bắt giữ HIR toàn chương trình; vẫn phải thỏa dependencies và
+semantic barriers. Ghép vật lý các stage PHẢI giữ actual HIR representation/
+validation và invariants từng tầng, không cho bypass AST→MIR. Metadata còn cần
+cho optimization/debug/JIT PHẢI chuyển sang owner đủ lifetime trước khi thu hồi
+HIR/scratch. Parallel jobs theo module/dependency và hàm giữ thứ tự trên theo
+dependency; compiler-host work-stealing không ngầm chọn executor cho chương trình.
+Xem VIR-SPC-0001/0002/0003 §3 và VIR-SPC-0007 §2.1.
+
 #### 1.2.1 Hệ Thống Tối Ưu Hóa Trình Biên Dịch Vir (26 Thuật Toán Compiler Passes Chuẩn Tuyệt Đối)
 
 Trình biên dịch Vir hiện thực hóa toàn diện 26 thuật toán tối ưu hóa chuẩn công nghiệp được tổ chức thành 6 tầng (Tiers) liên tục trên chuỗi IR SSA / MIR / LIR:
@@ -334,7 +368,7 @@ Trình biên dịch Vir hiện thực hóa toàn diện 26 thuật toán tối �
    │   12. George–Appel Iterated Register Coalescing (IRC Coalescing)
    │   13. Bounds Check Elimination (BCE - Loại bỏ kiểm tra biên mảng)
    │   14. Escape Analysis & Stack/Arena Promotion (Thoát con trỏ)
-   │   15. Bacon–Rajan Concurrent Cycle Collection (Trial Deletion ARC)
+   │   15. Reset Watermark Vùng Nhớ Phụ (Sub-Arena) & Thăng Cấp Stack/Caller
    │   16. Multi-Pass Pipeline Orchestrator (O1, O2, O3 lặp hội tụ)
    │
    ├── Tier-4: Tối Ưu Hóa Bậc Cao Liên Khối & Liên Hàm (Advanced IPA/SSA)
@@ -353,6 +387,25 @@ Trình biên dịch Vir hiện thực hóa toàn diện 26 thuật toán tối �
        25. Dead Argument Elimination & Arg Promotion (DAE - Tinh giản ABI tham số)
        26. Devirtualization (Chuyển đổi lời gọi gián tiếp/vtable thành direct branch & inline)
 ```
+
+#### 1.2.2 JIT generation transitions khi được chọn
+
+VIR-SPC-0001/0002/0003 §8 tách fixed-ABI publication, ABI/layout evolution và
+supported-safepoint OSR thành các capabilities riêng. Code đã publish bất biến;
+batch/call/frame/callback users giữ generation/dependency leases hợp lệ.
+Đổi ABI/layout build/xác thực toàn affected group rồi dùng cooperative session
+safepoint pause để commit code/data/frame changes trong một observable
+transaction. Không ngầm áp ABI mới không tương thích lên old callers hoặc
+typed function values.
+
+Chỉ tự migration khi chứng minh tương thích; trường/kiểu mới cần explicit
+initialization/migration. OSR cần đủ final code/state/ownership maps; FFI/frame
+chưa hỗ trợ hoặc untracked roots phải hoãn/từ chối. Lỗi trước commit giữ old
+state hợp lệ; rollback sau commit cần verified compatibility/reverse migration
+và không tự undo external side effects. Giữ callable typing, full-arity defaults
+(§11.4, §14.1.1), lexical lifetime và cleanup đúng một lần. §4.6.2 và
+VIR-SPC-0005 §2.4 quy định native reference relocation/pinning.
+Đây là source/host safety contracts, không chứng minh mọi backend đã hỗ trợ.
 
 #### Nguyên tắc: Compiler không được biết scheduler tồn tại
 
@@ -382,13 +435,9 @@ vir/thread/spin        # kernel / bare-metal
 vir/thread/none        # embedded — serial hoá mọi parallel
 ```
 
-Người dùng chọn bằng `include`, ví dụ:
-
-```vir
-include std.thread.pthread
-# hoặc
-include std.thread.worksteal
-```
+Import provider chỉ làm provider khả dụng. Chọn executor phải tường minh theo
+VIR-SPC-0028; import/link order MUST NOT chọn provider hoặc đổi affiliation
+của task. Các đường dẫn trên minh họa kiến trúc, không khai báo API đã đăng ký.
 
 Ngôn ngữ không đổi. Compiler không đổi. Chỉ thay implementation.
 
@@ -428,6 +477,60 @@ Nếu binary tối giản vẫn chứa thread scheduler, work stealing, async ex
 Khi xuất hiện scheduler tốt hơn (Rayon, Tokio, TBB, …), Vir chỉ cần thêm một thư viện mới — không sửa ngôn ngữ, không sửa compiler, không bắt mọi chương trình trả phí cho mô hình cũ. Đặc tả đầy đủ: [`VIR_EXECUTION_MODEL.md`](VIR-SPC-0008_execution_model.md). Tóm tắt EN: [`RUNTIME_SEPARATION.md`](VIR-SPC-0007_runtime_separation.md).
 
 ---
+
+#### Ranh giới trách nhiệm đã duyệt (VIR-ISS-0012)
+
+Hợp đồng này quy định bên sở hữu các form ở §§22–25 và ưu tiên hơn câu chữ
+có thể bị hiểu là bắt buộc một scheduler, UI framework hoặc GPU provider.
+Đây không phải tuyên bố compiler hiện đã triển khai mọi form. Ba nguyên tắc:
+
+1. **Native Type Guarantee.** Mọi kiểu được SPEC công nhận giữ type checking,
+   representation, ownership và native lowering ở compiler. Chuyển policy
+   sang thư viện MUST NOT boxing hoặc xoá metadata vector, `flux`, tensor hay
+   kiểu native khác chỉ để giảm grammar.
+2. **Library Utility Principle.** Policy/utility thuộc thư viện nếu vẫn bảo
+   toàn kiểu, lifetime, observable semantics và khả năng tối ưu. Có thể dùng
+   intrinsic mỏng để native lowering; provider không dùng MUST vắng khỏi binary.
+3. **ECMAScript capability parity.** Parity dựa trên ECMAScript language và
+   built-ins của chuẩn, gồm async function, `await` và Promise capability.
+   Native capability không bắt buộc keyword riêng. Browser/Node API và framework
+   không tự tạo language requirement. Task/port/cancellation của Vir theo SPEC
+   riêng, không mặc định tương đương Web API.
+
+| Forms | Trách nhiệm language/compiler | Trách nhiệm library/framework/tooling |
+|---|---|---|
+| `async`, `await`, `await pass` | Typed suspension, lifetime frame, ownership/borrow barrier, completion và cleanup | Poll driving, ready queue, reactor và fairness |
+| `task`, `wait`, `cancel`, `quiet`, timeout | Chuyển task/result có kiểu, cancel cooperative, một kết quả terminal, cleanup; quiet không lan truyền lỗi | Bind executor tường minh, scheduling, supervision, shutdown và quan sát lỗi |
+| `select` | Typed suspension; commit một arm sẵn sàng; không tự cancel losers | Đăng ký readiness, giao wake và công bố tie-breaking |
+| `port`, `send`, `recv` | Endpoint có kiểu, chuyển complete owned graph, kết quả suspend/close | Queue allocation/capacity policy, synchronization và executor/thread capabilities |
+| `flux`, swizzle `~` | Native SIMD type/layout và vector operations có kiểu | API tiện ích tùy chọn; không thay bằng opaque wrapper |
+| `lock`, postfix `!!` | Giữ native atomic memory semantics và target lowering; revision này không bỏ spelling nào | Mutex/resource protocol nhiều thao tác và provider policy |
+| `deck` | Giữ native type/layout và ownership guarantee đã định nghĩa tại typed boundary | GPU mapping, resource allocation, synchronization và chọn backend |
+| `reactive`, `morph`, block `isolate` (§25.5) | Kiểm tra kiểu/ownership thông thường cho giá trị qua framework boundary | Reactive graph, UI mapping và sandbox policy; không bắt buộc UI runtime |
+| `bundle`, `expose` | Kiểm tra source Vir được sinh và FFI boundary đã khai báo | Resource packaging, sinh endpoint, xác thực web, deployment và host integration |
+
+Parity inventory cho phạm vi review này:
+
+| Capability | Phân loại bên ngoài | Quyết định Vir |
+|---|---|---|
+| Async function và `await` | ECMAScript language syntax/semantics ([ECMA-262](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-async-function-definitions)) | Native suspension capability |
+| Deferred result, Promise/Job capability | ECMAScript built-ins ([Promise Objects](https://tc39.es/ecma262/multipage/control-abstraction-objects.html#sec-promise-objects)) | Native typed task/result capability; không tuyên bố scheduling, cancellation hay ownership của Vir task giống JavaScript Promise |
+| AbortController và MessagePort | Host Web APIs ([DOM](https://dom.spec.whatwg.org/#interface-abortcontroller), [HTML](https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports)) | Không tự suy ra parity; cancel/port/select của Vir theo contract riêng đã duyệt |
+| Reactive hooks, UI mapping, resource bundling và web endpoint | Framework/build/host capabilities | Framework/tooling sở hữu; không bắt buộc native framework |
+
+`tensor`, `**`, `><`, `infer`, `train`, `quantize` giữ native theo focused
+contracts. `desk` không phải language feature. Block `isolate` ở §25.5 không
+định nghĩa lại clause Saga native `try(isolate: ...)`.
+
+Các source form §§22–25 vẫn là compatibility surface; phân loại không tự bỏ
+hay âm thầm đổi nghĩa form hiện hữu. Capability độc lập provider yêu cầu task
+có executor affiliation tường minh, cross-executor operation tương thích,
+không bind theo import order, exclusive frame polling và late wake an toàn,
+theo [VIR-SPC-0028](VIR-SPC-0028_extensible_concurrency_executor_and_port_policy_contract.md).
+Concrete protocol ABI/API và qualification provider là việc triển khai;
+capability chưa hỗ trợ MUST có diagnostic rõ, không fallback đồng bộ hoặc chạy
+không an toàn. Replacement API và migration tool phải có trước deprecation/
+removal theo VIR-ISS-0013. Ví dụ trong matrix không khai báo API đã khả dụng.
 
 ## 2. Chú thích (Comments)
 
@@ -500,7 +603,7 @@ Hợp đồng đầy đủ về composition, namespace, visibility, identity và
 
 `import` **không yêu cầu phải include trước**. Nó chỉ lấy các symbol đã `export` từ file/module đích vào phạm vi hiện tại.
 
-**Cú pháp chuẩn Vir v3.6:**
+**Cú pháp chuẩn Vir v3.7:**
 
 ```vir
 import add, sub from math;           # selective import
@@ -576,6 +679,38 @@ compile-time; Vir 3.0 không có ngoại lệ nạp trì hoãn chỉ dành cho t
 | **Logic** | `bool` | 1 byte | `true` hoặc `false` |
 | **Chuỗi** | `string` | Con trỏ + độ dài | Bất biến, Arena-allocated |
 | **Con trỏ** | `ptr` | Theo CPU | Con trỏ thô, tương thích FFI |
+
+#### 4.1.1 Mô hình bộ nhớ chuỗi
+
+Chuỗi (`string`) trong Vir là **dãy byte bất biến có tiền tố độ dài (length-prefixed)**, được cấp phát trên arena allocator.
+
+```
+┌──────────┬──────────────────────────┐
+│ len (u64)│  UTF-8 bytes (no NUL)    │
+└──────────┴──────────────────────────┘
+      ↑
+   biến string trỏ tại đây
+```
+
+**Thuộc tính chính:**
+
+| Thuộc tính | Chi tiết |
+|------------|----------|
+| **Mã hoá** | UTF-8 |
+| **Tính bất biến** | Bất biến — nối chuỗi / nội suy tạo chuỗi mới |
+| **Cấp phát** | Arena-allocated (bump allocator, thu hồi khi thoát phạm vi hoặc kết thúc chương trình) |
+| **Ký tự kết thúc** | Không có NUL terminator (dùng tiền tố độ dài). Hàm FFI dùng `ptr` + độ dài tường minh |
+| **So sánh** | Theo từng byte (`==` so sánh nội dung, không so sánh con trỏ) |
+| **Nội suy** | `"$var"` / `"$(expr)"` tạo chuỗi mới qua chuỗi `StrCat` (§12) |
+
+**Thao tác chuỗi:**
+
+```vir
+var s = "Hello"
+var t = "$s World"           # nội suy → chuỗi mới "Hello World"
+print len(s)                 # → 5  (độ dài byte)
+print s[0]                   # → 72 (ASCII 'H', trả về u8)
+```
 
 ### 4.2 Kiểu phức hợp
 
@@ -690,7 +825,12 @@ Vir sử dụng ba vùng nhớ, không có garbage collector:
 
 ### 4.6 Khối Sub-arena — `arena:`
 
-Vòng lặp chạy dài (server, event loop, xử lý stream) sẽ cạn kiệt arena mặc định vì bump pointer không bao giờ tua lại. Khối `arena:` tạo **sub-arena tạm thời** tự huỷ sau mỗi lần lặp hoặc khi thoát khối.
+Scope lexical thông thường và từng iteration đã là ranh giới lifetime;
+chương trình bình thường không cần bọc `arena:` để có quản lý bộ nhớ tự động.
+`arena:` tường minh là tùy chọn khi cần pha scratch ngắn hơn hoặc ngân sách
+dung lượng riêng. Nó dùng cùng quy tắc ownership/escape như scope thông thường.
+Ví dụ sau chủ động tách một pha scratch, không phải pattern bắt buộc cho mọi
+server loop.
 
 ```vir
 func serve_forever:
@@ -746,11 +886,11 @@ end
   nếu tiếp tục thoát function thì áp dụng promotion tiếp theo theo §4.8.5.
 
 ```vir
-func build_result() -> [i32]:
+func buildResult() -> [int]:
     var result = [0]
 
     arena:
-        var temporary = [1, 2, 3]
+        let temporary = [1, 2, 3]
         result = temporary          # move; allocation thuộc arena của function
     end                             # sub-arena reset; result vẫn hợp lệ
 
@@ -761,6 +901,90 @@ end.
 Escape không biến toàn bộ sub-arena thành sống lâu: chỉ owned graph reachable
 từ value đã move được promote; các allocation tạm còn lại vẫn được thu hồi hàng
 loạt tại `end`.
+
+#### 4.6.1 Lifetime Ngầm Định Và Thu Hồi Bộ Nhớ Trong Vòng Lặp
+
+Các yêu cầu sau áp dụng cho `when ... loop`, `loop` và `for ... do`, làm rõ
+`VIR-SPC-0005` §§2.3, 3.2 và 3.5:
+
+Các yêu cầu này nói về owned storage do compiler quản lý. Raw allocations cấp
+thấp và arena handles tường minh vẫn chịu nghĩa vụ ownership/release của
+allocator API tương ứng; thoát iteration không tự tạo ownership hoặc tự `free`
+một raw pointer không có owner.
+
+1. **Lifetime theo từng iteration.** Mỗi lượt lặp là một ranh giới lifetime
+   lexical. Allocation tạm không escape PHẢI được thu hồi hoặc tái sử dụng sau
+   lần dùng cuối trên mọi đường thoát: kết thúc bình thường, `skip`, `break`,
+   `out` và truyền lỗi. Công việc `ensure`/`revert` bắt buộc PHẢI chạy khi dữ
+   liệu nó dùng còn sống. Implementation CÓ THỂ bỏ mark/reset vật lý nếu chứng
+   minh được không có allocation hoặc lifetime effect quan sát được cần nó.
+2. **Escape của owned graph còn sống.** Giá trị owned được move tới binding
+   bên ngoài hoặc trả bằng `out` PHẢI hợp lệ theo lifetime của owner đích. Ưu
+   tiên đặt trực tiếp vào vùng gần nhất sống đủ lâu; nếu không, phải bảo toàn
+   toàn bộ reachable owned graph trước khi reset vùng con. Một graph escape
+   KHÔNG ĐƯỢC làm mọi temporary không liên quan sống tới cuối function. Borrow
+   và raw pointer không kéo dài lifetime nguồn.
+3. **Giới hạn bộ nhớ.** Khi lượng công việc tạm mỗi lượt và live set chương
+   trình giữ lại đều bị chặn, bộ nhớ arena tạm KHÔNG ĐƯỢC tăng chỉ vì số lượt
+   đã hoàn thành tăng. Việc giữ thêm một kết quả ở mỗi lượt có thể làm live set
+   tăng hợp lệ. Đây không phải cam kết RSS O(1) vô điều kiện: retained pages,
+   mappings, fragmentation, stack và tài nguyên ngoài cần đo/policy riêng.
+4. **Chi phí và tài nguyên.** Reset watermark của arena một segment có
+   bookkeeping O(1), không có nghĩa thời gian bằng không. Promotion có thể tốn
+   thời gian/bộ nhớ theo kích thước graph; thao tác OS và cleanup có chi phí
+   riêng. Reset arena không đóng file, socket hay lock. Dùng cleanup tài nguyên
+   thông thường, gồm `ensure`, độc lập với thu hồi RAM.
+5. **Arena tường minh.** `arena:` CÓ THỂ tách một pha scratch nhỏ hơn;
+   `arena(capacity: N):` CÓ THỂ đặt ngân sách byte. Hai form này không phải điều
+   kiện để có lifetime vòng lặp thông thường, không bỏ qua ownership và không
+   cho borrow tồn tại sau khi referent bị vô hiệu.
+
+**Trạng thái implementation, không phải semantics ngôn ngữ (2026-11-12).**
+`scan_has_local_arena_alloc` hiện duyệt đệ quy để nhận `AstType.ArrayLiteral`;
+nó chưa chứng minh allocation effects của helper calls, string, entity hoặc
+allocator API tường minh. `stmt_control/loops.vri` tắt reset theo iteration khi
+escape scan nhận loop-carried value. Đây là cơ chế bảo toàn bảo thủ, không phải
+bằng chứng thu hồi chọn lọc theo graph hoặc retained memory bị chặn. Các hạn
+chế này còn là conformance work của `VIR-ISS-0021` / `VIR-ISS-0022`, KHÔNG ĐƯỢC
+định nghĩa lại source contract. Trường hợp lifetime/escape chưa hỗ trợ PHẢI
+báo diagnostic tường minh, thay vì shallow-copy, reset sai hoặc nhận đã hỗ trợ
+hoàn chỉnh.
+
+Verification PHẢI bao phủ allocation qua helper, graph lồng, thay thế outer
+accumulator, alias/borrow negatives, mọi đường thoát, O0–O3 và từng backend được
+quảng bá. Kiểm tra memory IR/mã máy và đo live memory hoặc OS RSS độc lập.
+Test chỉ kiểm stdout không chứng minh việc thu hồi bộ nhớ.
+
+#### 4.6.2 JIT relocation, pinning và OSR
+
+JIT generation transitions khi được chọn tuân VIR-SPC-0001/0002/0003 §8 và
+focused memory contract VIR-SPC-0005 §2.4, không tạo ngoại lệ cho §4.6.1:
+
+- Worker/job scratch, artifact storage, code/metadata leases, application-owned
+  graphs và suspended task frames có owner/lifetime riêng. Handoff PHẢI xong
+  trước reset; giữ code không đồng nghĩa sở hữu user data.
+- Relocation native pointers dùng complete verified root/reference maps tại
+  cooperative safepoints, giữ legal aliases/cycles/provenance và shared/
+  exclusive loans. Không rewrite scalar có bits giống pointer thành root.
+  Maps thiếu/stale phải hoãn/từ chối, không đoán theo khoảng địa chỉ.
+- Pin chỉ ngăn di chuyển trong ownership/borrow/FFI lifetime hợp lệ sẵn có.
+  Raw pointer hoặc pin không tạo owner, kéo dài lexical lifetime, cho dùng sau
+  reset hay giữ cả unrelated arena. Untracked raw/FFI references cần legal pin
+  hoặc hoãn/từ chối; pin không tương thích layout mới chặn affected transaction.
+- Migration giữ complete owned graph và Move/initialization state. Trường/
+  kiểu mới cần initialization/migration tường minh; không suy zero/null theo
+  type và không tạo hai semantic owners của cùng resource.
+- OSR chỉ tại supported safepoints với final code-location, locals/register/
+  stack, ownership/borrow/arena và continuation/cleanup maps. Không resurrect
+  moved values, chạy lại observable work, mất cleanup hoặc chạy ensure/revert/
+  cancel hai lần. FFI/frame chưa hỗ trợ phải hoãn/từ chối; suspended frames và
+  pending task payload/results vẫn sống.
+- Native unboxed/flat representation (§4.8.10) được giữ. Optional out-of-band
+  maps không bắt object headers, boxing, handles hoặc GC/ARC cho mọi value.
+  Chi phí scope bookkeeping không chặn trên migration cost, pause hoặc RSS.
+- Thread-private scratch/arena không đồng bộ shared heap. Provider allocator
+  thực tế PHẢI hỗ trợ concurrency và release-owner protocol cần dùng; native
+  stdlib TLSF theo STLB-SPC-0002 không có bảo đảm thread-safe chung.
 
 ### 4.7 Allocator API
 
@@ -871,36 +1095,43 @@ func vi_du:
 end.                          # arr bị drop ở đây (function arena reset)
 ```
 
-Đối tượng **thoát** ra caller (qua `out` hoặc move-return) được escape analysis đưa lên heap — caller sở hữu chúng và chúng bị drop khi scope caller kết thúc.
+Đối tượng thoát qua `out` hoặc move thuộc owner đích. Compiler phải chọn vùng
+sống lâu hơn mọi lần sử dụng theo `VIR-SPC-0005` §2.3. Escape không mặc nhiên
+chọn general heap làm allocator.
 
 #### 4.8.5 Động Cơ Phân Tích Thoát & Thăng Cấp Vùng Nhớ 3 Tầng (3-Tier Escape Analysis & Arena Promotion)
 
-Compiler tích hợp pass tối ưu hóa chuyên sâu **Escape Analysis & Arena Promotion** (kết hợp với Pass 8 Semantic Borrow Analysis và Pass 23 SROA) để tự động phân loại tất cả các điểm cấp phát dữ liệu thành 3 tầng:
+Các phân loại sau mô tả cơ hội placement và yêu cầu ownership, không bảo đảm
+optimization hoặc số lệnh/chu kỳ độc lập target. Phân tích compile-time chọn
+nơi cấp phát/thu hồi; allocation, promotion và cleanup cần thiết vẫn chạy ở
+runtime.
 
-| Tầng Phân Loại | Vùng Đích Cấp Phát | Chi Phí Cấp Phát | Chi Phí Giải Phóng |
-|:---|:---|:---:|:---:|
-| **Level 0 (`NoEscape`)** | **Stack / Scalar Registers (SROA)** | **0 ns** | **0 ns** |
-| **Level 1 (`ScopeEscape`)** | **Pinned Linear Arena (`X28` / `R15`)** | **1 chu kỳ clock** (`ADD X28, #sz`) | **$O(1)$ batch reset** (`MOV X28, Xt`) |
-| **Level 2 (`GlobalEscape`)** | **Thread-Safe Heap ARC** | Syscall / Heap | Tự động qua Bacon–Rajan ARC |
+- **`NoEscape`:** giá trị đủ điều kiện có thể scalarize, đặt vào register hoặc
+  stack. Address-taking, alias, representation và backend có thể vẫn đòi storage
+  được cấp phát. Không có bảo đảm zero-instruction.
+- **`ScopeEscape`:** giá trị vượt scope con nhưng không vượt lifetime của owner
+  đích có thể dùng arena bao ngoài. Chỉ reachable owned graph được bảo toàn;
+  allocation con không liên quan được thu hồi theo §4.6.1.
+- **`GlobalEscape`:** tên phân loại compiler này có nghĩa value cần vùng sống
+  vượt function/scope tạo ra nó, không mặc nhiên là static lifetime. Dùng arena
+  của caller/tổ tiên khi đủ; nếu không, dùng heap allocation có ownership và
+  release policy rõ ràng. Lifetime task/shared còn phải thỏa contract ownership
+  và synchronization tương ứng.
+
+Mô hình này không có ARC ngầm, cycle collector hoặc runtime reference counting.
+Heap là cơ chế allocator/lifetime, không chứng minh có GC/RC. Placement/promotion
+phải giữ toàn bộ owned graph, quan hệ alias và lifetime đích; raw address không
+tạo ownership. Reset/drop không được vô hiệu value còn sống. Xem `VIR-SPC-0005`
+về chi phí allocator và §4.6.1 về ranh giới implementation hiện tại.
 
 ```vir
-# Minh họa thăng cấp tự động qua 3 tầng:
-func compute_pipeline(data: [i64]) -> [i64]:
-    # Level 0 (NoEscape): Struct Point2D cục bộ được phân rã thẳng vào CPU registers X0-X3
-    let pt = Point(x: 10, y: 20)
-    let dot = pt.x * pt.y
-
-    # Level 1 (ScopeEscape): 10,000 node tạm thời trong vòng lặp được cấp phát trên Linear Arena (X28)
-    # Compiler chèn checkpoint lưu X28 trước vòng lặp và khôi phục O(1) ngay sau khi lặp xong
-    var sum = 0
+func computePipeline(data: [int]) -> [int]:
+    var total = 0
     for item in data do
-        let tmp = [item, dot]       # Cấp phát 1 chu kỳ clock trên X28
-        sum = sum + tmp[0] ^ tmp[1]
-    end                             # Reset toàn bộ 10,000 allocations trong 0 ns!
-
-    # Level 2 (GlobalEscape): Kết quả trả về cho caller được cấp phát Heap ARC an toàn
-    let result = [sum, dot]
-    out result
+        let scratch = [item, item + 1]
+        total = total + scratch[0]
+    end                 # scratch không escape iteration của nó
+    out [total]         # caller sở hữu kết quả; compiler quyết định placement
 end.
 ```
 
@@ -1020,6 +1251,124 @@ let result = compute()    # không thể thay đổi sau khi gán
 - `var` — biến có thể thay đổi (mutable)
 - `let` — ràng buộc bất biến (immutable)
 
+#### 5.1.1 Candidate của nhóm khai báo và phân giải phép gán
+
+`var`, `let` hoặc `const` mở một **declaration mode đang active**. Binding có
+keyword là khai báo tường minh, bất kể nằm cùng dòng với keyword hay sau một
+hoặc nhiều newline.
+
+Sau binding đầu tiên, các form sau là **binding candidate**:
+
+```ebnf
+bare-binding-candidate    := IDENT "=" expression
+typed-binding-candidate   := IDENT ":" type ["=" expression]
+pattern-binding-candidate := binding-pattern "=" expression
+```
+
+Các candidate tách bằng separator thống nhất (§1.0). Vì vậy nhiều candidate
+trên cùng dòng bắt buộc có `;`. Dòng trống và comment không làm đổi declaration
+mode. **Indentation chỉ để trình bày:** đổi cột thụt lề MUST NOT làm đổi thành
+viên nhóm, loại symbol, mutability, diagnostic hoặc hành vi runtime.
+
+Phân loại theo thứ tự trái sang phải và mang tính normative:
+
+1. Binding có keyword luôn là declaration trong scope hiện tại. Nó có thể
+   shadow một binding ở scope ngoài một cách tường minh.
+2. Candidate có type annotation hoặc destructuring chỉ có thể là declaration
+   và kế thừa loại `var`, `let` hoặc `const` đang active. Quy tắc
+   duplicate/shadowing thông thường vẫn áp dụng; không diễn giải các form này
+   thành assignment.
+3. Với bare `name = expression`, resolve `name` trong lexical environment nhìn
+   thấy tại đúng vị trí source đó.
+4. Nếu tìm thấy symbol accessible, candidate là assignment. Các quy tắc về
+   mutability, symbol kind có thể gán, ownership và type áp dụng bình thường.
+5. Nếu không tìm thấy symbol accessible, candidate là declaration mới kế thừa
+   loại `var`, `let` hoặc `const` đang active.
+6. Sau khi lookup chọn assignment, mọi lỗi assignment đều terminal. Compiler
+   MUST NOT thử lại candidate như một declaration.
+7. Candidate được phân loại là assignment không kết thúc declaration mode;
+   candidate chưa resolve về sau vẫn kế thừa loại đang active.
+8. Resolve initializer của declaration mới trước khi đưa binding mới vào scope,
+   rồi mới cho các candidate sau nhìn thấy nó. Declaration xuất hiện muộn hơn
+   trong source MUST NOT làm đổi phân loại của candidate trước đó chỉ vì
+   implementation pre-register symbol.
+
+Declaration mode đang active kết thúc trước:
+
+- keyword `var`, `let` hoặc `const` khác, keyword đó mở mode mới;
+- logical statement không phải binding candidate;
+- `end`, `end.`, hết ngữ cảnh block/module hiện tại hoặc hết file.
+
+Compound assignment (`+=`, `-=` và các form tương tự), field assignment, index
+assignment và swizzle assignment là assignment statement, không phải binding
+candidate. Chúng kết thúc declaration mode trước khi được parse và không bao
+giờ tạo binding theo quy tắc này.
+
+Ngoài declaration mode đang active, bare `name = expression` dùng cùng lookup
+theo vị trí source: nếu có symbol accessible thì đó là assignment; nếu không,
+Vir khai báo một `var` mutable ngầm định trong lexical scope hiện tại. Form
+ngầm định này không bao giờ kế thừa keyword khai báo trước đó. Structured hoặc
+compound assignment có base chưa resolve là lỗi, không phải implicit
+declaration.
+
+Do đó bare reference tới binding accessible ở scope ngoài là assignment, không
+phải shadowing. Muốn tạo binding mới cùng tên phải dùng declaration syntax
+tường minh: keyword khai báo mới, hoặc typed/pattern declaration không nhập
+nhằng tại nơi form đó được phép.
+
+Hai layout sau có semantics giống hệt nhau:
+
+```vir
+var a = 10
+    b = 20
+    a = 30
+    c = 40
+```
+
+```vir
+var a = 10
+b = 20
+a = 30
+c = 40
+```
+
+Cả hai đều khai báo mutable `a`, `b`, `c`; `a = 30` gán lại binding đầu tiên.
+Cùng phép phân loại áp dụng cho `let` và `const`: candidate chưa resolve kế
+thừa immutable/compile-time constness, còn assignment tới binding immutable
+phải lỗi mà không fallback thành declaration.
+
+Assignment tới scope ngoài và shadowing tường minh là hai thao tác khác nhau:
+
+```vir
+func example:
+    var outer = 1
+    if true do
+        let first = 2
+        outer = 3       # gán vào outer var accessible; let mode vẫn active
+        second = 4      # binding immutable mới kế thừa từ let
+        var outer = 6   # nhóm var tường minh mới; shadow outer trong block này
+    end
+end.
+```
+
+Assignment tới candidate immutable là lỗi terminal:
+
+```vir
+let first = 1
+first = 2           # lỗi: assignment vào first; không bao giờ là declaration mới
+```
+
+Candidate có type và destructuring chỉ là declaration; nhóm cùng dòng dùng
+`;`:
+
+```vir
+var
+    count: int = 2
+    (left, right) = split()
+
+const MIN = 1; MAX = 10
+```
+
 ### 5.2 Hằng số
 
 ```vir
@@ -1040,7 +1389,10 @@ var
 
 Biến cấp module có thể truy cập từ mọi hàm trong module. Dùng `share` để mở cho module khác.
 
-**Nhóm `var` dùng separator thống nhất (§1.0):** `;` hoặc xuống dòng giữa các phần tử. Xuống dòng mà vẫn có `;` cuối dòng → **vẫn chấp nhận**. Hết nhóm = keyword tiếp theo / hết ngữ cảnh.
+**Nhóm `var` dùng separator thống nhất (§1.0):** `;` hoặc xuống dòng giữa các
+phần tử. Xuống dòng mà vẫn có `;` cuối dòng → **vẫn chấp nhận**. Candidate,
+ranh giới nhóm, phân loại assignment và tính độc lập với indentation tuân theo
+§5.1.1.
 
 ```vir
 var
@@ -1067,6 +1419,11 @@ var x = 5
 x = x + 1         # gán lại
 x = compute(x)    # gán lại từ kết quả hàm
 ```
+
+Bare reassignment dùng lookup theo vị trí source tại §5.1.1. Nếu có binding
+visible thì gán vào binding đó; target immutable hoặc không thể gán tạo lỗi
+terminal. Nếu không có binding visible và không có declaration mode active,
+bare form đơn giản tạo một `var` mutable ngầm định trong lexical scope hiện tại.
 
 ---
 
@@ -1577,8 +1934,8 @@ skip         # nhảy sang vòng tiếp theo (thay thế 'continue')
 | `/` | Chia | 20 |
 | `%` | Phần trăm (ví dụ `10%` = 0.1) — **không** phải chia dư | 18 |
 | `mod` | Phần dư / modulo (ví dụ `7 mod 3` = 1) | 18 |
-| `+` | Cộng | 10 |
-| `-` | Trừ | 10 |
+| `+` | Cộng | 16 |
+| `-` | Trừ | 16 |
 
 > **Lưu ý:** Dùng `mod` cho số dư. `%` là toán tử phần trăm, không thay cho modulo.
 
@@ -1590,6 +1947,7 @@ skip         # nhảy sang vòng tiếp theo (thay thế 'continue')
 - Số mũ âm là hợp lệ và cho kết quả `float` binary64, tương đương
   `1.0 / (x^abs(n))`. Phần trị được tính trong miền số thực để phép luỹ thừa
   nguyên trung gian bị tràn không làm sai kết quả.
+- `^` (ưu tiên 30) gắn chặt hơn các toán tử tiền tố một ngôi (`-`, `!`, `&`, `&mut` ở mức 28): `-x^2` có nghĩa `-(x^2)` và `!x^2` có nghĩa `!(x^2)`. Số mũ một ngôi ở vế phải (`2^-3`) vẫn hợp lệ vì `^` kết hợp phải và phân tích toán hạng mũ một ngôi.
 - Có thể viết trực tiếp (`2^-3`), có ngoặc (`2^(-3)`), dùng hằng số hoặc biểu
   thức hằng. Cơ số âm giữ dấu theo tính chẵn/lẻ của số mũ:
   `(-2)^-3 == -0.125`, `(-2)^-2 == 0.25`.
@@ -1616,19 +1974,23 @@ skip         # nhảy sang vòng tiếp theo (thay thế 'continue')
 
 | Toán tử | Mô tả | Ưu tiên |
 |---------|-------|---------|
-| `&` | AND logic | 3 |
-| `\|\|` | OR logic | 2 |
+| `&` | AND logic (ngắn mạch) | 3 |
+| <code>&#124;&#124;</code> | OR logic (ngắn mạch) | 2 |
 | `!` | NOT logic (unary) | 28 |
+
+> **Đa nghĩa theo ngữ cảnh của `&`:** `&` được phân giải rành mạch theo ngữ cảnh cú pháp — tiền tố `&expr` / `&mut expr` (mượn tham chiếu, mức 28), chú thích kiểu `&T` (§4.8), và toán tử nhị phân `a & b` (AND logic, mức 3; kèm nhánh tương thích số nguyên được ghi nhận theo quy tắc migration).
 
 ### 10.4 Thao tác bit
 
 | Từ khoá | Mô tả | Ưu tiên |
 |---------|-------|---------|
-| `and` | AND bit | 3 |
-| `or` | OR bit | 2 |
-| `xor` | XOR bit | 2 |
-| `shl` | Dịch trái | 12 |
-| `shr` | Dịch phải | 12 |
+| `shl` | Dịch trái | 14 |
+| `shr` | Dịch phải | 14 |
+| `and` | AND bit | 12 |
+| `xor` | XOR bit | 11 |
+| `or` | OR bit | 10 |
+| `bnot(x)` | NOT bit (một ngôi, dạng gọi tiền tố) | — |
+| `__not(x)` | NOT bit — bí danh của `bnot`, giữ cho tương thích trình biên dịch | — |
 
 ### 10.5 Đặc biệt
 
@@ -1638,8 +2000,8 @@ skip         # nhảy sang vòng tiếp theo (thay thế 'continue')
 | `?.` | Truy cập thành viên an toàn | 40 |
 | `?` | Kiểm tra tồn tại | — |
 | `:~` | So khớp mẫu | 8 |
-| `>>` | Ép kiểu | 12 |
-| `as` | Chuyển đổi kiểu | 12 |
+| `>>` | Ép kiểu | 26 |
+| `as` | Chuyển đổi kiểu | 26 |
 
 ### 10.6 Phép gán
 
@@ -2319,6 +2681,160 @@ func swap(ref a: Int, ref b: Int):
     b = tmp
 end.
 ```
+
+### 14.1.1 Tham Số Cuối Có Biểu Thức Mặc Định (Trailing Default Arguments)
+
+Khai báo hàm có tên và method của entity có thể đặt biểu thức mặc định
+`= expression` cho các tham số by-value cuối danh sách. Quy tắc này cũng áp
+dụng khi hàm tự do có tên được chọn qua UFCS. Default thuộc declaration đã
+resolve, không thuộc type của parameter.
+
+```vir
+func connect(host: string, port: int = 8080):
+    # ...
+end.
+
+connect("localhost")          # cung cấp default 8080 từ declaration
+connect("localhost", 9000)    # không đánh giá biểu thức default
+```
+
+#### Ràng Buộc & Quy Tắc Ngữ Nghĩa
+
+1. **Declaration và arity.** Parameter chỉ optional khi có `= expression`
+   tường minh. Các parameter có default PHẢI tạo thành suffix liên tiếp;
+   parameter bắt buộc phía sau bị reject (`E3053`). `ref` và `out` KHÔNG ĐƯỢC
+   có default (`E3055`). Thiếu argument bắt buộc là lỗi. Không tự sinh default
+   zero/null/theo type và không có `Default` trait ngầm định.
+2. **Binding theo scope khai báo.** Resolve mọi tên trong default tại môi
+   trường lexical/module của declaration, theo visibility thông thường. Giữ
+   symbol identity qua import, specialization và lowering; không resolve lại
+   text tại caller. Shadowing ở caller KHÔNG ĐƯỢC đổi nghĩa default. Formal
+   value parameters, gồm cả parameter phía trước, và implicit `this` không
+   thuộc scope default trong revision này; tham chiếu chúng là declaration
+   error. Generic type parameters nhìn thấy tại declaration vẫn chịu các
+   generic constraints thông thường.
+3. **Thời điểm và thứ tự đánh giá.** Đánh giá callee/receiver một lần theo
+   ordinary call rules, rồi explicit argument expressions theo source order,
+   rồi defaults bị lược bỏ theo parameter order. Mỗi default cần thiết được
+   đánh giá đúng một lần cho mỗi call, trước khi vào body. Explicit argument
+   loại hoàn toàn việc đánh giá default tương ứng. Default không được đánh giá
+   một lần lúc khai báo, cache giữa các call hoặc tự biến thành `precomp`.
+4. **Typing, effects và failure.** Type-check default tại declaration theo
+   generic constraints và kiểm type argument sau instantiation. Dùng luật
+   Copy/move/borrow/lifetime thông thường. Omission KHÔNG ĐƯỢC thêm clone hoặc
+   kéo dài lifetime ngoài ordinary argument-passing semantics, hay cho phép move
+   lặp cùng owner. Side effects và errors theo expression/call rules
+   bình thường. Nếu argument/default evaluation thất bại, không đánh giá các
+   default sau hoặc vào body; cleanup temporaries đã tạo và truyền lỗi bình
+   thường. Evaluation order không miễn trừ ownership.
+5. **Generics và chọn call.** Chọn callee theo quy tắc thường trước khi điền
+   default. Infer generic arguments từ explicit type arguments, receiver và
+   explicit value arguments theo generic contract hiện hành. Default bị lược
+   bỏ KHÔNG ĐƯỢC đoán type parameter còn chưa resolve hoặc thêm overload ranking.
+   Type bắt buộc còn chưa resolve phải báo diagnostic. Default không được cứu
+   một higher-priority method call vốn không hợp lệ.
+6. **Named calls, methods và UFCS.** Khi ordinary call grammar hỗ trợ named
+   arguments, map explicit arguments tới parameters trước khi xác định default
+   còn thiếu; vẫn dùng cùng evaluation order. Với method, implicit `this` cung
+   cấp receiver; với free UFCS, receiver là argument zero. Receiver không được
+   bỏ hoặc lấy từ default. Normalize written arguments/defaults về full
+   signature của declaration đã chọn.
+7. **Function values và ABI.** Chỉ có một callable identity và full-arity ABI
+   signature. Default không thuộc structural type `func(P...) -> R`, không đi
+   theo function value, biến alias hoặc callable field. Lời gọi indirect/function
+   value PHẢI cung cấp đủ arguments dù target hiện tại bắt nguồn từ declaration
+   có default. Named imported declarations chỉ dùng default khi có resolved
+   declaration/default metadata; thiếu metadata phải báo lỗi omission, không
+   đoán default hoặc lookup tại caller. Revision này không thêm partial-
+   application wrapper, overload hoặc FFI entry point rút gọn tự động.
+
+Ví dụ, `defaultValue` nhìn thấy ở declaration luôn bind vào symbol đó, dù
+caller khai báo `defaultValue` khác. Nếu symbol ở declaration là mutable, đọc
+value tại thời điểm call cần default, không capture nó như constant. Default
+enum dùng qualified syntax thông thường, ví dụ `OperationMode.Preserve`;
+declaration defaults không phải contextual call-argument positions của §14.1.2.
+
+**Ranh giới conformance (2026-11-12).** Các literal-default tests hiện có kiểm
+basic arity normalization, không chứng minh toàn bộ contract trên. Cách điền
+AST trong caller context tại `ast_to_mir/calls.vri` hiện cho phép caller
+shadowing đổi default. Đây là conformance work còn thiếu, không phải semantics
+declaration-scope. `VIR-ISS-0015` còn mở cho scope/effect/ownership/import/
+indirect-call và target verification; evidence lịch sử của `VIRC-ISS-0062` hẹp hơn.
+
+### 14.1.2 Contextual Typed Operation Selectors (Bộ Chọn Thao Tác Định Kiểu Ngữ Cảnh)
+
+Contextual selector là cách viết ngắn của nominal enum value đã có, không
+phải type riêng, global constant facility hoặc cơ chế overload. Tại vị trí
+call argument có expected enum type duy nhất đã biết, bare identifier chưa
+resolve bình thường có thể chỉ visible zero-payload variant của type đó.
+Áp dụng cho ordinary, method, free-UFCS và structural function-value calls khi
+parameter signature đã biết.
+
+```vir
+enum OperationMode:
+    Swap
+    Preserve
+end.
+
+func readMode(operation: OperationMode) -> int:
+    out operation as int
+end.
+
+readMode(swap)       # OperationMode.Swap nếu không có lexical swap
+readMode(OperationMode.Preserve)    # qualification thông thường
+```
+
+#### Ràng Buộc & Hợp Đồng Phân Giải
+
+1. **Resolve call trước.** Dùng priority method/callable-field/free-UFCS và
+   terminal failure theo `VIR-SPC-0023`, hoặc xác định structural call signature.
+   Lấy parameter type sau receiver normalization và generic substitution mà
+   ordinary inference hỗ trợ. Factory result, member access và chained receiver
+   dùng type đã resolve của chúng. Scan mọi method không liên quan cùng tên
+   không phải callee resolution.
+2. **Ordinary binding ưu tiên.** Lookup identifier theo lexical/module rules
+   bình thường trước, gồm imports. Variable, constant, parameter hoặc binding
+   thường đã resolve giữ nguyên nghĩa. Nếu value đó sai type, báo lỗi; không
+   thử lại nó như selector. Tên `swap` vẫn dùng được cho variable, field,
+   method và function.
+3. **Một nominal expected type.** Chỉ fallback khi có concrete enum type
+   được xác định duy nhất, gồm nominal generic enum instantiation đã resolve.
+   Không tìm mọi enum để suy unresolved generic parameter hoặc chọn overload
+   từ spelling selector. Không có expected type dùng được thì phải có ordinary
+   binding hoặc qualification tường minh.
+4. **Visible zero-payload members.** Chỉ xét variants của expected enum nhìn
+   thấy theo existing module/enum export rules. Import expected type không cần
+   chèn tên variant vào ordinary scope. Không cấp quyền tới declaration vốn
+   bị ẩn. Payload-bearing variant phải dùng explicit constructor và payload
+   expressions thông thường; bare selector KHÔNG ĐƯỢC tạo zero/uninitialized
+   payload ngầm định.
+5. **Matching và ambiguity xác định.** So bare spelling với từng visible
+   zero-payload variant bằng exact equality hoặc ASCII case-folded equality
+   (chỉ `A`–`Z` đổi thành `a`–`z`; byte khác giữ nguyên). Mỗi member khớp được
+   đếm một lần. Đúng một match thì thành công; không có là unknown selector,
+   nhiều hơn một là ambiguous. Exact spelling không phá case-fold collision:
+   enum có `North` và `NORTH` làm cả bare `north`, `North`, `NORTH` ambiguous.
+   Không chọn declaration đầu tiên.
+6. **Qualification và context khác.** Qualified syntax `EnumType.Variant`
+   thường phân biệt hoa/thường, chọn đúng member đã khai báo mà không contextual
+   case folding; nó cũng tránh lexical shadowing. Payload constructor giữ enum
+   syntax hiện hành. Ngoài call-argument positions, gồm default declarations,
+   initializers và `out`, revision này không thêm bare-selector fallback. Dùng
+   ordinary binding hoặc qualified enum values tại đó. Qualified values có thể
+   lưu, trả về hoặc pattern-match theo enum contract thường.
+7. **Representation và diagnostics.** Lower selector thành ordinary typed
+   enum construction, giữ nominal identity, tag, layout và ABI (gồm tagged-union
+   layout khi áp dụng). Không tạo string protocol, serialization format hay
+   implicit FFI integer conversion mới. Diagnostic PHẢI có source location,
+   phân biệt missing expected type, unknown member, ambiguity và required
+   payload; ambiguity nên nêu competing qualified members. Thiếu support không
+   được chọn magic tag.
+
+**Ranh giới conformance (2026-11-12).** Resolver hiện trả case-insensitive match
+đầu tiên và chưa suy đầy đủ receiver type, nên chưa đạt ambiguity/receiver
+contract trên. Bốn basic fixtures không chứng minh imported/generic/indirect/
+payload coverage. `VIR-ISS-0016` và compiler work được nhận diện bởi
+`VIRC-ISS-0063` cần verification tiếp.
 
 **Sai** — `in` trong `()` (thừa và không phải cú pháp ngoặc):
 
@@ -3255,7 +3771,7 @@ Xem **§23 Port** để biết đặc tả đầy đủ.
 
 ## 23. Port — Điều phối tín hiệu giữa các Worker
 
-`port` là nguyên bản của Vir dành cho **phối hợp dựa trên thông điệp giữa các worker async**. Khác với `share`/`ref` cấp quyền truy cập trực tiếp vào bộ nhớ dữ liệu thô (ví dụ Framebuffer), `port` mang **tín hiệu có kiểu** qua hàng đợi nội bộ; bên gửi không bị chặn, bên nhận chờ tín hiệu tiếp theo.
+`port` là nguyên bản của Vir dành cho **phối hợp dựa trên thông điệp giữa các worker async**. Khác với `share`/`ref` cấp quyền truy cập trực tiếp vào bộ nhớ dữ liệu thô (ví dụ Framebuffer), `port` mang **tín hiệu có kiểu** qua hàng đợi; send/recv có thể cooperative-suspend tác vụ theo §23.6, không block OS thread để đợi queue capacity.
 
 **Khi nào dùng `port` vs `share`/`ref`:**
 
@@ -3282,7 +3798,7 @@ send signals <- SatSignal(id: 7, lat: 21.03, lon: 105.8)
 send commands <- GatewayCmd.Ping
 ```
 
-`send <port> <- <giá_trị>` đưa thông điệp vào hàng đợi. Điều này **không chặn** — bên gửi tiếp tục ngay.
+`send <port> <- <giá_trị>` đưa thông điệp vào hàng đợi mà không block OS thread để chờ capacity. Khi bounded port đầy, tác vụ async cooperative-suspend; code đồng bộ dùng API không chờ `trySend` (§23.6, VIR-SPC-0028).
 
 ### 23.3 Nhận tín hiệu
 
@@ -3360,11 +3876,11 @@ end.
 |----------|-----------|
 | Mô hình hàng đợi | MPSC — nhiều producer, một consumer |
 | Sở hữu thông điệp | **Copy** khi gửi (kiểu Move bị move vào hàng đợi; rlàng buộc cũ vô hiệu) |
-| Chặn | `send` không bao giờ chặn; `recv` tạm dừng đến khi có tin hoặc timeout |
+| Chặn | `send` không block OS thread để đợi capacity; bounded-full send cooperative-suspend tác vụ async. `recv` tạm dừng đến khi có tin, close hoặc timeout |
 | Dung lượng hàng đợi | Không giới hạn mặc định; giới hạn: `port(cap: N) ten: T` |
-| Hàng đợi đầy (có giới hạn) | Bên gửi chặn đến khi có chỗ (cooperative yield) |
+| Hàng đợi đầy (có giới hạn) | Operation giữ ownership payload đang pending; suspend đến khi có capacity/close/cancel/timeout và enqueue tối đa một lần. Code đồng bộ dùng `trySend`, phân biệt success/full/closed |
 | An toàn kiểu | Thời biên dịch — sử dụng sai kiểu là lỗi kiểu |
-| An toàn luồng | An toàn qua các async task; không an toàn qua OS thread nếu không có `lock` |
+| An toàn luồng | Provider phải công bố capability same-executor/cross-executor/cross-thread; một source `lock` không tự chứng minh thread safety của toàn queue/frame |
 
 ### 23.7 So sánh với `share` và `deck`
 
@@ -3873,19 +4389,13 @@ Vir cung cấp các hàm nội tại cấp thấp cho lập trình hệ thống 
 
 ---
 
-## 28. Hỗ trợ đa ngôn ngữ
+## 28. Cú pháp chuẩn duy nhất
 
-Vir hỗ trợ lập trình bằng nhiều ngôn ngữ tự nhiên thông qua hệ thống SubLib adapter:
+Vir chỉ có **một** cú pháp nguồn chuẩn dùng từ khoá tiếng Anh, được quy định bởi §29 (Từ khoá tham chiếu) và ngữ pháp trong đặc tả này. Trình biên dịch (`virc`) chỉ nhận đúng bộ từ khoá đó.
 
-| Ngôn ngữ | `if` | `func` | `out` | `eif` |
-|----------|------|--------|-------|-------|
-| English | `if` | `func` | `out` | `eif` |
-| Tiếng Việt | `nếu` | `hàm` | `trả về` | `còn nếu` |
-| 中文 | `若` | `函数` | `歸` | `又若` |
-| 日本語 | `もし` | `関数` | `返す` | `それ以外もし` |
-| 한국어 | `만약` | `함수` | `반환` | `아니면 만약` |
+Các bộ từ khoá bản địa hoá (tiếng Việt, Trung, Nhật, Hàn), hệ thống adapter ngôn ngữ tự nhiên SubLib và lớp ánh xạ cụm từ KeywordRegistry **không thuộc ngôn ngữ** và không được trình biên dịch hỗ trợ. Mã nguồn là UTF-8: chuỗi ký tự và chú thích có thể chứa bất kỳ văn bản Unicode nào; việc khớp Unicode scalar / CJK do Virgex đảm nhiệm (xem VIR-SPC-0019 và VIR-SPC-0027), không phải bằng từ khoá ngôn ngữ thay thế.
 
-Mọi cụm từ ngôn ngữ tự nhiên đều được ánh xạ qua KeywordRegistry sang giá trị token chuẩn.
+Số mục §28 được giữ lại để các tham chiếu tới §29–§31 trong các paper khác không bị lệch.
 
 ---
 
@@ -4014,7 +4524,7 @@ Mọi cụm từ ngôn ngữ tự nhiên đều được ánh xạ qua KeywordRe
 | `select` | Đa nhiệm hoá sự kiện — chờ tác vụ đầu tiên hoàn thành trong nhiều task (§22.8) |
 | `quiet` | Tạo tác vụ ly khai bắn-và-quên — không handle, không lan truyền lỗi (§22.9) |
 | `port` | Khai báo cổng tín hiệu cấp module có kiểu — MPSC, hàng đợi, an toàn qua task (§23) |
-| `send` | Đưa thông điệp vào port: `send port <- giá_trị` — không bao giờ chặn (§23.2) |
+| `send` | Đưa thông điệp vào port: `send port <- giá_trị`; bounded-full cooperative-suspend, không block OS thread để đợi capacity (§23.2) |
 | `recv` | Nhận thông điệp từ port: `recv port` — điểm tạm dừng async (§23.3) |
 
 ### UI / Reactive
@@ -4059,19 +4569,29 @@ Từ cao đến thấp:
 | 40 | `.` `?.` | Trái |
 | 39 | `~` (postfix swizzle) | Trái |
 | 38 | `!!` (postfix nguyên tử) | Trái |
-| 28 | `!` `-` (unary) | Phải |
-| 30 | `^` | Phải |
+| 30 | `^` (luỹ thừa) | Phải |
+| 28 | `!` `-` `&` `&mut` (tiền tố một ngôi / unary) | Phải |
+| 26 | `as` `>>` (chuyển đổi / ép kiểu) | Trái |
 | 22 | `**` `><` | Trái |
 | 20 | `*` `/` | Trái |
 | 18 | `%` `mod` | Trái |
-| 12 | Cast: `as`, `>>`; dịch bit: `shl`, `shr` | Trái |
-| 10 | `+` `-` | Trái |
-| 8 | `:~` | Trái |
+| 16 | `+` `-` | Trái |
+| 14 | `shl` `shr` (dịch bit) | Trái |
+| 12 | `and` (AND bit) | Trái |
+| 11 | `xor` (XOR bit) | Trái |
+| 10 | `or` (OR bit) | Trái |
+| 8 | `:~` (so khớp mẫu) | Trái |
 | 6 | `>` `<` `>=` `<=` | Trái |
 | 5 | `==` `!=` `?=` `?=/=` | Trái |
-| 3 | `&` `and` | Trái |
-| 2 | `\|\|` `or` `xor` | Trái |
-| 1 | `=` | Phải |
+| 3 | `&` (AND logic, ngắn mạch) | Trái |
+| 2 | <code>&#124;&#124;</code> (OR logic, ngắn mạch) | Trái |
+| 1 | `=` `+=` `-=` `*=` `/=` `%=` `&=` <code>&#124;=</code> `^=` | Phải |
+
+> **Ghi chú (v3.11.0 — `VIR-ISS-0027`, `VIR-PLN-0018`):**
+> - Ép kiểu (`as`, `>>` ở mức 26) yếu hơn tiền tố một ngôi (`-1 as ptr` ≡ `(-1) as ptr`, `&x as ptr` ≡ `(&x) as ptr`) và mạnh hơn phép nhân/chia/cộng/trừ (`a * b as i32` ≡ `a * (b as i32)`).
+> - Toán tử bit (`shl`/`shr` 14 > `and` 12 > `xor` 11 > `or` 10) mạnh hơn phép so sánh (`flags and MASK == 0` ≡ `(flags and MASK) == 0`), còn toán tử logic `&` (3) và `||` (2) yếu hơn phép so sánh.
+> - `&` được phân giải rành mạch theo ngữ cảnh cú pháp: mượn tham chiếu (`&arr`), kiểu tham chiếu (`&T`), và AND logic (`a & b`).
+> - Luỹ thừa `^` (30) mạnh hơn mọi toán tử tiền tố một ngôi (28): `-x^2` ≡ `-(x^2)` và `!x^2` ≡ `!(x^2)`, trong khi số mũ một ngôi trực tiếp (`2^-3`) vẫn hợp lệ theo §10.1. Việc triển khai trong trình biên dịch và migration corpus được theo dõi tại `VIRC-ISS-0146`.
 
 ---
 
@@ -4103,7 +4623,7 @@ Từ cao đến thấp:
 | `select` | — | Đa nhiệm hoá sự kiện — `select: on t1 as r: ... end` chạy đua nhiều tác vụ (§22.8) |
 | `quiet` | — | Tác vụ ly khai bắn-và-quên — không handle, lỗi ghi log không lan truyền (§22.9) |
 | `port` | — | Cổng tín hiệu cấp module có kiểu — MPSC, hàng đợi, an toàn qua async task (§23) |
-| `send` / `recv` | — | Gửi/nhận thông điệp port — `send` không chặn, `recv` là điểm tạm dừng (§23.2–23.3) |
+| `send` / `recv` | — | Gửi/nhận thông điệp port — bounded-full `send` và `recv` có thể suspend tác vụ (§23.2–23.3) |
 | `mold` | `register` (dùng đóng gói) | `mold Tên: u16 r:5, g:6, b:5 end.` — bit-field đa dụng (§16.6) |
 | `flux` | — | `flux of (T, N)` — kiểu vector SIMD, ánh xạ sang NEON/SSE-AVX/WASM SIMD (§24.1) |
 | Swizzle `~` | — | `v~xyz` — hậu tố xáo trộn/nhân bản kênh `flux`; write-masking: `v~xy = flux(a, b)` (§24.2) |
@@ -4142,7 +4662,7 @@ Từ cao đến thấp:
 
 ---
 
-*Đặc tả Ngôn ngữ Vir v3.6 — Ngôn ngữ lập trình hệ thống biên dịch native không phụ thuộc.*
+*Đặc tả Ngôn ngữ Vir v3.7 — Ngôn ngữ lập trình hệ thống biên dịch native không phụ thuộc.*
 *Mục tiêu: ARM64 (Mach-O), x86-64 (ELF), WebAssembly.*
 *Trình biên dịch tự lưu trữ: virc.vri (viết hoàn toàn bằng Vir).*
 
@@ -4150,6 +4670,8 @@ Từ cao đến thấp:
 
 | Date | Version | Change |
 |---|---|---|
+| 2026-11-20 | 3.9.0 | Duyệt ranh giới native type/ECMAScript/library và matrix §§22–25 theo VIR-ISS-0012; kích hoạt concurrency contract độc lập provider, sửa bounded-full suspension và giữ compatibility đến khi có migration tường minh. |
+| 2026-10-14 | 3.7.0 | Định nghĩa candidate nhóm khai báo phân giải theo symbol và source-order, kế thừa var/let/const, lỗi assignment terminal, shadowing tường minh, ranh giới không phụ thuộc indentation và implicit var ngoài group theo VIR-ISS-0020 |
 | 2026-10-10 | 3.6.0 | Kích hoạt VIR-SPC-0021: include là same-module implementation composition không alias, chỉ whole-module import bind namespace giới hạn bởi export, còn compiler conformance tiếp tục thuộc VIRC-ISS-0065 |
 | 2026-10-10 | 3.5.0 | Thêm tham chiếu tập trung cho entity/method và UFCS, chuẩn hoá callable-only shadowing cùng terminal no-fallback, giữ non-callable-field UFCS fallthrough, đồng thời ghi rõ direct-call pinning và rủi ro tương thích API theo VIR-ISS-0019 |
 | 2026-10-10 | 3.4.0 | Quy định method trong entity là khối lồng đóng bằng `end`, dành `end.` cho entity sở hữu, loại `method` cấp module và giữ free-function UFCS là cơ chế mở rộng độc lập theo VIR-ISS-0018 |
@@ -4161,3 +4683,7 @@ Từ cao đến thấp:
 | 2026-10-06 | 3.0.0 | Chuẩn hóa module contract dựa trên registry, multi-include và namespace/umbrella import; thống nhất selective import cho mọi declaration kind; loại form forward/deferred cũ; reserve exact stdlib Module ID |
 | 2026-10-04 | 2.1.0 | Chuẩn hóa chuyển luồng bồi hoàn cục bộ thành `retry`/`rethrow` và tách callable field có kiểu khỏi `ptr` thô |
 | 2026-10-02 | 2.0.0 | Migrated from `docs/vir_language_spec_v2.0_vi.md` and assigned stable ID `VIR-SPC-0018` |
+| 2026-11-12 | 3.8.0 | Đồng bộ default theo declaration, selector ambiguity, lexical escape/reclamation và ranh giới cost/evidence theo VIR-ISS-0015/0016/0021/0022, VIR-PLN-0015 |
+| 2026-12-03 | 3.10.0 | VIR-ISS-0023/0024/0025: mandatory normalized per-function Typed HIR with semantic side-tables/streaming; opt-in generation/ABI/layout/OSR and precise relocation/pinning/cleanup boundaries; preserved ordinary ownership/native representation and separate implementation qualification. |
+| 2026-12-12 | 3.10.1 | Gỡ bỏ mục §28 "Hỗ trợ đa ngôn ngữ" đã lỗi thời (bảng từ khoá Việt/Trung/Nhật/Hàn, SubLib, KeywordRegistry); §28 nay nêu rõ cú pháp chuẩn duy nhất bằng tiếng Anh, khớp với trình biên dịch và các paper kiến trúc (VIR-SPC-0001/0003). Không đổi bộ từ khoá ở §29. |
+| 2026-12-13 | 3.11.0 | VIR-ISS-0027 / VIR-PLN-0018: nâng ép kiểu (`as`, `>>`) lên mức ưu tiên 26 (dưới unary 28, trên `**`/`*`/`/`/`+`/`-`); tách toán tử bit (`shl`/`shr` 14, `and` 12, `xor` 11, `or` 10) lên trên phép so sánh và giữ toán tử logic (`&` 3, `||` 2) dưới phép so sánh, đồng thời khẳng định giữ nguyên đa nghĩa theo ngữ cảnh của `&`; sửa thứ tự bảng §30 (`^` 30 trên unary `!`/`-`/`&`/`&mut` 28) và mã hoá `||` bền trên mọi trình xem Markdown; đồng bộ `#### 4.1.1 Mô hình bộ nhớ chuỗi` (dùng nội suy `"$s World"` thay `s :~ " World"`) và `bnot(x)`/`__not(x)` ở §10.4. Triển khai trình biên dịch & migration corpus chuyển sang `VIRC-ISS-0146`. |

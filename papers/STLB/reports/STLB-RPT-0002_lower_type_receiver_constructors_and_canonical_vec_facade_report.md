@@ -5,7 +5,7 @@ domain: "STLB"
 title: "Lower type receiver constructors and canonical Vec facade report"
 status: "ACCEPTED"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-10-16"
 owners:
   - "stdlib"
   - "compiler"
@@ -109,6 +109,25 @@ No deviations from the implementation plan in `STLB-PLN-0002`.
 
 ## 7. Verification
 
+### 2026-10-16 cross-module revalidation addendum
+
+`STLB-ISS-0032` was reopened after a consumer composing `collections.vec` and
+`json` exposed order-dependent E5001 failures around `Vec of (T).push` and
+`json.push`. The stdlib dependency audit found that `result` composed `vec`
+only for the still-planned `Result.all` implementation. Removing that premature
+implementation and dependency edge eliminated the unrelated Vec injection from
+the JSON closure without weakening include-collision enforcement.
+
+Two executable regressions now compose the same public APIs in opposite order:
+
+- `tests/strict_v2/vec_json_push_vec_first_e2e.vri`;
+- `tests/strict_v2/vec_json_push_json_first_e2e.vri`.
+
+Both compile, link, and produce `2`, `10`, `20`, `1`. Group 3 passes 76/76,
+Group 11 passes 78/78, the standalone stdlib gate passes 14/14, and the full
+native suite passes 1352/1352. This addendum supplies the missing evidence for
+the reopened cross-module acceptance criterion.
+
 ### Tests
 
 | Test | Result | Evidence |
@@ -133,6 +152,8 @@ No deviations from the implementation plan in `STLB-PLN-0002`.
 - [x] `Vec.new`, `Vec.alloc`, `Vec.create`, and all one-level receiver calls have focused positive and negative tests (`canonical_vec_facade_e2e.vri`, `type_receiver_instance_method_rejected.vri`, `type_receiver_generic_missing_args_rejected.vri`).
 - [x] `collections.vec` exposes the canonical facade without removing the old compatibility symbols before a documented migration window.
 - [x] `STLB-ISS-0007` is independently closed by making the typed module pass its complete semantic and ownership check (closed in `STLB-RPT-0001`).
+- [x] Vec receiver and JSON namespace calls preserve their borrow/method
+  identities in both include orders without E5001 false positives.
 
 ## 9. Known Limitations
 
@@ -160,3 +181,4 @@ READY_FOR_CLOSE
 | Date | Change |
 |---|---|
 | 2026-10-09 | Initial verification report confirming type-receiver constructors, native load/store lowering, canonical Vec facade, and test suite execution |
+| 2026-10-16 | Added cross-module Vec/JSON include-order revalidation; Group 3 76/76, Group 11 78/78, standalone stdlib 14/14, full suite 1352/1352; confirmed READY_FOR_CLOSE after reopening |

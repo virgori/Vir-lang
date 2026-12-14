@@ -28,7 +28,7 @@ mkdir -p "$OUT_DIR"
 extract_dispatch() {
     local assembly=$1
     awk '
-        $0 == "_q80Gemv:" { inside = 1; next }
+        $0 ~ /^_([A-Za-z0-9_]+\.)*q80Gemv:$/ { inside = 1; next }
         inside && /^\.globl / { exit }
         inside { print }
     ' "$assembly"
@@ -54,7 +54,7 @@ _q80Gemv:
 EOF
     local dispatch
     dispatch=$(extract_dispatch "$dummy_asm")
-    if printf '%s\n' "$dispatch" | grep -Fq "bl _q80GemvSimd"; then
+    if printf '%s\n' "$dispatch" | grep -Eq "bl _([A-Za-z0-9_]+\.)*q80GemvSimd($|[[:space:]])"; then
         echo "FAIL: mutation check failed to detect missing bl _q80GemvSimd" >&2
         exit 1
     fi
@@ -88,11 +88,11 @@ for opt in 0 1 2 3; do
 
     default_dispatch=$(extract_dispatch "$default_asm")
     scalar_dispatch=$(extract_dispatch "$scalar_asm")
-    if ! printf '%s\n' "$default_dispatch" | grep -Fq "bl _q80GemvSimd"; then
+    if ! printf '%s\n' "$default_dispatch" | grep -Eq "bl _([A-Za-z0-9_]+\.)*q80GemvSimd($|[[:space:]])"; then
         echo "FAIL: default q80Gemv dispatch is not scoped to q80GemvSimd at -O$opt" >&2
         exit 1
     fi
-    if ! printf '%s\n' "$scalar_dispatch" | grep -Fq "bl _q80GemvScalar"; then
+    if ! printf '%s\n' "$scalar_dispatch" | grep -Eq "bl _([A-Za-z0-9_]+\.)*q80GemvScalar($|[[:space:]])"; then
         echo "FAIL: --no-simd q80Gemv dispatch is not scoped to q80GemvScalar at -O$opt" >&2
         exit 1
     fi

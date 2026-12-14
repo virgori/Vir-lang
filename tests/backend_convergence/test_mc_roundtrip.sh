@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT_DIR"
+VIRC=${VIRC:-./bin/virc}
 
 COV_MANIFEST="$ROOT_DIR/tests/backend_convergence/coverage_manifest.tsv"
 
@@ -41,7 +42,43 @@ fi
 echo "PASS: coverage manifest verified ($row_count registered opcodes with total verifier+encoder+printer coverage)"
 
 echo "Compiling and running native MCModule roundtrip test..."
-./bin/virc tests/backend_convergence/test_mc_roundtrip.vri -o bin/test_mc_roundtrip >/dev/null 2>&1
+"$VIRC" tests/backend_convergence/test_mc_roundtrip.vri -o bin/test_mc_roundtrip >/dev/null 2>&1
 ./bin/test_mc_roundtrip
+test ! -e scratch/vir-0073-elf-invalid-should-not-exist
+
+echo "Checking RISC-V scalar direct ELF and assembly at O0-O3..."
+riscv_work=$(mktemp -d "$ROOT_DIR/scratch/vir-riscv-sltu.XXXXXX")
+cleanup_riscv() {
+    result=$?
+    if [ "$result" -eq 0 ]; then
+        rm -f "$riscv_work"/*
+        rmdir "$riscv_work"
+    else
+        echo "RISC-V scalar evidence retained at $riscv_work" >&2
+    fi
+}
+trap cleanup_riscv EXIT
+for opt in 0 1 2 3; do
+    "$VIRC" "-O$opt" tests/vri/test_add.vri --target linux-riscv64 \
+        -o "$riscv_work/test_add_O$opt.elf" > "$riscv_work/O$opt.elf.log" 2>&1
+    "$VIRC" "-O$opt" tests/vri/test_add.vri --target linux-riscv64 \
+        -S -o "$riscv_work/test_add_O$opt.s" > "$riscv_work/O$opt.asm.log" 2>&1
+    test -s "$riscv_work/test_add_O$opt.elf"
+    test -s "$riscv_work/test_add_O$opt.s"
+    file "$riscv_work/test_add_O$opt.elf" | grep -E -q 'ELF 64-bit.*RISC-V, double-float ABI'
+    grep -E -q '^[[:space:]]*sltu ' "$riscv_work/test_add_O$opt.s"
+done
+echo "PASS: RISC-V scalar direct ELF and assembly O0-O3 retain SLTU"
+
+echo "Compiling and running native ARM64 branch relaxation test across -O0..-O3..."
+for opt in -O0 -O1 -O2 -O3; do
+    "$VIRC" "$opt" tests/backend_convergence/test_arm64_branch_relaxation.vri -o bin/test_arm64_branch_relaxation >/dev/null 2>&1
+    ./bin/test_arm64_branch_relaxation
+done
+rm -f bin/test_arm64_branch_relaxation
+
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+    VIRC="$VIRC" bash tests/backend_convergence/test_arm64_branch_execution.sh
+fi
 
 echo "PASS: MCModule roundtrip and mutation tests complete"

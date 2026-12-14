@@ -1,0 +1,446 @@
+##
+ * stdlib/vir/pictura/filter.vri — Pictura 2D Filters & High-Quality Resampling
+ * =============================================================================
+ * STLB-PLN-0059 Phase 2: Deterministic separable Gaussian blur, UnsharpMask,
+ * Bicubic (Catmull-Rom) and Lanczos-3 resampling, cropping, and tonal adjust.
+ ##
+module vir.pictura.filter
+
+include audio.math
+include pictura.model
+
+func clampInt(value: int, low: int, high: int) -> int:
+    if value < low do out low end
+    if value > high do out high end
+    out value
+end.
+
+func roundToByte(value: float) -> int:
+    if value <= 0.0 do out 0 end
+    if value >= 255.0 do out 255 end
+    out (value + 0.5) as int
+end.
+
+func buildGaussianKernel(sigma: float, radius: int) -> ptr:
+    let count = radius * 2 + 1
+    let weights = allocFloatArray(count)
+    var sum = 0.0
+    let invTwoSigma2 = 1.0 / (2.0 * sigma * sigma)
+    var i = 0 - radius
+    when i <= radius loop
+        let dist = i as float
+        let w = mathExp((0.0 - dist * dist) * invTwoSigma2)
+        writeSample(weights, i + radius, w)
+        sum = sum + w
+        i = i + 1
+    end
+    if sum > 0.0 do
+        var k = 0
+        when k < count loop
+            writeSample(weights, k, readSample(weights, k) / sum)
+            k = k + 1
+        end
+    end
+    out weights
+end.
+
+# Separable 2-pass Gaussian blur (matches Pillow/standard sigma = radius / 2.0 or direct sigma)
+func gaussianBlur(surface: &Surface, radius: float) -> Surface:
+    if !surfaceIsOk(surface) do out surfaceError(PicturaError.InvalidArgument) end
+    if radius <= 0.05 do out surfaceClone(surface) end
+    let sigma = radius
+    var tapRadius = mathCeil(sigma * 3.0) as int
+    if tapRadius < 1 do tapRadius = 1 end
+    if tapRadius > 64 do tapRadius = 64 end
+
+    let kernel = buildGaussianKernel(sigma, tapRadius)
+    let w = surface.width
+    let h = surface.height
+    let stride = surface.stride
+    let srcBase = surface.pixels as int
+
+    # Intermediate float buffer for horizontal pass (4 floats per pixel)
+    let tmpBuf = allocFloatArray(w * h * 4)
+
+    # Pass 1: Horizontal
+    var y = 0
+    when y < h loop
+        let rowOff = y * stride
+        let tmpRow = y * w * 4
+        var x = 0
+        when x < w loop
+            var sr = 0.0
+            var sg = 0.0
+            var sb = 0.0
+            var sa = 0.0
+            var k = 0 - tapRadius
+            when k <= tapRadius loop
+                let sx = clampInt(x + k, 0, w - 1)
+                let kw = readSample(kernel, k + tapRadius)
+                let pOff = rowOff + sx * 4
+                sr = sr + (native_read_u8(srcBase, pOff) as float) * kw
+                sg = sg + (native_read_u8(srcBase, pOff + 1) as float) * kw
+                sb = sb + (native_read_u8(srcBase, pOff + 2) as float) * kw
+                sa = sa + (native_read_u8(srcBase, pOff + 3) as float) * kw
+                k = k + 1
+            end
+            let dstIdx = tmpRow + x * 4
+            writeSample(tmpBuf, dstIdx, sr)
+            writeSample(tmpBuf, dstIdx + 1, sg)
+            writeSample(tmpBuf, dstIdx + 2, sb)
+            writeSample(tmpBuf, dstIdx + 3, sa)
+            x = x + 1
+        end
+        y = y + 1
+    end
+
+    # Pass 2: Vertical -> output Surface
+    let dst = surfaceCreate(w, h)
+    if !surfaceIsOk(dst) do out dst end
+    let dstBase = dst.pixels as int
+
+    y = 0
+    when y < h loop
+        let dstRow = y * stride
+        var x = 0
+        when x < w loop
+            var sr = 0.0
+            var sg = 0.0
+            var sb = 0.0
+            var sa = 0.0
+            var k = 0 - tapRadius
+            when k <= tapRadius loop
+                let sy = clampInt(y + k, 0, h - 1)
+                let kw = readSample(kernel, k + tapRadius)
+                let tIdx = (sy * w + x) * 4
+                sr = sr + readSample(tmpBuf, tIdx) * kw
+                sg = sg + readSample(tmpBuf, tIdx + 1) * kw
+                sb = sb + readSample(tmpBuf, tIdx + 2) * kw
+                sa = sa + readSample(tmpBuf, tIdx + 3) * kw
+                k = k + 1
+            end
+            let pOff = dstRow + x * 4
+            native_write_u8(dstBase, pOff, roundToByte(sr))
+            native_write_u8(dstBase, pOff + 1, roundToByte(sg))
+            native_write_u8(dstBase, pOff + 2, roundToByte(sb))
+            native_write_u8(dstBase, pOff + 3, roundToByte(sa))
+            x = x + 1
+        end
+        y = y + 1
+    end
+    out dst
+end.
+
+# Pillow-compatible UnsharpMask: if |orig - blurred| >= threshold, orig + (orig - blurred) * percent / 100
+func unsharpMask(surface: &Surface, radius: float, percent: int, threshold: int) -> Surface:
+    if !surfaceIsOk(surface) do out surfaceError(PicturaError.InvalidArgument) end
+    if percent <= 0 || radius <= 0.05 do out surfaceClone(surface) end
+    let blurred = gaussianBlur(surface, radius)
+    if !surfaceIsOk(blurred) do out blurred end
+    let dst = surfaceCreate(surface.width, surface.height)
+    if !surfaceIsOk(dst) do out dst end
+
+    let origBase = surface.pixels as int
+    let blurBase = blurred.pixels as int
+    let dstBase = dst.pixels as int
+    let pixelCount = surface.width * surface.height
+    var i = 0
+    when i < pixelCount loop
+        let off = i * 4
+        var c = 0
+        when c < 3 loop
+            let oVal = native_read_u8(origBase, off + c)
+            let bVal = native_read_u8(blurBase, off + c)
+            let diff = oVal - bVal
+            var absDiff = diff
+            if absDiff < 0 do absDiff = 0 - absDiff end
+            if absDiff >= threshold do
+                let sharpened = oVal + (diff * percent) / 100
+                native_write_u8(dstBase, off + c, clampByte(sharpened))
+            else
+                native_write_u8(dstBase, off + c, oVal)
+            end
+            c = c + 1
+        end
+        # Preserve original alpha
+        native_write_u8(dstBase, off + 3, native_read_u8(origBase, off + 3))
+        i = i + 1
+    end
+    out dst
+end.
+
+func cubicWeight(x: float) -> float:
+    let ax = mathAbs(x)
+    if ax < 1.0 do
+        out (1.5 * ax - 2.5) * ax * ax + 1.0
+    end
+    if ax < 2.0 do
+        out (((0.0 - 0.5) * ax + 2.5) * ax - 4.0) * ax + 2.0
+    end
+    out 0.0
+end.
+
+func lanczos3Weight(x: float) -> float:
+    let ax = mathAbs(x)
+    if ax >= 3.0 do out 0.0 end
+    out mathSinc(x) * mathSinc(x / 3.0)
+end.
+
+func resizeSurfaceNearest(surface: &Surface, newWidth: int, newHeight: int) -> Surface:
+    if !surfaceIsOk(surface) || newWidth <= 0 || newHeight <= 0 do
+        out surfaceError(PicturaError.InvalidArgument)
+    end
+    let dst = surfaceCreate(newWidth, newHeight)
+    if !surfaceIsOk(dst) do out dst end
+    let srcBase = surface.pixels as int
+    let dstBase = dst.pixels as int
+    var y = 0
+    when y < newHeight loop
+        let sy = (y * surface.height) / newHeight
+        let srcRow = sy * surface.stride
+        let dstRow = y * dst.stride
+        var x = 0
+        when x < newWidth loop
+            let sx = (x * surface.width) / newWidth
+            let sOff = srcRow + sx * 4
+            let dOff = dstRow + x * 4
+            native_write_u8(dstBase, dOff, native_read_u8(srcBase, sOff))
+            native_write_u8(dstBase, dOff + 1, native_read_u8(srcBase, sOff + 1))
+            native_write_u8(dstBase, dOff + 2, native_read_u8(srcBase, sOff + 2))
+            native_write_u8(dstBase, dOff + 3, native_read_u8(srcBase, sOff + 3))
+            x = x + 1
+        end
+        y = y + 1
+    end
+    out dst
+end.
+
+func resizeSurfaceBilinear(surface: &Surface, newWidth: int, newHeight: int) -> Surface:
+    if !surfaceIsOk(surface) || newWidth <= 0 || newHeight <= 0 do
+        out surfaceError(PicturaError.InvalidArgument)
+    end
+    let dst = surfaceCreate(newWidth, newHeight)
+    if !surfaceIsOk(dst) do out dst end
+    let srcBase = surface.pixels as int
+    let dstBase = dst.pixels as int
+    let scaleX = (surface.width as float) / (newWidth as float)
+    let scaleY = (surface.height as float) / (newHeight as float)
+    var y = 0
+    when y < newHeight loop
+        let fy = ((y as float) + 0.5) * scaleY - 0.5
+        let y0 = clampInt(mathFloor(fy) as int, 0, surface.height - 1)
+        let y1 = clampInt(y0 + 1, 0, surface.height - 1)
+        var wy = fy - (y0 as float)
+        if wy < 0.0 do wy = 0.0 end
+        if wy > 1.0 do wy = 1.0 end
+        let wy0 = 1.0 - wy
+        var x = 0
+        when x < newWidth loop
+            let fx = ((x as float) + 0.5) * scaleX - 0.5
+            let x0 = clampInt(mathFloor(fx) as int, 0, surface.width - 1)
+            let x1 = clampInt(x0 + 1, 0, surface.width - 1)
+            var wx = fx - (x0 as float)
+            if wx < 0.0 do wx = 0.0 end
+            if wx > 1.0 do wx = 1.0 end
+            let wx0 = 1.0 - wx
+            let p00 = y0 * surface.stride + x0 * 4
+            let p10 = y0 * surface.stride + x1 * 4
+            let p01 = y1 * surface.stride + x0 * 4
+            let p11 = y1 * surface.stride + x1 * 4
+            let dOff = y * dst.stride + x * 4
+            var c = 0
+            when c < 4 loop
+                let top = (native_read_u8(srcBase, p00 + c) as float) * wx0 + (native_read_u8(srcBase, p10 + c) as float) * wx
+                let bot = (native_read_u8(srcBase, p01 + c) as float) * wx0 + (native_read_u8(srcBase, p11 + c) as float) * wx
+                native_write_u8(dstBase, dOff + c, roundToByte(top * wy0 + bot * wy))
+                c = c + 1
+            end
+            x = x + 1
+        end
+        y = y + 1
+    end
+    out dst
+end.
+
+# Separable kernel resampler supporting Bicubic (support=2) and Lanczos3 (support=3)
+func resizeSeparable(surface: &Surface, newWidth: int, newHeight: int, useLanczos: bool) -> Surface:
+    if !surfaceIsOk(surface) || newWidth <= 0 || newHeight <= 0 do
+        out surfaceError(PicturaError.InvalidArgument)
+    end
+    let srcW = surface.width
+    let srcH = surface.height
+    let srcBase = surface.pixels as int
+    var support = 2.0
+    if useLanczos do support = 3.0 end
+
+    # Pass 1: Horizontal (srcW x srcH -> newWidth x srcH in float buffer)
+    let tmpBuf = allocFloatArray(newWidth * srcH * 4)
+    let scaleX = (srcW as float) / (newWidth as float)
+    var filterScaleX = 1.0
+    if scaleX > 1.0 do filterScaleX = scaleX end
+    let radiusX = support * filterScaleX
+
+    var x = 0
+    when x < newWidth loop
+        let center = ((x as float) + 0.5) * scaleX - 0.5
+        let left = clampInt(mathFloor(center - radiusX) as int, 0, srcW - 1)
+        let right = clampInt(mathCeil(center + radiusX) as int, 0, srcW - 1)
+        let tapCount = right - left + 1
+        let weights = allocFloatArray(tapCount)
+        var wSum = 0.0
+        var sx = left
+        when sx <= right loop
+            let dist = ((sx as float) - center) / filterScaleX
+            var w = 0.0
+            if useLanczos do
+                w = lanczos3Weight(dist)
+            else
+                w = cubicWeight(dist)
+            end
+            writeSample(weights, sx - left, w)
+            wSum = wSum + w
+            sx = sx + 1
+        end
+        if mathAbs(wSum) > 1.0e-9 do
+            var ti = 0
+            when ti < tapCount loop
+                writeSample(weights, ti, readSample(weights, ti) / wSum)
+                ti = ti + 1
+            end
+        end
+        var y = 0
+        when y < srcH loop
+            let srcRow = y * surface.stride
+            var sr = 0.0; var sg = 0.0; var sb = 0.0; var sa = 0.0
+            sx = left
+            when sx <= right loop
+                let kw = readSample(weights, sx - left)
+                let pOff = srcRow + sx * 4
+                sr = sr + (native_read_u8(srcBase, pOff) as float) * kw
+                sg = sg + (native_read_u8(srcBase, pOff + 1) as float) * kw
+                sb = sb + (native_read_u8(srcBase, pOff + 2) as float) * kw
+                sa = sa + (native_read_u8(srcBase, pOff + 3) as float) * kw
+                sx = sx + 1
+            end
+            let tIdx = (y * newWidth + x) * 4
+            writeSample(tmpBuf, tIdx, sr)
+            writeSample(tmpBuf, tIdx + 1, sg)
+            writeSample(tmpBuf, tIdx + 2, sb)
+            writeSample(tmpBuf, tIdx + 3, sa)
+            y = y + 1
+        end
+        x = x + 1
+    end
+
+    # Pass 2: Vertical (newWidth x srcH -> newWidth x newHeight)
+    let dst = surfaceCreate(newWidth, newHeight)
+    if !surfaceIsOk(dst) do out dst end
+    let dstBase = dst.pixels as int
+    let scaleY = (srcH as float) / (newHeight as float)
+    var filterScaleY = 1.0
+    if scaleY > 1.0 do filterScaleY = scaleY end
+    let radiusY = support * filterScaleY
+
+    var y = 0
+    when y < newHeight loop
+        let center = ((y as float) + 0.5) * scaleY - 0.5
+        let top = clampInt(mathFloor(center - radiusY) as int, 0, srcH - 1)
+        let bot = clampInt(mathCeil(center + radiusY) as int, 0, srcH - 1)
+        let tapCount = bot - top + 1
+        let weights = allocFloatArray(tapCount)
+        var wSum = 0.0
+        var sy = top
+        when sy <= bot loop
+            let dist = ((sy as float) - center) / filterScaleY
+            var w = 0.0
+            if useLanczos do
+                w = lanczos3Weight(dist)
+            else
+                w = cubicWeight(dist)
+            end
+            writeSample(weights, sy - top, w)
+            wSum = wSum + w
+            sy = sy + 1
+        end
+        if mathAbs(wSum) > 1.0e-9 do
+            var ti = 0
+            when ti < tapCount loop
+                writeSample(weights, ti, readSample(weights, ti) / wSum)
+                ti = ti + 1
+            end
+        end
+        let dstRow = y * dst.stride
+        x = 0
+        when x < newWidth loop
+            var sr = 0.0; var sg = 0.0; var sb = 0.0; var sa = 0.0
+            sy = top
+            when sy <= bot loop
+                let kw = readSample(weights, sy - top)
+                let tIdx = (sy * newWidth + x) * 4
+                sr = sr + readSample(tmpBuf, tIdx) * kw
+                sg = sg + readSample(tmpBuf, tIdx + 1) * kw
+                sb = sb + readSample(tmpBuf, tIdx + 2) * kw
+                sa = sa + readSample(tmpBuf, tIdx + 3) * kw
+                sy = sy + 1
+            end
+            let dOff = dstRow + x * 4
+            native_write_u8(dstBase, dOff, roundToByte(sr))
+            native_write_u8(dstBase, dOff + 1, roundToByte(sg))
+            native_write_u8(dstBase, dOff + 2, roundToByte(sb))
+            native_write_u8(dstBase, dOff + 3, roundToByte(sa))
+            x = x + 1
+        end
+        y = y + 1
+    end
+    out dst
+end.
+
+func resizeBicubic(surface: &Surface, newWidth: int, newHeight: int) -> Surface:
+    out resizeSeparable(surface, newWidth, newHeight, false)
+end.
+
+func resizeLanczos(surface: &Surface, newWidth: int, newHeight: int) -> Surface:
+    out resizeSeparable(surface, newWidth, newHeight, true)
+end.
+
+func resizeSurface(surface: &Surface, newWidth: int, newHeight: int, kernel: ResampleKernel) -> Surface:
+    if kernel == ResampleKernel.Nearest do out resizeSurfaceNearest(surface, newWidth, newHeight) end
+    if kernel == ResampleKernel.Bilinear do out resizeSurfaceBilinear(surface, newWidth, newHeight) end
+    if kernel == ResampleKernel.Bicubic do out resizeBicubic(surface, newWidth, newHeight) end
+    out resizeLanczos(surface, newWidth, newHeight)
+end.
+
+func cropSurface(surface: &Surface, x: int, y: int, width: int, height: int) -> Surface:
+    if !surfaceIsOk(surface) || width <= 0 || height <= 0 do
+        out surfaceError(PicturaError.InvalidArgument)
+    end
+    let dst = surfaceCreate(width, height)
+    if !surfaceIsOk(dst) do out dst end
+    let srcBase = surface.pixels as int
+    let dstBase = dst.pixels as int
+    var dy = 0
+    when dy < height loop
+        let sy = y + dy
+        if sy >= 0 & sy < surface.height do
+            var dx = 0
+            when dx < width loop
+                let sx = x + dx
+                if sx >= 0 & sx < surface.width do
+                    let sOff = sy * surface.stride + sx * 4
+                    let dOff = dy * dst.stride + dx * 4
+                    native_write_u8(dstBase, dOff, native_read_u8(srcBase, sOff))
+                    native_write_u8(dstBase, dOff + 1, native_read_u8(srcBase, sOff + 1))
+                    native_write_u8(dstBase, dOff + 2, native_read_u8(srcBase, sOff + 2))
+                    native_write_u8(dstBase, dOff + 3, native_read_u8(srcBase, sOff + 3))
+                end
+                dx = dx + 1
+            end
+        end
+        dy = dy + 1
+    end
+    out dst
+end.
+
+export gaussianBlur, unsharpMask
+export resizeSurfaceNearest, resizeSurfaceBilinear, resizeBicubic, resizeLanczos, resizeSurface
+export cropSurface

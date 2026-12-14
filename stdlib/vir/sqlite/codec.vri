@@ -1,0 +1,237 @@
+# SQLite 3 varints, big-endian integers and record payloads. No SQLite C calls.
+# Format authority: https://www.sqlite.org/fileformat.html (sections 1.6 and 2.1).
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import SqlValue, sqlPayload, sqlNewValue, sqlValueText, sqlReleaseValue, sqlReleaseParameters from sql.core
+import str_byte_len, str_from_bytes, str_free from string.legacy
+import utf8_is_valid from str.unicode
+
+entity SqliteError:
+    code: int
+    offset: int
+    message: string
+end.
+
+entity SqContext:
+    code: int
+    offset: int
+    message: string
+    maximumValueBytes: int
+end.
+
+func sqContext() -> SqContext:
+    out SqContext(code: 0, offset: 0, message: "", maximumValueBytes: 67108864)
+end.
+
+func sqFail:
+    ref context: SqContext
+    in code: int; offset: int; message: string
+    if context.code == 0 do context.code = code; context.offset = offset; context.message = message end
+end.
+
+func sqError(ref context: SqContext) -> SqliteError:
+    out SqliteError(code: context.code, offset: context.offset, message: context.message)
+end.
+
+func sqNeed:
+    ref context: SqContext
+    in size: int; offset: int; count: int
+    if context.code != 0 do out false end
+    if offset < 0 || count < 0 || offset > size || count > size - offset do
+        sqFail(context, 11, offset, "truncated or out-of-range SQLite data")
+        out false
+    end
+    out true
+end.
+
+func sqReadBE:
+    ref context: SqContext
+    in source: int; size: int; offset: int; width: int
+    if width < 1 || width > 8 || !sqNeed(context, size, offset, width) do out 0 end
+    var result = 0; index = 0
+    when index < width loop
+        result = (result shl 8) or native_read_u8(source, offset + index)
+        index = index + 1
+    end
+    out result
+end.
+
+func sqWriteBE:
+    in target: int; offset: int; width: int; value: int
+    var index = 0
+    when index < width loop
+        native_write_u8(target, offset + index, (value shr ((width - index - 1) * 8)) and 255)
+        index = index + 1
+    end
+end.
+
+func sqAppendBE:
+    ref target: Buffer
+    in width: int; value: int
+    var index = 0
+    when index < width loop
+        buffer_push(target, (value shr ((width - index - 1) * 8)) and 255)
+        index = index + 1
+    end
+end.
+
+func sqVarint:
+    ref context: SqContext; position: int
+    in source: int; size: int
+    var value = 0; index = 0
+    when index < 9 loop
+        if !sqNeed(context, size, position, 1) do out 0 end
+        let byte = native_read_u8(source, position)
+        position = position + 1
+        if index == 8 do out (value shl 8) or byte end
+        value = (value shl 7) or (byte and 127)
+        if byte < 128 do out value end
+        index = index + 1
+    end
+    out value
+end.
+
+func sqVarintSize(value: int) -> int:
+    if value < 0 || value > 72057594037927935 do out 9 end
+    var remaining = value; count = 1
+    when remaining >= 128 loop remaining = remaining shr 7; count = count + 1 end
+    out count
+end.
+
+func sqPutVarint(ref target: Buffer, value: int):
+    let count = sqVarintSize(value)
+    var index = 0
+    if count == 9 do
+        when index < 8 loop
+            buffer_push(target, ((value shr (57 - index * 7)) and 127) or 128)
+            index = index + 1
+        end
+        buffer_push(target, value and 255)
+        out
+    end
+    when index < count loop
+        var byte = (value shr ((count - index - 1) * 7)) and 127
+        if index < count - 1 do byte = byte or 128 end
+        buffer_push(target, byte)
+        index = index + 1
+    end
+end.
+
+func sqSerialSize(serial: int) -> int:
+    if serial >= 12 do out (serial - 12) / 2 end
+    if serial == 0 || serial == 8 || serial == 9 do out 0 end
+    if serial >= 1 & serial <= 4 do out serial end
+    if serial == 5 do out 6 end
+    if serial == 6 || serial == 7 do out 8 end
+    out -1
+end.
+
+func sqIntegerSerial(value: int) -> int:
+    if value == 0 do out 8 end
+    if value == 1 do out 9 end
+    if value >= -128 & value <= 127 do out 1 end
+    if value >= -32768 & value <= 32767 do out 2 end
+    if value >= -8388608 & value <= 8388607 do out 3 end
+    if value >= -2147483648 & value <= 2147483647 do out 4 end
+    if value >= -140737488355328 & value <= 140737488355327 do out 5 end
+    out 6
+end.
+
+func sqEncodeRecord(ref context: SqContext, ref values: Buffer) -> Buffer:
+    var types = buffer_new(64); body = buffer_new(128); index = 0
+    when index < values.len & context.code == 0 loop
+        let address = native_read_i64(values.data, index); value = sqlPayload(address)
+        var serial = 0
+        if value.tag == 1 || value.tag == 5 do
+            serial = sqIntegerSerial(value.integral)
+            sqAppendBE(body, sqSerialSize(serial), value.integral)
+        eif value.tag == 2 do
+            serial = 7
+            # SqlPayload's verified native layout: tag/i64/f64/string, 8 bytes each.
+            # Preserve IEEE bits, never perform an integer numeric conversion.
+            sqAppendBE(body, 8, native_read_i64(address, 16))
+        eif value.tag == 3 || value.tag == 4 do
+            let data = (value.content as ptr) as int; size = str_byte_len(data as string)
+            if size > 2147483647 do sqFail(context, 18, index, "SQLite record exceeds format payload limit"); break end
+            serial = size * 2 + 12
+            if value.tag == 3 do
+                if !utf8_is_valid(data as ptr, size) do sqFail(context, 11, index, "invalid UTF-8 record text"); break end
+                serial = serial + 1
+            end
+            buffer_write_bytes(body, data as ptr, size)
+        eif value.tag != 0 do sqFail(context, 21, index, "invalid SQL value tag"); break end
+        sqPutVarint(types, serial)
+        index = index + 8
+    end
+    var headerSize = types.len + 1
+    when headerSize != types.len + sqVarintSize(headerSize) loop headerSize = types.len + sqVarintSize(headerSize) end
+    var result = buffer_new(headerSize + body.len)
+    if headerSize > 2147483647 || body.len > 2147483647 - headerSize do sqFail(context, 18, 0, "SQLite record exceeds format payload limit") end
+    if context.code == 0 do
+        sqPutVarint(result, headerSize)
+        buffer_write_bytes(result, types.data, types.len)
+        buffer_write_bytes(result, body.data, body.len)
+    end
+    buffer_free(types); buffer_free(body)
+    out result
+end.
+
+func sqDecodeRecord -> Buffer:
+    ref context: SqContext
+    in source: int; size: int
+    var values = buffer_new(64); position = 0
+    let headerSize = sqVarint(context, position, source, size)
+    if headerSize < position || !sqNeed(context, size, 0, headerSize) do
+        sqFail(context, 11, 0, "invalid SQLite record header")
+        out values
+    end
+    var body = headerSize
+    when position < headerSize & context.code == 0 loop
+        let serial = sqVarint(context, position, source, headerSize); width = sqSerialSize(serial)
+        if width < 0 || !sqNeed(context, size, body, width) do sqFail(context, 11, position, "invalid SQLite serial type or payload"); break end
+        var address = 0
+        if serial == 0 do address = sqlNewValue(0)
+        eif serial == 7 do
+            address = sqlNewValue(2)
+            native_write_i64(address, 16, sqReadBE(context, source, size, body, 8))
+        eif serial >= 12 do
+            var tag = 4
+            if serial mod 2 == 1 do tag = 3 end
+            if tag == 3 & !utf8_is_valid((source + body) as ptr, width) do sqFail(context, 11, body, "invalid UTF-8 record text"); break end
+            let text = (str_from_bytes((source + body) as ptr, width) as ptr) as int
+            var value = sqlValueText(text as string, tag)
+            str_free(text as string)
+            address = value.storage
+        else
+            var number = 0
+            if serial == 9 do number = 1
+            eif serial != 8 do
+                number = sqReadBE(context, source, size, body, width)
+                if width < 8 & native_read_u8(source, body) >= 128 do number = number or (-1 shl (width * 8)) end
+            end
+            address = sqlNewValue(1)
+            let value = sqlPayload(address)
+            value.integral = number
+        end
+        buffer_push_u64(values, address)
+        body = body + width
+    end
+    if context.code == 0 & body != size do sqFail(context, 11, body, "trailing bytes in SQLite record") end
+    if context.code != 0 do sqlReleaseParameters(values); values = buffer_new(64) end
+    out values
+end.
+
+func sqZeros(ref target: Buffer, count: int):
+    var index = 0
+    when index < count loop buffer_push(target, 0); index = index + 1 end
+end.
+
+func sqCopyBuffer(ref source: Buffer) -> Buffer:
+    var result = buffer_new(source.len)
+    buffer_write_bytes(result, source.data, source.len)
+    out result
+end.
+
+export SqliteError, SqContext, sqContext, sqFail, sqError, sqNeed
+export sqReadBE, sqWriteBE, sqAppendBE, sqVarint, sqVarintSize, sqPutVarint
+export sqSerialSize, sqIntegerSerial, sqEncodeRecord, sqDecodeRecord, sqZeros, sqCopyBuffer

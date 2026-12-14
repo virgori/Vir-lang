@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-02"
-updated: "2026-10-04"
+updated: "2026-10-15"
 owners:
   - "VIRC"
 components:
@@ -22,6 +22,7 @@ related:
     - "VIRC-ISS-0013"
     - "VIRC-ISS-0014"
     - "VIRC-ISS-0036"
+    - "VIRC-ISS-0076"
   plans:
     - "VIRC-PLN-0006"
   reports:
@@ -394,3 +395,4 @@ cost of later correction.
 | 2026-10-03 | Linked VIRC-ISS-0013 |
 | 2026-10-03 | Linked VIRC-ISS-0014 |
 | 2026-10-04 | Linked VIRC-ISS-0036 |
+| 2026-10-15 | Linked VIRC-ISS-0076 |

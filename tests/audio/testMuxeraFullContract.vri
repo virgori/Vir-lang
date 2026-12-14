@@ -1,0 +1,191 @@
+# EXPECT: MUXERA_FULL_CONTRACT_OK
+module testMuxeraFullContract
+
+include audio
+include muxera
+include resona
+include flexion
+
+func main() -> int:
+    let sr = 48000
+    let frames = 4800
+
+    # 1. TimeBase & StreamInfo exact rational conversion
+    let tbMs = TimeBase(num: 1, den: 1000)
+    let tbMpeg = TimeBase(num: 1, den: 90000)
+    let ptsMs = streamFrameToPts(24000, sr, tbMs)
+    let ptsMpeg = streamFrameToPts(48000, sr, tbMpeg)
+    let backFrame = streamPtsToFrame(ptsMpeg, tbMpeg, sr)
+    if ptsMs != 500 || ptsMpeg != 90000 || backFrame != 48000 do
+        print("FAIL timebase conversion")
+        out 1
+    end
+
+    # 2. Stereo S16 WAV mux + sample-accurate seek (wavDemuxRange) + EOF + invalid timestamp
+    var stereo = audioBufferCreate(2, frames, sr)
+    var i = 0
+    when i < frames loop
+        let t = (i as float) / (sr as float)
+        audioBufferSet(stereo, 0, i, 0.55 * mathSin(mathTwoPi * 440.0 * t))
+        audioBufferSet(stereo, 1, i, 0.45 * mathSin(mathTwoPi * 660.0 * t))
+        i = i + 1
+    end
+
+    var wav = wavMux(stereo, MediaCodec.PcmS16Le)
+    let probe = wavProbe(wav)
+    if probe.errorKind != MediaErrorKind.None || probe.stream.frameCount != frames do
+        print("FAIL wavProbe")
+        out 2
+    end
+    if mathAbs(streamDurationSeconds(probe.stream) - 0.1) > 1.0e-9 do
+        print("FAIL streamDurationSeconds")
+        out 3
+    end
+
+    var full = wavDemux(wav)
+    var midChunk = wavDemuxRange(wav, 1200, 1000)
+    if !mediaFrameIsOk(midChunk) || midChunk.pts != 1200 || midChunk.duration != 1000 || midChunk.audio.frameCount != 1000 do
+        print("FAIL wavDemuxRange mid")
+        out 4
+    end
+    var maxDiff = 0.0
+    var ch = 0
+    when ch < 2 loop
+        var k = 0
+        when k < 1000 loop
+            let d = mathAbs(audioBufferGet(midChunk.audio, ch, k) - audioBufferGet(full.audio, ch, 1200 + k))
+            if d > maxDiff do maxDiff = d end
+            k = k + 1
+        end
+        ch = ch + 1
+    end
+    if maxDiff > 1.0e-12 do
+        print("FAIL wavDemuxRange sample parity")
+        out 5
+    end
+    # Partial chunk across EOF & pure EOF
+    var tailChunk = wavDemuxRange(wav, 4500, 1000)
+    if !mediaFrameIsOk(tailChunk) || tailChunk.audio.frameCount != 300 || tailChunk.pts != 4500 do
+        print("FAIL wavDemuxRange tail")
+        out 6
+    end
+    var eofChunk = wavDemuxRange(wav, 4800, 512)
+    if !mediaFrameIsOk(eofChunk) || eofChunk.audio.frameCount != 0 do
+        print("FAIL wavDemuxRange eof")
+        out 7
+    end
+    var negSeek = wavDemuxRange(wav, -10, 100)
+    if negSeek.errorKind != MediaErrorKind.InvalidTimestamp do
+        print("FAIL wavDemuxRange negative")
+        out 8
+    end
+    # 3. Malformed / truncated / overflow / NaN guards
+    var badWav = byteBufferCreate(44)
+    byteBufferWriteU8(badWav, 0, 82)
+    byteBufferWriteU8(badWav, 1, 73)
+    byteBufferWriteU8(badWav, 2, 70)
+    byteBufferWriteU8(badWav, 3, 70)
+    byteBufferWriteU8(badWav, 8, 87)
+    byteBufferWriteU8(badWav, 9, 65)
+    byteBufferWriteU8(badWav, 10, 86)
+    byteBufferWriteU8(badWav, 11, 69)
+    byteBufferWriteU8(badWav, 12, 102)
+    byteBufferWriteU8(badWav, 13, 109)
+    byteBufferWriteU8(badWav, 14, 116)
+    byteBufferWriteU8(badWav, 15, 32)
+    byteBufferWriteU32Le(badWav, 16, 2000000000)
+    let badProbe = wavProbe(badWav)
+    if badProbe.errorKind != MediaErrorKind.TruncatedData do
+        print("FAIL overflow chunk reject")
+        out 9
+    end
+    let z = 0.0
+    var nanAudio = audioBufferCreate(1, 32, 16000)
+    audioBufferSet(nanAudio, 0, 5, z / z)
+    var nanWav = wavMux(nanAudio, MediaCodec.PcmS16Le)
+    if nanWav.length != 0 do
+        print("FAIL nan wavMux reject")
+        out 10
+    end
+    # 4. Repeated encode/decode stability (40 iterations)
+    var rep = 0
+    when rep < 40 loop
+        var sub = wavDemuxRange(wav, 0, 256)
+        if !mediaFrameIsOk(sub) || sub.audio.frameCount != 256 do
+            print("FAIL repeat demux")
+            out 11
+        end
+        var reWav = wavMux(sub.audio, MediaCodec.PcmS16Le)
+        if reWav.length <= 44 do
+            print("FAIL repeat mux")
+            out 12
+        end
+        rep = rep + 1
+    end
+
+    # 5. FULL 3-LIBRARY E2E PIPELINE:
+    #    Muxera WAV demux -> Resona AnalysisPlan + YIN -> Flexion R3 (+3 st, 1.25x)
+    #    -> Muxera Biquad + Brickwall Limiter -> Muxera FLAC + OggFLAC round-trip
+    var monoIn = audioBufferCreate(1, 3200, 16000)
+    i = 0
+    when i < 3200 loop
+        let t = (i as float) / 16000.0
+        audioBufferSet(monoIn, 0, i, 0.5 * mathSin(mathTwoPi * 440.0 * t))
+        i = i + 1
+    end
+    var inWav = wavMux(monoIn, MediaCodec.PcmS16Le)
+    var decoded = wavDemux(inWav)
+    if !mediaFrameIsOk(decoded) do
+        print("FAIL e2e demux")
+        out 13
+    end
+
+    let stftCfg = stftDefaultConfig(512, 128)
+    var plan = analysisPlanCreate(decoded.audio, stftCfg)
+    let f0Before = yinPitchFrame(decoded.audio.samples, decoded.audio.frameCount, 16000, 150.0, 1200.0, 0.15)
+    if mathAbs(f0Before - 440.0) > 5.0 || plan.magnitudeSpec.frameCount <= 0 do
+        print("FAIL e2e resona")
+        out 14
+    end
+    let flexCfg = flexionDefaultConfig(16000, 1, 1.25, semitonesToPitchScale(3.0))
+    var stretched = flexionStretch(decoded.audio, flexCfg)
+    if !flexionResultIsOk(stretched) || stretched.audio.frameCount != 4000 do
+        print("FAIL e2e flexion")
+        out 15
+    end
+    let f0After = yinPitchFrame(stretched.audio.samples, stretched.audio.frameCount, 16000, 150.0, 1200.0, 0.15)
+    # 440 * 2^(3/12) ~= 523.25 Hz
+    if mathAbs(f0After - 523.25) > 12.0 do
+        print("FAIL e2e flexion f0")
+        out 16
+    end
+
+    let hpCoeffs = biquadDesign(BiquadKind.HighPass, 16000, 80.0, 0.707, 0.0)
+    var eqd = applyBiquad(stretched.audio, hpCoeffs)
+    var limited = applyBrickwallLimiter(eqd, -1.0, 1.0, 20.0)
+    var oggBytes = oggFlacMux(limited, 16)
+    var oggDecoded = oggFlacDemux(oggBytes)
+    if !mediaFrameIsOk(oggDecoded) || oggDecoded.audio.frameCount != 4000 || oggDecoded.audio.sampleRate != 16000 do
+        print("FAIL e2e oggFlac")
+        out 17
+    end
+
+    # 6. Native Vir FMA Tensor stereo matrix (`tensor[f64; 2, 2]` + `><`)
+    let stBuf = audioBufferCreate(2, 64, 48000)
+    var si = 0
+    when si < 64 loop
+        audioBufferSet(stBuf, 0, si, 0.8)
+        audioBufferSet(stBuf, 1, si, 0.2)
+        si = si + 1
+    end
+    var msMat: tensor[f64; 2, 2] = [0.5, 0.5, 0.5, -0.5]
+    let msOut = stBuf.applyStereoMatrix(msMat)
+    if mathAbs(audioBufferGet(msOut, 0, 8) - 0.5) > 1.0e-9 || mathAbs(audioBufferGet(msOut, 1, 8) - 0.3) > 1.0e-9 do
+        print("FAIL e2e applyStereoMatrix")
+        out 18
+    end
+
+    # Clean up all resources
+    print("MUXERA_FULL_CONTRACT_OK")
+    out 0
+end.

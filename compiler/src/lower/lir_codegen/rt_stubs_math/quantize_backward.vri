@@ -627,11 +627,21 @@ func emit_lir_rt_backward_stub(cb: &CodeBuf):
     let upstream_ready = codebuf_offset(cb) as int
     codebuf_patch_u32(cb, upstream_present, (0x54000001 or ((((upstream_ready - upstream_present) shr 2) and 0x7FFFF) shl 5)) as int)
 
-    # Preserve the derivative selector across allocation (bit 53: 0=dA, 1=dB).
+    # Preserve op_kind (bits 55..58) in X13 and side selector (bit 53) in X4.
+    #   op_kind: 0=MatMul, 1=Add, 2=Sub, 3=Mul, 4=ReLU, 5=Neg.
+    cb = arm64_ubfx(cb, 13, 4, 55, 4)
     cb = arm64_ubfx(cb, 4, 4, 53, 1)
     cb = arm64_cmp_imm0(cb, 17)
     cb = arm64_bne_imm19(cb, 0)
     let have_grad = (codebuf_offset(cb) - 4) as int
+    cb = arm64_cmp_imm0(cb, 13)
+    cb = arm64_beq_imm19(cb, 0)
+    let alloc_matmul = (codebuf_offset(cb) - 4) as int
+    cb = arm64_mov_rr(cb, 11, 7)
+    cb = arm64_b_imm26(cb, 0)
+    let alloc_ew_ready_jump = (codebuf_offset(cb) - 4) as int
+    let alloc_matmul_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, alloc_matmul, (0x54000000 or ((((alloc_matmul_pos - alloc_matmul) shr 2) and 0x7FFFF) shl 5)) as int)
     cb = arm64_cmp_imm0(cb, 4)
     cb = arm64_bne_imm19(cb, 0)
     let alloc_db = (codebuf_offset(cb) - 4) as int
@@ -643,14 +653,18 @@ func emit_lir_rt_backward_stub(cb: &CodeBuf):
     cb = arm64_mul_rrr(cb, 11, 6, 7)
     let alloc_numel_ready = codebuf_offset(cb) as int
     codebuf_patch_u32(cb, alloc_numel_ready_jump, (0x14000000 or (((alloc_numel_ready - alloc_numel_ready_jump) shr 2) and 0x03FFFFFF)) as int)
+    codebuf_patch_u32(cb, alloc_ew_ready_jump, (0x14000000 or (((alloc_numel_ready - alloc_ew_ready_jump) shr 2) and 0x03FFFFFF)) as int)
     cb = emit_arm64_ad_alloc_f32(cb, 11, 17, 0)
     let grad_ready = codebuf_offset(cb) as int
     codebuf_patch_u32(cb, have_grad, (0x54000001 or ((((grad_ready - have_grad) shr 2) and 0x7FFFF) shl 5)) as int)
 
     cb = arm64_add_imm(cb, 0, 14, 16) # A data
-    cb = arm64_add_imm(cb, 1, 15, 16) # B data
+    cb = arm64_add_imm(cb, 1, 15, 16) # B data (only dereferenced when present)
     cb = arm64_add_imm(cb, 2, 16, 16) # G data; ignored for implicit root seed
     cb = arm64_add_imm(cb, 3, 17, 16) # destination data
+    cb = arm64_cmp_imm0(cb, 13)
+    cb = arm64_bne_imm19(cb, 0)
+    let goto_elemwise = (codebuf_offset(cb) - 4) as int
     cb = arm64_cmp_imm0(cb, 4)
     cb = arm64_bne_imm19(cb, 0)
     let goto_db = (codebuf_offset(cb) - 4) as int
@@ -764,8 +778,116 @@ func emit_lir_rt_backward_stub(cb: &CodeBuf):
     cb = arm64_b_imm26(cb, (db_k_loop - codebuf_offset(cb)) as int)
     let db_k_done = codebuf_offset(cb) as int
     codebuf_patch_u32(cb, db_k_exit, (0x5400000A or ((((db_k_done - db_k_exit) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_b_imm26(cb, 0)
+    let db_done_ret = (codebuf_offset(cb) - 4) as int
+
+    # Unified elementwise / unary derivative loop (X13 = op_kind 1..5, X7 = numel).
+    let ew_start = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, goto_elemwise, (0x54000001 or ((((ew_start - goto_elemwise) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_movz_imm64(cb, 8, 0)
+    let ew_loop = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 8, 7)
+    cb = arm64_bge_imm19(cb, 0)
+    let ew_exit = (codebuf_offset(cb) - 4) as int
+    cb = arm64_ldr_s_reg_lsl2(cb, 0, 3, 8)
+    cb = arm64_cmp_imm0(cb, 16)
+    cb = arm64_beq_imm19(cb, 0)
+    let ew_seed_one = (codebuf_offset(cb) - 4) as int
+    cb = arm64_ldr_s_reg_lsl2(cb, 1, 2, 8)
+    cb = arm64_b_imm26(cb, 0)
+    let ew_seed_ready_jump = (codebuf_offset(cb) - 4) as int
+    let ew_seed_one_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_seed_one, (0x54000000 or ((((ew_seed_one_pos - ew_seed_one) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_movz_imm64(cb, 12, 0x3F800000)
+    cb = arm64_fmov_dx(cb, 1, 12)
+    let ew_seed_ready = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_seed_ready_jump, (0x14000000 or (((ew_seed_ready - ew_seed_ready_jump) shr 2) and 0x03FFFFFF)) as int)
+
+    # op == 1 (Add): dst[i] += g
+    cb = arm64_movz_imm64(cb, 12, 1)
+    cb = arm64_cmp_rr(cb, 13, 12)
+    cb = arm64_bne_imm19(cb, 0)
+    let ew_not_add = (codebuf_offset(cb) - 4) as int
+    cb = arm64_fadd_sss(cb, 0, 0, 1)
+    cb = arm64_b_imm26(cb, 0)
+    let ew_add_done = (codebuf_offset(cb) - 4) as int
+
+    # op == 2 (Sub): side == 0 ? dst[i] += g : dst[i] -= g
+    let ew_sub_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_not_add, (0x54000001 or ((((ew_sub_pos - ew_not_add) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_movz_imm64(cb, 12, 2)
+    cb = arm64_cmp_rr(cb, 13, 12)
+    cb = arm64_bne_imm19(cb, 0)
+    let ew_not_sub = (codebuf_offset(cb) - 4) as int
+    cb = arm64_cmp_imm0(cb, 4)
+    cb = arm64_bne_imm19(cb, 0)
+    let ew_sub_rhs = (codebuf_offset(cb) - 4) as int
+    cb = arm64_fadd_sss(cb, 0, 0, 1)
+    cb = arm64_b_imm26(cb, 0)
+    let ew_sub_l_done = (codebuf_offset(cb) - 4) as int
+    let ew_sub_rhs_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_sub_rhs, (0x54000001 or ((((ew_sub_rhs_pos - ew_sub_rhs) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_fsub_sss(cb, 0, 0, 1)
+    cb = arm64_b_imm26(cb, 0)
+    let ew_sub_r_done = (codebuf_offset(cb) - 4) as int
+
+    # op == 3 (Mul): dst[i] += g * (side == 0 ? B[i] : A[i])
+    let ew_mul_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_not_sub, (0x54000001 or ((((ew_mul_pos - ew_not_sub) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_movz_imm64(cb, 12, 3)
+    cb = arm64_cmp_rr(cb, 13, 12)
+    cb = arm64_bne_imm19(cb, 0)
+    let ew_not_mul = (codebuf_offset(cb) - 4) as int
+    cb = arm64_cmp_imm0(cb, 4)
+    cb = arm64_bne_imm19(cb, 0)
+    let ew_mul_rhs = (codebuf_offset(cb) - 4) as int
+    cb = arm64_ldr_s_reg_lsl2(cb, 2, 1, 8)
+    cb = arm64_b_imm26(cb, 0)
+    let ew_mul_loaded = (codebuf_offset(cb) - 4) as int
+    let ew_mul_rhs_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_mul_rhs, (0x54000001 or ((((ew_mul_rhs_pos - ew_mul_rhs) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_ldr_s_reg_lsl2(cb, 2, 0, 8)
+    let ew_mul_mac = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_mul_loaded, (0x14000000 or (((ew_mul_mac - ew_mul_loaded) shr 2) and 0x03FFFFFF)) as int)
+    cb = arm64_fmadd_ssss(cb, 0, 1, 2, 0)
+    cb = arm64_b_imm26(cb, 0)
+    let ew_mul_done = (codebuf_offset(cb) - 4) as int
+
+    # op == 4 (ReLU): if A[i] > 0.0f { dst[i] += g }
+    let ew_relu_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_not_mul, (0x54000001 or ((((ew_relu_pos - ew_not_mul) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_movz_imm64(cb, 12, 4)
+    cb = arm64_cmp_rr(cb, 13, 12)
+    cb = arm64_bne_imm19(cb, 0)
+    let ew_not_relu = (codebuf_offset(cb) - 4) as int
+    cb = arm64_ldr_s_reg_lsl2(cb, 2, 0, 8)
+    cb = arm64_fcmp_szero(cb, 2)
+    cb = arm64_ble_imm19(cb, 0)
+    let ew_relu_skip = (codebuf_offset(cb) - 4) as int
+    cb = arm64_fadd_sss(cb, 0, 0, 1)
+    cb = arm64_b_imm26(cb, 0)
+    let ew_relu_done = (codebuf_offset(cb) - 4) as int
+
+    # op == 5 (Neg): dst[i] -= g
+    let ew_neg_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_not_relu, (0x54000001 or ((((ew_neg_pos - ew_not_relu) shr 2) and 0x7FFFF) shl 5)) as int)
+    cb = arm64_fsub_sss(cb, 0, 0, 1)
+
+    let ew_store = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_add_done, (0x14000000 or (((ew_store - ew_add_done) shr 2) and 0x03FFFFFF)) as int)
+    codebuf_patch_u32(cb, ew_sub_l_done, (0x14000000 or (((ew_store - ew_sub_l_done) shr 2) and 0x03FFFFFF)) as int)
+    codebuf_patch_u32(cb, ew_sub_r_done, (0x14000000 or (((ew_store - ew_sub_r_done) shr 2) and 0x03FFFFFF)) as int)
+    codebuf_patch_u32(cb, ew_mul_done, (0x14000000 or (((ew_store - ew_mul_done) shr 2) and 0x03FFFFFF)) as int)
+    codebuf_patch_u32(cb, ew_relu_skip, (0x5400000D or ((((ew_store - ew_relu_skip) shr 2) and 0x7FFFF) shl 5)) as int)
+    codebuf_patch_u32(cb, ew_relu_done, (0x14000000 or (((ew_store - ew_relu_done) shr 2) and 0x03FFFFFF)) as int)
+    cb = arm64_str_s_reg_lsl2(cb, 0, 3, 8)
+    cb = arm64_add_imm(cb, 8, 8, 1)
+    cb = arm64_b_imm26(cb, (ew_loop - codebuf_offset(cb)) as int)
+    let ew_done = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, ew_exit, (0x5400000A or ((((ew_done - ew_exit) shr 2) and 0x7FFFF) shl 5)) as int)
 
     let ret_pos = codebuf_offset(cb) as int
+    codebuf_patch_u32(cb, db_done_ret, (0x14000000 or (((ret_pos - db_done_ret) shr 2) and 0x03FFFFFF)) as int)
     let ret_imm19 = ((ret_pos - no_upstream_ret) shr 2) and 0x7FFFF
     codebuf_patch_u32(cb, no_upstream_ret, (0x54000000 or (ret_imm19 shl 5)) as int)
     cb = arm64_mov_rr(cb, 0, 17)

@@ -1,0 +1,472 @@
+##
+ * vir/data/validator.vri — Reusable Schema Validation & Request Binding
+ * =====================================================================
+ * Canonical public namespace: validator
+ * Features:
+ *   - Structured validation with deterministic nested field paths
+ *   - Configurable error budget with observable limit reporting
+ *   - Growable error vector supporting > 16 errors
+ *   - Explicit coercion for integers and booleans
+ *   - Clean query and form data parsing without HTTP dependencies
+ *   - Strict VIR-SPC-0020 compliance
+ ##
+
+module vir.data.validator
+
+include types
+include option
+include result
+include alloc
+import str_from_bytes from string.legacy
+
+# ═══════════════════════════════════════════════════════
+# Entities
+# ═══════════════════════════════════════════════════════
+
+entity ValidationError:
+    path:    string
+    code:    string
+    message: string
+end.
+
+entity ValidationContext:
+    errors:     [ValidationError]
+    maxErrors:  int
+    totalFound: int
+end.
+
+entity FormField:
+    key:   string
+    value: string
+end.
+
+# ═══════════════════════════════════════════════════════
+# Internal Helpers
+# ═══════════════════════════════════════════════════════
+
+func _str_byte_count(data: int) -> int:
+    if data == 0 do out 0 end
+    let native_len = native_read_i64(data - 8, 0)
+    if native_len >= 0 & native_len < 1000000000 do
+        out native_len
+    end
+    var n = 0
+    when native_read_u8(data, n) != 0 loop
+        n = n + 1
+    end
+    out n
+end.
+
+func _concat_strings(a: string, b: string) -> string:
+    let ad = (a as ptr) as int
+    let bd = (b as ptr) as int
+    let alen = _str_byte_count(ad)
+    let blen = _str_byte_count(bd)
+    let total = alen + blen
+    let buf = alloc(total + 1)
+    var i = 0
+    when i < alen loop
+        native_write_u8(buf, i, native_read_u8(ad, i))
+        i = i + 1
+    end
+    var j = 0
+    when j < blen loop
+        native_write_u8(buf, alen + j, native_read_u8(bd, j))
+        j = j + 1
+    end
+    native_write_u8(buf, total, 0)
+    let res = str_from_bytes(buf as ptr, total)
+    free(buf as int)
+    out res
+end.
+
+func _hex_val(c: int) -> int:
+    if c >= 48 & c <= 57 do out c - 48 end
+    if c >= 97 & c <= 102 do out c - 97 + 10 end
+    if c >= 65 & c <= 70 do out c - 65 + 10 end
+    out 0 - 1
+end.
+
+func _url_decode_slice(src: int, len: int) -> string:
+    if len <= 0 do out "" end
+    let out_buf = alloc(len + 1)
+    var r = 0
+    var w = 0
+    when r < len loop
+        let b = native_read_u8(src, r)
+        if b == 43 do # '+'
+            native_write_u8(out_buf, w, 32)
+            w = w + 1
+            r = r + 1
+        eif b == 37 & r + 2 < len do # '%'
+            let h1 = _hex_val(native_read_u8(src, r + 1))
+            let h2 = _hex_val(native_read_u8(src, r + 2))
+            if h1 >= 0 & h2 >= 0 do
+                native_write_u8(out_buf, w, (h1 shl 4) bit_or h2)
+                w = w + 1
+                r = r + 3
+            else
+                native_write_u8(out_buf, w, b)
+                w = w + 1
+                r = r + 1
+            end
+        else
+            native_write_u8(out_buf, w, b)
+            w = w + 1
+            r = r + 1
+        end
+    end
+    native_write_u8(out_buf, w, 0)
+    let res = str_from_bytes(out_buf as ptr, w)
+    free(out_buf as int)
+    out res
+end.
+
+# ═══════════════════════════════════════════════════════
+# Context Management
+# ═══════════════════════════════════════════════════════
+
+func validatorAlloc(maxErrors: int) -> ValidationContext:
+    var empty_errors: [ValidationError] = []
+    out ValidationContext (
+        errors:     empty_errors,
+        maxErrors:  maxErrors,
+        totalFound: 0
+    )
+end.
+
+func validatorIsValid(ref ctx: ValidationContext) -> bool:
+    out ctx.totalFound == 0
+end.
+
+func validatorErrorCount(ref ctx: ValidationContext) -> int:
+    out len(ctx.errors)
+end.
+
+func validatorTotalErrorsFound(ref ctx: ValidationContext) -> int:
+    out ctx.totalFound
+end.
+
+func validatorIsLimitReached(ref ctx: ValidationContext) -> bool:
+    if ctx.maxErrors <= 0 do out false end
+    out ctx.totalFound > ctx.maxErrors
+end.
+
+func validatorAddError(ref ctx: ValidationContext, path: string, code: string, message: string):
+    ctx.totalFound = ctx.totalFound + 1
+    if ctx.maxErrors <= 0 || len(ctx.errors) < ctx.maxErrors do
+        push(ctx.errors, ValidationError(path: path, code: code, message: message))
+    end
+end.
+
+func validatorClearErrors(ref ctx: ValidationContext):
+    var fresh: [ValidationError] = []
+    ctx.errors = fresh
+    ctx.totalFound = 0
+end.
+
+# ═══════════════════════════════════════════════════════
+# Field Path Builders
+# ═══════════════════════════════════════════════════════
+
+func validatorBuildFieldPath(parentPath: string, fieldName: string) -> string:
+    let pd = (parentPath as ptr) as int
+    let plen = _str_byte_count(pd)
+    if plen == 0 do out fieldName end
+
+    let fd = (fieldName as ptr) as int
+    let flen = _str_byte_count(fd)
+    if flen == 0 do out parentPath end
+
+    let total = plen + 1 + flen
+    let buf = alloc(total + 1)
+    var i = 0
+    when i < plen loop
+        native_write_u8(buf, i, native_read_u8(pd, i))
+        i = i + 1
+    end
+    native_write_u8(buf, plen, 46) # '.'
+    var j = 0
+    when j < flen loop
+        native_write_u8(buf, plen + 1 + j, native_read_u8(fd, j))
+        j = j + 1
+    end
+    native_write_u8(buf, total, 0)
+
+    let res = str_from_bytes(buf as ptr, total)
+    free(buf as int)
+    out res
+end.
+
+func validatorBuildIndexPath(arrayPath: string, index: int) -> string:
+    let ad = (arrayPath as ptr) as int
+    let alen = _str_byte_count(ad)
+
+    var temp = index
+    if temp < 0 do temp = 0 - temp end
+    var dlen = 1
+    var dtemp = temp / 10
+    when dtemp > 0 loop
+        dlen = dlen + 1
+        dtemp = dtemp / 10
+    end
+    var neg = 0
+    if index < 0 do neg = 1 end
+
+    let num_len = dlen + neg
+    let total = alen + 1 + num_len + 1
+    let buf = alloc(total + 1)
+
+    var i = 0
+    when i < alen loop
+        native_write_u8(buf, i, native_read_u8(ad, i))
+        i = i + 1
+    end
+
+    native_write_u8(buf, alen, 91) # '['
+
+    var pos = alen + 1 + num_len - 1
+    if temp == 0 do
+        native_write_u8(buf, alen + 1, 48)
+    else
+        var val = temp
+        when val > 0 loop
+            let d: int = val mod 10
+            native_write_u8(buf, pos, 48 + d)
+            pos = pos - 1
+            val = val / 10
+        end
+    end
+    if neg == 1 do
+        native_write_u8(buf, alen + 1, 45) # '-'
+    end
+
+    native_write_u8(buf, alen + 1 + num_len, 93) # ']'
+    native_write_u8(buf, total, 0)
+
+    let res = str_from_bytes(buf as ptr, total)
+    free(buf as int)
+    out res
+end.
+
+# ═══════════════════════════════════════════════════════
+# Validation Rules
+# ═══════════════════════════════════════════════════════
+
+func validatorCheckRequired(ref ctx: ValidationContext, path: string, value: string) -> bool:
+    let vd = (value as ptr) as int
+    if _str_byte_count(vd) == 0 do
+        validatorAddError(ctx, path, "REQUIRED", "field is required")
+        out false
+    end
+    out true
+end.
+
+func validatorCheckLength(ref ctx: ValidationContext, path: string, value: string, minLength: int, maxLength: int) -> bool:
+    let vd = (value as ptr) as int
+    let vlen = _str_byte_count(vd)
+    if vlen < minLength || vlen > maxLength do
+        validatorAddError(ctx, path, "INVALID_LENGTH", "length is out of allowed range")
+        out false
+    end
+    out true
+end.
+
+func validatorCheckIntegerRange(ref ctx: ValidationContext, path: string, value: int, minValue: int, maxValue: int) -> bool:
+    if value < minValue || value > maxValue do
+        validatorAddError(ctx, path, "OUT_OF_RANGE", "value is out of allowed integer range")
+        out false
+    end
+    out true
+end.
+
+func validatorCheckEmail(ref ctx: ValidationContext, path: string, value: string) -> bool:
+    let vd = (value as ptr) as int
+    let vlen = _str_byte_count(vd)
+    if vlen < 3 do
+        validatorAddError(ctx, path, "INVALID_EMAIL", "email address too short")
+        out false
+    end
+
+    var at_pos = 0 - 1
+    var dot_pos = 0 - 1
+    var has_space = false
+    var i = 0
+    when i < vlen loop
+        let b = native_read_u8(vd, i)
+        if b == 64 do # '@'
+            if at_pos >= 0 do
+                validatorAddError(ctx, path, "INVALID_EMAIL", "email cannot contain multiple @ characters")
+                out false
+            end
+            at_pos = i
+        eif b == 46 do # '.'
+            if at_pos >= 0 do
+                dot_pos = i
+            end
+        eif b <= 32 || b >= 127 do
+            has_space = true
+        end
+        i = i + 1
+    end
+
+    if at_pos <= 0 || at_pos >= vlen - 1 || dot_pos <= at_pos + 1 || dot_pos >= vlen - 1 || has_space do
+        validatorAddError(ctx, path, "INVALID_EMAIL", "invalid email address format")
+        out false
+    end
+    out true
+end.
+
+# ═══════════════════════════════════════════════════════
+# Coercion Helpers
+# ═══════════════════════════════════════════════════════
+
+func validatorCoerceInteger(value: string, defaultValue: int) -> int:
+    let vd = (value as ptr) as int
+    let vlen = _str_byte_count(vd)
+    if vlen == 0 do out defaultValue end
+    var n = 0
+    var sign = 1
+    var i = 0
+    if native_read_u8(vd, 0) == 45 do # '-'
+        sign = 0 - 1
+        i = 1
+    end
+    if i >= vlen do out defaultValue end
+    when i < vlen loop
+        let b = native_read_u8(vd, i)
+        if b < 48 || b > 57 do out defaultValue end
+        n = n * 10 + (b - 48)
+        i = i + 1
+    end
+    out n * sign
+end.
+
+func validatorCoerceBoolean(value: string, defaultValue: bool) -> bool:
+    let vd = (value as ptr) as int
+    let vlen = _str_byte_count(vd)
+    if vlen == 4 & native_read_u8(vd, 0) == 116 & native_read_u8(vd, 1) == 114 & native_read_u8(vd, 2) == 117 & native_read_u8(vd, 3) == 101 do # true
+        out true
+    end
+    if vlen == 1 & native_read_u8(vd, 0) == 49 do # '1'
+        out true
+    end
+    if vlen == 5 & native_read_u8(vd, 0) == 102 & native_read_u8(vd, 1) == 97 & native_read_u8(vd, 2) == 108 & native_read_u8(vd, 3) == 115 & native_read_u8(vd, 4) == 101 do # false
+        out false
+    end
+    if vlen == 1 & native_read_u8(vd, 0) == 48 do # '0'
+        out false
+    end
+    out defaultValue
+end.
+
+# ═══════════════════════════════════════════════════════
+# Request Binding (Query & Form Parser)
+# ═══════════════════════════════════════════════════════
+
+func validatorParseQueryString(queryString: string) -> [FormField]:
+    var fields: [FormField] = []
+    let qd = (queryString as ptr) as int
+    let qlen = _str_byte_count(qd)
+    if qlen == 0 do out fields end
+
+    var start = 0
+    var pos = 0
+    when pos <= qlen loop
+        let is_delim = (pos == qlen) or (native_read_u8(qd, pos) == 38) # '&' or end
+        if is_delim do
+            if pos > start do
+                # Find '=' between start and pos
+                var eq = start
+                when eq < pos & native_read_u8(qd, eq) != 61 loop
+                    eq = eq + 1
+                end
+                var k_str = ""
+                var v_str = ""
+                if eq < pos do
+                    k_str = _url_decode_slice(qd + start, eq - start)
+                    v_str = _url_decode_slice(qd + eq + 1, pos - (eq + 1))
+                else
+                    k_str = _url_decode_slice(qd + start, pos - start)
+                    v_str = ""
+                end
+                push(fields, FormField(key: k_str, value: v_str))
+            end
+            start = pos + 1
+        end
+        pos = pos + 1
+    end
+    out fields
+end.
+
+func validatorParseFormData(formData: string) -> [FormField]:
+    out validatorParseQueryString(formData)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Public Namespace Facade
+# ═══════════════════════════════════════════════════════
+
+entity ValidatorNamespace:
+    method alloc(maxErrors: int) -> ValidationContext:
+        out validatorAlloc(maxErrors)
+    end
+    method isValid(ref ctx: ValidationContext) -> bool:
+        out validatorIsValid(ctx)
+    end
+    method errorCount(ref ctx: ValidationContext) -> int:
+        out validatorErrorCount(ctx)
+    end
+    method totalErrorsFound(ref ctx: ValidationContext) -> int:
+        out validatorTotalErrorsFound(ctx)
+    end
+    method isLimitReached(ref ctx: ValidationContext) -> bool:
+        out validatorIsLimitReached(ctx)
+    end
+    method addError(ref ctx: ValidationContext, path: string, code: string, message: string):
+        validatorAddError(ctx, path, code, message)
+    end
+    method clearErrors(ref ctx: ValidationContext):
+        validatorClearErrors(ctx)
+    end
+    method buildFieldPath(parentPath: string, fieldName: string) -> string:
+        out validatorBuildFieldPath(parentPath, fieldName)
+    end
+    method buildIndexPath(arrayPath: string, index: int) -> string:
+        out validatorBuildIndexPath(arrayPath, index)
+    end
+    method checkRequired(ref ctx: ValidationContext, path: string, value: string) -> bool:
+        out validatorCheckRequired(ctx, path, value)
+    end
+    method checkLength(ref ctx: ValidationContext, path: string, value: string, minLength: int, maxLength: int) -> bool:
+        out validatorCheckLength(ctx, path, value, minLength, maxLength)
+    end
+    method checkIntegerRange(ref ctx: ValidationContext, path: string, value: int, minValue: int, maxValue: int) -> bool:
+        out validatorCheckIntegerRange(ctx, path, value, minValue, maxValue)
+    end
+    method checkEmail(ref ctx: ValidationContext, path: string, value: string) -> bool:
+        out validatorCheckEmail(ctx, path, value)
+    end
+    method coerceInteger(value: string, defaultValue: int) -> int:
+        out validatorCoerceInteger(value, defaultValue)
+    end
+    method coerceBoolean(value: string, defaultValue: bool) -> bool:
+        out validatorCoerceBoolean(value, defaultValue)
+    end
+    method parseQueryString(queryString: string) -> [FormField]:
+        out validatorParseQueryString(queryString)
+    end
+    method parseFormData(formData: string) -> [FormField]:
+        out validatorParseFormData(formData)
+    end
+end.
+
+var validator: ValidatorNamespace
+
+export ValidationError, ValidationContext, FormField, ValidatorNamespace, validator,
+       validatorAlloc, validatorIsValid, validatorErrorCount, validatorTotalErrorsFound,
+       validatorIsLimitReached, validatorAddError, validatorClearErrors,
+       validatorBuildFieldPath, validatorBuildIndexPath,
+       validatorCheckRequired, validatorCheckLength, validatorCheckIntegerRange, validatorCheckEmail,
+       validatorCoerceInteger, validatorCoerceBoolean,
+       validatorParseQueryString, validatorParseFormData

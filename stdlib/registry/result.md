@@ -7,11 +7,12 @@ source:
     path: vir/core/result.vri
   - name: compiler.result.def
     path: vir/compiler/result.vri
-status: closed
+status: draft
 notes: >-
-  Design closed (R1–R3). Callable HOF → planned. Result.all fail-fast + ownership;
-  planned until reclaim-on-error proven. Canonical implementation symbols are
-  present; receiver and type dispatch still depend on compiler UFCS support.
+  Design closed (R1–R3), implementation maturity remains draft. Receiver UFCS
+  is verified after VIRC-ISS-0077. Result.all and callable HOF stay planned;
+  selective-import lowering remains VIRC-ISS-0078 and direct error(...) calls
+  remain VIRC-ISS-0079.
 ---
 
 # Result
@@ -47,8 +48,8 @@ Operations use receiver UFCS; aggregation is a type operation:
 
 ```vir
 self.isSuccess()
-self.mapFailure(f)
-self.recover(f)
+self.mapFailure(transformFailure)
+self.recover(recovery)
 Result.all(results)
 ```
 
@@ -141,8 +142,8 @@ self
 ### Extract / fallback (vs Option)
 
 ```text
-self.unwrapOr(default)  Success(v) → v; Failure(_) → default
-self.orWith(f)          Success(v) → v; Failure(e) → f(e)
+self.unwrapOr(defaultValue)  Success(v) → v; Failure(_) → defaultValue
+self.orWith(fallback)       Success(v) → v; Failure(e) → fallback(e)
 ```
 
 **Contract difference from Option:**
@@ -155,25 +156,25 @@ self.orWith : E → T       (callback receives the error)
 ### Recovery (not value fallback)
 
 ```text
-self.recover(f)         Success(v) → Success(v); Failure(e) → f(e)
+self.recover(recovery)  Success(v) → Success(v); Failure(e) → recovery(e)
 ```
 
-`f(e)` returns **`Result`**. Do not name this `orElse` — avoids clash with
+`recovery(e)` returns **`Result`**. Do not name this `orElse` — avoids clash with
 value-level `or` / `orWith`.
 
 Three non-overlapping operations:
 
 ```text
-self.unwrapOr(value)    Result → T
-self.orWith(f)          Result → T
-self.recover(f)         Result → Result
+self.unwrapOr(defaultValue) Result → T
+self.orWith(fallback)        Result → T
+self.recover(recovery)       Result → Result
 ```
 
 ### Map pair
 
 ```text
-self.map(f)             Success(v) → Success(f(v)); Failure(e) → Failure(e)
-self.mapFailure(f)      Success(v) → Success(v);    Failure(e) → Failure(f(e))
+self.map(transform)                    Success(v) → Success(transform(v)); Failure(e) → Failure(e)
+self.mapFailure(transformFailure)      Success(v) → Success(v); Failure(e) → Failure(transformFailure(e))
 ```
 
 `mapFailure` is **core** (domain remapping of I/O / low-level errors).
@@ -181,7 +182,7 @@ self.mapFailure(f)      Success(v) → Success(v);    Failure(e) → Failure(f(e
 ### FlatMap
 
 ```text
-self.flatMap(f)         Success(v) → f(v); Failure(e) → Failure(e)
+self.flatMap(transform) Success(v) → transform(v); Failure(e) → Failure(e)
 ```
 
 `and_then` is **not** a separate public name — merge into `flatMap` (same as
@@ -225,13 +226,13 @@ inspect / inspectErr / flatten / transpose
 | `result.isFailure` | `self.isFailure` | `self.isFailure() -> bool` | proposed |
 | `result.unwrap` | `self.unwrap` | `self.unwrap() -> T` | proposed |
 | `result.unwrapFailure` | `self.unwrapFailure` | `self.unwrapFailure() -> E` | proposed |
-| `result.expect` | `self.expect` | `self.expect(msg: string) -> T` | proposed |
-| `result.unwrapOr` | `self.unwrapOr` | `self.unwrapOr(default: T) -> T` | proposed |
-| `result.orWith` | `self.orWith` | `self.orWith(f: E -> T) -> T` | planned |
-| `result.map` | `self.map` | `self.map(f: …) -> Result of (…)` | planned |
-| `result.mapFailure` | `self.mapFailure` | `self.mapFailure(f: …) -> Result of (…)` | planned |
-| `result.flatMap` | `self.flatMap` | `self.flatMap(f: …) -> Result of (…)` | planned |
-| `result.recover` | `self.recover` | `self.recover(f: …) -> Result of (…)` | planned |
+| `result.expect` | `self.expect` | `self.expect(message: string) -> T` | proposed |
+| `result.unwrapOr` | `self.unwrapOr` | `self.unwrapOr(defaultValue: T) -> T` | proposed |
+| `result.orWith` | `self.orWith` | `self.orWith(fallback: E -> T) -> T` | planned |
+| `result.map` | `self.map` | `self.map(transform: …) -> Result of (…)` | planned |
+| `result.mapFailure` | `self.mapFailure` | `self.mapFailure(transformFailure: …) -> Result of (…)` | planned |
+| `result.flatMap` | `self.flatMap` | `self.flatMap(transform: …) -> Result of (…)` | planned |
+| `result.recover` | `self.recover` | `self.recover(recovery: …) -> Result of (…)` | planned |
 | `result.toOption` | `self.toOption` | `self.toOption() -> Option of (T)` | proposed |
 | `result.error` | `self.error` | `self.error() -> Option of (E)` | proposed |
 | `result.all` | `Result.all` | `Result.all(results: Vec of (Result of (T, E))) -> Result of (Vec of (T), E)` | planned |
@@ -319,7 +320,7 @@ Valid primitive; not preferred normal flow when errors are expected — prefer
 
 ### Status
 
-`proposed` — **present** as free `unwrap`.
+`proposed` — implementation present.
 
 ### Implementation mapping
 
@@ -375,14 +376,14 @@ previous: expect
 -->
 
 ```vir
-self.expect(msg: string) -> T
+self.expect(message: string) -> T
 ```
 
 Same as `unwrap` with custom panic message.
 
 ### Status
 
-`proposed` — **present** as `expect`.
+`proposed` — implementation present.
 
 ### Implementation mapping
 
@@ -404,13 +405,13 @@ previous: unwrap_or
 -->
 
 ```vir
-self.unwrapOr(default: T) -> T
+self.unwrapOr(defaultValue: T) -> T
 ```
 
 | Case | Result |
 |---|---|
 | `Success(v)` | `v` |
-| `Failure(_)` | `default` |
+| `Failure(_)` | `defaultValue` |
 
 ### Status
 
@@ -437,13 +438,13 @@ previous: unwrap_or_else
 -->
 
 ```vir
-self.orWith(f: …) -> T
+self.orWith(fallback: …) -> T
 ```
 
 | Case | Result |
 |---|---|
 | `Success(v)` | `v` |
-| `Failure(e)` | `f(e)` |
+| `Failure(e)` | `fallback(e)` |
 
 ### Semantics
 
@@ -452,11 +453,11 @@ no absence payload.
 
 ### Status
 
-`proposed` — implementation present; callable ABI remains the general gate.
+`planned` — callable ABI remains the general gate.
 
 ### Implementation mapping
 
-`vir/core/result.vri` → `orWith`.
+No source mapping yet.
 
 ### See also
 
@@ -475,21 +476,21 @@ previous: map
 -->
 
 ```vir
-self.map(f: (T) -> U) -> Result of (U, E)
+self.map(transform: (T) -> U) -> Result of (U, E)
 ```
 
 | Case | Result |
 |---|---|
-| `Success(v)` | `Success(f(v))` |
+| `Success(v)` | `Success(transform(v))` |
 | `Failure(e)` | `Failure(e)` |
 
 ### Status
 
-`proposed` — **present** as `map`.
+`planned` — callable ABI is not closed.
 
 ### Implementation mapping
 
-`vir/core/result.vri` → `map`.
+No source mapping yet.
 
 ### See also
 
@@ -508,13 +509,13 @@ previous: map_err
 -->
 
 ```vir
-self.mapFailure(f: (E) -> F) -> Result of (T, F)
+self.mapFailure(transformFailure: (E) -> F) -> Result of (T, F)
 ```
 
 | Case | Result |
 |---|---|
 | `Success(v)` | `Success(v)` |
-| `Failure(e)` | `Failure(f(e))` |
+| `Failure(e)` | `Failure(transformFailure(e))` |
 
 ### Semantics
 
@@ -523,11 +524,11 @@ success values.
 
 ### Status
 
-`proposed` — implementation present.
+`planned` — callable ABI is not closed.
 
 ### Implementation mapping
 
-`vir/core/result.vri` → `mapFailure`.
+No source mapping yet.
 
 ### See also
 
@@ -546,12 +547,12 @@ previous: flat_map, and_then
 -->
 
 ```vir
-self.flatMap(f: (T) -> Result of (U, E)) -> Result of (U, E)
+self.flatMap(transform: (T) -> Result of (U, E)) -> Result of (U, E)
 ```
 
 | Case | Result |
 |---|---|
-| `Success(v)` | `f(v)` (`f` returns `Result`) |
+| `Success(v)` | `transform(v)` (`transform` returns `Result`) |
 | `Failure(e)` | `Failure(e)` |
 
 ### Semantics
@@ -560,11 +561,11 @@ Sole public name for this operation. `and_then` is not canonical.
 
 ### Status
 
-`proposed` — implementation present; the old `and_then` alias is removed.
+`planned` — callable ABI is not closed; `and_then` is not retained as an alias.
 
 ### Implementation mapping
 
-`vir/core/result.vri` → `flatMap`.
+No source mapping yet.
 
 ### See also
 
@@ -583,13 +584,13 @@ previous: or_else
 -->
 
 ```vir
-self.recover(f: (E) -> Result of (T, E)) -> Result of (T, E)
+self.recover(recovery: (E) -> Result of (T, E)) -> Result of (T, E)
 ```
 
 | Case | Result |
 |---|---|
 | `Success(v)` | `Success(v)` |
-| `Failure(e)` | `f(e)` (`f` returns `Result`) |
+| `Failure(e)` | `recovery(e)` (`recovery` returns `Result`) |
 
 ### Semantics
 
@@ -598,11 +599,11 @@ Stay in Result algebra while handling the error channel. Not value fallback
 
 ### Status
 
-`proposed` — implementation present.
+`planned` — callable ABI is not closed.
 
 ### Implementation mapping
 
-`vir/core/result.vri` → `recover`.
+No source mapping yet.
 
 ### See also
 
@@ -720,11 +721,14 @@ Do not invent unsupported generic syntax in call sites; document meaning only.
 
 ### Status
 
-`proposed` — implementation present; type-receiver dispatch remains compiler-gated.
+`planned` — design retained, but no public implementation is exported until
+typed Vec ownership and reclaim-on-error gates are satisfied.
 
 ### Implementation mapping
 
-`vir/core/result.vri` → `all`.
+No source mapping yet. A future implementation must use the canonical typed
+`collections.vec` contract and prove cleanup of already-collected payloads on
+the first failure.
 
 ### See also
 
@@ -736,5 +740,6 @@ Do not invent unsupported generic syntax in call sites; document meaning only.
 ## Implementation readiness
 
 **Design status: closed** (R1–R3). Error payloads: [`error.md`](error.md).
-Callable HOF and `all` stay `planned` until ABI / reclaim gates clear. The
-canonical implementation symbols are present in `vir/core/result.vri`.
+Callable HOF and `all` stay `planned` until ABI / reclaim gates clear. Only the
+non-planned canonical receiver implementation symbols are exported from
+`vir/core/result.vri`.

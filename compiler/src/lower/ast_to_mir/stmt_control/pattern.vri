@@ -10,6 +10,7 @@ include mir
 include ast_to_mir_context
 include ast_to_mir_layout
 include ast_to_mir_builder
+include ast_to_mir_coro
 include ast_to_mir_calls
 include ast_to_mir_expr_ops
 include ast_to_mir_expr
@@ -21,6 +22,135 @@ func lower_stmt_case(b: &MirBuilder, stmt: &AstNode):
 		var b2 = lower_expr(b, target_expr)
 		var target_opnd = g_lower_expr_result_opnd as MirOperand
 		var (b3, end_id) = builder_add_block(b2)
+
+		# Dense integer / unit-enum jump-table detection (VIRC-ISS-0135)
+		if child_count >= 13 do
+			var jt_eligible = 1
+			var jt_arm_count = 0
+			var jt_min = 0
+			var jt_max = 0
+			var jt_has_wild = 0
+			var jt_wild_body = 0 as AstNode
+			var jt_keys = avec_new_rt()
+			var jt_bodies = avec_new_rt()
+			var si = 1
+			when si + 1 < child_count & jt_eligible == 1 loop
+				let spat = ast_node_child(stmt, si)
+				let sbody = ast_node_child(stmt, si + 1)
+				let stype = ast_node_type_of(spat)
+				var is_w = 0
+				if stype == AstType.Identifier do
+					if fat_cstr_eq(ast_node_name(spat), "_") || ast_node_int_val(spat) == 0 - 1 do
+						is_w = 1
+					end
+				end
+				if is_w == 1 do
+					if jt_has_wild == 1 || si + 2 < child_count do
+						jt_eligible = 0
+					else
+						jt_has_wild = 1
+						jt_wild_body = sbody
+					end
+				else
+					var has_key = 0
+					var key_val = 0
+					if stype == AstType.LiteralInt do
+						has_key = 1
+						key_val = ast_node_int_val(spat)
+					eif stype == AstType.Identifier do
+						let svidx = enum_variant_index_for_target(target_expr, ast_node_name2(spat), ast_node_name(spat))
+						if svidx >= 0 do
+							if not enum_variant_is_tagged(svidx) do
+								has_key = 1
+								key_val = vec_get_rt(g_enum_variant_tags, svidx)
+							end
+						eif fat_cstr_eq(ast_node_name(spat), "true") do
+							has_key = 1
+							key_val = 1
+						eif fat_cstr_eq(ast_node_name(spat), "false") do
+							has_key = 1
+							key_val = 0
+						end
+					end
+					if has_key == 0 do
+						jt_eligible = 0
+					else
+						var dk = 0
+						when dk < jt_arm_count loop
+							if vec_get_rt(jt_keys, dk) == key_val do
+								jt_eligible = 0
+								break
+							end
+							dk = dk + 1
+						end
+						if jt_eligible == 1 do
+							if jt_arm_count == 0 do
+								jt_min = key_val
+								jt_max = key_val
+							else
+								if key_val < jt_min do jt_min = key_val end
+								if key_val > jt_max do jt_max = key_val end
+							end
+							jt_keys = vec_push_rt(jt_keys, key_val)
+							jt_bodies = vec_push_rt(jt_bodies, sbody as i64)
+							jt_arm_count = jt_arm_count + 1
+						end
+					end
+				end
+				si = si + 2
+			end
+			var jt_else_body = 0 as AstNode
+			if si < child_count do
+				if jt_has_wild == 1 do
+					jt_eligible = 0
+				else
+					jt_else_body = ast_node_child(stmt, si)
+				end
+			eif jt_has_wild == 1 do
+				jt_else_body = jt_wild_body
+			end
+			let jt_span = jt_max - jt_min + 1
+			if jt_eligible == 1 & jt_arm_count >= 6 & jt_span >= 6 & jt_span <= 512 & (jt_arm_count * 2) >= jt_span do
+				var (b_jt, default_id) = builder_add_block(b3)
+				var jt_arm_ids = avec_new_rt()
+				var ai = 0
+				when ai < jt_arm_count loop
+					var (b_arm_alloc, aid) = builder_add_block(b_jt)
+					b_jt = b_arm_alloc
+					jt_arm_ids = vec_push_rt(jt_arm_ids, aid)
+					ai = ai + 1
+				end
+				var jt_targets = avec_new_filled_rt(jt_span, default_id)
+				ai = 0
+				when ai < jt_arm_count loop
+					let k_off = vec_get_rt(jt_keys, ai) - jt_min
+					vec_set_rt(jt_targets, k_off, vec_get_rt(jt_arm_ids, ai))
+					ai = ai + 1
+				end
+				let jt_meta = mir_jump_table_new(jt_min, jt_span, default_id, jt_targets)
+				let jt_val = mir_opnd_new(mir_opnd_type(target_opnd) as i64, mir_opnd_vreg_id(target_opnd), mir_opnd_imm_val(target_opnd), mir_opnd_block_id(target_opnd))
+				b_jt = emit_jump_table(b_jt, jt_val as MirOperand, jt_meta)
+				ai = 0
+				when ai < jt_arm_count loop
+					b_jt = builder_set_current_block(b_jt, vec_get_rt(jt_arm_ids, ai))
+					b_jt = lower_stmt(b_jt, vec_get_rt(jt_bodies, ai) as AstNode)
+					if not builder_current_block_terminated(b_jt) do
+						b_jt = emit_jump(b_jt, end_id)
+					end
+					ai = ai + 1
+				end
+				b_jt = builder_set_current_block(b_jt, default_id)
+				if (jt_else_body as i64) != 0 do
+					b_jt = lower_stmt(b_jt, jt_else_body)
+				end
+				if not builder_current_block_terminated(b_jt) do
+					b_jt = emit_jump(b_jt, end_id)
+				end
+				b_jt = builder_set_current_block(b_jt, end_id)
+				out b_jt
+			end
+		end
+
 		var i = 1
 		b_mut = b3
 		when i + 1 < child_count loop
@@ -30,7 +160,7 @@ func lower_stmt_case(b: &MirBuilder, stmt: &AstNode):
 			is_tagged_variant = 0
 			if ast_node_type_of(pat) == AstType.Identifier do
 				variant_idx = enum_variant_index_for_target(target_expr, ast_node_name2(pat), ast_node_name(pat))
-				if variant_idx >= 0 and enum_variant_is_tagged(variant_idx) do
+				if variant_idx >= 0 & enum_variant_is_tagged(variant_idx) do
 					is_tagged_variant = 1
 				end
 			end
@@ -50,19 +180,23 @@ func lower_stmt_case(b: &MirBuilder, stmt: &AstNode):
 				b5 = emit_jump(b5, arm_id)
 			else
 				if variant_idx >= 0 do
-					match_value = target_opnd
+					var match_value = 0 as MirOperand
 					if is_tagged_variant == 1 do
 						var (b_tag, tag_vreg) = builder_new_vreg(b5)
 						b_tag = emit_load_typed(b_tag, tag_vreg, target_opnd, ENUM_TAG_SIZE, 0)
 						b5 = b_tag
 						match_value = mir_opnd_vreg(tag_vreg)
+					else
+						# Operand descriptors contain four scalar fields. Copy the
+						# descriptor; later arms still read the original target.
+						match_value = mir_opnd_new(mir_opnd_type(target_opnd) as i64, mir_opnd_vreg_id(target_opnd), mir_opnd_imm_val(target_opnd), mir_opnd_block_id(target_opnd))
 					end
 					var (b_cmp, cv) = builder_new_vreg(b5)
 					insc = mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(cv), match_value, mir_opnd_imm(vec_get_rt(g_enum_variant_tags, variant_idx)))
 					b_cmp = builder_add_instr(b_cmp, insc)
 					b5 = emit_jump_if(b_cmp, mir_opnd_vreg(cv), arm_id, next_id)
 				else
-				if ast_node_type_of(pat) == AstType.BinOp or ast_node_type_of(pat) == AstType.RangeExpr do
+				if ast_node_type_of(pat) == AstType.BinOp || ast_node_type_of(pat) == AstType.RangeExpr do
 					low_node = ast_node_child(pat, 0)
 					high_node = ast_node_child(pat, 1)
 					var (b5_1, v_ge) = builder_new_vreg(b5)
@@ -82,13 +216,13 @@ func lower_stmt_case(b: &MirBuilder, stmt: &AstNode):
 					b6 = builder_add_instr(b6, insc)
 					b5 = emit_jump_if(b6, mir_opnd_vreg(cv), arm_id, next_id)
 				else
-					if ast_node_type_of(pat) == AstType.Identifier and fat_cstr_eq(ast_node_name(pat), "true") do
+					if ast_node_type_of(pat) == AstType.Identifier & fat_cstr_eq(ast_node_name(pat), "true") do
 						var (b6, cv) = builder_new_vreg(b5)
 						insc = mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(cv), target_opnd, mir_opnd_imm(1))
 						b6 = builder_add_instr(b6, insc)
 						b5 = emit_jump_if(b6, mir_opnd_vreg(cv), arm_id, next_id)
 					else
-						if ast_node_type_of(pat) == AstType.Identifier and fat_cstr_eq(ast_node_name(pat), "false") do
+						if ast_node_type_of(pat) == AstType.Identifier & fat_cstr_eq(ast_node_name(pat), "false") do
 							var (b6, cv) = builder_new_vreg(b5)
 							insc = mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(cv), target_opnd, mir_opnd_imm(0))
 							b6 = builder_add_instr(b6, insc)
@@ -121,7 +255,7 @@ func lower_stmt_case(b: &MirBuilder, stmt: &AstNode):
 				binder_count = ast_node_child_count(pat)
 				var_arity = vec_get_rt(g_enum_variant_arities, variant_idx)
 				var bind_i = 0
-				when bind_i < binder_count and bind_i < var_arity loop
+				when bind_i < binder_count & bind_i < var_arity loop
 					binder = ast_node_child(pat, bind_i)
 					binder_name = ast_node_name(binder)
 					if fat_cstr_eq(binder_name, "_") == 0 do
@@ -131,10 +265,6 @@ func lower_stmt_case(b: &MirBuilder, stmt: &AstNode):
 						var (b_load, payload_vreg) = builder_new_vreg(b_addr)
 						b_load = emit_load(b_load, payload_vreg, mir_opnd_vreg(payload_addr))
 						b5 = set_var_vreg(b_load, binder_name, payload_vreg)
-						ptype = enum_variant_payload_type(variant_idx, bind_i)
-						if fat_str_len(ptype) > 0 do
-							set_var_type(binder_name, ptype)
-						end
 					end
 					bind_i = bind_i + 1
 				end
@@ -152,7 +282,6 @@ func lower_stmt_case(b: &MirBuilder, stmt: &AstNode):
 			b_mut = lower_stmt(b_mut, else_body)
 		end
         # Fallthrough if no arm matched → end
-		b_mut = emit_jump(b_mut, end_id)
 		if not builder_current_block_terminated(b_mut) do
 			b_mut = emit_jump(b_mut, end_id)
 		end
@@ -190,11 +319,14 @@ func lower_stmt_for_range(b: &MirBuilder, stmt: &AstNode):
 		b9 = builder_add_instr(b9, insc)
 		b9 = emit_jump_if_not(b9, mir_opnd_vreg(cmpv), end_id, body_id)
 		b9 = builder_set_current_block(b9, body_id)
-		let has_arena_for = scan_has_local_arena_alloc(body_stmt)
-		let esc_name_for = scan_arena_escaped_var(body_stmt)
+		let enable_arena_for = should_enable_loop_auto_arena(body_stmt)
+		var esc_names_for = 0
+		var esc_cnt_for = 0
 		var b_body = b9
 		var iter_mark = 0
-		if has_arena_for == 1 and fat_str_len(esc_name_for) == 0 do
+		if enable_arena_for do
+			esc_names_for = scan_arena_escaped_vars(body_stmt)
+			esc_cnt_for = vec_len_rt(esc_names_for)
 			var (b_mark, imk) = builder_new_vreg(b_body)
 			iter_mark = imk
 			b_body = emit_intrinsic(b_mark, MIR_MEM_MARK, mir_opnd_vreg(iter_mark), mir_opnd_none())
@@ -202,19 +334,25 @@ func lower_stmt_for_range(b: &MirBuilder, stmt: &AstNode):
 				g_arena_mark_stack = vec_new_rt()
 			end
 			g_arena_mark_stack = vec_push_rt(g_arena_mark_stack, iter_mark as i64)
-			if g_arena_escaped_stack != 0 do g_arena_escaped_stack = vec_push_rt(g_arena_escaped_stack, 0 as i64) end
+			if g_arena_escaped_stack == 0 do
+				g_arena_escaped_stack = vec_new_rt()
+			end
+			g_arena_escaped_stack = vec_push_rt(g_arena_escaped_stack, esc_names_for)
 		end
 
 		b_body = lower_stmt(b_body, body_stmt)
 
-		if has_arena_for == 1 and fat_str_len(esc_name_for) == 0 do
-			if g_arena_mark_stack != 0 and vec_len_rt(g_arena_mark_stack) > 0 do
+		if enable_arena_for do
+			if g_arena_mark_stack != 0 & vec_len_rt(g_arena_mark_stack) > 0 do
 				vec_pop_rt(g_arena_mark_stack)
 			end
-			if g_arena_escaped_stack != 0 and vec_len_rt(g_arena_escaped_stack) > 0 do
+			if g_arena_escaped_stack != 0 & vec_len_rt(g_arena_escaped_stack) > 0 do
 				vec_pop_rt(g_arena_escaped_stack)
 			end
 			if not builder_current_block_terminated(b_body) do
+				if esc_cnt_for > 0 do
+					b_body = emit_promote_escaped_list(b_body, esc_names_for)
+				end
 				b_body = emit_intrinsic(b_body, MIR_MEM_RESET, mir_opnd_none(), mir_opnd_vreg(iter_mark))
 			end
 		end
@@ -290,7 +428,43 @@ func lower_stmt_for_range(b: &MirBuilder, stmt: &AstNode):
 			b_vload = set_var_vreg(b_vload, ast_node_name(stmt), k_val)
 			b_vload = set_var_vreg(b_vload, ast_node_name2(stmt), v_val)
 
-			var b_body = lower_stmt(b_vload, body_stmt)
+			let enable_arena_dict = should_enable_loop_auto_arena(body_stmt)
+			var esc_names_dict = 0
+			var esc_cnt_dict = 0
+			var b_body = b_vload
+			var iter_mark_dict = 0
+			if enable_arena_dict do
+				esc_names_dict = scan_arena_escaped_vars(body_stmt)
+				esc_cnt_dict = vec_len_rt(esc_names_dict)
+				var (b_mark_dict, imk_dict) = builder_new_vreg(b_body)
+				iter_mark_dict = imk_dict
+				b_body = emit_intrinsic(b_mark_dict, MIR_MEM_MARK, mir_opnd_vreg(iter_mark_dict), mir_opnd_none())
+				if g_arena_mark_stack == 0 do
+					g_arena_mark_stack = vec_new_rt()
+				end
+				g_arena_mark_stack = vec_push_rt(g_arena_mark_stack, iter_mark_dict as i64)
+				if g_arena_escaped_stack == 0 do
+					g_arena_escaped_stack = vec_new_rt()
+				end
+				g_arena_escaped_stack = vec_push_rt(g_arena_escaped_stack, esc_names_dict)
+			end
+
+			b_body = lower_stmt(b_body, body_stmt)
+
+			if enable_arena_dict do
+				if g_arena_mark_stack != 0 & vec_len_rt(g_arena_mark_stack) > 0 do
+					vec_pop_rt(g_arena_mark_stack)
+				end
+				if g_arena_escaped_stack != 0 & vec_len_rt(g_arena_escaped_stack) > 0 do
+					vec_pop_rt(g_arena_escaped_stack)
+				end
+				if not builder_current_block_terminated(b_body) do
+					if esc_cnt_dict > 0 do
+						b_body = emit_promote_escaped_list(b_body, esc_names_dict)
+					end
+					b_body = emit_intrinsic(b_body, MIR_MEM_RESET, mir_opnd_none(), mir_opnd_vreg(iter_mark_dict))
+				end
+			end
 			if not builder_current_block_terminated(b_body) do
 				b_body = emit_jump(b_body, step_id)
 			end
@@ -334,7 +508,43 @@ func lower_stmt_for_range(b: &MirBuilder, stmt: &AstNode):
 
 			b_eload = set_var_vreg(b_eload, ast_node_name(stmt), elem_v)
 
-			var b_body = lower_stmt(b_eload, body_stmt)
+			let enable_arena_arr = should_enable_loop_auto_arena(body_stmt)
+			var esc_names_arr = 0
+			var esc_cnt_arr = 0
+			var b_body = b_eload
+			var iter_mark_arr = 0
+			if enable_arena_arr do
+				esc_names_arr = scan_arena_escaped_vars(body_stmt)
+				esc_cnt_arr = vec_len_rt(esc_names_arr)
+				var (b_mark_arr, imk_arr) = builder_new_vreg(b_body)
+				iter_mark_arr = imk_arr
+				b_body = emit_intrinsic(b_mark_arr, MIR_MEM_MARK, mir_opnd_vreg(iter_mark_arr), mir_opnd_none())
+				if g_arena_mark_stack == 0 do
+					g_arena_mark_stack = vec_new_rt()
+				end
+				g_arena_mark_stack = vec_push_rt(g_arena_mark_stack, iter_mark_arr as i64)
+				if g_arena_escaped_stack == 0 do
+					g_arena_escaped_stack = vec_new_rt()
+				end
+				g_arena_escaped_stack = vec_push_rt(g_arena_escaped_stack, esc_names_arr)
+			end
+
+			b_body = lower_stmt(b_body, body_stmt)
+
+			if enable_arena_arr do
+				if g_arena_mark_stack != 0 & vec_len_rt(g_arena_mark_stack) > 0 do
+					vec_pop_rt(g_arena_mark_stack)
+				end
+				if g_arena_escaped_stack != 0 & vec_len_rt(g_arena_escaped_stack) > 0 do
+					vec_pop_rt(g_arena_escaped_stack)
+				end
+				if not builder_current_block_terminated(b_body) do
+					if esc_cnt_arr > 0 do
+						b_body = emit_promote_escaped_list(b_body, esc_names_arr)
+					end
+					b_body = emit_intrinsic(b_body, MIR_MEM_RESET, mir_opnd_none(), mir_opnd_vreg(iter_mark_arr))
+				end
+			end
 			if not builder_current_block_terminated(b_body) do
 				b_body = emit_jump(b_body, step_id)
 			end

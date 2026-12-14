@@ -1,0 +1,609 @@
+##
+ * tests/perf_contract/q80_multithreaded_gemv_bench.vri
+ * Verified native multi-threaded CPU inference benchmark for Q8_0 GEMV.
+ * Governed by VIRC-ISS-0097 and VIRC-PLN-0081.
+ ##
+
+import Platform, syscall3, sys_clock_gettime, sys_platform, sys_getrusage from rt.syscall
+import alloc, free from alloc
+import ThreadPool, thread_pool_new, thread_pool_shutdown from thread.pool
+import Q80_OWNERSHIP_BORROWED, q80CreateView, q80ValidateView,
+       q80GemvScalar, q80GemvSimd, q80Gemv, q80GemvParallel from math.tensor_q8_0
+
+extern func native_runtime_header() -> int
+
+const SAMPLE_COUNT = 9
+const BENCH_ROWS = 512
+const BENCH_COLS = 2048
+const BLOCK_SIZE = 32
+
+func now_ns() -> int:
+    let buffer = alloc(32)
+    var ns = 0
+    let platform = sys_platform()
+    if platform == Platform.MacOS_ARM64 || platform == Platform.MacOS_x86_64 do
+        if syscall3(0x2000074, buffer, 0, 0) == 0 do
+            let
+                seconds = read_word(buffer, 0)
+                microseconds = read_word(buffer, 8) bit_and 0xFFFFFFFF
+            ns = seconds * 1000000000 + microseconds * 1000
+        end
+    else
+        if sys_clock_gettime(1, buffer) == 0 do
+            let
+                seconds = read_word(buffer, 0)
+                nanoseconds = read_word(buffer, 8)
+            ns = seconds * 1000000000 + nanoseconds
+        end
+    end
+    free(buffer)
+    out ns
+end.
+
+func sort_samples(samples: ptr, count: int):
+    var outer = 1
+    when outer < count loop
+        let value = native_load of (int)(samples, outer)
+        var inner = outer - 1
+        when inner >= 0 & native_load of (int)(samples, inner) > value loop
+            native_store of (int)(samples, inner + 1, native_load of (int)(samples, inner))
+            inner = inner - 1
+        end
+        native_store of (int)(samples, inner + 1, value)
+        outer = outer + 1
+    end
+end.
+
+func setup_weights(weights: ptr, rows: int, cols: int):
+    let blocks_per_row = cols / BLOCK_SIZE
+    var r = 0
+    when r < rows loop
+        let row_offset = r * blocks_per_row * 40
+        var b = 0
+        when b < blocks_per_row loop
+            let blk_ptr = ((weights as int) + row_offset + b * 40) as ptr
+            let scale_val: f64 = 0.125
+            native_store of (f64)(blk_ptr, 0, scale_val)
+            var e = 0
+            when e < 32 loop
+                let raw_val = ((r * 7 + b * 3 + e) mod 31) - 15
+                let byte_val = raw_val bit_and 255
+                native_write_u8(blk_ptr as int, 8 + e, byte_val)
+                e = e + 1
+            end
+            b = b + 1
+        end
+        r = r + 1
+    end
+end.
+
+func setup_activations(activations: ptr, cols: int):
+    var i = 0
+    when i < cols loop
+        let num = ((i * 17 + 5) mod 29) - 14
+        let val: f64 = (num as float) * 0.1
+        native_store of (f64)(activations, i, val)
+        i = i + 1
+    end
+end.
+
+func compute_checksum(output: ptr, rows: int) -> int:
+    var
+        sum_int = 0
+        r = 0
+    when r < rows loop
+        let val: f64 = native_load of (f64)(output, r)
+        let fixed = (val * 100.0) as int
+        sum_int = (sum_int * 31 + fixed) bit_and 0x7FFFFFFF
+        r = r + 1
+    end
+    out sum_int
+end.
+
+func verify_bitwise_parity(ref_out: ptr, test_out: ptr, rows: int) -> int:
+    var r = 0
+    when r < rows loop
+        let w_ref = native_read_i64(ref_out as int, r * 8)
+        let w_test = native_read_i64(test_out as int, r * 8)
+        if w_ref != w_test do
+            out 0
+        end
+        r = r + 1
+    end
+    out 1
+end.
+
+func main() -> int:
+    var target_mode = 0  # 0 = all, 1 = 1W, 2 = 2W, 4 = 4W, 8 = 8W, 115 = small
+    let header = native_runtime_header()
+    if header != 0 do
+        let argc = native_read_i64(header, 8)
+        let argv = native_read_i64(header, 16)
+        if argc >= 2 & argv != 0 do
+            let arg1 = native_read_i64(argv, 8)
+            if arg1 != 0 do
+                let ch0 = native_read_u8(arg1, 0)
+                if ch0 == 49 do target_mode = 1 end
+                if ch0 == 50 do target_mode = 2 end
+                if ch0 == 52 do target_mode = 4 end
+                if ch0 == 56 do target_mode = 8 end
+                if ch0 == 115 || ch0 == 83 do target_mode = 115 end
+            end
+        end
+    end
+
+    if target_mode == 0 do
+        print_str("=== Q8_0 Multithreaded GEMV Performance & Parity Gate ===\n")
+    end
+
+    let
+        blocks_per_row = BENCH_COLS / BLOCK_SIZE
+        weight_bytes = BENCH_ROWS * blocks_per_row * 40
+        weights = alloc(weight_bytes)
+        activations = alloc(BENCH_COLS * 8)
+        output_baseline = alloc(BENCH_ROWS * 8)
+        output_par2 = alloc(BENCH_ROWS * 8)
+        output_par4 = alloc(BENCH_ROWS * 8)
+        output_par8 = alloc(BENCH_ROWS * 8)
+        generationCell = alloc(8)
+        samples = alloc(SAMPLE_COUNT * 8) as ptr
+        rusage_buf = alloc(144) as ptr
+
+    native_write_i64(generationCell as int, 0, 1)
+    setup_weights(weights as ptr, BENCH_ROWS, BENCH_COLS)
+    setup_activations(activations as ptr, BENCH_COLS)
+
+    let view = q80CreateView(
+        weights as ptr,
+        weight_bytes,
+        0,
+        weight_bytes,
+        BENCH_ROWS,
+        BENCH_COLS,
+        blocks_per_row * 40,
+        8,
+        true,
+        Q80_OWNERSHIP_BORROWED,
+        generationCell as ptr,
+        1
+    )
+
+    # 1. Baseline Single-Worker (SIMD)
+    q80GemvSimd(&view, activations as ptr, BENCH_COLS, output_baseline as ptr, BENCH_ROWS)
+    let ref_checksum = compute_checksum(output_baseline as ptr, BENCH_ROWS)
+
+    var
+        baseline_median_ns = 0
+        baseline_min_ns = 0
+        baseline_max_ns = 0
+        par2_median_ns = 0
+        par4_median_ns = 0
+        par8_median_ns = 0
+        chk2 = 0
+        chk4 = 0
+        chk8 = 0
+        passed = 1
+
+    if target_mode == 0 || target_mode == 1 do
+        if sys_getrusage(0, rusage_buf as int) != 0 do
+            print_str("FAIL: sys_getrusage failed\n")
+            out 1
+        end
+        let u0_1 = native_read_i64(rusage_buf as int, 0) * 1000000 + (native_read_i64(rusage_buf as int, 8) bit_and 0xFFFFFFFF)
+        let s0_1 = native_read_i64(rusage_buf as int, 16) * 1000000 + (native_read_i64(rusage_buf as int, 24) bit_and 0xFFFFFFFF)
+        let t_wall_0_1 = now_ns()
+
+        var s = 0
+        when s < SAMPLE_COUNT loop
+            let t0 = now_ns()
+            q80GemvSimd(&view, activations as ptr, BENCH_COLS, output_baseline as ptr, BENCH_ROWS)
+            let t1 = now_ns()
+            native_store of (int)(samples, s, t1 - t0)
+            s = s + 1
+        end
+        let t_wall_1_1 = now_ns()
+        sort_samples(samples, SAMPLE_COUNT)
+        baseline_median_ns = native_load of (int)(samples, SAMPLE_COUNT / 2)
+        baseline_min_ns = native_load of (int)(samples, 0)
+        baseline_max_ns = native_load of (int)(samples, SAMPLE_COUNT - 1)
+
+        if sys_getrusage(0, rusage_buf as int) != 0 do
+            print_str("FAIL: sys_getrusage failed\n")
+            out 1
+        end
+        let u1_1 = native_read_i64(rusage_buf as int, 0) * 1000000 + (native_read_i64(rusage_buf as int, 8) bit_and 0xFFFFFFFF)
+        let s1_1 = native_read_i64(rusage_buf as int, 16) * 1000000 + (native_read_i64(rusage_buf as int, 24) bit_and 0xFFFFFFFF)
+        let rss_1 = native_read_i64(rusage_buf as int, 32)
+        let user_us_1 = u1_1 - u0_1
+        let sys_us_1 = s1_1 - s0_1
+        let wall_us_1 = (t_wall_1_1 - t_wall_0_1) / 1000
+        var util_1 = 0
+        if wall_us_1 > 0 do
+            util_1 = ((user_us_1 + sys_us_1) * 100) / wall_us_1
+        end
+
+        print_str("Baseline (1 worker SIMD): median_ns=")
+        print(baseline_median_ns)
+        print_str(" min_ns=")
+        print(baseline_min_ns)
+        print_str(" max_ns=")
+        print(baseline_max_ns)
+        print_str(" user_us=")
+        print(user_us_1)
+        print_str(" sys_us=")
+        print(sys_us_1)
+        print_str(" wall_us=")
+        print(wall_us_1)
+        print_str(" cpu_util_pct=")
+        print(util_1)
+        print_str(" rss_bytes=")
+        print(rss_1)
+        print_str(" checksum=")
+        print(ref_checksum)
+        print_str("\n")
+
+        if target_mode == 1 do
+            free(rusage_buf as int)
+            free(samples as int)
+            free(generationCell)
+            free(output_par8)
+            free(output_par4)
+            free(output_par2)
+            free(output_baseline)
+            free(activations)
+            free(weights)
+            out 0
+        end
+    end
+
+    # 2. Parallel 2 Workers
+    if target_mode == 0 || target_mode == 2 do
+        var pool2 = thread_pool_new(2)
+        q80GemvParallel(&view, activations as ptr, BENCH_COLS, output_par2 as ptr, BENCH_ROWS, pool2)
+        chk2 = compute_checksum(output_par2 as ptr, BENCH_ROWS)
+
+        if sys_getrusage(0, rusage_buf as int) != 0 do
+            print_str("FAIL: sys_getrusage failed\n")
+            out 1
+        end
+        let u0_2 = native_read_i64(rusage_buf as int, 0) * 1000000 + (native_read_i64(rusage_buf as int, 8) bit_and 0xFFFFFFFF)
+        let s0_2 = native_read_i64(rusage_buf as int, 16) * 1000000 + (native_read_i64(rusage_buf as int, 24) bit_and 0xFFFFFFFF)
+        let t_wall_0_2 = now_ns()
+
+        var s = 0
+        when s < SAMPLE_COUNT loop
+            let t0 = now_ns()
+            q80GemvParallel(&view, activations as ptr, BENCH_COLS, output_par2 as ptr, BENCH_ROWS, pool2)
+            let t1 = now_ns()
+            native_store of (int)(samples, s, t1 - t0)
+            s = s + 1
+        end
+        let t_wall_1_2 = now_ns()
+        sort_samples(samples, SAMPLE_COUNT)
+        par2_median_ns = native_load of (int)(samples, SAMPLE_COUNT / 2)
+        let par2_min_ns = native_load of (int)(samples, 0)
+        let par2_max_ns = native_load of (int)(samples, SAMPLE_COUNT - 1)
+
+        if sys_getrusage(0, rusage_buf as int) != 0 do
+            print_str("FAIL: sys_getrusage failed\n")
+            out 1
+        end
+        let u1_2 = native_read_i64(rusage_buf as int, 0) * 1000000 + (native_read_i64(rusage_buf as int, 8) bit_and 0xFFFFFFFF)
+        let s1_2 = native_read_i64(rusage_buf as int, 16) * 1000000 + (native_read_i64(rusage_buf as int, 24) bit_and 0xFFFFFFFF)
+        let rss_2 = native_read_i64(rusage_buf as int, 32)
+        let user_us_2 = u1_2 - u0_2
+        let sys_us_2 = s1_2 - s0_2
+        let wall_us_2 = (t_wall_1_2 - t_wall_0_2) / 1000
+        var util_2 = 0
+        if wall_us_2 > 0 do
+            util_2 = ((user_us_2 + sys_us_2) * 100) / wall_us_2
+        end
+
+        print_str("Parallel (2 workers): median_ns=")
+        print(par2_median_ns)
+        print_str(" min_ns=")
+        print(par2_min_ns)
+        print_str(" max_ns=")
+        print(par2_max_ns)
+        print_str(" user_us=")
+        print(user_us_2)
+        print_str(" sys_us=")
+        print(sys_us_2)
+        print_str(" wall_us=")
+        print(wall_us_2)
+        print_str(" cpu_util_pct=")
+        print(util_2)
+        print_str(" rss_bytes=")
+        print(rss_2)
+        print_str(" checksum=")
+        print(chk2)
+        print_str("\n")
+        thread_pool_shutdown(pool2)
+
+        var p2_ok = 1
+        if chk2 != ref_checksum || verify_bitwise_parity(output_baseline as ptr, output_par2 as ptr, BENCH_ROWS) == 0 do
+            print_str("FAIL: 2-worker output or bitwise parity mismatch!\n")
+            p2_ok = 0
+            passed = 0
+        else
+            print_str("PASS: 2-worker bitwise parity verified!\n")
+        end
+
+        if target_mode == 2 do
+            free(rusage_buf as int)
+            free(samples as int)
+            free(generationCell)
+            free(output_par8)
+            free(output_par4)
+            free(output_par2)
+            free(output_baseline)
+            free(activations)
+            free(weights)
+            if p2_ok == 1 do out 0 else out 1 end
+        end
+    end
+
+    # 3. Parallel 4 Workers
+    if target_mode == 0 || target_mode == 4 do
+        var pool4 = thread_pool_new(4)
+        q80GemvParallel(&view, activations as ptr, BENCH_COLS, output_par4 as ptr, BENCH_ROWS, pool4)
+        chk4 = compute_checksum(output_par4 as ptr, BENCH_ROWS)
+
+        if sys_getrusage(0, rusage_buf as int) != 0 do
+            print_str("FAIL: sys_getrusage failed\n")
+            out 1
+        end
+        let u0_4 = native_read_i64(rusage_buf as int, 0) * 1000000 + (native_read_i64(rusage_buf as int, 8) bit_and 0xFFFFFFFF)
+        let s0_4 = native_read_i64(rusage_buf as int, 16) * 1000000 + (native_read_i64(rusage_buf as int, 24) bit_and 0xFFFFFFFF)
+        let t_wall_0_4 = now_ns()
+
+        var s = 0
+        when s < SAMPLE_COUNT loop
+            let t0 = now_ns()
+            q80GemvParallel(&view, activations as ptr, BENCH_COLS, output_par4 as ptr, BENCH_ROWS, pool4)
+            let t1 = now_ns()
+            native_store of (int)(samples, s, t1 - t0)
+            s = s + 1
+        end
+        let t_wall_1_4 = now_ns()
+        sort_samples(samples, SAMPLE_COUNT)
+        par4_median_ns = native_load of (int)(samples, SAMPLE_COUNT / 2)
+        let par4_min_ns = native_load of (int)(samples, 0)
+        let par4_max_ns = native_load of (int)(samples, SAMPLE_COUNT - 1)
+
+        if sys_getrusage(0, rusage_buf as int) != 0 do
+            print_str("FAIL: sys_getrusage failed\n")
+            out 1
+        end
+        let u1_4 = native_read_i64(rusage_buf as int, 0) * 1000000 + (native_read_i64(rusage_buf as int, 8) bit_and 0xFFFFFFFF)
+        let s1_4 = native_read_i64(rusage_buf as int, 16) * 1000000 + (native_read_i64(rusage_buf as int, 24) bit_and 0xFFFFFFFF)
+        let rss_4 = native_read_i64(rusage_buf as int, 32)
+        let user_us_4 = u1_4 - u0_4
+        let sys_us_4 = s1_4 - s0_4
+        let wall_us_4 = (t_wall_1_4 - t_wall_0_4) / 1000
+        var util_4 = 0
+        if wall_us_4 > 0 do
+            util_4 = ((user_us_4 + sys_us_4) * 100) / wall_us_4
+        end
+
+        print_str("Parallel (4 workers): median_ns=")
+        print(par4_median_ns)
+        print_str(" min_ns=")
+        print(par4_min_ns)
+        print_str(" max_ns=")
+        print(par4_max_ns)
+        print_str(" user_us=")
+        print(user_us_4)
+        print_str(" sys_us=")
+        print(sys_us_4)
+        print_str(" wall_us=")
+        print(wall_us_4)
+        print_str(" cpu_util_pct=")
+        print(util_4)
+        print_str(" rss_bytes=")
+        print(rss_4)
+        print_str(" checksum=")
+        print(chk4)
+        print_str("\n")
+        thread_pool_shutdown(pool4)
+
+        var p4_ok = 1
+        if chk4 != ref_checksum || verify_bitwise_parity(output_baseline as ptr, output_par4 as ptr, BENCH_ROWS) == 0 do
+            print_str("FAIL: 4-worker output or bitwise parity mismatch!\n")
+            p4_ok = 0
+            passed = 0
+        else
+            print_str("PASS: 4-worker bitwise parity verified!\n")
+        end
+
+        if target_mode == 4 do
+            free(rusage_buf as int)
+            free(samples as int)
+            free(generationCell)
+            free(output_par8)
+            free(output_par4)
+            free(output_par2)
+            free(output_baseline)
+            free(activations)
+            free(weights)
+            if p4_ok == 1 do out 0 else out 1 end
+        end
+    end
+
+    # 4. Parallel 8 Workers
+    if target_mode == 0 || target_mode == 8 do
+        var pool8 = thread_pool_new(8)
+        q80GemvParallel(&view, activations as ptr, BENCH_COLS, output_par8 as ptr, BENCH_ROWS, pool8)
+        chk8 = compute_checksum(output_par8 as ptr, BENCH_ROWS)
+
+        if sys_getrusage(0, rusage_buf as int) != 0 do
+            print_str("FAIL: sys_getrusage failed\n")
+            out 1
+        end
+        let u0_8 = native_read_i64(rusage_buf as int, 0) * 1000000 + (native_read_i64(rusage_buf as int, 8) bit_and 0xFFFFFFFF)
+        let s0_8 = native_read_i64(rusage_buf as int, 16) * 1000000 + (native_read_i64(rusage_buf as int, 24) bit_and 0xFFFFFFFF)
+        let t_wall_0_8 = now_ns()
+
+        var s = 0
+        when s < SAMPLE_COUNT loop
+            let t0 = now_ns()
+            q80GemvParallel(&view, activations as ptr, BENCH_COLS, output_par8 as ptr, BENCH_ROWS, pool8)
+            let t1 = now_ns()
+            native_store of (int)(samples, s, t1 - t0)
+            s = s + 1
+        end
+        let t_wall_1_8 = now_ns()
+        sort_samples(samples, SAMPLE_COUNT)
+        par8_median_ns = native_load of (int)(samples, SAMPLE_COUNT / 2)
+        let par8_min_ns = native_load of (int)(samples, 0)
+        let par8_max_ns = native_load of (int)(samples, SAMPLE_COUNT - 1)
+
+        if sys_getrusage(0, rusage_buf as int) != 0 do
+            print_str("FAIL: sys_getrusage failed\n")
+            out 1
+        end
+        let u1_8 = native_read_i64(rusage_buf as int, 0) * 1000000 + (native_read_i64(rusage_buf as int, 8) bit_and 0xFFFFFFFF)
+        let s1_8 = native_read_i64(rusage_buf as int, 16) * 1000000 + (native_read_i64(rusage_buf as int, 24) bit_and 0xFFFFFFFF)
+        let rss_8 = native_read_i64(rusage_buf as int, 32)
+        let user_us_8 = u1_8 - u0_8
+        let sys_us_8 = s1_8 - s0_8
+        let wall_us_8 = (t_wall_1_8 - t_wall_0_8) / 1000
+        var util_8 = 0
+        if wall_us_8 > 0 do
+            util_8 = ((user_us_8 + sys_us_8) * 100) / wall_us_8
+        end
+
+        print_str("Parallel (8 workers): median_ns=")
+        print(par8_median_ns)
+        print_str(" min_ns=")
+        print(par8_min_ns)
+        print_str(" max_ns=")
+        print(par8_max_ns)
+        print_str(" user_us=")
+        print(user_us_8)
+        print_str(" sys_us=")
+        print(sys_us_8)
+        print_str(" wall_us=")
+        print(wall_us_8)
+        print_str(" cpu_util_pct=")
+        print(util_8)
+        print_str(" rss_bytes=")
+        print(rss_8)
+        print_str(" checksum=")
+        print(chk8)
+        print_str("\n")
+        thread_pool_shutdown(pool8)
+
+        var p8_ok = 1
+        if chk8 != ref_checksum || verify_bitwise_parity(output_baseline as ptr, output_par8 as ptr, BENCH_ROWS) == 0 do
+            print_str("FAIL: 8-worker output or bitwise parity mismatch!\n")
+            p8_ok = 0
+            passed = 0
+        else
+            print_str("PASS: 8-worker bitwise parity verified!\n")
+        end
+
+        if target_mode == 8 do
+            free(rusage_buf as int)
+            free(samples as int)
+            free(generationCell)
+            free(output_par8)
+            free(output_par4)
+            free(output_par2)
+            free(output_baseline)
+            free(activations)
+            free(weights)
+            if p8_ok == 1 do out 0 else out 1 end
+        end
+    end
+
+    # 5. Small shape regression test (view rows = 32 < threshold 64)
+    if target_mode == 0 || target_mode == 115 do
+        let
+            small_rows = 32
+            small_bytes = small_rows * blocks_per_row * 40
+            small_weights = alloc(small_bytes)
+            small_out1 = alloc(small_rows * 8)
+            small_out2 = alloc(small_rows * 8)
+        setup_weights(small_weights as ptr, small_rows, BENCH_COLS)
+        let small_view = q80CreateView(
+            small_weights as ptr,
+            small_bytes,
+            0,
+            small_bytes,
+            small_rows,
+            BENCH_COLS,
+            blocks_per_row * 40,
+            8,
+            true,
+            Q80_OWNERSHIP_BORROWED,
+            generationCell as ptr,
+            1
+        )
+
+        var pool_small = thread_pool_new(4)
+        q80GemvSimd(&small_view, activations as ptr, BENCH_COLS, small_out1 as ptr, small_rows)
+        q80GemvParallel(&small_view, activations as ptr, BENCH_COLS, small_out2 as ptr, small_rows, pool_small)
+        let
+            chk_s1 = compute_checksum(small_out1 as ptr, small_rows)
+            chk_s2 = compute_checksum(small_out2 as ptr, small_rows)
+        var s_ok = 1
+        if chk_s1 != chk_s2 || verify_bitwise_parity(small_out1 as ptr, small_out2 as ptr, small_rows) == 0 do
+            print_str("FAIL: Small shape checksum or bitwise mismatch!\n")
+            s_ok = 0
+            passed = 0
+        else
+            print_str("PASS: Small shape fast-path parity verified!\n")
+        end
+        thread_pool_shutdown(pool_small)
+        free(small_out2)
+        free(small_out1)
+        free(small_weights)
+
+        if target_mode == 115 do
+            free(rusage_buf as int)
+            free(samples as int)
+            free(generationCell)
+            free(output_par8)
+            free(output_par4)
+            free(output_par2)
+            free(output_baseline)
+            free(activations)
+            free(weights)
+            if s_ok == 1 do out 0 else out 1 end
+        end
+    end
+
+    # Gate: median latency reduction >= 25% (i.e. parallel_median <= 75% of baseline)
+    let speedup_target = (baseline_median_ns * 75) / 100
+    if par4_median_ns > speedup_target & par2_median_ns > speedup_target do
+        print_str("FAIL: target 25% reduction not met on this run (target_ns=")
+        print(speedup_target)
+        print_str(" par4=")
+        print(par4_median_ns)
+        print_str(" par2=")
+        print(par2_median_ns)
+        print_str(")\n")
+        passed = 0
+    else
+        print_str("PASS: Multi-worker latency reduction >= 25% achieved!\n")
+    end
+
+    free(rusage_buf as int)
+    free(samples as int)
+    free(generationCell)
+    free(output_par8)
+    free(output_par4)
+    free(output_par2)
+    free(output_baseline)
+    free(activations)
+    free(weights)
+
+    if passed == 1 do
+        print_str("ALL MULTITHREADED GEMV GATES PASSED!\n")
+        out 0
+    else
+        print_str("SOME GATES FAILED!\n")
+        out 1
+    end
+end.

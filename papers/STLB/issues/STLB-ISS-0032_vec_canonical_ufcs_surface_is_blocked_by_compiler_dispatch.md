@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-10-16"
 owners:
   - "stdlib"
   - "compiler"
@@ -162,6 +162,7 @@ the API reference inaccurate.
   compatibility symbols before a documented migration window.
 - [x] `STLB-ISS-0007` is independently closed by making the typed module pass
   its complete semantic and ownership check.
+- [x] Cross-module borrow/method resolution between `Vec of (T).push` and namespace functions (e.g. `json.push`) preserves exact receiver and argument borrow semantics without E5001 false positives regardless of include order.
 
 ## 11. Related Papers
 
@@ -192,3 +193,5 @@ the API reference inaccurate.
 | 2026-10-09 | Linked STLB-PLN-0002 |
 | 2026-10-09 | Linked VIRC-ISS-0066 |
 | 2026-10-09 | Verified all acceptance criteria and closed via STLB-RPT-0002 |
+| 2026-10-15 | Reopened due to cross-module borrow resolution collision between `Vec of (T).push` and `json.push` when both `collections.vec` and `json` are included; added regression fixtures |
+| 2026-10-16 | Removed the unnecessary `result` → `vec` composition edge for planned `Result.all`; verified Vec/JSON consumers in both include orders, Group 3 76/76, Group 11 78/78, and the full suite 1352/1352; closed again via the STLB-RPT-0002 revalidation addendum |

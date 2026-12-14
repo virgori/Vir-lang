@@ -3,11 +3,11 @@ id: "VIR-ISS-0004"
 type: "ISSUE"
 domain: "VIR"
 title: "Callable-field specification conflates typed function values with raw pointers"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-04"
-updated: "2026-10-04"
+updated: "2026-11-11"
 owners:
   - "language"
   - "compiler"
@@ -22,8 +22,10 @@ components:
   - "tests"
 related:
   issues: []
-  plans: []
-  reports: []
+  plans:
+    - "VIR-PLN-0013"
+  reports:
+    - "VIR-RPT-0013"
 supersedes: null
 superseded_by: null
 tags:
@@ -247,36 +249,36 @@ intentionally not performed here. The ISSUE therefore remains `TRIAGED`.
   syntax, a complete function signature, ABI/calling-convention requirements,
   provenance/lifetime constraints, diagnostics, and dedicated tests; otherwise
   the SPECs state that no such operation is currently supported.
-- [ ] Semantic analysis and every lowering/codegen fallback use the same typed
+- [x] Semantic analysis and every lowering/codegen fallback use the same typed
   callable predicate; no exact-`ptr` exception remains.
-- [ ] Assignment to and invocation of callable fields validate parameter count,
+- [x] Assignment to and invocation of callable fields validate parameter count,
   parameter types, result type, and supported ABI metadata without falling back
   to integer or opaque-pointer behavior.
-- [ ] Registered positive tests cover typed callable assignment, runtime
+- [x] Registered positive tests cover typed callable assignment, runtime
   replacement, explicit argument passing, and indirect invocation.
-- [ ] Registered negative tests cover raw `ptr` invocation, wrong arity, wrong
+- [x] Registered negative tests cover raw `ptr` invocation, wrong arity, wrong
   argument types, incompatible assignment, and artifact suppression on error.
-- [ ] English/Vietnamese parity, supported native targets, O0-O3 behavior, and
+- [x] English/Vietnamese parity, supported native targets, O0-O3 behavior, and
   self-host/bootstrap convergence are recorded in a VPS REPORT before closure.
 
 ## 12. Related Papers
 
 ### Issues
 
-- VIR-ISS-0002 — broader canonical typed identity, callable metadata, and
-  fail-closed compatibility work; no formal reciprocal link has yet been added.
+- None
 
 ### Plans
 
-- None yet.
+- `VIR-PLN-0013` — Callable field specification and AST-to-MIR raw pointer fallback closure plan.
 
 ### Reports
 
-- None yet.
+- `VIR-RPT-0013` — Callable field specification and AST-to-MIR raw pointer fallback closure report.
 
 ## 13. Revision History
 
 | Date | Change |
 |---|---|
+| 2026-11-11 | Removed legacy ptr fallback in AST-to-MIR scoped_field_is_callable; verified all strict tests; closed issue via VIR-PLN-0013 and VIR-RPT-0013 |
 | 2026-10-04 | Resolved the normative VIR portion in v2.1 around typed callable values and non-callable raw `ptr`; retained TRIAGED status for deferred VIRC implementation and verification |
 | 2026-10-04 | Created and triaged from the active SPEC mismatch, exact TaskRunner reproduction, strict fixtures, and semantic/lowering source audit |

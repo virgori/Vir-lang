@@ -1,0 +1,406 @@
+# SQL lexical storage and AST. Source spans are byte offsets, end exclusive.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import str_byte_len, str_from_bytes, str_free from string.legacy
+import utf8_is_valid from str.unicode
+import Result from result
+import SqlDialect, SqlErrorCode, SqlError, sqlCopy, sqlAppend, sqlTake, sqlIntegerText from sql.core
+import sqlAlpha, sqlDigit, sqlSpace, sqlUpper from sql.core
+
+enum SqlTokenKind:
+    End = 0
+    Word = 1
+    Identifier = 2
+    String = 3
+    Number = 4
+    Parameter = 5
+    Symbol = 6
+    DollarString = 7
+end.
+
+enum SqlNodeKind:
+    Select = 1
+    Insert = 2
+    Update = 3
+    Delete = 4
+    CreateTable = 5
+    Atom = 10
+    Unary = 11
+    Binary = 12
+    Call = 13
+    Group = 14
+    List = 15
+    Alias = 16
+    Ordering = 17
+    Clause = 20
+    Cast = 21
+    Case = 22
+    When = 23
+    Blob = 24
+    Begin = 30
+    Commit = 31
+    Rollback = 32
+    Savepoint = 33
+    Release = 34
+end.
+
+# token: kind/start/length/parameter-index. node: kind/token/left/right/next/start/end.
+const SQL_TOKEN_BYTES = 32
+const SQL_NODE_BYTES = 56
+
+entity SqlAst:
+    source: string
+    tokens: Buffer
+    nodes: Buffer
+    cursor: int
+    rootIndex: int
+    maximumParameter: int
+    errorNumber: int
+    errorPosition: int
+    errorText: string
+    nesting: int
+    depthLimit: int
+
+    method tokenCount() -> int:
+        out this.tokens.len / SQL_TOKEN_BYTES - 1
+    end
+    method tokenKind(index: int) -> SqlTokenKind:
+        sqlCheckToken(this, index)
+        out sqlTokenSlot(this, index, 0) as SqlTokenKind
+    end
+    method tokenStart(index: int) -> int:
+        sqlCheckToken(this, index)
+        out sqlTokenSlot(this, index, 1)
+    end
+    method tokenText(index: int) -> string:
+        sqlCheckToken(this, index)
+        out str_from_bytes(((this.source as ptr) as int + sqlTokenSlot(this, index, 1)) as ptr, sqlTokenSlot(this, index, 2))
+    end
+    method tokenEnd(index: int) -> int:
+        sqlCheckToken(this, index)
+        out sqlTokenSlot(this, index, 1) + sqlTokenSlot(this, index, 2)
+    end
+    method nodeCount() -> int:
+        out this.nodes.len / SQL_NODE_BYTES
+    end
+    method root() -> int:
+        out this.rootIndex
+    end
+    method nodeKind(index: int) -> SqlNodeKind:
+        sqlCheckNode(this, index)
+        out sqlNodeSlot(this, index, 0) as SqlNodeKind
+    end
+    method nodeToken(index: int) -> int:
+        sqlCheckNode(this, index)
+        out sqlNodeSlot(this, index, 1)
+    end
+    method nodeLeft(index: int) -> int:
+        sqlCheckNode(this, index)
+        out sqlNodeSlot(this, index, 2)
+    end
+    method nodeRight(index: int) -> int:
+        sqlCheckNode(this, index)
+        out sqlNodeSlot(this, index, 3)
+    end
+    method nodeNext(index: int) -> int:
+        sqlCheckNode(this, index)
+        out sqlNodeSlot(this, index, 4)
+    end
+    method nodeStart(index: int) -> int:
+        sqlCheckNode(this, index)
+        out sqlNodeSlot(this, index, 5)
+    end
+    method nodeEnd(index: int) -> int:
+        sqlCheckNode(this, index)
+        out sqlNodeSlot(this, index, 6)
+    end
+    method parameterCount() -> int:
+        out this.maximumParameter
+    end
+    method free():
+        sqlFreeAst(this)
+    end
+end.
+
+func sqlTokenSlot:
+    ref tree: SqlAst
+    in token: int; slot: int
+    out native_read_i64(tree.tokens.data, token * SQL_TOKEN_BYTES + slot * 8)
+end.
+
+func sqlCheckToken(ref tree: SqlAst, token: int):
+    if token < 0 || token >= tree.tokens.len / SQL_TOKEN_BYTES - 1 do panic("sql: token index out of bounds") end
+end.
+
+func sqlNodeSlot:
+    ref tree: SqlAst
+    in node: int; slot: int
+    out native_read_i64(tree.nodes.data, node * SQL_NODE_BYTES + slot * 8)
+end.
+
+func sqlCheckNode(ref tree: SqlAst, node: int):
+    if node < 0 || node >= tree.nodes.len / SQL_NODE_BYTES do panic("sql: node index out of bounds") end
+end.
+
+func sqlNodePut:
+    ref tree: SqlAst
+    in node: int; slot: int; value: int
+    native_write_i64(tree.nodes.data, node * SQL_NODE_BYTES + slot * 8, value)
+end.
+
+func sqlAddNode:
+    ref tree: SqlAst
+    in kind: int; token: int; left: int; right: int; start: int; finish: int
+    let index = tree.nodes.len / SQL_NODE_BYTES
+    buffer_push_u64(tree.nodes, kind)
+    buffer_push_u64(tree.nodes, token)
+    buffer_push_u64(tree.nodes, left)
+    buffer_push_u64(tree.nodes, right)
+    buffer_push_u64(tree.nodes, -1)
+    buffer_push_u64(tree.nodes, start)
+    buffer_push_u64(tree.nodes, finish)
+    out index
+end.
+
+func sqlFail:
+    ref tree: SqlAst
+    in code: int; offset: int; message: string
+    if tree.errorNumber == 0 do
+        tree.errorNumber = code
+        tree.errorPosition = offset
+        tree.errorText = message
+    end
+end.
+
+func sqlFreeAst(ref tree: SqlAst):
+    str_free(tree.source)
+    tree.source = 0 as string
+    buffer_free(tree.tokens)
+    buffer_free(tree.nodes)
+end.
+
+func sqlAddToken:
+    ref tree: SqlAst
+    in kind: int; start: int; finish: int; parameter: int
+    buffer_push_u64(tree.tokens, kind)
+    buffer_push_u64(tree.tokens, start)
+    buffer_push_u64(tree.tokens, finish - start)
+    buffer_push_u64(tree.tokens, parameter)
+end.
+
+func sqlSpanEqual:
+    in source: int; offset: int; count: int; expected: string; insensitive: bool
+    let compared = (expected as ptr) as int
+    if count != str_byte_len(compared as string) do out false end
+    var index = 0
+    when index < count loop
+        var
+            first = native_read_u8(source, offset + index)
+            second = native_read_u8(compared, index)
+        if insensitive do first = sqlUpper(first); second = sqlUpper(second) end
+        if first != second do out false end
+        index = index + 1
+    end
+    out true
+end.
+
+func sqlAt(ref tree: SqlAst, expected: string) -> bool:
+    out sqlSpanEqual((tree.source as ptr) as int, sqlTokenSlot(tree, tree.cursor, 1), sqlTokenSlot(tree, tree.cursor, 2), expected, sqlTokenSlot(tree, tree.cursor, 0) == 1)
+end.
+
+func sqlKind(ref tree: SqlAst) -> int:
+    out sqlTokenSlot(tree, tree.cursor, 0)
+end.
+
+func sqlPosition(ref tree: SqlAst) -> int:
+    out sqlTokenSlot(tree, tree.cursor, 1)
+end.
+
+func sqlConsume(ref tree: SqlAst, expected: string) -> bool:
+    if sqlAt(tree, expected) do tree.cursor = tree.cursor + 1; out true end
+    out false
+end.
+
+func sqlExpect(ref tree: SqlAst, expected: string):
+    if !sqlConsume(tree, expected) do sqlFail(tree, 2, sqlPosition(tree), "unexpected SQL token") end
+end.
+
+func sqlLex(text: string) -> SqlAst:
+    var tree = SqlAst(source: sqlCopy(text), tokens: buffer_new(256), nodes: buffer_new(256), cursor: 0,
+        rootIndex: -1, maximumParameter: 0, errorNumber: 0, errorPosition: 0, errorText: "", nesting: 0, depthLimit: 128)
+    let source = (tree.source as ptr) as int; size = str_byte_len(source as string)
+    if !utf8_is_valid(source as ptr, size) do sqlFail(tree, 1, 0, "SQL source is not UTF-8") end
+    var position = 0
+    when position < size & tree.errorNumber == 0 loop
+        let byte = native_read_u8(source, position); start = position
+        if byte == 0 do sqlFail(tree, 1, position, "NUL is not allowed in SQL source"); break end
+        if sqlSpace(byte) do position = position + 1; skip end
+        if byte == 45 & position + 1 < size & native_read_u8(source, position + 1) == 45 do
+            position = position + 2
+            when position < size & native_read_u8(source, position) != 10 loop
+                if native_read_u8(source, position) == 0 do sqlFail(tree, 1, position, "NUL in SQL comment") end
+                position = position + 1
+            end
+            skip
+        end
+        if byte == 47 & position + 1 < size & native_read_u8(source, position + 1) == 42 do
+            position = position + 2
+            var depth = 1
+            when position < size & depth > 0 loop
+                let current = native_read_u8(source, position)
+                if current == 0 do sqlFail(tree, 1, position, "NUL in SQL comment") end
+                if position + 1 < size & current == 47 & native_read_u8(source, position + 1) == 42 do depth = depth + 1; position = position + 2
+                eif position + 1 < size & current == 42 & native_read_u8(source, position + 1) == 47 do depth = depth - 1; position = position + 2
+                else position = position + 1 end
+            end
+            if depth != 0 do sqlFail(tree, 2, start, "unterminated SQL comment") end
+            skip
+        end
+        if byte == 39 || byte == 34 do
+            position = position + 1
+            var closed = false
+            when position < size loop
+                let current = native_read_u8(source, position)
+                if current == 0 do sqlFail(tree, 1, position, "NUL in SQL quoted token") end
+                if byte == 39 & current == 92 do sqlFail(tree, 3, position, "backslash string escapes are outside portable SQL profile") end
+                position = position + 1
+                if current == byte do
+                    if position < size & native_read_u8(source, position) == byte do position = position + 1
+                    else closed = true; break end
+                end
+            end
+            if !closed do sqlFail(tree, 2, start, "unterminated SQL quoted token") end
+            var kind = 3
+            if byte == 34 do kind = 2 end
+            sqlAddToken(tree, kind, start, position, 0)
+            skip
+        end
+        if byte == 63 || (byte == 36 & position + 1 < size & sqlDigit(native_read_u8(source, position + 1))) do
+            position = position + 1
+            var
+                parameter = 0
+                digits = 0
+            when position < size & sqlDigit(native_read_u8(source, position)) loop
+                let digit = native_read_u8(source, position) - 48
+                if parameter > 922337203685477580 || (parameter == 922337203685477580 & digit > 7) do sqlFail(tree, 5, start, "parameter index overflow"); break end
+                parameter = parameter * 10 + digit
+                digits = digits + 1
+                position = position + 1
+            end
+            if digits == 0 do
+                if tree.maximumParameter == 9223372036854775807 do sqlFail(tree, 5, start, "parameter index overflow")
+                else parameter = tree.maximumParameter + 1 end
+            end
+            if parameter == 0 do sqlFail(tree, 5, start, "parameter indexes start at one") end
+            if parameter > tree.maximumParameter do tree.maximumParameter = parameter end
+            sqlAddToken(tree, 5, start, position, parameter)
+            skip
+        end
+        if byte == 36 do
+            position = position + 1
+            when position < size & (sqlAlpha(native_read_u8(source, position)) || sqlDigit(native_read_u8(source, position))) loop position = position + 1 end
+            if position >= size || native_read_u8(source, position) != 36 do sqlFail(tree, 3, start, "unsupported dollar token"); break end
+            position = position + 1
+            let delimiterLength = position - start
+            var closed = false
+            when position + delimiterLength <= size loop
+                if native_read_u8(source, position) == 0 do sqlFail(tree, 1, position, "NUL in dollar string") end
+                var part = 0
+                when part < delimiterLength & native_read_u8(source, start + part) == native_read_u8(source, position + part) loop part = part + 1 end
+                if part == delimiterLength do position = position + delimiterLength; closed = true; break end
+                position = position + 1
+            end
+            if !closed do sqlFail(tree, 2, start, "unterminated dollar string") end
+            sqlAddToken(tree, 7, start, position, 0)
+            skip
+        end
+        if sqlAlpha(byte) do
+            position = position + 1
+            when position < size & (sqlAlpha(native_read_u8(source, position)) || sqlDigit(native_read_u8(source, position))) loop position = position + 1 end
+            sqlAddToken(tree, 1, start, position, 0)
+            skip
+        end
+        if sqlDigit(byte) || (byte == 46 & position + 1 < size & sqlDigit(native_read_u8(source, position + 1))) do
+            when position < size & sqlDigit(native_read_u8(source, position)) loop position = position + 1 end
+            if position < size & native_read_u8(source, position) == 46 do
+                position = position + 1
+                when position < size & sqlDigit(native_read_u8(source, position)) loop position = position + 1 end
+            end
+            if position < size & (native_read_u8(source, position) == 101 || native_read_u8(source, position) == 69) do
+                position = position + 1
+                if position < size & (native_read_u8(source, position) == 43 || native_read_u8(source, position) == 45) do position = position + 1 end
+                let digitsStart = position
+                when position < size & sqlDigit(native_read_u8(source, position)) loop position = position + 1 end
+                if digitsStart == position do sqlFail(tree, 2, start, "missing exponent digits") end
+            end
+            sqlAddToken(tree, 4, start, position, 0)
+            skip
+        end
+        position = position + 1
+        if byte == 60 || byte == 62 || byte == 33 || byte == 124 || byte == 61 do
+            if position < size do
+                let next = native_read_u8(source, position)
+                if next == 61 || (byte == 60 & next == 62) || (byte == 124 & next == 124) || (byte == 60 & next == 60) || (byte == 62 & next == 62) do position = position + 1 end
+            end
+        end
+        if byte != 40 & byte != 41 & byte != 44 & byte != 46 & byte != 59 & byte != 43 & byte != 45 & byte != 42 & byte != 47 & byte != 37 & byte != 61 & byte != 60 & byte != 62 & byte != 33 & byte != 124 & byte != 38 & byte != 126 do sqlFail(tree, 3, start, "unsupported SQL character") end
+        sqlAddToken(tree, 6, start, position, 0)
+    end
+    sqlAddToken(tree, 0, size, size, 0)
+    out tree
+end.
+
+func sqlRender(ref tree: SqlAst, dialect: SqlDialect) -> Result of (string, SqlError):
+    let selected = dialect as int
+    if selected < 1 || selected > 3 do out Result.Failure(SqlError(code: SqlErrorCode.Dialect, offset: 0, message: "unsupported SQL dialect")) end
+    var
+        target = buffer_new(str_byte_len(((tree.source as ptr) as int) as string))
+        index = 0
+    when index < tree.tokens.len / SQL_TOKEN_BYTES - 1 loop
+        let
+            kind = sqlTokenSlot(tree, index, 0)
+            start = sqlTokenSlot(tree, index, 1)
+            count = sqlTokenSlot(tree, index, 2)
+            source = (tree.source as ptr) as int
+        var adjacentBlob = false
+        if index > 0 & kind == 3 do
+            if sqlTokenSlot(tree, index - 1, 0) == 1 & tree.tokenEnd(index - 1) == start do
+                adjacentBlob = sqlSpanEqual(source, tree.tokenStart(index - 1), tree.tokenEnd(index - 1) - tree.tokenStart(index - 1), "X", true)
+            end
+        end
+        if index > 0 & !adjacentBlob do buffer_push(target, 32) end
+        if selected == 3 & kind == 1 & sqlSpanEqual(source, start, count, "RETURNING", true) do
+            buffer_free(target)
+            out Result.Failure(SqlError(code: SqlErrorCode.Dialect, offset: start, message: "RETURNING is not supported by MySQL profile"))
+        end
+        if selected == 3 & kind == 6 & sqlSpanEqual(source, start, count, "||", false) do
+            buffer_free(target)
+            out Result.Failure(SqlError(code: SqlErrorCode.Dialect, offset: start, message: "portable concatenation is not supported by the MySQL profile"))
+        end
+        if kind == 5 do
+            if selected == 1 do buffer_push(target, 36) else buffer_push(target, 63) end
+            if selected != 3 do sqlIntegerText(target, sqlTokenSlot(tree, index, 3)) end
+        eif kind == 7 & selected != 1 do
+            buffer_free(target)
+            out Result.Failure(SqlError(code: SqlErrorCode.Dialect, offset: start, message: "dollar strings require PostgreSQL"))
+        eif kind == 2 & selected == 3 do
+            buffer_push(target, 96)
+            var part = 1
+            when part < count - 1 loop
+                let byte = native_read_u8(source, start + part)
+                if byte == 34 & part + 1 < count - 1 & native_read_u8(source, start + part + 1) == 34 do part = part + 1 end
+                if byte == 96 do buffer_push(target, 96) end
+                buffer_push(target, byte)
+                part = part + 1
+            end
+            buffer_push(target, 96)
+        else buffer_write_bytes(target, (source + start) as ptr, count) end
+        index = index + 1
+    end
+    out Result.Success(sqlTake(target))
+end.
+
+export SqlAst, SqlTokenKind, SqlNodeKind, SQL_TOKEN_BYTES, SQL_NODE_BYTES
+export sqlTokenSlot, sqlCheckToken, sqlNodeSlot, sqlCheckNode, sqlNodePut, sqlAddNode
+export sqlFail, sqlFreeAst, sqlAddToken, sqlSpanEqual, sqlAt, sqlKind, sqlPosition
+export sqlConsume, sqlExpect, sqlLex, sqlRender

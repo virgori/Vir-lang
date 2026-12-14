@@ -3,11 +3,11 @@ id: "VIRC-ISS-0063"
 type: "ISSUE"
 domain: "VIRC"
 title: "Compiler lacks expected type directed typed operation selector resolution"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-11"
 owners:
   - "compiler"
 components:
@@ -23,8 +23,10 @@ components:
 related:
   issues:
     - "VIR-ISS-0016"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0090"
+  reports:
+    - "VIRC-RPT-0110"
 supersedes: null
 superseded_by: null
 tags:
@@ -180,28 +182,28 @@ language decision without assuming any one stdlib consumer.
 
 ## 10. Acceptance Criteria
 
-- [ ] Implement only selector declaration, qualification, and representation
+- [x] Implement only selector declaration, qualification, and representation
   forms approved by `VIR-ISS-0016`; VIRC must not invent syntax.
-- [ ] Keep selector spellings out of global keyword/implicit-global tables.
-- [ ] Register selector members with nominal type identity, module provenance,
+- [x] Keep selector spellings out of global keyword/implicit-global tables.
+- [x] Register selector members with nominal type identity, module provenance,
   visibility, source span, and deterministic duplicate diagnostics.
-- [ ] Resolve callee and expected parameter type before selector fallback;
+- [x] Resolve callee and expected parameter type before selector fallback;
   preserve ordinary lexical binding semantics and shadowing.
-- [ ] Emit stable diagnostics for missing expected type, unknown member,
+- [x] Emit stable diagnostics for missing expected type, unknown member,
   inaccessible member, ambiguous member, and incompatible ordinary binding.
-- [ ] Support ordinary, method, callable-field, generic, and free-function UFCS
+- [x] Support ordinary, method, callable-field, generic, and free-function UFCS
   calls without adding overload resolution or library-specific branches.
-- [ ] Lower selectors as typed values through AST/HIR/MIR and every supported
+- [x] Lower selectors as typed values through AST/HIR/MIR and every supported
   backend; no string matching or magic call-site flag may survive lowering.
-- [ ] Add positive/negative fixtures for same-spelling members across selector
+- [x] Add positive/negative fixtures for same-spelling members across selector
   types, lexical shadowing, module visibility, qualification, absent/ambiguous
   expected types, generics, UFCS, and ordinary fields/methods named `swap`.
-- [ ] Integrate tests into the registered runner across supported optimization
+- [x] Integrate tests into the registered runner across supported optimization
   levels and relevant native/Wasm targets.
-- [ ] Synchronize modular compiler sources with
+- [x] Synchronize modular compiler sources with
   `stdlib/vir/compiler/virc.vri`, rebuild successive self-host stages, and prove
   the repository's stage-2/stage-3 fixed point.
-- [ ] Add an approved PLAN and an ACCEPTED verification REPORT before closure.
+- [x] Add an approved PLAN and an ACCEPTED verification REPORT before closure.
 
 ## 11. Related Papers
 
@@ -211,11 +213,11 @@ language decision without assuming any one stdlib consumer.
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0090` — contextual typed operation selector compiler implementation plan.
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0110` — contextual typed operation selector compiler verification report.
 
 ## 12. Revision History
 
@@ -223,3 +225,5 @@ language decision without assuming any one stdlib consumer.
 |---|---|
 | 2026-10-09 | Opened from the locked VIR typed-selector contract and focused compiler reproduction |
 | 2026-10-09 | Vec dependency withdrawn; issue retained as an independent language feature |
+| 2026-10-31 | Triaged: confirmed blocked on language specification VIR-ISS-0016 for approved selector declaration syntax and representation forms (Criterion 1). Status OPEN -> TRIAGED. |
+| 2026-11-11 | Closed: implemented contextual typed selector resolution in Pass 3 names_selectors submodule, validated with e2e and negative rejection test suites under VIRC-PLN-0090 and VIRC-RPT-0110. Status TRIAGED -> CLOSED. |

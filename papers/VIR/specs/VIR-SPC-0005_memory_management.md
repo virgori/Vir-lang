@@ -4,11 +4,11 @@ type: "SPEC"
 domain: "VIR"
 title: "Vir Memory Management Architecture & Specification"
 status: "ACTIVE"
-version: "1.0.0"
+version: "1.2.0"
 language: "en"
 spec_class: "ARCHITECTURE"
 created: "2026-08-30"
-updated: "2026-10-02"
+updated: "2026-12-10"
 owners:
   - "VIR"
   - "VIRC"
@@ -16,9 +16,15 @@ components: []
 aliases:
   - "docs/MEMORY_MANAGEMENT.md"
 related:
-  issues: []
-  plans: []
-  reports: []
+  issues:
+    - "VIR-ISS-0021"
+    - "VIR-ISS-0022"
+    - "VIR-ISS-0025"
+  plans:
+    - "VIR-PLN-0017"
+  reports:
+    - "VIR-RPT-0018"
+    - "VIRC-RPT-0139"
 supersedes: null
 superseded_by: null
 tags:
@@ -27,7 +33,7 @@ tags:
 
 # VIR-SPC-0005 — Vir Memory Management Architecture & Specification
 
-**Language baseline**: v2.2.0
+**Language contract baseline**: `VIR-SPC-0017` / `VIR-SPC-0018` v3.8.0; historical implementation results may use older compiler baselines.
 **Scope**: Memory architecture, allocator cost model, and implementation boundaries (Spec §11)
 **Target scope**: Native OS-backed allocation and target-specific backends; WebAssembly requires a separate linear-memory implementation.
 
@@ -104,6 +110,64 @@ negative, nested-graph, early-exit, and mutation tests, incomplete promotion mus
 be treated as unsupported rather than implemented with a shallow copy.
 
 ---
+
+### 2.4. JIT relocation, pinning and frame migration
+
+These rules refine §2.3 for the opt-in JIT generation transitions defined in
+VIR-SPC-0001/0002/0003 §8; they do not weaken ordinary lexical ownership.
+
+- **Distinct owners.** Compilation worker/job scratch, artifact-owned regions,
+  session metadata, executable generations, application-owned graphs and
+  suspended task frames have distinct lifetimes. Artifact ownership MUST be
+  transferred before scratch reset. Code/metadata/dependencies remain live
+  through every batch/call/frame/callback lease that can use them; reclamation
+  MUST close new admission and wait for outstanding users. A code-version
+  lease is not universal object reference counting or ownership of user data.
+- **Precise native references.** At a cooperative session safepoint, relocation
+  MUST identify every affected live root/reference using verified type,
+  provenance, layout and final code-location maps. Maps MUST distinguish
+  references from pointer-shaped scalar bits and preserve valid aliases,
+  cycles and interior-reference offsets wherever supported. No address-range
+  guessing is permitted. Missing, stale or incomplete maps require defer/reject.
+- **Pinning.** Pinning preserves an address only while its existing legal owner
+  and borrow/FFI contract remain valid. Raw pointers do not create ownership,
+  extend a lexical lifetime, permit use after reset, or retain an entire arena
+  implicitly. Untracked raw/FFI references require a valid scoped pin or
+  defer/reject; if the new layout cannot coexist with that pin, the affected
+  generation transaction cannot commit. Pin release MUST be tied to a proven
+  end of the relevant obligation, not guessed from thread activity.
+- **Complete graph migration.** Migration MUST preserve logical identity,
+  allowed alias/cycle relationships, provenance and shared/exclusive loans.
+  An exclusive borrow cannot become multiple independent mutable loans.
+  Automatic migration requires a proof of compatibility; added fields/types
+  need explicit initialization or migration, never invented zero/null values.
+  Unsupported interior, foreign or owned-resource cases require defer/reject.
+  Staging MUST NOT create two semantic owners of a Move value or resource.
+- **OSR.** Frame replacement is permitted only at a supported safepoint with
+  complete locals/register/stack-slot, initialization/moved-value, borrow,
+  arena/owner and continuation/cleanup maps for the actual optimized code.
+  OSR MUST neither resurrect a moved value nor skip/replay observable work.
+  Normal/error/cancel paths and pending ensure/revert obligations execute
+  exactly once, with required data live. Arena marks/owned allocations must
+  remain valid for the continuation. An unsupported FFI or frame defers/rejects
+  the transition; cooperative OSR does not rewrite arbitrary native PCs.
+- **Tasks and external resources.** Suspended frames, pending payloads/results
+  and late callbacks participate in affected-root/dependency accounting;
+  stopping runnable OS threads alone does not establish their safety.
+  Task thread-affinity pinning is distinct from object relocation pinning.
+  Neither memory reset nor generation retirement closes files/sockets/locks
+  in place of their normal cleanup contract; foreign callbacks must not retain
+  raw addresses into retired storage.
+- **Representation and cost.** Precise maps may be out-of-band metadata for
+  opted-in migration/OSR. They MUST NOT mandate per-value headers, boxing,
+  handles, GC/ARC or scheduler infrastructure for ordinary programs. Native
+  unboxed/flat representations remain governed by VIR-SPC-0017/0018 §4.8.10.
+  O(1) watermark bookkeeping does not imply constant graph-migration cost,
+  zero pause, bounded RSS independent of live data, or zero retained versions.
+
+This is the normative memory contract, not an assertion that the current
+compiler/JIT implements relocation or OSR. VIRC-ISS-0121/0131/0132/0133 retain
+implementation, negative/mutation, target and measured-memory qualification.
 
 ## 3. Runtime Allocator Architecture
 
@@ -192,6 +256,22 @@ The native runtime (`stdlib/vir/rt/alloc.vri`) implements a segregated Two-Level
   - Direct-map collision deletion: `tests/memory_contract/direct_hash_collision_delete.vri` inserts colliding keys, removes the cluster head, and verifies that later entries remain reachable.
   - Structural disassembly verification: `tools/gap_contract_runner.py` disassembles binaries via `otool -tv` / `objdump -d` asserting branch instructions (`bl vir_free` / `heap_free`).
 
+### 3.3.1. Allocator concurrency capability
+
+STLB-SPC-0002 governs the native stdlib TLSF provider: its shared heap control
+state is single-threaded and MUST NOT be treated as synchronized. The separate
+compiler TLSF provider also declares HEAP_THREAD_SAFE false in the inspected
+source; qualification of one provider does not qualify another.
+
+Worker-private scratch or thread-owned arenas do not synchronize heap globals.
+Concurrent allocate/free/reallocate and allocator-metadata inspection require
+a provider with proven synchronization or exclusive ownership over that state.
+Artifact-region handoff MUST include the owner/release protocol, including
+whether release can legally occur on another worker. The contract does not
+select a new allocator algorithm, impose a pipeline-wide lock or make a
+single-threaded provider silently safe. Bounds for bin bookkeeping do not
+bound lock contention, page faults, OS work or total allocation latency.
+
 ### 3.4. Size-class slab pools
 
 `core/src/slab_alloc.c` contains a C implementation of reusable size-class pools. Its presence does not establish that a particular self-hosted native compiler uses this path.
@@ -204,13 +284,62 @@ Reuse can avoid a new mapping syscall and often reuses resident pages. It does *
 
 The current implementation uses a global singleton with ordinary pool counters and free-stack accesses. Do not describe it as a lock-free thread-local allocator or promise safe concurrent use without a defined synchronization or ownership policy.
 
-### 3.5. Loop sub-arena per-iteration reclamation and loop-carried escape preservation
+### 3.5. Loop lifetimes, reclamation and implementation boundary
 
-In Vir v2.0, loop bodies that allocate local dynamic buffers or literals (e.g., array literals) can reclaim their memory on each iteration using an implicit loop sub-arena watermark:
+**Normative contract.** Each iteration of `when ... loop`, `loop`, and
+`for ... do` is a lexical lifetime boundary under §2.3 for compiler-managed
+owned storage. Raw allocations/explicit low-level handles retain their API's
+ownership and release obligations; scope exit does not infer ownership or
+automatic free from a raw pointer. Reclaim or reuse
+non-escaping temporary storage after its last use on fallthrough, `skip`,
+`break`, `out` and error propagation. Run required cleanup while its inputs
+remain live. A proven allocation-free path may omit physical mark/reset work.
+Place escaping owned graphs in the nearest sufficient ancestor/destination
+region, or promote the complete graph before child storage is invalidated.
+Escaping one value does not retain unrelated iteration temporaries. No borrow
+or raw pointer extends its referent's lifetime.
 
-- **Per-iteration watermark save & reset**: When a loop body contains local arena allocations and does not escape values across iterations, the compiler captures the arena mark at loop iteration start (`MIR_INTR_ARENA` mark) and restores it at iteration end (`MIR_INTR_ARENA` reset).
-- **Loop-carried escape preservation**: If the loop body assigns an allocated value to an outer variable (detected via `scan_has_local_arena_alloc` and escape-target analysis), per-iteration reset is bypassed to preserve the loop-carried accumulator across iterations.
-- **Contract tests**: Verified by `tests/memory_contract/loop_implicit_arena_rss.vri` (10,000 loop iterations executing in flat, bounded RSS under $O(1)$ space) and `tests/memory_contract/loop_implicit_arena_escape.vri` (loop-carried accumulator preserved without clobbering).
+With bounded per-iteration temporary work and a bounded program-retained live
+set, temporary arena usage must not grow merely with completed iterations.
+A program that retains one additional result per iteration can legitimately
+grow its live set. This does not guarantee flat OS RSS: retained allocator pages,
+fragmentation, mappings, stacks and external resources have separate costs and
+policies. Reset bookkeeping for one arena segment is O(1); promotion can depend
+on graph size, and cleanup/OS work is not free. Normal code does not require
+explicit `arena:` wrapping. Explicit arenas remain useful for narrower scratch
+phases or byte budgets and obey the same lifetime rules.
+
+**Implementation status (`virc 2026.2.55`, 2026-12-10 — `VIRC-RPT-0139`).**
+`scan_has_local_arena_alloc_depth` in `compiler/src/lower/ast_to_mir/expr.vri`
+recognizes `ArrayLiteral`, `EntityLiteral`, `DictLiteral`, `TupleExpr`,
+`EnumConstruct`, `InterpExpr`, `MapExpr`, `BundleExpr`, string `+`/concat
+helpers, positional entity constructors, `flux`/`flux_splat`, and transitive
+Vir helper calls (`find_func_ast` up to depth 6, including module-qualified
+calls). `should_enable_loop_auto_arena` and `scan_loop_has_indirect_escape` in
+`compiler/src/lower/ast_to_mir/stmt_control/arena_scan.vri` govern all six loop
+forms (`when`, `while`, `loop`, `for i in a..b`, `for x in arr`, `for k, v in dict`)
+with `MIR_MEM_MARK`, selective deep-graph `MIR_MEM_PROMOTE` of escaped loop-carried
+bindings on normal/skip/break/out exits, and `MIR_MEM_RESET` of unrelated scratch,
+while guarding coroutine frames (`g_coro_active == 0`) and nested-loop early
+returns.
+
+Conservative suppression remains active for loops that perform raw pointer/memory
+operations, FFI/extern/unknown calls, `ref`/`out` parameter mutations, indirect
+closure calls, global non-scalar stores, dict/non-scalar container mutations, or
+explicit `arena:`/`try`/`throw` blocks; those low-level or indirectly mutating
+paths continue to use explicit `arena:` scopes when narrower reclamation is
+desired.
+
+`tests/language_closure/loopHelperReclamation.vri` (`LIFETIME-HELPER-001`) and
+`tests/language_closure/loopReplacement.vri` (`LIFETIME-REPLACEMENT-001`) verify
+bounded active arena cursor movement (`ending - beginning <= 4096`) across 4,096+
+iterations for helper-only loops, entity/tuple loops, helper replacement, nested
+owned-graph promotion, scalar array stores, and `skip`/`break`/`out` exits across
+`-O0`..`-O3`, alongside `tests/memory_contract/manifest.tsv` (150/150 PASS).
+`tests/memory_contract/loop_implicit_arena_rss.vri` and
+`loop_implicit_arena_escape.vri` remain functional controls. Backend coverage for
+Wasm/RISC-V promotion remains tracked separately under §6.1. The bilingual
+normative language counterparts are `VIR-SPC-0017` / `VIR-SPC-0018` §4.6.1.
 
 ### 3.6. Runtime bounds enforcement of `arena(capacity: N)`
 
@@ -268,7 +397,10 @@ Debug symbols alone do not enable AddressSanitizer instrumentation or make a cus
 
 ### 6.1. Empirical Contract Verification Matrix
 
-The memory management implementation is verified against the comprehensive `tests/memory_contract` suite executed via `tools/gap_contract_runner.py`, as well as compiler integration test suites:
+The following historical results describe their named fixtures and recorded
+targets; they are not universal backend or lifetime guarantees. The active
+contract execution path is the native `bin/vir-test` runner. Functional output,
+structural memory checks and OS measurements are separate evidence classes.
 
 | Category | Test Fixture | Contract / Invariant Verified | Result |
 | :--- | :--- | :--- | :--- |
@@ -278,8 +410,8 @@ The memory management implementation is verified against the comprehensive `test
 | **Kernel RSS Reuse** | `MEM-HEAP-002` | 10,000 iterations $\times 4\text{ KB}$ allocations with OS kernel RSS check (`sys_getrusage`), $\Delta\text{RSS} \le 128\text{ KB}$ | **PASS** (10000) |
 | **Storage Reuse** | `MEM-HEAP-001` | Sequential allocate-free-allocate returns identical virtual address pointer | **PASS** (1) |
 | **Disassembly Structural** | `MEM-STRUCT-001` | Machine code disassembled via `otool -tv` / `objdump -d` asserts concrete branch `bl vir_free` / `heap_free` | **PASS** (1) |
-| **Implicit Loop Sub-Arena** | `MEM-LOOP-001` | 10,000 loop iterations executing in flat, bounded memory with per-iteration watermark reset | **PASS** (10000) |
-| **Loop Escape Preservation**| `MEM-LOOP-002` | Accumulator escaping outer loop scope is preserved without clobbering | **PASS** (10000) |
+| **Implicit Loop Functional Control** | `MEM-LOOP-001` | Stdout confirms 10,000 literal-allocation iterations; no RSS or mark/reset oracle | Functional **PASS**; memory conformance pending |
+| **Loop Escape Functional Control** | `MEM-LOOP-002` | Stdout confirms retained values after 10 iterations; no reclamation oracle | Functional **PASS**; graph reclamation pending |
 | **Arena Capacity Trapping** | `MEM-CAP-001` | Runtime watermark check aborts process with exit status `99` when allocation exceeds capacity | **PASS** (exit 99) |
 | **Arena Capacity Pass** | `MEM-CAP-002` | Executing within capacity limit completes normally with exit status `0` | **PASS** (exit 0) |
 | **Deep Graph Promotion** | `MEM-DEEP-001..004`| Native macOS ARM64 execution of recursive graph promotion and early-exit paths | **PASS** (100%) |
@@ -328,3 +460,6 @@ SHA-256 `00a32bcfe690c3af95b80bf4aecceedb6d2f3a0886747c1f49e54d105e1f0948`.
 | Date | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1.0.0 | Migrated from `docs/MEMORY_MANAGEMENT.md` and assigned stable ID `VIR-SPC-0005` |
+| 2026-11-12 | 1.1.0 | Reconciled lexical/loop escape requirements, separated current scanner/reset limitations from semantics, corrected stdout-only loop evidence and allocator cost claims under VIR-ISS-0021/0022 and VIR-PLN-0015 |
+| 2026-12-03 | 1.2.0 | VIR-ISS-0025: specified JIT-native reference relocation, scoped pinning, complete-graph/OSR ownership and exactly-once cleanup, distinct artifact/code/task lifetimes, provider-qualified allocator safety and cost/absence boundaries; implementation qualification remains separate. |
+| 2026-12-10 | 1.2.0 | Updated §3.5 implementation status note to reflect `virc 2026.2.55` (`VIRC-RPT-0139`): transitive helper/aggregate loop auto-arena reclamation across all 6 loop forms with selective graph promotion and measured bump-cursor contract coverage (`LIFETIME-HELPER-001`); normative contract unchanged. |

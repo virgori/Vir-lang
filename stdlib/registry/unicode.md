@@ -3,16 +3,15 @@ module: unicode
 title: Unicode
 summary: SSOT for Unicode scalar facts + UTF-8 codec — namespace unicode.*.
 source:
-  - name: unicode
+  - name: str.unicode
     path: vir/str/unicode.vri
-status: closed
-unicode_version: pre-UCD
+status: draft
+unicode_version: 17.0.0
 notes: >-
   Sole public UTF-8 codec and scalar validity/category. Script predicates → char.
   next_codepoint / duplicate string&grapheme decoders → internal one impl.
-  Full Unicode conformance promised; subset tables = debt.
-  unicode_version pin: pre-UCD until first UCD import (see Version pin).
-  No .vri until map applied.
+  Generated Unicode 17.0.0 scalar/category/property data; shared bounded strict codec.
+  Native conformance evidence is scoped to macOS ARM64. Not a library-wide maturity upgrade.
 ---
 
 # Unicode
@@ -44,37 +43,25 @@ string utf8_*  +  grapheme utf8_decode  +  unicode utf8_*
 Shares the **stdlib Unicode data version** with sibling text modules
 (see **Version pin** below).
 
-## Version pin (closed)
+## Version pin
 
-### Audit
+The implementation now pins **Unicode 17.0.0**, replacing the previous
+`pre-UCD` state under STLB-ISS-0041 / STLB-PLN-0009. Official inputs, license,
+hashes and regeneration instructions live in
+[`../unicode-data/17.0.0/README.md`](../unicode-data/17.0.0/README.md).
 
-| Finding | Evidence |
-|---|---|
-| No UCD import / table generator | No UCD tooling or generated data under `stdlib/vir/str/` |
-| No version string in sources | `unicode.vri`, `char.vri`, `normalize.vri`, `grapheme.vri`, `collation.vri` |
-| Current data | Hand ranges, enum stubs, Latin/subset algorithms |
+`tools/generate_unicode_data.py` generates `str.ucd`, `str.uca`, and official
+normalization/grapheme fixtures. `bash tests/test_unicode_conformance.sh` runs
+native strict-codec tests and the complete pinned NFC/NFD, grapheme and
+non-ignorable DUCET ordering corpora. Results apply only to tested targets.
 
-**Cannot honestly pin `Unicode X.Y.Z` today.** Inventing a release number would
-claim UCD provenance that does not exist.
+All new text algorithms share this pin and `str.unicode` strict UTF-8 codec.
+Legacy `char` script heuristics have not been migrated and are not covered by
+this conformance claim. Native `string` embedded-NUL storage remains tracked
+by VIRC-ISS-0089; binary Slice/Buffer operations preserve NUL.
 
-### Policy (locked)
-
-1. **SSOT:** this file declares the stdlib Unicode data version
-   (`unicode_version` in front matter). Siblings only reference it.
-2. **Current value:** `pre-UCD` (unset). Subset / hand-written tables =
-   **implementation debt**, not a conformance claim for any Unicode release.
-   **Do not publish Unicode conformance** until official UCD tables are imported
-   **and** tested. When a generator exists, pin **one** UCD version for all
-   dependent modules.
-3. **First UCD import:** the commit that lands UCD-derived tables **must** set
-   `unicode_version: X.Y.Z` here and in [`README.md`](README.md) to the exact
-   UCD release used to generate those tables. No silent upgrades.
-4. **Shared:** `char` · `grapheme` · `normalize` · `collation` · `encode` ·
-   Unicode-aware [`string`](string.md) case mapping use the same pin.
-5. **Conformance:** public APIs remain full-algorithm contracts for the pinned
-   version once set; until then do **not** document “Unicode N.M subset” as if
-   it were the pin.
-6. **Do not invent** a version number ahead of generated tables.
+This file remains the version source of truth. Upgrades must update both this
+pin and README, regenerate all tables, and re-run conformance; no silent upgrades.
 
 ## Boundary
 
@@ -231,7 +218,8 @@ UCD General Category for the pinned Unicode version.
 
 ### Status
 
-`proposed` — **missing** accessor; enum exists — **debt** until UCD-backed.
+`proposed` registry maturity; accessor is implemented from generated Unicode
+17.0.0 General_Category. Cs and Me complete the existing category enumeration.
 
 ---
 
@@ -262,8 +250,9 @@ depend on tuple syntax for this public ABI.
 
 ### Status
 
-`proposed` — **present** on `ptr`; migrate types; unify callers; fix public
-malformed policy.
+`proposed` registry maturity; canonical Slice/Buffer facade is implemented with
+bounded validation and InvalidData decode failures. Raw helpers serve internal
+and compatibility callers; canonical text algorithms share this codec.
 
 ### See also
 
@@ -274,8 +263,7 @@ malformed policy.
 
 ## Implementation readiness
 
-1. Make this module the only UTF-8 decoder/encoder implementation.
-2. Add `category`; move script predicates to `char`.
-3. `Slice`/`Buffer` public ABI; `InvalidData` on malformed decode errors.
-4. **Version pin policy closed** (`pre-UCD`). First UCD import sets `X.Y.Z`;
-   then expand tables to conforming coverage for that pin.
+Shared bounded codec, category accessor and Slice/Buffer facade are implemented.
+UCD and UCA inputs are pinned to 17.0.0 with generated tables and official native
+vectors. Raw compatibility decoders remain outside the canonical API. Native
+string storage and untested targets remain explicit limits on maturity.

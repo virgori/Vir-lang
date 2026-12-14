@@ -3,11 +3,11 @@ id: "STLB-ISS-0022"
 type: "ISSUE"
 domain: "STLB"
 title: "The test module lacks a canonical API specification"
-status: "OPEN"
+status: "CLOSED"
 severity: "S4"
 priority: "P0"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -18,8 +18,10 @@ components:
 related:
   issues:
     - "STLB-ISS-0009"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0017"
+  reports:
+    - "STLB-RPT-0017"
 supersedes: null
 superseded_by: null
 tags:
@@ -116,20 +118,20 @@ Projects cannot rely on a versioned assertion, failure, fixture, and runner cont
 
 ## 10. Acceptance Criteria
 
-- [ ] Decide and record whether `test` is public stable, public
+- [x] Decide and record whether `test` is public stable, public
   experimental, deferred, or internal.
-- [ ] If public, add a schema-conforming API document at the reviewed canonical
+- [x] If public, add a schema-conforming API document at the reviewed canonical
   namespace path and include a migration map from current module/source names.
-- [ ] Define exported types and functions, parameter/return contracts,
+- [x] Define exported types and functions, parameter/return contracts,
   ownership and lifetime behavior, error model, resource cleanup, concurrency,
   determinism, and platform constraints where applicable.
-- [ ] Align `stdlib/stdlib.vri`, source exports, registry documentation, and
+- [x] Align `stdlib/stdlib.vri`, source exports, registry documentation, and
   `STLB-SPC-0001`; remove or label misleading public aliases.
-- [ ] Add at least one external consumer contract test plus negative tests for
+- [x] Add at least one external consumer contract test plus negative tests for
   documented failures or invalid use.
-- [ ] Keep implementation buildability work independently traceable and do not
+- [x] Keep implementation buildability work independently traceable and do not
   mark this issue complete merely because the source compiles.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
@@ -139,15 +141,17 @@ Projects cannot rely on a versioned assertion, failure, fixture, and runner cont
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0017`: Repair standard test module compilation and define canonical API contract
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0017`: Standard test module compilation and API contract verification report
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
+| 2026-11-03 | RESOLVED: Authored canonical API contract stdlib/registry/test.md conforming to SCHEMA.md, defined public API surface and lifecycle, verified via test_stdlib_test_contract.vri; accepted STLB-RPT-0017 concludes READY_FOR_CLOSE. |
 | 2026-10-09 | Opened from the stdlib API-registry coverage audit |
 | 2026-10-09 | Linked STLB-ISS-0009 |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

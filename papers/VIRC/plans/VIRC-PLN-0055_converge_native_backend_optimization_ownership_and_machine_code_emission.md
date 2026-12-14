@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Converge native backend optimization ownership and machine code emission"
 status: "COMPLETED"
 created: "2026-10-13"
-updated: "2026-10-15"
+updated: "2026-10-28"
 owners:
   - "VIRC"
 components:
@@ -26,9 +26,13 @@ related:
     - "VIRC-ISS-0071"
     - "VIRC-ISS-0072"
     - "VIRC-ISS-0073"
-  plans: []
+    - "VIRC-ISS-0082"
+  plans:
+    - "VIRC-PLN-0080"
   reports:
     - "VIRC-RPT-0072"
+    - "VIRC-RPT-0081"
+    - "VIRC-RPT-0097"
 supersedes: null
 superseded_by: null
 tags:
@@ -766,12 +770,12 @@ suite counts.
 - [x] Object writers consume encoded sections/symbols/relocations/entry only and
   do not import MIR/LIR or invent instructions.
 - [x] No byte emitter/printer/writer performs CFG/value-pattern optimization.
-- [x] Q8/vector, scalar, call, memory, atomic, runtime and relocation parity
+- [ ] Q8/vector, scalar, call, memory, atomic, runtime and relocation parity
   gates pass at O0–O3 with negative/mutation controls.
 - [x] Legacy direct LIR-to-bytes entrypoints and temporary dual-path controls are
   deleted and cannot be reintroduced without failing the architecture gate.
 - [x] Windows and FreeBSD plans reference and reuse the converged boundary.
-- [x] Module graph, generated sync, focused backend checks, min/full suites,
+- [ ] Module graph, generated sync, focused backend checks, min/full suites,
   target runners and stage2/stage3 fixed point pass with retained evidence.
 - [x] Compiler version is bumped exactly once from verified official `2026.2`
   lineage for `VIRC-ISS-0073` after implementation completion.
@@ -788,7 +792,54 @@ suite counts.
 - `VIRC-PLN-0006` / `VIRC-RPT-0018` — historical target-dimension and object-
   format modularization; not the owner of this convergence work.
 
+### Corrective execution gate — 2026-10-18
+
+Plan reactivated after real compiler assembly exposed wide-memory addressing,
+XZR data operand, missing opcode, runtime/startup and Darwin function-address
+symbol defects. Preserve the completed driver cutover; do not restore LIR
+re-emission. Print user MC instructions normally, but reuse the ARM64 encoded
+standalone provider with explicit provider offset/text-base metadata and exact
+symbol offsets. FFI imports must stay undefined linker symbols: executable-only
+resolver stubs/fallback aliases must not define their names in assembly. The
+intermediate blanket rejection failed FFI-008 and is not an accepted final
+design. Preserve the existing FFI ABI contract. No language-spec change.
+
+Required gates: exact object-text parity for 80 memory and 28 opcode cases;
+startup/heap execution; Linux ARM64 assembly acceptance; seven real compiler
+binary/assembled output comparisons; existing branch/layout gates at O0–O3;
+self-host whole-file fixed point; current repository regression results.
+Cross-assembly is not Linux execution or all-target conformance evidence.
+
+## Post-closure Audit — 2026-10-28
+
+0073: legal opcode coverage gap and current native MC gate failure; follow W4.
+
+This plan retains COMPLETED as the historical implementation record. Current
+remediation is a separate REVIEW plan, VIRC-PLN-0080, supported by
+VIRC-RPT-0097. Historical checked exit criteria are not current certification
+after the linked ISSUE was reopened. Do not retrofit the prior architecture
+or discard passing controls/failed checkpoints.
+
 ## 15. Revision History
+
+| 2026-10-28 | Linked VIRC-PLN-0080 |
+| 2026-10-28 | Linked VIRC-RPT-0097 |
+2026-10-19: independent Linux execution invalidates the artifact-only closure.
+Keep ACTIVE, with runtime/target verification exits unchecked. Corrective
+execution under the existing x86 owner is recorded in RPT-0072 section 20;
+no original phase/design is rewritten and no architecture fallback is restored.
+The corrective wave finishes with a 914/914 minimum suite and installed
+self-host fixed point, but retains the independently failing QEMU runner and
+remaining conformance/target exits; this is not plan completion.
+
+| 2026-10-18 | Linked VIRC-ISS-0082 |
+| 2026-10-18 | Linked VIRC-RPT-0081 |
+2026-10-18 corrective continuation: reactivated to ACTIVE after actual compiler
+assembly exposed addressing, opcode and runtime divergence. Added shared
+provider layout metadata and real assembler/execution gates; replaced the
+intermediate FFI rejection with external linker symbols after FFI-008 caught
+the compatibility regression. Current native spec gaps and all-target
+standalone provider work still prevent completion.
 
 | Date | Change |
 |---|---|
@@ -809,3 +860,7 @@ suite counts.
 | 2026-10-14 | Phase 7 and Phase 8 re-execution completed with true single-path pipeline (`virc_backend_build_mc_module` -> `mc_encode_module` -> object writer). Resolved stage-2 self-host segfault: fixed ARM64 MC lowering stack allocation chunking (> 4080 bytes) preventing 12-bit immediate overflow and frame corruption in `_parse_primary`, guarded `MIR_INTR_LOAD_ADDR` distance > 4095, fixed raw-C-string dereference in `lookup_builtin` and `state.vri`. Rebuilt `bin/virc` and verified full self-hosting `bin/virc_stage2`. Full test suite `./bin/vir-test --virc bin/virc_stage2` passes 84/88 (0 failures, 4 blocked contract). All 5 primary gates pass cleanly. Plan COMPLETED. |
 | 2026-10-14 | Resolved stack argument positive offset overflow (> 32760 bytes / 4105+ arguments), bounded symbol length tracking in mc_verify.vri, guarded fat symbol dereferences, and long-symbol (> 255 bytes) roundtrip verification; remediated full regression suite to 881/881 PASS (100%); built bin/virc_stage3 from bin/virc_stage2 and verified bit-for-bit deterministic fixed-point code-section identity (__TEXT,__text SHA-256 71692661269a2be270a293eb9110ba0439c5c39d5eea39784d5b9c69432a19eb, 5,043,536 bytes). Plan COMPLETED. |
 | 2026-10-15 | Reactivated for corrective audit after the symbol verifier was found to retain an arbitrary 4096-byte ceiling and an unsafe FAT payload guard. Replaced scanning with exact-length registration, added 8193-byte byte-exact and corrupted-FAT regressions, passed focused and 881/881 full suites, and proved whole-file stage-2/stage-3 identity (SHA-256 `be946126c270c849366a3630be732bef2776d7d4ffdfd75170dde9ae5fd894d7`). Plan COMPLETED. |
+| 2026-10-18 | Mach-O and ELF emission fully converged on `mc_encode_module(mc_mod)`, eliminating parallel legacy LIR byte emitters. Added `standalone_runtime` flag to `MCModule` to gate runtime stubs and startup wrappers for object vs standalone executables. Fixed ARM64 shifted-register operand 31 encoding for XZR. Fixed `TokType.Try` parser keyword classification. Achieved 4-stage bootstrap bit-for-bit identity (`cmp` exit 0, SHA-256 `269f13dff63f69ccb98b59b2cefece7e93cedf72b1d27c2c120f82023e414a7f`, 5,007,055 bytes). All convergence gates, Q8_0 codegen contracts, and `vir-pass-check` Gate 4 pass 100%. Plan COMPLETED. |
+| 2026-10-27 | Final convergence across ARM64 wide memory printer, Linux x86 thread trampolines, and ARM64 F64 SetArg ABI register separation completed. All backend convergence gates pass, 948/948 tests PASS 100%. Plan COMPLETED. |
+
+| 2026-10-28 | Added post-closure audit pointer to VIRC-PLN-0080 / VIRC-RPT-0097; retained historical COMPLETED status and earlier evidence. |

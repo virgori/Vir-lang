@@ -5,7 +5,7 @@ domain: "STLB"
 title: "Fix typed collections Vec module compilation and ownership"
 status: "COMPLETED"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -32,6 +32,14 @@ tags:
 # STLB-PLN-0001 — Fix typed collections Vec module compilation and ownership
 
 ## 1. Objective
+
+Corrective continuation (2026-10-18): restore buildability without introducing
+new language syntax. Remove reserved-name method-try and retain exported
+vec_try / vec_try_get compatibility calls. Reverify safe lookup and four
+consumers, both Vec/JSON orders, O0–O3, module check and Groups 3/7/11.
+Preserve the intended spelling as blocked under STLB-ISS-0033, not silently
+renamed. Older counts/compiler changes below are historical evidence only.
+Do not modify compiler or language specification for this correction.
 
 Repair `stdlib/vir/collections/vec.vri` (registered as `collections.vec` in `stdlib/stdlib.vri:210`) so that it compiles cleanly with zero diagnostics under `./bin/virc --check --json`, preserves `Vec of (T)` ownership invariants across query and mutation functions using canonical `ref` parameter semantics, and successfully resolves from external standard library consumers.
 
@@ -155,5 +163,7 @@ Revert changes in `stdlib/vir/collections/vec.vri` and `run_tests.sh` via git.
 
 | Date | Change |
 |---|---|
+| 2026-11-03 | Completed verification across all 16 consumer executions (-O0 to -O3) and closed with accepted report STLB-RPT-0001. |
+| 2026-10-18 | Reactivated for reserved-name facade failure; preserve compatibility safe lookup, add boundary cases and reverify owner groups. Canonical spelling reconciliation remains under STLB-ISS-0033. |
 | 2026-10-09 | Completed plan after syntax, ownership, and consumer verification |
 | 2026-10-09 | Initial draft allocated |

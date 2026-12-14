@@ -210,7 +210,7 @@ Design-closed docs (not impl-stable): `option` · `result` · `vec` · `buffer` 
 Rules for this cluster:
 
 - Generics use `()` only.
-- `closed` = Q8 docs complete; never implies API `stable`.
+- Front-matter `status:` permits only `draft`, `stable`, or `deprecated` (never `closed`; design-closed docs whose implementation is incomplete stay `draft`).
 - Prefer CORE SPEC **canonical names** in docs (`unwrapOr`, `parse`,
   `readText`, `extension`, `atLeast`, `get`, …). Older names stay in
   `previous:` / migration maps for implementers.
@@ -218,13 +218,34 @@ Rules for this cluster:
   “verify at implement” — do not block design on source inventory alone.
 - Keep A–D, Q1–Q8, and the six implementation gaps.
 
-## Relationship to `stdlib.vri`
+## Conformance inventory & promotion gates
+
+Physical registration, conformance classification, and public API docs are
+joined and machine-validated by `bin/vir-stdlib-check`:
 
 | Layer | Role |
 |---|---|
-| `stdlib/stdlib.vri` | Module name → physical `.vri` path |
+| `stdlib/stdlib.vri` | Authoritative Module ID → physical `.vri` path |
+| `stdlib/conformance/modules.tsv` | Complete inventory: role, facade, maturity, compatibility, security tier, required tests, tracking issue |
+| `stdlib/conformance/aliases.tsv` | Documented intentional physical-path aliases |
+| `stdlib/conformance/unmapped.tsv` | Classification of every `.vri` under `stdlib/vir/` not in `stdlib/stdlib.vri` |
+| `stdlib/conformance/security_policy.md` | Threat-model and fail-closed promotion policy for security-sensitive modules |
 | `stdlib/registry/*.md` | Public API contract + docs SSOT |
 | Curriculum / API Reference | Downstream; link by stable `id` |
+
+### Enforceable promotion gates
+
+1. Every active Module ID in `stdlib/stdlib.vri` must appear exactly once in
+   `stdlib/conformance/modules.tsv` with an existing `source_path`.
+2. Every non-compiler `source:` entry in `stdlib/registry/*.md` must resolve to
+   an active Module ID in `stdlib/stdlib.vri` with matching path.
+3. Front-matter `status:` may only be `draft`, `stable`, or `deprecated`.
+4. A module in `modules.tsv` may claim `maturity: stable` only when its source
+   passes frontend/semantic verification, its `required_tests` path exists, and
+   its `security_tier` is `none` or `reviewed` (never `sensitive` or `unsafe`).
+5. A registry document may claim `status: stable` only when every mapped
+   non-compiler module in its `source:` list has `maturity: stable` and
+   `security_tier` in `{none, reviewed}` in `stdlib/conformance/modules.tsv`.
 
 ## Validation checklist
 

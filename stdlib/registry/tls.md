@@ -9,12 +9,16 @@ source:
     path: vir/tls/tls.vri
   - name: tls.cert
     path: vir/tls/cert.vri
+  - name: tls.policy
+    path: vir/tls/policy.vri
 status: draft
 aliases: []
 notes: >-
-  Docs-only SSOT. TLS is a native trust boundary. Certificate validation must
-  not claim success via incomplete pure-Vir crypto.x509.validate.
-  Compile currently blocked (string ABI / crypto.x509 / parser).
+  TLS is a native trust boundary (security_tier: sensitive). Source compiles
+  cleanly and enforces default peer verification, hostname validation, TLS 1.2+
+  minimum version, and fail-closed behavior on missing or rejecting native
+  backends. Remains draft until production OpenSSL/LibreSSL backend and
+  multi-target security verification complete.
 ---
 
 # Tls

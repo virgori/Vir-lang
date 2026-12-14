@@ -5,10 +5,10 @@ summary: Unicode scalar/codepoint properties — namespace char.*; not ASCII-onl
 source:
   - name: char
     path: vir/str/char.vri
-  - name: unicode
+  - name: str.unicode
     path: vir/str/unicode.vri
-    notes: script predicates migrate from unicode → char
-status: closed
+    notes: script predicates migrate from str.unicode → char
+status: draft
 notes: >-
   Operates on one Unicode scalar. Generic predicates/case are Unicode-aware;
   ASCII-only impl = debt. Hex/oct/bin digit may stay lexical/ASCII. Identifier

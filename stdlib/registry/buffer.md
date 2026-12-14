@@ -211,7 +211,7 @@ No public `buffer.default`. No public `buffer.bytes()`.
 | `buffer.cap` | `buffer.cap` | `buffer.cap(b: Buffer) -> int` | proposed |
 | `buffer.isEmpty` | `buffer.isEmpty` | `buffer.isEmpty(b: Buffer) -> bool` | proposed |
 | `buffer.clear` | `buffer.clear` | `buffer.clear(b: Buffer) -> void` | proposed |
-| `buffer.truncate` | `buffer.truncate` | `buffer.truncate(b: Buffer, new_len: int) -> void` | proposed |
+| `buffer.truncate` | `buffer.truncate` | `buffer.truncate(b: Buffer, newLen: int) -> void` | proposed |
 | `buffer.reserve` | `buffer.reserve` | `buffer.reserve(b: Buffer, additional: int) -> void` | proposed |
 | `buffer.free` | `buffer.free` | `buffer.free(b: Buffer) -> void` | proposed |
 
@@ -1139,10 +1139,10 @@ previous: buffer_truncate
 -->
 
 ```vir
-buffer.truncate(b: Buffer, new_len: int) -> void
+buffer.truncate(b: Buffer, newLen: int) -> void
 ```
 
-If `new_len < len`, sets `len = new_len`. Does not grow.
+If `newLen < len`, sets `len = newLen`. Does not grow.
 
 ### Parameters
 
@@ -1150,7 +1150,7 @@ If `new_len < len`, sets `len = new_len`. Does not grow.
 
 Target buffer.
 
-#### `new_len: int`
+#### `newLen: int`
 
 Desired length.
 
@@ -1160,7 +1160,7 @@ None.
 
 ### Errors
 
-None (current impl ignores `new_len ≥ len`).
+None (current impl ignores `newLen ≥ len`).
 
 ### Semantics
 

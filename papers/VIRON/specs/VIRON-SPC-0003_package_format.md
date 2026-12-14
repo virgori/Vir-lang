@@ -3,12 +3,12 @@ id: "VIRON-SPC-0003"
 type: "SPEC"
 domain: "VIRON"
 title: "Viron v2.0 Architecture — Package Format, Manifest & Lockfile"
-status: "DRAFT"
-version: "1.0.0"
+status: "ACTIVE"
+version: "1.1.0"
 language: "vi"
 spec_class: "SPECIFICATION"
 created: "2026-10-02"
-updated: "2026-10-02"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components: []
@@ -201,8 +201,15 @@ viron cache clean          # Xóa các tệp tải tạm và download dở dang
 viron cache prune          # Xóa các package không còn được dự án nào tham chiếu
 ```
 
+## 8. Đối Soát Triển Khai Hiện Hành (Viron 2.1.0)
+
+- `viron package` xuất trực tiếp archive streaming POSIX USTAR + PAX (`'x'`) nén `.tar.zst` không giới hạn kích thước cố định (`tools/viron/src/package/package.vri`, đã kiểm chứng >2.5 MiB và đường dẫn >255 byte trong `VIRON-RPT-0003` và `VIRON-RPT-0004`).
+- `LICENSE`, `vir.toml`, và `module.list` là bắt buộc khi đóng gói (`VIR4302` nếu thiếu `LICENSE`, fail-closed không để lại archive bán phần).
+- `viron lock` sinh `vir.lock` tất định byte-for-byte; `--frozen` từ chối mọi sai lệch bằng `VIR4204`.
+
 ## 99. Revision History
 
 | Date | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1.0.0 | Migrated from `docs/viron/package-format.md` and assigned stable ID `VIRON-SPC-0003` |
+| 2026-12-08 | 1.1.0 | Reconciled streaming USTAR/PAX `.tar.zst`, mandatory `LICENSE`/`module.list`, and deterministic lockfile contract (`VIRON-RPT-0003`, `VIRON-RPT-0004`); promoted `DRAFT` → `ACTIVE`. |

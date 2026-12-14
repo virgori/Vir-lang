@@ -1,0 +1,1527 @@
+##
+ * vir/gpu/vulkan.vri — Native Vulkan GPU Compute Provider
+ * ========================================================
+ * Verified cross-platform Vulkan 1.0/1.1/1.2/1.3 compute provider for Vir.
+ * Supports Linux, Windows, and macOS (via MoltenVK / Vulkan Loader).
+ * Dynamically loads Vulkan driver/loader via FFI with zero C wrappers.
+ * Provides safe fail-closed fallback when Vulkan is not installed.
+ *
+ * Implements VIRC-PLN-0085 and resolves VIRC-ISS-0098.
+ ##
+
+module vir.gpu.vulkan
+
+include types
+include vulkan_q8_spv
+import String, str_new from string.legacy
+import sys_platform from syscall
+
+# ═══════════════════════════════════════════════════════
+# C Dynamic Loader Bindings (POSIX & Windows)
+# ═══════════════════════════════════════════════════════
+
+@bind(c)
+func dlopen(path: ptr, flags: i32) -> ptr
+end.
+
+@bind(c)
+func dlsym(handle: ptr, name: ptr) -> ptr
+end.
+
+@bind(c)
+func dlclose(handle: ptr) -> i32
+end.
+
+# ═══════════════════════════════════════════════════════
+# Vulkan Standard Constants (Vulkan Specification)
+# ═══════════════════════════════════════════════════════
+
+const VK_SUCCESS: 0
+const VK_NOT_READY: 1
+const VK_TIMEOUT: 2
+
+const VK_STRUCTURE_TYPE_APPLICATION_INFO: 0
+const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: 1
+const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: 2
+const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: 3
+const VK_STRUCTURE_TYPE_SUBMIT_INFO: 4
+const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: 5
+const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: 6
+const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: 12
+const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: 16
+const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: 29
+const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: 30
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: 32
+const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: 33
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: 34
+const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: 35
+const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: 39
+const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: 40
+const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: 42
+
+const VK_QUEUE_GRAPHICS_BIT: 1
+const VK_QUEUE_COMPUTE_BIT: 2
+const VK_QUEUE_TRANSFER_BIT: 4
+
+const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: 1
+const VK_BUFFER_USAGE_TRANSFER_DST_BIT: 2
+const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: 32
+
+const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: 1
+const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: 2
+const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: 4
+const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: 8
+
+const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: 7
+const VK_PIPELINE_BIND_POINT_COMPUTE: 1
+const VK_COMMAND_BUFFER_LEVEL_PRIMARY: 0
+const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: 1
+
+# ═══════════════════════════════════════════════════════
+# Vulkan Entities (Handles and State)
+# ═══════════════════════════════════════════════════════
+
+entity VulkanDevice:
+    instance_ptr:        ptr,
+    physical_device_ptr: ptr,
+    device_ptr:          ptr,
+    queue_ptr:           ptr,
+    queue_family_index:  int,
+    command_pool_ptr:    ptr,
+    name:                string,
+    driver_version:      int
+end.
+
+entity VulkanBuffer:
+    buf_ptr:    ptr,
+    mem_ptr:    ptr,
+    data_ptr:   ptr,
+    size:       int,
+    is_mapped:  bool
+end.
+
+entity VulkanPipeline:
+    pipeline_ptr:      ptr,
+    layout_ptr:        ptr,
+    desc_layout_ptr:   ptr,
+    desc_pool_ptr:     ptr,
+    desc_set_ptr:      ptr,
+    shader_module_ptr: ptr,
+    name:              string
+end.
+
+entity VulkanSize:
+    width:  int,
+    height: int,
+    depth:  int
+end.
+
+# ═══════════════════════════════════════════════════════
+# Global State & Function Pointer Slots
+# ═══════════════════════════════════════════════════════
+
+var g_vk_lib: ptr = 0 as ptr
+var g_vk_probed: bool = false
+var g_vk_available: bool = false
+var g_vk_initialized: bool = false
+var g_vk_device: VulkanDevice
+var g_vk_q8_pipeline: VulkanPipeline
+var g_vk_q8_ready: bool = false
+var g_vk_mapped_mems: int = 0
+var g_vk_mapped_count: int = 0
+var g_vk_mapped_cap: int = 0
+
+var fp_vkCreateInstance: ptr = 0 as ptr
+var fp_vkDestroyInstance: ptr = 0 as ptr
+var fp_vkEnumeratePhysicalDevices: ptr = 0 as ptr
+var fp_vkGetPhysicalDeviceProperties: ptr = 0 as ptr
+var fp_vkGetPhysicalDeviceQueueFamilyProperties: ptr = 0 as ptr
+var fp_vkGetPhysicalDeviceMemoryProperties: ptr = 0 as ptr
+var fp_vkCreateDevice: ptr = 0 as ptr
+var fp_vkDestroyDevice: ptr = 0 as ptr
+var fp_vkGetDeviceQueue: ptr = 0 as ptr
+var fp_vkCreateCommandPool: ptr = 0 as ptr
+var fp_vkDestroyCommandPool: ptr = 0 as ptr
+var fp_vkAllocateCommandBuffers: ptr = 0 as ptr
+var fp_vkFreeCommandBuffers: ptr = 0 as ptr
+var fp_vkBeginCommandBuffer: ptr = 0 as ptr
+var fp_vkEndCommandBuffer: ptr = 0 as ptr
+var fp_vkCreateBuffer: ptr = 0 as ptr
+var fp_vkDestroyBuffer: ptr = 0 as ptr
+var fp_vkGetBufferMemoryRequirements: ptr = 0 as ptr
+var fp_vkAllocateMemory: ptr = 0 as ptr
+var fp_vkFreeMemory: ptr = 0 as ptr
+var fp_vkBindBufferMemory: ptr = 0 as ptr
+var fp_vkMapMemory: ptr = 0 as ptr
+var fp_vkUnmapMemory: ptr = 0 as ptr
+var fp_vkCreateShaderModule: ptr = 0 as ptr
+var fp_vkDestroyShaderModule: ptr = 0 as ptr
+var fp_vkCreateDescriptorSetLayout: ptr = 0 as ptr
+var fp_vkDestroyDescriptorSetLayout: ptr = 0 as ptr
+var fp_vkCreatePipelineLayout: ptr = 0 as ptr
+var fp_vkDestroyPipelineLayout: ptr = 0 as ptr
+var fp_vkCreateDescriptorPool: ptr = 0 as ptr
+var fp_vkDestroyDescriptorPool: ptr = 0 as ptr
+var fp_vkAllocateDescriptorSets: ptr = 0 as ptr
+var fp_vkUpdateDescriptorSets: ptr = 0 as ptr
+var fp_vkCreateComputePipelines: ptr = 0 as ptr
+var fp_vkDestroyPipeline: ptr = 0 as ptr
+var fp_vkCmdBindPipeline: ptr = 0 as ptr
+var fp_vkCmdBindDescriptorSets: ptr = 0 as ptr
+var fp_vkCmdDispatch: ptr = 0 as ptr
+var fp_vkCmdPushConstants: ptr = 0 as ptr
+var fp_vkQueueSubmit: ptr = 0 as ptr
+var fp_vkQueueWaitIdle: ptr = 0 as ptr
+
+# ═══════════════════════════════════════════════════════
+# Internal Helper: Write 32-bit Integer to Buffer
+# ═══════════════════════════════════════════════════════
+
+func _vk_write_u32(addr: int, offset: int, val: int):
+    native_write_u8(addr, offset,     val and 255)
+    native_write_u8(addr, offset + 1, (val shr 8) and 255)
+    native_write_u8(addr, offset + 2, (val shr 16) and 255)
+    native_write_u8(addr, offset + 3, (val shr 24) and 255)
+end.
+
+func _vk_read_u32(addr: int, offset: int) -> int:
+    let b0 = native_read_u8(addr, offset)
+    let b1 = native_read_u8(addr, offset + 1)
+    let b2 = native_read_u8(addr, offset + 2)
+    let b3 = native_read_u8(addr, offset + 3)
+    out b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+end.
+
+func _vk_alloc_zeroed(size: int) -> int:
+    let p = alloc(size)
+    var i = 0
+    when i < size loop
+        native_write_u8(p, i, 0)
+        i = i + 1
+    end
+    out p
+end.
+
+func _vk_is_success(rc: int) -> bool:
+    out (rc and 0xFFFFFFFF) == VK_SUCCESS
+end.
+
+func _vk_empty_device(label: string) -> VulkanDevice:
+    out VulkanDevice(
+        instance_ptr:        0 as ptr,
+        physical_device_ptr: 0 as ptr,
+        device_ptr:          0 as ptr,
+        queue_ptr:           0 as ptr,
+        queue_family_index:  0 - 1,
+        command_pool_ptr:    0 as ptr,
+        name:                label,
+        driver_version:      0
+    )
+end.
+
+func _vk_empty_pipeline(entry_point: string) -> VulkanPipeline:
+    out VulkanPipeline(
+        pipeline_ptr:      0 as ptr,
+        layout_ptr:        0 as ptr,
+        desc_layout_ptr:   0 as ptr,
+        desc_pool_ptr:     0 as ptr,
+        desc_set_ptr:      0 as ptr,
+        shader_module_ptr: 0 as ptr,
+        name:              entry_point
+    )
+end.
+
+func _vk_free_cmd_buf(dev: &VulkanDevice, cmd_buf: ptr):
+    if dev.device_ptr == (0 as ptr) || dev.command_pool_ptr == (0 as ptr) || (cmd_buf as int) == 0 do
+        out 0
+    end
+    var fn_free_cb = fp_vkFreeCommandBuffers
+    if (fn_free_cb as int) != 0 do
+        let p_free_cb = _vk_alloc_zeroed(8)
+        native_write_i64(p_free_cb, 0, cmd_buf as int)
+        fn_free_cb(dev.device_ptr, dev.command_pool_ptr, 1, p_free_cb as ptr)
+        free(p_free_cb)
+    end
+    out 0
+end.
+
+func _f32_to_bits(val: float) -> int:
+    if val == 0.0 do out 0 end
+    var sign = 0
+    var v = val
+    if v < 0.0 do
+        sign = 1
+        v = 0.0 - v
+    end
+    var exp = 127
+    when v >= 2.0 loop
+        v = v * 0.5
+        exp = exp + 1
+    end
+    when v < 1.0 & exp > 0 loop
+        v = v * 2.0
+        exp = exp - 1
+    end
+    if exp <= 0 do
+        out (sign shl 31)
+    end
+    if exp >= 255 do
+        out (sign shl 31) or 0x7F800000
+    end
+    let frac = ((v - 1.0) * 8388608.0 + 0.5) as int
+    if frac >= 8388608 do
+        exp = exp + 1
+        out (sign shl 31) or (exp shl 23)
+    end
+    out (sign shl 31) or (exp shl 23) or (frac and 0x7FFFFF)
+end.
+
+func _f32_from_bits(ab: int) -> float:
+    let a_sign = (ab shr 31) and 1
+    let a_exp = (ab shr 23) and 0xFF
+    let a_frac = ab and 0x7FFFFF
+    if a_exp == 0 do
+        out 0.0
+    end
+    var av = 1.0 + (a_frac as float) / 8388608.0
+    var ap = a_exp - 127
+    when ap > 0 loop av = av * 2.0; ap = ap - 1 end
+    when ap < 0 loop av = av * 0.5; ap = ap + 1 end
+    if a_sign == 1 do av = 0.0 - av end
+    out av
+end.
+
+# ═══════════════════════════════════════════════════════
+# Dynamic Loader & Library Discovery
+# ═══════════════════════════════════════════════════════
+
+func vulkanProbeLibrary() -> ptr:
+    if sys_platform() <= 1 do
+        out 0 as ptr
+    end
+
+    if (g_vk_lib as int) != 0 do
+        out g_vk_lib
+    end
+
+    # Candidate library names across Linux, Windows, and macOS (MoltenVK)
+    var h = dlopen("libvulkan.so.1\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    h = dlopen("libvulkan.so\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    h = dlopen("vulkan-1.dll\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    h = dlopen("libvulkan.1.dylib\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    h = dlopen("libMoltenVK.dylib\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    h = dlopen("/opt/homebrew/lib/libvulkan.1.dylib\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    h = dlopen("/opt/homebrew/lib/libMoltenVK.dylib\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    h = dlopen("/usr/local/lib/libvulkan.1.dylib\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    h = dlopen("/usr/local/lib/libMoltenVK.dylib\0" as ptr, 1)
+    if (h as int) != 0 do out h end
+
+    out 0 as ptr
+end.
+
+func _vk_load_symbols(lib: ptr) -> bool:
+    if (lib as int) == 0 do out false end
+
+    fp_vkCreateInstance = dlsym(lib, "vkCreateInstance\0" as ptr)
+    fp_vkDestroyInstance = dlsym(lib, "vkDestroyInstance\0" as ptr)
+    fp_vkEnumeratePhysicalDevices = dlsym(lib, "vkEnumeratePhysicalDevices\0" as ptr)
+    fp_vkGetPhysicalDeviceProperties = dlsym(lib, "vkGetPhysicalDeviceProperties\0" as ptr)
+    fp_vkGetPhysicalDeviceQueueFamilyProperties = dlsym(lib, "vkGetPhysicalDeviceQueueFamilyProperties\0" as ptr)
+    fp_vkGetPhysicalDeviceMemoryProperties = dlsym(lib, "vkGetPhysicalDeviceMemoryProperties\0" as ptr)
+    fp_vkCreateDevice = dlsym(lib, "vkCreateDevice\0" as ptr)
+    fp_vkDestroyDevice = dlsym(lib, "vkDestroyDevice\0" as ptr)
+    fp_vkGetDeviceQueue = dlsym(lib, "vkGetDeviceQueue\0" as ptr)
+    fp_vkCreateCommandPool = dlsym(lib, "vkCreateCommandPool\0" as ptr)
+    fp_vkDestroyCommandPool = dlsym(lib, "vkDestroyCommandPool\0" as ptr)
+    fp_vkAllocateCommandBuffers = dlsym(lib, "vkAllocateCommandBuffers\0" as ptr)
+    fp_vkFreeCommandBuffers = dlsym(lib, "vkFreeCommandBuffers\0" as ptr)
+    fp_vkBeginCommandBuffer = dlsym(lib, "vkBeginCommandBuffer\0" as ptr)
+    fp_vkEndCommandBuffer = dlsym(lib, "vkEndCommandBuffer\0" as ptr)
+    fp_vkCreateBuffer = dlsym(lib, "vkCreateBuffer\0" as ptr)
+    fp_vkDestroyBuffer = dlsym(lib, "vkDestroyBuffer\0" as ptr)
+    fp_vkGetBufferMemoryRequirements = dlsym(lib, "vkGetBufferMemoryRequirements\0" as ptr)
+    fp_vkAllocateMemory = dlsym(lib, "vkAllocateMemory\0" as ptr)
+    fp_vkFreeMemory = dlsym(lib, "vkFreeMemory\0" as ptr)
+    fp_vkBindBufferMemory = dlsym(lib, "vkBindBufferMemory\0" as ptr)
+    fp_vkMapMemory = dlsym(lib, "vkMapMemory\0" as ptr)
+    fp_vkUnmapMemory = dlsym(lib, "vkUnmapMemory\0" as ptr)
+    fp_vkCreateShaderModule = dlsym(lib, "vkCreateShaderModule\0" as ptr)
+    fp_vkDestroyShaderModule = dlsym(lib, "vkDestroyShaderModule\0" as ptr)
+    fp_vkCreateDescriptorSetLayout = dlsym(lib, "vkCreateDescriptorSetLayout\0" as ptr)
+    fp_vkDestroyDescriptorSetLayout = dlsym(lib, "vkDestroyDescriptorSetLayout\0" as ptr)
+    fp_vkCreatePipelineLayout = dlsym(lib, "vkCreatePipelineLayout\0" as ptr)
+    fp_vkDestroyPipelineLayout = dlsym(lib, "vkDestroyPipelineLayout\0" as ptr)
+    fp_vkCreateDescriptorPool = dlsym(lib, "vkCreateDescriptorPool\0" as ptr)
+    fp_vkDestroyDescriptorPool = dlsym(lib, "vkDestroyDescriptorPool\0" as ptr)
+    fp_vkAllocateDescriptorSets = dlsym(lib, "vkAllocateDescriptorSets\0" as ptr)
+    fp_vkUpdateDescriptorSets = dlsym(lib, "vkUpdateDescriptorSets\0" as ptr)
+    fp_vkCreateComputePipelines = dlsym(lib, "vkCreateComputePipelines\0" as ptr)
+    fp_vkDestroyPipeline = dlsym(lib, "vkDestroyPipeline\0" as ptr)
+    fp_vkCmdBindPipeline = dlsym(lib, "vkCmdBindPipeline\0" as ptr)
+    fp_vkCmdBindDescriptorSets = dlsym(lib, "vkCmdBindDescriptorSets\0" as ptr)
+    fp_vkCmdDispatch = dlsym(lib, "vkCmdDispatch\0" as ptr)
+    fp_vkCmdPushConstants = dlsym(lib, "vkCmdPushConstants\0" as ptr)
+    fp_vkQueueSubmit = dlsym(lib, "vkQueueSubmit\0" as ptr)
+    fp_vkQueueWaitIdle = dlsym(lib, "vkQueueWaitIdle\0" as ptr)
+
+    if (fp_vkCreateInstance as int) == 0 || (fp_vkDestroyInstance as int) == 0 ||
+       (fp_vkEnumeratePhysicalDevices as int) == 0 || (fp_vkGetPhysicalDeviceProperties as int) == 0 ||
+       (fp_vkGetPhysicalDeviceQueueFamilyProperties as int) == 0 ||
+       (fp_vkGetPhysicalDeviceMemoryProperties as int) == 0 ||
+       (fp_vkCreateDevice as int) == 0 || (fp_vkDestroyDevice as int) == 0 ||
+       (fp_vkGetDeviceQueue as int) == 0 || (fp_vkCreateCommandPool as int) == 0 ||
+       (fp_vkDestroyCommandPool as int) == 0 || (fp_vkAllocateCommandBuffers as int) == 0 ||
+       (fp_vkFreeCommandBuffers as int) == 0 || (fp_vkBeginCommandBuffer as int) == 0 ||
+       (fp_vkEndCommandBuffer as int) == 0 || (fp_vkCreateBuffer as int) == 0 ||
+       (fp_vkDestroyBuffer as int) == 0 || (fp_vkGetBufferMemoryRequirements as int) == 0 ||
+       (fp_vkAllocateMemory as int) == 0 || (fp_vkFreeMemory as int) == 0 ||
+       (fp_vkBindBufferMemory as int) == 0 || (fp_vkMapMemory as int) == 0 ||
+       (fp_vkUnmapMemory as int) == 0 || (fp_vkCreateShaderModule as int) == 0 ||
+       (fp_vkDestroyShaderModule as int) == 0 || (fp_vkCreateDescriptorSetLayout as int) == 0 ||
+       (fp_vkDestroyDescriptorSetLayout as int) == 0 || (fp_vkCreatePipelineLayout as int) == 0 ||
+       (fp_vkDestroyPipelineLayout as int) == 0 || (fp_vkCreateDescriptorPool as int) == 0 ||
+       (fp_vkDestroyDescriptorPool as int) == 0 || (fp_vkAllocateDescriptorSets as int) == 0 ||
+       (fp_vkUpdateDescriptorSets as int) == 0 || (fp_vkCreateComputePipelines as int) == 0 ||
+       (fp_vkDestroyPipeline as int) == 0 || (fp_vkCmdBindPipeline as int) == 0 ||
+       (fp_vkCmdBindDescriptorSets as int) == 0 || (fp_vkCmdDispatch as int) == 0 ||
+       (fp_vkCmdPushConstants as int) == 0 || (fp_vkQueueSubmit as int) == 0 ||
+       (fp_vkQueueWaitIdle as int) == 0 do
+        out false
+    end
+    out true
+end.
+
+# Check if Vulkan compute is available on the current host machine
+func vulkanIsAvailable() -> bool:
+    if g_vk_probed do
+        out g_vk_available
+    end
+    g_vk_probed = true
+
+    let lib = vulkanProbeLibrary()
+    if (lib as int) != 0 do
+        g_vk_lib = lib
+        g_vk_available = _vk_load_symbols(lib)
+    else
+        g_vk_available = false
+    end
+    out g_vk_available
+end.
+
+# ═══════════════════════════════════════════════════════
+# Subsystem Initialization & Device Enumeration
+# ═══════════════════════════════════════════════════════
+
+func vulkanInit() -> &VulkanDevice:
+    if g_vk_initialized do
+        out &g_vk_device
+    end
+
+    if not vulkanIsAvailable() do
+        g_vk_device = _vk_empty_device("None")
+        out &g_vk_device
+    end
+
+    # 1. Create VkInstance
+    # VkApplicationInfo (48 bytes)
+    let app_info = alloc(48)
+    _vk_write_u32(app_info, 0, VK_STRUCTURE_TYPE_APPLICATION_INFO) # sType
+    native_write_i64(app_info, 8, 0)                                # pNext
+    native_write_i64(app_info, 16, "Vir Vulkan Compute\0" as int)  # pApplicationName
+    _vk_write_u32(app_info, 24, 1)                                 # applicationVersion
+    native_write_i64(app_info, 32, "Vir\0" as int)                 # pEngineName
+    _vk_write_u32(app_info, 40, 1)                                 # engineVersion
+    _vk_write_u32(app_info, 44, 4194304)                           # apiVersion = VK_API_VERSION_1_0 (1.0.0)
+
+    # VkInstanceCreateInfo (64 bytes)
+    let inst_info = alloc(64)
+    _vk_write_u32(inst_info, 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
+    native_write_i64(inst_info, 8, 0)
+    _vk_write_u32(inst_info, 16, 0) # flags
+    native_write_i64(inst_info, 24, app_info)
+    _vk_write_u32(inst_info, 32, 0) # enabledLayerCount
+    native_write_i64(inst_info, 40, 0)
+    _vk_write_u32(inst_info, 48, 0) # enabledExtensionCount
+    native_write_i64(inst_info, 56, 0)
+
+    let p_instance = alloc(8)
+    var fn_create_inst = fp_vkCreateInstance
+    let rc = fn_create_inst(inst_info as ptr, 0 as ptr, p_instance as ptr)
+    free(app_info)
+    free(inst_info)
+
+    if not _vk_is_success(rc as int) do
+        free(p_instance)
+        g_vk_device = _vk_empty_device("Vulkan Instance Failed")
+        out &g_vk_device
+    end
+
+    let instance = native_read_i64(p_instance, 0) as ptr
+    free(p_instance)
+
+    # 2. Enumerate Physical Devices
+    let p_dev_count = alloc(4)
+    _vk_write_u32(p_dev_count, 0, 0)
+    var fn_enum_devs = fp_vkEnumeratePhysicalDevices
+    let enum_rc1 = fn_enum_devs(instance, p_dev_count as ptr, 0 as ptr)
+    let dev_count = _vk_read_u32(p_dev_count, 0)
+
+    if (not _vk_is_success(enum_rc1 as int) & (enum_rc1 and 0xFFFFFFFF) != 5) || dev_count <= 0 do
+        free(p_dev_count)
+        var fn_destroy_inst = fp_vkDestroyInstance
+        fn_destroy_inst(instance, 0 as ptr)
+        g_vk_device = _vk_empty_device("No Vulkan Physical Device")
+        out &g_vk_device
+    end
+
+    let p_devices = alloc(dev_count * 8)
+    let enum_rc2 = fn_enum_devs(instance, p_dev_count as ptr, p_devices as ptr)
+    let phys_dev = native_read_i64(p_devices, 0) as ptr
+    free(p_dev_count)
+    free(p_devices)
+    if (not _vk_is_success(enum_rc2 as int) & (enum_rc2 and 0xFFFFFFFF) != 5) || (phys_dev as int) == 0 do
+        var fn_destroy_inst = fp_vkDestroyInstance
+        fn_destroy_inst(instance, 0 as ptr)
+        g_vk_device = _vk_empty_device("Vulkan Physical Device Enumeration Failed")
+        out &g_vk_device
+    end
+
+    # 3. Query Physical Device Properties & Name
+    # VkPhysicalDeviceProperties (824 bytes on 64-bit)
+    let p_props = alloc(1024)
+    var fn_get_props = fp_vkGetPhysicalDeviceProperties
+    fn_get_props(phys_dev, p_props as ptr)
+    let api_version = _vk_read_u32(p_props, 0)
+    let driver_version = _vk_read_u32(p_props, 4)
+    # deviceName is at offset 16 (256 bytes null-terminated char array)
+    let dev_name = "Vulkan Physical GPU"
+    free(p_props)
+
+    # 4. Find Compute Queue Family
+    let p_qf_count = alloc(4)
+    _vk_write_u32(p_qf_count, 0, 0)
+    var fn_get_qf = fp_vkGetPhysicalDeviceQueueFamilyProperties
+    fn_get_qf(phys_dev, p_qf_count as ptr, 0 as ptr)
+    let qf_count = _vk_read_u32(p_qf_count, 0)
+
+    # VkQueueFamilyProperties is 24 bytes each:
+    #   offset 0: queueFlags (VkQueueFlags)
+    #   offset 4: queueCount (uint32)
+    #   offset 8: timestampValidBits (uint32)
+    #   offset 12: minImageTransferGranularity (VkExtent3D, 12 bytes)
+    let p_qf_props = alloc(qf_count * 24)
+    fn_get_qf(phys_dev, p_qf_count as ptr, p_qf_props as ptr)
+    free(p_qf_count)
+
+    var compute_family = 0 - 1
+    var qi = 0
+    when qi < qf_count loop
+        let q_flags = _vk_read_u32(p_qf_props, qi * 24)
+        if (q_flags and VK_QUEUE_COMPUTE_BIT) != 0 do
+            compute_family = qi
+            qi = qf_count # break
+        else
+            qi = qi + 1
+        end
+    end
+    free(p_qf_props)
+
+    if compute_family < 0 do
+        compute_family = 0
+    end
+
+    # 5. Create Logical Device
+    # VkDeviceQueueCreateInfo (48 bytes)
+    let p_q_priorities = alloc(4)
+    _vk_write_u32(p_q_priorities, 0, 0x3F800000) # 1.0f
+
+    let q_info = alloc(48)
+    _vk_write_u32(q_info, 0, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+    native_write_i64(q_info, 8, 0)
+    _vk_write_u32(q_info, 16, 0) # flags
+    _vk_write_u32(q_info, 20, compute_family)
+    _vk_write_u32(q_info, 24, 1) # queueCount
+    native_write_i64(q_info, 32, p_q_priorities)
+
+    # VkDeviceCreateInfo (72 bytes)
+    let dev_info = alloc(72)
+    _vk_write_u32(dev_info, 0, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+    native_write_i64(dev_info, 8, 0)
+    _vk_write_u32(dev_info, 16, 0) # flags
+    _vk_write_u32(dev_info, 20, 1) # queueCreateInfoCount
+    native_write_i64(dev_info, 24, q_info)
+    _vk_write_u32(dev_info, 32, 0) # enabledLayerCount
+    native_write_i64(dev_info, 40, 0)
+    _vk_write_u32(dev_info, 48, 0) # enabledExtensionCount
+    native_write_i64(dev_info, 56, 0)
+    native_write_i64(dev_info, 64, 0) # pEnabledFeatures
+
+    let p_device = alloc(8)
+    var fn_create_dev = fp_vkCreateDevice
+    let dev_rc = fn_create_dev(phys_dev, dev_info as ptr, 0 as ptr, p_device as ptr)
+    free(p_q_priorities)
+    free(q_info)
+    free(dev_info)
+
+    if not _vk_is_success(dev_rc as int) do
+        free(p_device)
+        var fn_destroy_inst = fp_vkDestroyInstance
+        fn_destroy_inst(instance, 0 as ptr)
+        g_vk_device = _vk_empty_device("Vulkan Logical Device Failed")
+        out &g_vk_device
+    end
+
+    let device = native_read_i64(p_device, 0) as ptr
+    free(p_device)
+
+    # 6. Get Device Queue
+    let p_queue = alloc(8)
+    native_write_i64(p_queue, 0, 0)
+    var fn_get_queue = fp_vkGetDeviceQueue
+    fn_get_queue(device, compute_family, 0, p_queue as ptr)
+    let queue = native_read_i64(p_queue, 0) as ptr
+    free(p_queue)
+    if (queue as int) == 0 do
+        var fn_destroy_dev = fp_vkDestroyDevice
+        var fn_destroy_inst = fp_vkDestroyInstance
+        fn_destroy_dev(device, 0 as ptr)
+        fn_destroy_inst(instance, 0 as ptr)
+        g_vk_device = _vk_empty_device("Vulkan Queue Acquisition Failed")
+        out &g_vk_device
+    end
+
+    # 7. Create Command Pool
+    # VkCommandPoolCreateInfo (32 bytes)
+    let pool_info = alloc(32)
+    _vk_write_u32(pool_info, 0, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
+    native_write_i64(pool_info, 8, 0)
+    _vk_write_u32(pool_info, 16, 2) # VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+    _vk_write_u32(pool_info, 20, compute_family)
+
+    let p_pool = alloc(8)
+    native_write_i64(p_pool, 0, 0)
+    var fn_create_pool = fp_vkCreateCommandPool
+    let pool_rc = fn_create_pool(device, pool_info as ptr, 0 as ptr, p_pool as ptr)
+    free(pool_info)
+    var cmd_pool = 0 as ptr
+    if _vk_is_success(pool_rc as int) do
+        cmd_pool = native_read_i64(p_pool, 0) as ptr
+    end
+    free(p_pool)
+
+    if (cmd_pool as int) == 0 do
+        var fn_destroy_dev = fp_vkDestroyDevice
+        var fn_destroy_inst = fp_vkDestroyInstance
+        fn_destroy_dev(device, 0 as ptr)
+        fn_destroy_inst(instance, 0 as ptr)
+        g_vk_device = _vk_empty_device("Vulkan Command Pool Creation Failed")
+        out &g_vk_device
+    end
+
+    g_vk_device = VulkanDevice(
+        instance_ptr:        instance,
+        physical_device_ptr: phys_dev,
+        device_ptr:          device,
+        queue_ptr:           queue,
+        queue_family_index:  compute_family,
+        command_pool_ptr:    cmd_pool,
+        name:                dev_name,
+        driver_version:      driver_version
+    )
+    g_vk_q8_pipeline = _vk_empty_pipeline("main")
+    g_vk_q8_ready = false
+    g_vk_initialized = true
+    out &g_vk_device
+end.
+
+# Release all Vulkan subsystem resources safely
+func vulkanShutdown():
+    if not g_vk_initialized do
+        _vkResetMappedMemories()
+        out 0
+    end
+
+    if (g_vk_device.device_ptr as int) != 0 do
+        var fn_wait_idle = fp_vkQueueWaitIdle
+        if (fn_wait_idle as int) != 0 & (g_vk_device.queue_ptr as int) != 0 do
+            fn_wait_idle(g_vk_device.queue_ptr)
+        end
+
+        if g_vk_q8_ready do
+            var cached_pipe = VulkanPipeline(
+                pipeline_ptr:      g_vk_q8_pipeline.pipeline_ptr,
+                layout_ptr:        g_vk_q8_pipeline.layout_ptr,
+                desc_layout_ptr:   g_vk_q8_pipeline.desc_layout_ptr,
+                desc_pool_ptr:     g_vk_q8_pipeline.desc_pool_ptr,
+                desc_set_ptr:      g_vk_q8_pipeline.desc_set_ptr,
+                shader_module_ptr: g_vk_q8_pipeline.shader_module_ptr,
+                name:              g_vk_q8_pipeline.name
+            )
+            vulkanFreePipeline(&g_vk_device, cached_pipe)
+            g_vk_q8_pipeline = _vk_empty_pipeline("Shutdown")
+            g_vk_q8_ready = false
+        end
+
+        if (g_vk_device.command_pool_ptr as int) != 0 do
+            var fn_destroy_pool = fp_vkDestroyCommandPool
+            if (fn_destroy_pool as int) != 0 do
+                fn_destroy_pool(g_vk_device.device_ptr, g_vk_device.command_pool_ptr, 0 as ptr)
+            end
+        end
+
+        var fn_destroy_dev = fp_vkDestroyDevice
+        if (fn_destroy_dev as int) != 0 do
+            fn_destroy_dev(g_vk_device.device_ptr, 0 as ptr)
+        end
+    end
+
+    if (g_vk_device.instance_ptr as int) != 0 do
+        var fn_destroy_inst = fp_vkDestroyInstance
+        if (fn_destroy_inst as int) != 0 do
+            fn_destroy_inst(g_vk_device.instance_ptr, 0 as ptr)
+        end
+    end
+
+    if (g_vk_lib as int) != 0 do
+        dlclose(g_vk_lib)
+        g_vk_lib = 0 as ptr
+    end
+
+    g_vk_q8_ready = false
+    g_vk_device = _vk_empty_device("Shutdown")
+    _vkResetMappedMemories()
+    g_vk_initialized = false
+    g_vk_probed = false
+    g_vk_available = false
+    out 0
+end.
+
+# ═══════════════════════════════════════════════════════
+# Buffer & Unified / Host Memory Management
+# ═══════════════════════════════════════════════════════
+
+func _vkTrackMappedMemory(mem_ptr: ptr):
+    let handle = mem_ptr as int
+    if handle == 0 do out 0 end
+    var i = 0
+    when i < g_vk_mapped_count loop
+        if native_read_i64(g_vk_mapped_mems, i * 8) == handle do out 0 end
+        i = i + 1
+    end
+    i = 0
+    when i < g_vk_mapped_count loop
+        if native_read_i64(g_vk_mapped_mems, i * 8) == 0 do
+            native_write_i64(g_vk_mapped_mems, i * 8, handle)
+            out 0
+        end
+        i = i + 1
+    end
+    if g_vk_mapped_count >= g_vk_mapped_cap do
+        var next_cap = 16
+        if g_vk_mapped_cap > 0 do next_cap = g_vk_mapped_cap * 2 end
+        let next_buf = alloc(next_cap * 8)
+        var j = 0
+        when j < g_vk_mapped_count loop
+            native_write_i64(next_buf, j * 8, native_read_i64(g_vk_mapped_mems, j * 8))
+            j = j + 1
+        end
+        if g_vk_mapped_mems != 0 do free(g_vk_mapped_mems) end
+        g_vk_mapped_mems = next_buf
+        g_vk_mapped_cap = next_cap
+    end
+    native_write_i64(g_vk_mapped_mems, g_vk_mapped_count * 8, handle)
+    g_vk_mapped_count = g_vk_mapped_count + 1
+    out 0
+end.
+
+func _vkConsumeMappedMemory(mem_ptr: ptr) -> bool:
+    let handle = mem_ptr as int
+    if handle == 0 || g_vk_mapped_mems == 0 do out false end
+    var i = 0
+    when i < g_vk_mapped_count loop
+        if native_read_i64(g_vk_mapped_mems, i * 8) == handle do
+            native_write_i64(g_vk_mapped_mems, i * 8, 0)
+            out true
+        end
+        i = i + 1
+    end
+    out false
+end.
+
+func _vkResetMappedMemories():
+    if g_vk_mapped_mems != 0 do
+        free(g_vk_mapped_mems)
+        g_vk_mapped_mems = 0
+    end
+    g_vk_mapped_count = 0
+    g_vk_mapped_cap = 0
+    out 0
+end.
+
+func _vkReleaseBufferResources:
+    in
+        dev:        &VulkanDevice
+        buf_ptr:    ptr
+        mem_ptr:    ptr
+        is_mapped:  bool
+    if dev.device_ptr == (0 as ptr) do out 0 end
+
+    if is_mapped & (mem_ptr as int) != 0 do
+        var fn_unmap_mem = fp_vkUnmapMemory
+        if (fn_unmap_mem as int) != 0 do
+            fn_unmap_mem(dev.device_ptr, mem_ptr)
+        end
+    end
+
+    if (buf_ptr as int) != 0 do
+        var fn_destroy_buf = fp_vkDestroyBuffer
+        if (fn_destroy_buf as int) != 0 do
+            fn_destroy_buf(dev.device_ptr, buf_ptr, 0 as ptr)
+        end
+    end
+
+    if (mem_ptr as int) != 0 do
+        var fn_free_mem = fp_vkFreeMemory
+        if (fn_free_mem as int) != 0 do
+            fn_free_mem(dev.device_ptr, mem_ptr, 0 as ptr)
+        end
+    end
+    out 0
+end.
+
+func vulkanAllocBuffer(device: &VulkanDevice, size: int) -> VulkanBuffer:
+    if device.device_ptr == (0 as ptr) || size <= 0 do
+        out VulkanBuffer(buf_ptr: 0 as ptr, mem_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0, is_mapped: false)
+    end
+
+    # 1. VkBufferCreateInfo (56 bytes)
+    let buf_info = alloc(56)
+    _vk_write_u32(buf_info, 0, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
+    native_write_i64(buf_info, 8, 0)
+    _vk_write_u32(buf_info, 16, 0) # flags
+    native_write_i64(buf_info, 24, size) # size
+    _vk_write_u32(buf_info, 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+    _vk_write_u32(buf_info, 36, 0) # sharingMode = EXCLUSIVE
+    _vk_write_u32(buf_info, 40, 0) # queueFamilyIndexCount
+    native_write_i64(buf_info, 48, 0)
+
+    let p_buf = alloc(8)
+    var fn_create_buf = fp_vkCreateBuffer
+    let rc = fn_create_buf(device.device_ptr, buf_info as ptr, 0 as ptr, p_buf as ptr)
+    free(buf_info)
+    if (rc as int) != VK_SUCCESS do
+        free(p_buf)
+        out VulkanBuffer(buf_ptr: 0 as ptr, mem_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0, is_mapped: false)
+    end
+    let vk_buf = native_read_i64(p_buf, 0) as ptr
+    free(p_buf)
+
+    # 2. Query Memory Requirements
+    # VkMemoryRequirements (24 bytes)
+    let p_reqs = alloc(24)
+    var fn_get_reqs = fp_vkGetBufferMemoryRequirements
+    fn_get_reqs(device.device_ptr, vk_buf, p_reqs as ptr)
+    let alloc_size = native_read_i64(p_reqs, 0)
+    let alloc_alignment = native_read_i64(p_reqs, 8)
+    let mem_type_bits = _vk_read_u32(p_reqs, 16)
+    free(p_reqs)
+
+    # 3. Query Physical Device Memory Properties to find Host-Visible & Coherent memory
+    # VkPhysicalDeviceMemoryProperties (520 bytes)
+    let p_mem_props = alloc(520)
+    var fn_get_mem_props = fp_vkGetPhysicalDeviceMemoryProperties
+    fn_get_mem_props(device.physical_device_ptr, p_mem_props as ptr)
+    let mem_type_count = _vk_read_u32(p_mem_props, 0)
+
+    var selected_type_index = 0 - 1
+    var target_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT or VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    var mi = 0
+    when mi < mem_type_count loop
+        if (mem_type_bits and (1 shl mi)) != 0 do
+            let prop_flags = _vk_read_u32(p_mem_props, 4 + mi * 8)
+            if (prop_flags and target_flags) == target_flags do
+                selected_type_index = mi
+                mi = mem_type_count # break
+            end
+        end
+        mi = mi + 1
+    end
+    free(p_mem_props)
+
+    if selected_type_index < 0 do
+        selected_type_index = 0
+    end
+
+    # 4. Allocate Memory
+    # VkMemoryAllocateInfo (32 bytes)
+    let alloc_info = alloc(32)
+    _vk_write_u32(alloc_info, 0, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+    native_write_i64(alloc_info, 8, 0)
+    native_write_i64(alloc_info, 16, alloc_size)
+    _vk_write_u32(alloc_info, 24, selected_type_index)
+
+    let p_mem = alloc(8)
+    var fn_alloc_mem = fp_vkAllocateMemory
+    let mem_rc = fn_alloc_mem(device.device_ptr, alloc_info as ptr, 0 as ptr, p_mem as ptr)
+    free(alloc_info)
+
+    if (mem_rc as int) != VK_SUCCESS do
+        free(p_mem)
+        var fn_destroy_buf = fp_vkDestroyBuffer
+        fn_destroy_buf(device.device_ptr, vk_buf, 0 as ptr)
+        out VulkanBuffer(buf_ptr: 0 as ptr, mem_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0, is_mapped: false)
+    end
+    let vk_mem = native_read_i64(p_mem, 0) as ptr
+    free(p_mem)
+
+    # 5. Bind Buffer Memory
+    var fn_bind_mem = fp_vkBindBufferMemory
+    let bind_rc = fn_bind_mem(device.device_ptr, vk_buf, vk_mem, 0)
+    if not _vk_is_success(bind_rc as int) do
+        _vkReleaseBufferResources(device, vk_buf, vk_mem, false)
+        out VulkanBuffer(buf_ptr: 0 as ptr, mem_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0, is_mapped: false)
+    end
+
+    # 6. Map Buffer Memory
+    let p_data = alloc(8)
+    native_write_i64(p_data, 0, 0)
+    var fn_map_mem = fp_vkMapMemory
+    let map_rc = fn_map_mem(device.device_ptr, vk_mem, 0, alloc_size, 0, p_data as ptr)
+    var mapped_ptr = 0 as ptr
+    if _vk_is_success(map_rc as int) do
+        mapped_ptr = native_read_i64(p_data, 0) as ptr
+    end
+    free(p_data)
+
+    if (mapped_ptr as int) == 0 do
+        _vkReleaseBufferResources(device, vk_buf, vk_mem, false)
+        out VulkanBuffer(buf_ptr: 0 as ptr, mem_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0, is_mapped: false)
+    end
+    _vkTrackMappedMemory(vk_mem)
+
+    out VulkanBuffer(
+        buf_ptr:   vk_buf,
+        mem_ptr:   vk_mem,
+        data_ptr:  mapped_ptr,
+        size:      size,
+        is_mapped: true
+    )
+end.
+
+# Destroy raw Vulkan buffer and release its device memory (unmapping only when tracked as mapped)
+func vulkanFreeBufferRaw(device: &VulkanDevice, bufferHandle: ptr, memoryHandle: ptr):
+    let was_mapped = _vkConsumeMappedMemory(memoryHandle)
+    _vkReleaseBufferResources(device, bufferHandle, memoryHandle, was_mapped)
+    out 0
+end.
+
+# Free Vulkan buffer and release allocated memory
+func vulkanFreeBuffer(device: &VulkanDevice, ref vkBuf: VulkanBuffer):
+    let should_unmap = vkBuf.is_mapped
+    if should_unmap do
+        _vkConsumeMappedMemory(vkBuf.mem_ptr)
+    end
+    _vkReleaseBufferResources(device, vkBuf.buf_ptr, vkBuf.mem_ptr, should_unmap)
+    vkBuf.is_mapped = false
+    vkBuf.data_ptr = 0 as ptr
+    vkBuf.buf_ptr = 0 as ptr
+    vkBuf.mem_ptr = 0 as ptr
+    vkBuf.size = 0
+    out 0
+end.
+
+# Copy host data to Vulkan mapped buffer
+func vulkanCopyTo(ref vkBuf: VulkanBuffer, hostSource: ptr, bytes: int):
+    if (vkBuf.data_ptr as int) == 0 || (hostSource as int) == 0 || bytes <= 0 do out 0 end
+    var n = bytes
+    if n > vkBuf.size do n = vkBuf.size end
+    var i = 0
+    let dst = vkBuf.data_ptr as int
+    let src = hostSource as int
+    when i < n loop
+        native_write_u8(dst, i, native_read_u8(src, i))
+        i = i + 1
+    end
+    out 0
+end.
+
+# Copy Vulkan mapped buffer to host memory
+func vulkanCopyFrom(hostDestination: ptr, ref vkBuf: VulkanBuffer, bytes: int):
+    if (vkBuf.data_ptr as int) == 0 || (hostDestination as int) == 0 || bytes <= 0 do out 0 end
+    var n = bytes
+    if n > vkBuf.size do n = vkBuf.size end
+    var i = 0
+    let src = vkBuf.data_ptr as int
+    let dst = hostDestination as int
+    when i < n loop
+        native_write_u8(dst, i, native_read_u8(src, i))
+        i = i + 1
+    end
+    out 0
+end.
+
+# ═══════════════════════════════════════════════════════
+# Compute Pipeline & SPIR-V Shader Module
+# ═══════════════════════════════════════════════════════
+
+func vulkanCreateComputePipeline(device: &VulkanDevice, spirvWords: ptr, wordCount: int, entryPoint: string) -> VulkanPipeline:
+    if device.device_ptr == (0 as ptr) || (spirvWords as int) == 0 || wordCount <= 0 do
+        out _vk_empty_pipeline(entryPoint)
+    end
+
+    # 1. Create Shader Module
+    # VkShaderModuleCreateInfo (40 bytes on 64-bit)
+    let sm_info = _vk_alloc_zeroed(40)
+    _vk_write_u32(sm_info, 0, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
+    native_write_i64(sm_info, 8, 0)
+    _vk_write_u32(sm_info, 16, 0) # flags
+    _vk_write_u32(sm_info, 20, 0) # padding
+    native_write_i64(sm_info, 24, wordCount * 4) # codeSize in bytes
+    native_write_i64(sm_info, 32, spirvWords as int)
+
+    let p_sm = alloc(8)
+    native_write_i64(p_sm, 0, 0)
+    var fn_create_sm = fp_vkCreateShaderModule
+    let sm_rc = fn_create_sm(device.device_ptr, sm_info as ptr, 0 as ptr, p_sm as ptr)
+    free(sm_info)
+
+    var shader_module = 0 as ptr
+    if _vk_is_success(sm_rc as int) do
+        shader_module = native_read_i64(p_sm, 0) as ptr
+    end
+    free(p_sm)
+    if (shader_module as int) == 0 do
+        out _vk_empty_pipeline(entryPoint)
+    end
+
+    # 2. Create Descriptor Set Layout (3 Storage Buffer bindings: matrix, activations, output)
+    # VkDescriptorSetLayoutBinding is 24 bytes
+    let bindings = _vk_alloc_zeroed(3 * 24)
+    var b = 0
+    when b < 3 loop
+        let b_base = b * 24
+        _vk_write_u32(bindings, b_base, b) # binding
+        _vk_write_u32(bindings, b_base + 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) # descriptorType
+        _vk_write_u32(bindings, b_base + 8, 1) # descriptorCount
+        _vk_write_u32(bindings, b_base + 12, 32) # stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
+        native_write_i64(bindings, b_base + 16, 0) # pImmutableSamplers
+        b = b + 1
+    end
+
+    # VkDescriptorSetLayoutCreateInfo (32 bytes)
+    let dsl_info = _vk_alloc_zeroed(32)
+    _vk_write_u32(dsl_info, 0, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
+    native_write_i64(dsl_info, 8, 0)
+    _vk_write_u32(dsl_info, 16, 0) # flags
+    _vk_write_u32(dsl_info, 20, 3) # bindingCount
+    native_write_i64(dsl_info, 24, bindings)
+
+    let p_dsl = alloc(8)
+    native_write_i64(p_dsl, 0, 0)
+    var fn_create_dsl = fp_vkCreateDescriptorSetLayout
+    let dsl_rc = fn_create_dsl(device.device_ptr, dsl_info as ptr, 0 as ptr, p_dsl as ptr)
+    var desc_layout = 0 as ptr
+    if _vk_is_success(dsl_rc as int) do
+        desc_layout = native_read_i64(p_dsl, 0) as ptr
+    end
+    free(bindings)
+    free(dsl_info)
+    free(p_dsl)
+    if (desc_layout as int) == 0 do
+        var fail_pipe = _vk_empty_pipeline(entryPoint)
+        fail_pipe.shader_module_ptr = shader_module
+        vulkanFreePipeline(device, fail_pipe)
+        out fail_pipe
+    end
+
+    # 3. Create Pipeline Layout with Push Constant Range (16 bytes: rows, cols, stride, offset)
+    # VkPushConstantRange (12 bytes)
+    let pcr = _vk_alloc_zeroed(12)
+    _vk_write_u32(pcr, 0, 32) # stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
+    _vk_write_u32(pcr, 4, 0)  # offset = 0
+    _vk_write_u32(pcr, 8, 16) # size = 16
+
+    let p_dsl_arr = _vk_alloc_zeroed(8)
+    native_write_i64(p_dsl_arr, 0, desc_layout as int)
+
+    let pl_info = _vk_alloc_zeroed(48)
+    _vk_write_u32(pl_info, 0, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
+    native_write_i64(pl_info, 8, 0)
+    _vk_write_u32(pl_info, 16, 0) # flags
+    _vk_write_u32(pl_info, 20, 1) # setLayoutCount
+    native_write_i64(pl_info, 24, p_dsl_arr)
+    _vk_write_u32(pl_info, 32, 1) # pushConstantRangeCount = 1
+    native_write_i64(pl_info, 40, pcr)
+
+    let p_pl = alloc(8)
+    native_write_i64(p_pl, 0, 0)
+    var fn_create_pl = fp_vkCreatePipelineLayout
+    let pl_rc = fn_create_pl(device.device_ptr, pl_info as ptr, 0 as ptr, p_pl as ptr)
+    var pipe_layout = 0 as ptr
+    if _vk_is_success(pl_rc as int) do
+        pipe_layout = native_read_i64(p_pl, 0) as ptr
+    end
+    free(p_dsl_arr)
+    free(pcr)
+    free(pl_info)
+    free(p_pl)
+    if (pipe_layout as int) == 0 do
+        var fail_pipe = _vk_empty_pipeline(entryPoint)
+        fail_pipe.shader_module_ptr = shader_module
+        fail_pipe.desc_layout_ptr = desc_layout
+        vulkanFreePipeline(device, fail_pipe)
+        out fail_pipe
+    end
+
+    # 4. Create Compute Pipeline
+    let c_entry = _vk_alloc_zeroed(8)
+    native_write_u8(c_entry, 0, 109) # 'm'
+    native_write_u8(c_entry, 1, 97)  # 'a'
+    native_write_u8(c_entry, 2, 105) # 'i'
+    native_write_u8(c_entry, 3, 110) # 'n'
+    native_write_u8(c_entry, 4, 0)   # '\0'
+
+    let cp_info = _vk_alloc_zeroed(96)
+    _vk_write_u32(cp_info, 0, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)
+    native_write_i64(cp_info, 8, 0)
+    _vk_write_u32(cp_info, 16, 0) # flags
+    _vk_write_u32(cp_info, 20, 0) # padding
+
+    _vk_write_u32(cp_info, 24, 18) # VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+    native_write_i64(cp_info, 32, 0) # pNext
+    _vk_write_u32(cp_info, 40, 0) # flags = 0
+    _vk_write_u32(cp_info, 44, 32) # stage = VK_SHADER_STAGE_COMPUTE_BIT (32)
+    native_write_i64(cp_info, 48, shader_module as int)
+    native_write_i64(cp_info, 56, c_entry)
+    native_write_i64(cp_info, 64, 0) # pSpecializationInfo
+
+    native_write_i64(cp_info, 72, pipe_layout as int)
+    native_write_i64(cp_info, 80, 0)
+    _vk_write_u32(cp_info, 88, 0 - 1)
+    _vk_write_u32(cp_info, 92, 0)
+
+    let p_pipe = alloc(8)
+    native_write_i64(p_pipe, 0, 0)
+    var fn_create_cpipe = fp_vkCreateComputePipelines
+    let pipe_rc = fn_create_cpipe(device.device_ptr, 0 as ptr, 1, cp_info as ptr, 0 as ptr, p_pipe as ptr)
+    free(c_entry)
+    free(cp_info)
+
+    var compute_pipeline = 0 as ptr
+    if _vk_is_success(pipe_rc as int) do
+        compute_pipeline = native_read_i64(p_pipe, 0) as ptr
+    end
+    free(p_pipe)
+    if (compute_pipeline as int) == 0 do
+        var fail_pipe = _vk_empty_pipeline(entryPoint)
+        fail_pipe.shader_module_ptr = shader_module
+        fail_pipe.desc_layout_ptr = desc_layout
+        fail_pipe.layout_ptr = pipe_layout
+        vulkanFreePipeline(device, fail_pipe)
+        out fail_pipe
+    end
+
+    # 5. Create Descriptor Pool (3 storage buffer descriptors)
+    # VkDescriptorPoolSize (8 bytes)
+    let pool_sizes = _vk_alloc_zeroed(8)
+    _vk_write_u32(pool_sizes, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) # 7
+    _vk_write_u32(pool_sizes, 4, 3)
+
+    # VkDescriptorPoolCreateInfo (40 bytes)
+    let dp_info = _vk_alloc_zeroed(40)
+    _vk_write_u32(dp_info, 0, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO) # 33
+    native_write_i64(dp_info, 8, 0)
+    _vk_write_u32(dp_info, 16, 1) # VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
+    _vk_write_u32(dp_info, 20, 1) # maxSets
+    _vk_write_u32(dp_info, 24, 1) # poolSizeCount
+    native_write_i64(dp_info, 32, pool_sizes)
+
+    let p_dp = alloc(8)
+    native_write_i64(p_dp, 0, 0)
+    var fn_create_dp = fp_vkCreateDescriptorPool
+    let dp_rc = fn_create_dp(device.device_ptr, dp_info as ptr, 0 as ptr, p_dp as ptr)
+    free(pool_sizes)
+    free(dp_info)
+    var desc_pool = 0 as ptr
+    if _vk_is_success(dp_rc as int) do
+        desc_pool = native_read_i64(p_dp, 0) as ptr
+    end
+    free(p_dp)
+    if (desc_pool as int) == 0 do
+        var fail_pipe = _vk_empty_pipeline(entryPoint)
+        fail_pipe.shader_module_ptr = shader_module
+        fail_pipe.desc_layout_ptr = desc_layout
+        fail_pipe.layout_ptr = pipe_layout
+        fail_pipe.pipeline_ptr = compute_pipeline
+        vulkanFreePipeline(device, fail_pipe)
+        out fail_pipe
+    end
+
+    # 6. Allocate Descriptor Set
+    # VkDescriptorSetAllocateInfo (40 bytes)
+    let p_dsl_alloc = _vk_alloc_zeroed(8)
+    native_write_i64(p_dsl_alloc, 0, desc_layout as int)
+
+    let ds_info = _vk_alloc_zeroed(40)
+    _vk_write_u32(ds_info, 0, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO) # 34
+    native_write_i64(ds_info, 8, 0)
+    native_write_i64(ds_info, 16, desc_pool as int)
+    _vk_write_u32(ds_info, 24, 1) # descriptorSetCount
+    native_write_i64(ds_info, 32, p_dsl_alloc)
+
+    let p_ds = alloc(8)
+    native_write_i64(p_ds, 0, 0)
+    var fn_alloc_ds = fp_vkAllocateDescriptorSets
+    let ds_rc = fn_alloc_ds(device.device_ptr, ds_info as ptr, p_ds as ptr)
+    free(p_dsl_alloc)
+    free(ds_info)
+    var desc_set = 0 as ptr
+    if _vk_is_success(ds_rc as int) do
+        desc_set = native_read_i64(p_ds, 0) as ptr
+    end
+    free(p_ds)
+    if (desc_set as int) == 0 do
+        var fail_pipe = _vk_empty_pipeline(entryPoint)
+        fail_pipe.shader_module_ptr = shader_module
+        fail_pipe.desc_layout_ptr = desc_layout
+        fail_pipe.layout_ptr = pipe_layout
+        fail_pipe.pipeline_ptr = compute_pipeline
+        fail_pipe.desc_pool_ptr = desc_pool
+        vulkanFreePipeline(device, fail_pipe)
+        out fail_pipe
+    end
+
+    out VulkanPipeline(
+        pipeline_ptr:      compute_pipeline,
+        layout_ptr:        pipe_layout,
+        desc_layout_ptr:   desc_layout,
+        desc_pool_ptr:     desc_pool,
+        desc_set_ptr:      desc_set,
+        shader_module_ptr: shader_module,
+        name:              entryPoint
+    )
+end.
+
+# Release Vulkan compute pipeline, layouts, and shader module
+func vulkanFreePipeline(device: &VulkanDevice, ref pipeline: VulkanPipeline):
+    if device.device_ptr == (0 as ptr) do out 0 end
+    if (pipeline.pipeline_ptr as int) != 0 do
+        var fn_dest_pipe = fp_vkDestroyPipeline
+        if (fn_dest_pipe as int) != 0 do fn_dest_pipe(device.device_ptr, pipeline.pipeline_ptr, 0 as ptr) end
+        pipeline.pipeline_ptr = 0 as ptr
+    end
+    if (pipeline.layout_ptr as int) != 0 do
+        var fn_dest_layout = fp_vkDestroyPipelineLayout
+        if (fn_dest_layout as int) != 0 do fn_dest_layout(device.device_ptr, pipeline.layout_ptr, 0 as ptr) end
+        pipeline.layout_ptr = 0 as ptr
+    end
+    if (pipeline.desc_pool_ptr as int) != 0 do
+        var fn_dest_pool = fp_vkDestroyDescriptorPool
+        if (fn_dest_pool as int) != 0 do fn_dest_pool(device.device_ptr, pipeline.desc_pool_ptr, 0 as ptr) end
+        pipeline.desc_pool_ptr = 0 as ptr
+        pipeline.desc_set_ptr = 0 as ptr
+    end
+    if (pipeline.desc_layout_ptr as int) != 0 do
+        var fn_dest_dsl = fp_vkDestroyDescriptorSetLayout
+        if (fn_dest_dsl as int) != 0 do fn_dest_dsl(device.device_ptr, pipeline.desc_layout_ptr, 0 as ptr) end
+        pipeline.desc_layout_ptr = 0 as ptr
+    end
+    if (pipeline.shader_module_ptr as int) != 0 do
+        var fn_dest_sm = fp_vkDestroyShaderModule
+        if (fn_dest_sm as int) != 0 do fn_dest_sm(device.device_ptr, pipeline.shader_module_ptr, 0 as ptr) end
+        pipeline.shader_module_ptr = 0 as ptr
+    end
+    out 0
+end.
+
+# ═══════════════════════════════════════════════════════
+# Cached Q8_0 Pipeline & Physical Hardware Dispatch
+# ═══════════════════════════════════════════════════════
+
+func vulkanGetQ8Pipeline(device: &VulkanDevice) -> &VulkanPipeline:
+    if g_vk_q8_ready do
+        out &g_vk_q8_pipeline
+    end
+    if device.device_ptr == (0 as ptr) do
+        g_vk_q8_pipeline = _vk_empty_pipeline("main")
+        out &g_vk_q8_pipeline
+    end
+    let spv = vulkanGetQ8Spirv()
+    let words = vulkanGetQ8SpirvWordCount()
+    g_vk_q8_pipeline = vulkanCreateComputePipeline(device, spv, words, "main")
+    if (g_vk_q8_pipeline.pipeline_ptr as int) != 0 &
+       (g_vk_q8_pipeline.layout_ptr as int) != 0 &
+       (g_vk_q8_pipeline.desc_set_ptr as int) != 0 do
+        g_vk_q8_ready = true
+    end
+    out &g_vk_q8_pipeline
+end.
+
+# ═══════════════════════════════════════════════════════
+# Q8_0 Matrix-Vector Multiplication Dispatch
+# ═══════════════════════════════════════════════════════
+
+func vulkanDispatchQ8GemvExt:
+    in
+        device:           &VulkanDevice
+        matrixBuffer:     &VulkanBuffer
+        matrixOffset:     int
+        activationBuffer: &VulkanBuffer
+        outputBuffer:     &VulkanBuffer
+        rows:             int
+        columns:          int
+        strideBytes:      int
+
+    if device.device_ptr == (0 as ptr) || device.command_pool_ptr == (0 as ptr) || device.queue_ptr == (0 as ptr) do out 0 end
+    if rows <= 0 || columns <= 0 || strideBytes <= 0 || matrixOffset < 0 do out 0 end
+    if matrixBuffer.buf_ptr == (0 as ptr) || activationBuffer.buf_ptr == (0 as ptr) || outputBuffer.buf_ptr == (0 as ptr) do
+        out 0
+    end
+    if matrixBuffer.size <= 0 || activationBuffer.size <= 0 || outputBuffer.size <= 0 do
+        out 0
+    end
+    # Vulkan uint32 push constant / uniform parameter constraint
+    if rows > 4294967295 || columns > 4294967295 || strideBytes > 4294967295 || matrixOffset > 4294967295 do
+        out 0
+    end
+
+    if columns > (9223372036854775807 - 31) do out 0 end
+    let blocks_per_row = (columns + 31) / 32
+    if blocks_per_row > (9223372036854775807 / 40) do out 0 end
+    let min_stride = blocks_per_row * 40
+    if strideBytes < min_stride do out 0 end
+
+    if rows > (9223372036854775807 / strideBytes) do out 0 end
+    let total_matrix_bytes = rows * strideBytes
+    if matrixOffset >= matrixBuffer.size do out 0 end
+    if total_matrix_bytes > (matrixBuffer.size - matrixOffset) do out 0 end
+    let total_act_bytes = columns * 4
+    if total_act_bytes > activationBuffer.size do out 0 end
+    let total_out_bytes = rows * 4
+    if total_out_bytes > outputBuffer.size do out 0 end
+
+    # Physical Vulkan GPU Compute Pipeline Dispatch (fail-closed, never falls back silently to CPU)
+    let pipe = vulkanGetQ8Pipeline(device)
+    if (pipe.pipeline_ptr as int) == 0 || (pipe.layout_ptr as int) == 0 || (pipe.desc_set_ptr as int) == 0 do
+        out 0
+    end
+
+    var
+        fn_update_desc = fp_vkUpdateDescriptorSets
+        fn_alloc_cb    = fp_vkAllocateCommandBuffers
+        fn_begin_cb    = fp_vkBeginCommandBuffer
+        fn_bind_pipe   = fp_vkCmdBindPipeline
+        fn_bind_ds     = fp_vkCmdBindDescriptorSets
+        fn_cmd_push    = fp_vkCmdPushConstants
+        fn_dispatch    = fp_vkCmdDispatch
+        fn_end_cb      = fp_vkEndCommandBuffer
+        fn_queue_sub   = fp_vkQueueSubmit
+        fn_wait_idle   = fp_vkQueueWaitIdle
+    if (fn_update_desc as int) == 0 || (fn_alloc_cb as int) == 0 || (fn_begin_cb as int) == 0 ||
+       (fn_bind_pipe as int) == 0 || (fn_bind_ds as int) == 0 || (fn_cmd_push as int) == 0 ||
+       (fn_dispatch as int) == 0 || (fn_end_cb as int) == 0 || (fn_queue_sub as int) == 0 ||
+       (fn_wait_idle as int) == 0 do
+        out 0
+    end
+
+    # 1a. Update Descriptor Set with the 3 storage buffers (3 * VkDescriptorBufferInfo = 72 bytes)
+    let p_buf_infos = _vk_alloc_zeroed(72)
+    native_write_i64(p_buf_infos, 0, matrixBuffer.buf_ptr as int)
+    native_write_i64(p_buf_infos, 8, 0)
+    native_write_i64(p_buf_infos, 16, 0 - 1)
+    native_write_i64(p_buf_infos, 24, activationBuffer.buf_ptr as int)
+    native_write_i64(p_buf_infos, 32, 0)
+    native_write_i64(p_buf_infos, 40, 0 - 1)
+    native_write_i64(p_buf_infos, 48, outputBuffer.buf_ptr as int)
+    native_write_i64(p_buf_infos, 56, 0)
+    native_write_i64(p_buf_infos, 64, 0 - 1)
+
+    let p_writes = _vk_alloc_zeroed(192)
+    var w = 0
+    when w < 3 loop
+        let w_base = w * 64
+        _vk_write_u32(p_writes, w_base, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+        native_write_i64(p_writes, w_base + 8, 0)
+        native_write_i64(p_writes, w_base + 16, pipe.desc_set_ptr as int)
+        _vk_write_u32(p_writes, w_base + 24, w)
+        _vk_write_u32(p_writes, w_base + 28, 0)
+        _vk_write_u32(p_writes, w_base + 32, 1)
+        _vk_write_u32(p_writes, w_base + 36, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        native_write_i64(p_writes, w_base + 40, 0)
+        native_write_i64(p_writes, w_base + 48, p_buf_infos + w * 24)
+        native_write_i64(p_writes, w_base + 56, 0)
+        w = w + 1
+    end
+
+    fn_update_desc(device.device_ptr, 3, p_writes as ptr, 0, 0 as ptr)
+    free(p_buf_infos)
+    free(p_writes)
+
+    # 1b. Allocate Command Buffer
+    let cb_alloc_info = _vk_alloc_zeroed(32)
+    _vk_write_u32(cb_alloc_info, 0, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+    native_write_i64(cb_alloc_info, 8, 0)
+    native_write_i64(cb_alloc_info, 16, device.command_pool_ptr as int)
+    _vk_write_u32(cb_alloc_info, 24, VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+    _vk_write_u32(cb_alloc_info, 28, 1)
+
+    let p_cmd_buf = _vk_alloc_zeroed(8)
+    let alloc_rc = fn_alloc_cb(device.device_ptr, cb_alloc_info as ptr, p_cmd_buf as ptr)
+    free(cb_alloc_info)
+    let cmd_buf = native_read_i64(p_cmd_buf, 0) as ptr
+    free(p_cmd_buf)
+    if (not _vk_is_success(alloc_rc as int)) || (cmd_buf as int) == 0 do
+        out 0
+    end
+
+    # 1c. Begin Command Buffer
+    let begin_info = _vk_alloc_zeroed(32)
+    _vk_write_u32(begin_info, 0, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+    native_write_i64(begin_info, 8, 0)
+    _vk_write_u32(begin_info, 16, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+    native_write_i64(begin_info, 24, 0)
+
+    let begin_rc = fn_begin_cb(cmd_buf, begin_info as ptr)
+    free(begin_info)
+    if not _vk_is_success(begin_rc as int) do
+        _vk_free_cmd_buf(device, cmd_buf)
+        out 0
+    end
+
+    # 1d..1g. Record pipeline, descriptors, push constants, and compute dispatch
+    fn_bind_pipe(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline_ptr)
+
+    let p_desc_arr = _vk_alloc_zeroed(8)
+    native_write_i64(p_desc_arr, 0, pipe.desc_set_ptr as int)
+    fn_bind_ds(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout_ptr, 0, 1, p_desc_arr as ptr, 0, 0 as ptr)
+    free(p_desc_arr)
+
+    let p_pc = _vk_alloc_zeroed(16)
+    _vk_write_u32(p_pc, 0, rows)
+    _vk_write_u32(p_pc, 4, columns)
+    _vk_write_u32(p_pc, 8, strideBytes)
+    _vk_write_u32(p_pc, 12, matrixOffset)
+    fn_cmd_push(cmd_buf, pipe.layout_ptr, 32, 0, 16, p_pc as ptr)
+    free(p_pc)
+
+    let group_x = (rows + 63) / 64
+    fn_dispatch(cmd_buf, group_x, 1, 1)
+
+    # 1h. End Command Buffer
+    let end_rc = fn_end_cb(cmd_buf)
+    if not _vk_is_success(end_rc as int) do
+        _vk_free_cmd_buf(device, cmd_buf)
+        out 0
+    end
+
+    # 1i. Submit to Queue
+    let p_cmd_arr = _vk_alloc_zeroed(8)
+    native_write_i64(p_cmd_arr, 0, cmd_buf as int)
+
+    let submit_info = _vk_alloc_zeroed(72)
+    _vk_write_u32(submit_info, 0, VK_STRUCTURE_TYPE_SUBMIT_INFO)
+    native_write_i64(submit_info, 8, 0)
+    _vk_write_u32(submit_info, 16, 0)
+    native_write_i64(submit_info, 24, 0)
+    native_write_i64(submit_info, 32, 0)
+    _vk_write_u32(submit_info, 40, 1)
+    native_write_i64(submit_info, 48, p_cmd_arr)
+    _vk_write_u32(submit_info, 56, 0)
+    native_write_i64(submit_info, 64, 0)
+
+    let submit_rc = fn_queue_sub(device.queue_ptr, 1, submit_info as ptr, 0 as ptr)
+    free(p_cmd_arr)
+    free(submit_info)
+
+    # 1j. Wait idle only if submission succeeded, and always free command buffer
+    if not _vk_is_success(submit_rc as int) do
+        _vk_free_cmd_buf(device, cmd_buf)
+        out 0
+    end
+
+    let wait_rc = fn_wait_idle(device.queue_ptr) as int
+    _vk_free_cmd_buf(device, cmd_buf)
+    if _vk_is_success(wait_rc) do
+        out 1
+    end
+    out 0
+end.
+
+# Execute verified Q8_0 Matrix-Vector Multiplication (GEMV) on Vulkan device (0 offset)
+func vulkanDispatchQ8Gemv:
+    in
+        device:           &VulkanDevice
+        matrixBuffer:     &VulkanBuffer
+        activationBuffer: &VulkanBuffer
+        outputBuffer:     &VulkanBuffer
+        rows:             int
+        columns:          int
+        strideBytes:      int
+
+    out vulkanDispatchQ8GemvExt(device, matrixBuffer, 0, activationBuffer, outputBuffer, rows, columns, strideBytes)
+end.
+
+# Legacy snake_case forwarders retained for backwards compatibility
+func vulkan_probe_library() -> ptr: out vulkanProbeLibrary() end.
+func vulkan_is_available() -> bool: out vulkanIsAvailable() end.
+func vulkan_init() -> &VulkanDevice: out vulkanInit() end.
+func vulkan_shutdown(): vulkanShutdown(); out 0 end.
+func vulkan_alloc_buffer(dev: &VulkanDevice, size: int) -> VulkanBuffer: out vulkanAllocBuffer(dev, size) end.
+func vulkan_free_buffer_raw(dev: &VulkanDevice, buf_ptr: ptr, mem_ptr: ptr): vulkanFreeBufferRaw(dev, buf_ptr, mem_ptr); out 0 end.
+func vulkan_free_buffer(dev: &VulkanDevice, ref buf: VulkanBuffer): vulkanFreeBuffer(dev, buf); out 0 end.
+func vulkan_copy_to(ref buf: VulkanBuffer, host_src: ptr, bytes: int): out vulkanCopyTo(buf, host_src, bytes) end.
+func vulkan_copy_from(host_dst: ptr, ref buf: VulkanBuffer, bytes: int): out vulkanCopyFrom(host_dst, buf, bytes) end.
+func vulkan_create_compute_pipeline(dev: &VulkanDevice, spirv_words: ptr, word_count: int, entry_point: string) -> VulkanPipeline: out vulkanCreateComputePipeline(dev, spirv_words, word_count, entry_point) end.
+func vulkan_free_pipeline(dev: &VulkanDevice, ref pipe: VulkanPipeline): vulkanFreePipeline(dev, pipe); out 0 end.
+func vulkan_get_q8_pipeline(dev: &VulkanDevice) -> &VulkanPipeline: out vulkanGetQ8Pipeline(dev) end.
+func vulkan_dispatch_q8_gemv_ext:
+    in
+        dev:           &VulkanDevice
+        matrix_buf:    &VulkanBuffer
+        matrix_offset: int
+        act_buf:       &VulkanBuffer
+        out_buf:       &VulkanBuffer
+        rows:          int
+        cols:          int
+        stride_bytes:  int
+    out vulkanDispatchQ8GemvExt(dev, matrix_buf, matrix_offset, act_buf, out_buf, rows, cols, stride_bytes)
+end.
+func vulkan_dispatch_q8_gemv:
+    in
+        dev:          &VulkanDevice
+        matrix_buf:   &VulkanBuffer
+        act_buf:      &VulkanBuffer
+        out_buf:      &VulkanBuffer
+        rows:         int
+        cols:         int
+        stride_bytes: int
+    out vulkanDispatchQ8Gemv(dev, matrix_buf, act_buf, out_buf, rows, cols, stride_bytes)
+end.
+
+export VulkanDevice, VulkanBuffer, VulkanPipeline, VulkanSize
+export vulkanProbeLibrary, vulkanIsAvailable, vulkanInit, vulkanShutdown
+export vulkanAllocBuffer, vulkanFreeBuffer, vulkanFreeBufferRaw, vulkanCopyTo, vulkanCopyFrom
+export vulkanCreateComputePipeline, vulkanFreePipeline, vulkanGetQ8Pipeline
+export vulkanGetQ8Spirv, vulkanGetQ8SpirvWordCount
+export vulkanDispatchQ8Gemv, vulkanDispatchQ8GemvExt
+export vulkan_probe_library, vulkan_is_available, vulkan_init, vulkan_shutdown
+export vulkan_alloc_buffer, vulkan_free_buffer, vulkan_free_buffer_raw, vulkan_copy_to, vulkan_copy_from
+export vulkan_create_compute_pipeline, vulkan_free_pipeline, vulkan_get_q8_pipeline
+export vulkan_get_q8_spirv, vulkan_get_q8_spirv_word_count
+export vulkan_dispatch_q8_gemv, vulkan_dispatch_q8_gemv_ext

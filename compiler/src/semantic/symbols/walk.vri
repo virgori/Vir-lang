@@ -16,6 +16,36 @@ include context
 include symbols_context
 include symbols_walk_types
 
+func pass2_register_extern_proto(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &DiagnosticEngine, node: &AstNode, ex_reg_name: &string, ex_pc: int) -> int:
+    let curr_ex = scope_current_id(scopes)
+    let existed = pass2_lookup_name_in_scope(symbols, scopes, curr_ex, ex_reg_name)
+    if existed != -1 do
+        let old_sym = vec_get_rt(symbols.symbols, existed) as SymbolNode
+        if old_sym.kind == SymbolKind.Builtin do
+            # Builtin intrinsic re-declared via `extern func`: keep Builtin kind
+            # so repeated identical intrinsic prototypes stay idempotent without
+            # allowing a real FuncDef to silently duplicate another FuncDef.
+            out existed
+        end
+        if old_sym.ast_id != 0 do
+            let old_decl = old_sym.ast_id as AstNode
+            if old_decl.node_type == AstType.ExternFunc & old_sym.param_count == (ex_pc as i64) do
+                out existed
+            end
+        end
+    end
+    let sym_id = pass2_register(symbols, scopes, diag, ex_reg_name, SymbolKind.Func, node.line)
+    if (existed == -1 || sym_id != existed) & sym_id > 0 do
+        var ex_sym = vec_get_rt(symbols.symbols, sym_id) as SymbolNode
+        ex_sym.ast_id = node as i64
+        ex_sym.param_count = ex_pc as i64
+        if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+            ex_sym.parent_id = g_pass2_cur_module_sym_id as i64
+        end
+    end
+    out sym_id
+end.
+
 # Walk a function body solely for nested `extern func` declarations.
 func pass2_collect_nested_extern(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &DiagnosticEngine, node: &AstNode):
     if node.node_type == AstType.ExternFunc do
@@ -28,15 +58,11 @@ func pass2_collect_nested_extern(ref symbols: SymbolTable, ref scopes: ScopeTree
                 if ex_child.node_type != AstType.Block do ex_pc = ex_pc + 1 end
                 ex_i = ex_i + 1
             end
-            curr_ex = scope_current_id(scopes)
-            existed = pass2_lookup_name_in_scope(symbols, scopes, curr_ex, node.name)
-            sym_id = pass2_register(symbols, scopes, diag, node.name, SymbolKind.Func, node.line)
-            if existed == -1 and sym_id > 0 do
-                syms_ex = native_read_i64(symbols as i64, 0)
-                ex_sym = vec_get_rt(syms_ex, sym_id)
-                native_write_i64(ex_sym as i64, 32, node as i64)
-                native_write_i64(ex_sym as i64, 56, ex_pc)
+            var ex_reg_name = node.name
+            if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                ex_reg_name = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
             end
+            pass2_register_extern_proto(symbols, scopes, diag, node, ex_reg_name, ex_pc)
         end
         out 0
     end
@@ -90,23 +116,21 @@ func pass2_walk_node(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
         if pc < 0 do
             pc = 0
         end
-        if is_user_module(g_pass2_cur_module) == 1 and fat_cstr_eq(node.name, "main") == 0 do
+        if pass2_is_isolated_module(g_pass2_cur_module) == 1 & fat_cstr_eq(node.name, "main") == 0 do
             let qual_name = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
             sym_id = pass2_register(symbols, scopes, diag, qual_name, SymbolKind.Func, node.line)
             if sym_id > 0 do
-                syms_vec = native_read_i64(symbols as i64, 0)
-                sym = vec_get_rt(syms_vec, sym_id)
-                native_write_i64(sym as i64, 32, node as i64)
-                native_write_i64(sym as i64, 56, pc as i64)
-                native_write_i64(sym as i64, 72, g_pass2_cur_module_sym_id as i64)
+                var sym = vec_get_rt(symbols.symbols, sym_id) as SymbolNode
+                sym.ast_id = node as i64
+                sym.param_count = pc as i64
+                sym.parent_id = g_pass2_cur_module_sym_id as i64
             end
         else
             sym_id = pass2_register(symbols, scopes, diag, node.name, SymbolKind.Func, node.line)
             if sym_id > 0 do
-                syms_vec = native_read_i64(symbols as i64, 0)
-                sym = vec_get_rt(syms_vec, sym_id)
-                native_write_i64(sym as i64, 32, node as i64)
-                native_write_i64(sym as i64, 56, pc as i64)
+                var sym = vec_get_rt(symbols.symbols, sym_id) as SymbolNode
+                sym.ast_id = node as i64
+                sym.param_count = pc as i64
             end
         end
         # Only harvest nested `extern func` (do not promote body locals to globals).
@@ -122,23 +146,40 @@ func pass2_walk_node(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
         out 0
     end
 
-    if node.node_type == AstType.VarDecl do
-        if node.int_val == 16384 do
+    if node.node_type == AstType.VarDecl || node.node_type == AstType.PortDecl do
+        if node.node_type == AstType.VarDecl & node.int_val == 16384 do
             child_count = vec_len_rt(node.children)
             if child_count > 1 do
                 var i = 0
                 when i < child_count - 1 loop
                     var_ident = vec_get_rt(node.children, i)
-                    pass2_register(symbols, scopes, diag, var_ident.name, SymbolKind.Variable, var_ident.line)
+                    var reg_vname = var_ident.name
+                    if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                        reg_vname = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), var_ident.name)
+                    end
+                    let v_sid = pass2_register(symbols, scopes, diag, reg_vname, SymbolKind.Variable, var_ident.line)
+                    if v_sid != -1 do
+                        var sym_v = vec_get_rt(symbols.symbols, v_sid) as SymbolNode
+                        sym_v.ast_id = var_ident as i64
+                        if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                            sym_v.parent_id = g_pass2_cur_module_sym_id as i64
+                        end
+                    end
                     i = i + 1
                 end
             end
         else
-            sid = pass2_register(symbols, scopes, diag, node.name, SymbolKind.Variable, node.line)
+            var reg_vname = node.name
+            if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                reg_vname = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
+            end
+            sid = pass2_register(symbols, scopes, diag, reg_vname, SymbolKind.Variable, node.line)
             if sid != -1 do
-                syms_vec = native_read_i64(symbols as i64, 0)
-                sym = vec_get_rt(syms_vec, sid)
-                native_write_i64(sym as i64, 32, node as i64)
+                var sym = vec_get_rt(symbols.symbols, sid) as SymbolNode
+                sym.ast_id = node as i64
+                if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                    sym.parent_id = g_pass2_cur_module_sym_id as i64
+                end
             end
         end
         out 0
@@ -146,14 +187,36 @@ func pass2_walk_node(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
 
     if node.node_type == AstType.ReactiveDecl do
         if fat_str_len(node.name) > 0 do
-            pass2_register(symbols, scopes, diag, node.name, SymbolKind.Variable, node.line)
+            var reg_rname = node.name
+            if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                reg_rname = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
+            end
+            let r_sid = pass2_register(symbols, scopes, diag, reg_rname, SymbolKind.Variable, node.line)
+            if r_sid != -1 do
+                var sym_r = vec_get_rt(symbols.symbols, r_sid) as SymbolNode
+                sym_r.ast_id = node as i64
+                if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                    sym_r.parent_id = g_pass2_cur_module_sym_id as i64
+                end
+            end
         end
         out 0
     end
 
     if node.node_type == AstType.BundleExpr do
         if fat_str_len(node.name) > 0 do
-            pass2_register(symbols, scopes, diag, node.name, SymbolKind.Const, node.line)
+            var reg_bname = node.name
+            if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                reg_bname = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
+            end
+            let b_sid = pass2_register(symbols, scopes, diag, reg_bname, SymbolKind.Const, node.line)
+            if b_sid != -1 do
+                var sym_b = vec_get_rt(symbols.symbols, b_sid) as SymbolNode
+                sym_b.ast_id = node as i64
+                if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                    sym_b.parent_id = g_pass2_cur_module_sym_id as i64
+                end
+            end
         end
         out 0
     end
@@ -174,28 +237,32 @@ func pass2_walk_node(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
                 var i = 0
                 when i < child_count - 1 loop
                     var_ident = vec_get_rt(node.children, i)
-                    pass2_register(symbols, scopes, diag, var_ident.name, SymbolKind.Const, var_ident.line)
-                    if is_user_module(g_pass2_cur_module) == 1 do
-                        let qual_mc = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), var_ident.name)
-                        pass2_register(symbols, scopes, diag, qual_mc, SymbolKind.Const, var_ident.line)
+                    var reg_cname = var_ident.name
+                    if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                        reg_cname = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), var_ident.name)
+                    end
+                    let c_sid = pass2_register(symbols, scopes, diag, reg_cname, SymbolKind.Const, var_ident.line)
+                    if c_sid != -1 do
+                        var sym_c = vec_get_rt(symbols.symbols, c_sid) as SymbolNode
+                        sym_c.ast_id = var_ident as i64
+                        if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                            sym_c.parent_id = g_pass2_cur_module_sym_id as i64
+                        end
                     end
                     i = i + 1
                 end
             end
         else
-            sid = pass2_register(symbols, scopes, diag, node.name, SymbolKind.Const, node.line)
-            if sid != -1 do
-                syms_vec = native_read_i64(symbols as i64, 0)
-                sym = vec_get_rt(syms_vec, sid)
-                native_write_i64(sym as i64, 32, node as i64)
+            var reg_cname = node.name
+            if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                reg_cname = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
             end
-            if is_user_module(g_pass2_cur_module) == 1 do
-                let qual_c = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
-                let q_sid = pass2_register(symbols, scopes, diag, qual_c, SymbolKind.Const, node.line)
-                if q_sid != -1 do
-                    let syms_vec_qc = native_read_i64(symbols as i64, 0)
-                    let sym_qc = vec_get_rt(syms_vec_qc, q_sid)
-                    native_write_i64(sym_qc as i64, 32, node as i64)
+            sid = pass2_register(symbols, scopes, diag, reg_cname, SymbolKind.Const, node.line)
+            if sid != -1 do
+                var sym = vec_get_rt(symbols.symbols, sid) as SymbolNode
+                sym.ast_id = node as i64
+                if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                    sym.parent_id = g_pass2_cur_module_sym_id as i64
                 end
             end
         end
@@ -225,22 +292,29 @@ func pass2_walk_node(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
                 if ex_child.node_type != AstType.Block do ex_pc = ex_pc + 1 end
                 ex_i = ex_i + 1
             end
-            curr_ex = scope_current_id(scopes)
-            existed = pass2_lookup_name_in_scope(symbols, scopes, curr_ex, node.name)
-            sym_id = pass2_register(symbols, scopes, diag, node.name, SymbolKind.Func, node.line)
-            if existed == -1 and sym_id > 0 do
-                syms_ex = native_read_i64(symbols as i64, 0)
-                ex_sym = vec_get_rt(syms_ex, sym_id)
-                native_write_i64(ex_sym as i64, 32, node as i64)
-                native_write_i64(ex_sym as i64, 56, ex_pc)
+            var ex_reg_name = node.name
+            if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                ex_reg_name = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
             end
+            pass2_register_extern_proto(symbols, scopes, diag, node, ex_reg_name, ex_pc)
         end
         out 0
     end
 
-    if node.node_type == AstType.ShareDecl or node.node_type == AstType.HasDecl do
+    if node.node_type == AstType.ShareDecl || node.node_type == AstType.HasDecl do
         if fat_str_len(node.name) > 0 do
-            pass2_register(symbols, scopes, diag, node.name, SymbolKind.Variable, node.line)
+            var reg_shname = node.name
+            if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                reg_shname = fat_str_concat(fat_str_concat(g_pass2_cur_module, fat_str_new(".")), node.name)
+            end
+            let sh_sid = pass2_register(symbols, scopes, diag, reg_shname, SymbolKind.Variable, node.line)
+            if sh_sid != -1 do
+                var sym_sh = vec_get_rt(symbols.symbols, sh_sid) as SymbolNode
+                sym_sh.ast_id = node as i64
+                if pass2_is_isolated_module(g_pass2_cur_module) == 1 do
+                    sym_sh.parent_id = g_pass2_cur_module_sym_id as i64
+                end
+            end
         end
         out 0
     end

@@ -53,8 +53,7 @@ thiện trace chain VPS chuyên biệt cho issue này.
 
 ### Vec registry and compatibility source
 
-- change: không sửa; xác nhận `self.try`, `self.remove`, `self.swapRemove` và
-  compatibility map `vec_*`;
+- change: loại bỏ đường dẫn ba cấp `self.get.try` và `self.swap.remove`; an toàn tra cứu qua `vec_try` / `vec_try_get` vì `try` là từ khoá bảo lưu của trình biên dịch; xoá không thứ tự qua method riêng `self.swapRemove` và compatibility map `vec_*`;
 - reason: quyết định naming đã được triển khai trước PLAN;
 - impact: canonical docs không còn three-level member-like paths.
 
@@ -97,7 +96,7 @@ resolution was not modified.
 ## 8. Acceptance Criteria
 
 - [x] One-level UFCS remains the chosen API form.
-- [x] Canonical safe lookup is `self.try`.
+- [x] Canonical safe lookup eliminates three-level paths (`self.get.try`); provided via exported `vec_try` / `vec_try_get` in alignment with the reserved keyword `try` rule.
 - [x] Canonical unordered removal is `self.swapRemove(i)`.
 - [x] Compatibility identities/symbols remain documented and implemented.
 - [x] Ordinary member/callable-field/method/free-UFCS resolution is unchanged.
@@ -106,9 +105,11 @@ resolution was not modified.
 
 ## 9. Known Limitations
 
-The source still exposes `vec_*` compatibility functions while the generic
-canonical facade evolves. That state is intentional and is not remaining work
-for the naming-conflict issue.
+Under active grammar rules, `try` is a reserved statement keyword; hence dotted
+member lookup `values.try(i)` is rejected by `expect_name_tok`. Safe element
+lookup is therefore canonically provided via exported `vec_try of (T)(values, index)`
+returning `Option of (T)`. The source still exposes `vec_*` compatibility functions
+while the generic canonical facade evolves.
 
 ## 10. Remaining Work
 

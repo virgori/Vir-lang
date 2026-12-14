@@ -3,12 +3,12 @@ id: "VIRON-SPC-0004"
 type: "SPEC"
 domain: "VIRON"
 title: "Viron v2.0 Architecture — Vir Registry Protocol & Package Lifecycle"
-status: "DRAFT"
-version: "1.0.0"
+status: "ACTIVE"
+version: "1.1.0"
 language: "vi"
 spec_class: "SPECIFICATION"
 created: "2026-10-02"
-updated: "2026-10-02"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components: []
@@ -151,8 +151,15 @@ viron owner add <username> <package>
 viron owner remove <username> <package>
 ```
 
+## Đối Soát Triển Khai Hiện Hành (Viron 2.1.0)
+
+- Cấu hình endpoint registry/search/publish và OAuth được quản lý qua `viron config init|check` (`web.conf` + biến môi trường, tài liệu hóa tại `tools/viron/WEB.md`).
+- Hỗ trợ cả hai luồng xác thực công khai OAuth: `viron login --device` (Device Authorization) và `viron login --browser [--no-browser]` (Authorization Code + PKCE S256 trên loopback), kèm `viron auth status|logout`, `viron search`, `viron registry info`, và `viron publish --archive <file> [--dry-run]`.
+- Mọi thao tác đột biến đều fail-closed không tự retry; kiểm chứng 56/56 ca HTTP/OAuth thực tại `tests/viron_web/integration.cjs`. Tích hợp với dịch vụ registry production ngoài repo được kích hoạt qua cấu hình URL/OAuth khi triển khai server.
+
 ## 99. Revision History
 
 | Date | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1.0.0 | Migrated from `docs/viron/registry.md` and assigned stable ID `VIRON-SPC-0004` |
+| 2026-12-08 | 1.1.0 | Reconciled configurable `web.conf` registry transport, OAuth Device/PKCE flows, and archive publish contract (`VIRON-RPT-0002`, `VIRON-RPT-0004`); promoted `DRAFT` → `ACTIVE`. |

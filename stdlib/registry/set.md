@@ -5,7 +5,7 @@ summary: Hash set — set.*; same hash/eq as map; insert/remove return bool.
 source:
   - name: set
     path: vir/collections/set.vri
-status: closed
+status: stable
 notes: >-
   Design closed with map ownership/hash/invalidation. Impl may stay Map of (T, bool).
   free/isEmpty/withCap public. Algebra/iter planned. Owning-element lifecycle

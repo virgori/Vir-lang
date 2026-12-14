@@ -56,8 +56,8 @@ echo "PASS (matched $cnt tests)"
 echo -n "Test 4: Literal escape syntax... "
 out=$("$RUNNER" --manifest "$MANIFEST" --fixtures "$FIXTURES" --virc "$VIRC" --filter 'MEM $- HEAP' 2>&1)
 cnt=$(echo "$out" | grep "TOTAL" | tail -n 1 | awk '{print $3}')
-if [ "$cnt" -ne 8 ]; then
-    echo "FAIL: expected 8 MEM-HEAP tests, got $cnt"
+if [ "$cnt" -ne 9 ]; then
+    echo "FAIL: expected 9 MEM-HEAP tests, got $cnt"
     echo "$out"
     exit 1
 fi

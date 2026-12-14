@@ -1,0 +1,245 @@
+# SQLite table B-tree traversal, including interior pages and overflow chains.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import alloc, free from alloc
+import SqContext, sqFail, sqNeed, sqReadBE, sqVarint, sqZeros from sqlite.codec
+
+entity SqFile:
+    source: int
+    size: int
+    pageSize: int
+    usable: int
+    pages: int
+    reserved: int
+end.
+
+entity SqRecord:
+    rowid: int
+    payload: Buffer
+end.
+
+func sqRecordNew(rowid: int, payload: Buffer) -> int:
+    let address = (alloc(32) as ptr) as int
+    if address == 0 do panic("sqlite: entry allocation failed") end
+    var entry = address as SqRecord
+    entry.rowid = rowid
+    entry.payload = payload
+    out address
+end.
+
+func sqRecordFree(address: int):
+    if address == 0 do out end
+    var entry = address as SqRecord
+    buffer_free(entry.payload)
+    free(address as ptr)
+end.
+
+func sqRecordsFree(ref records: Buffer):
+    var index = 0
+    when index < records.len loop sqRecordFree(native_read_i64(records.data, index)); index = index + 8 end
+    buffer_free(records)
+end.
+
+func sqView(ref context: SqContext, ref image: Buffer) -> SqFile:
+    let source = image.data as int; size = image.len
+    var file = SqFile(source: source, size: size, pageSize: 4096, usable: 4096, pages: 0, reserved: 0)
+    if !sqNeed(context, size, 0, 100) do out file end
+    let magic = ("SQLite format 3" as ptr) as int
+    var index = 0
+    when index < 15 loop
+        if native_read_u8(source, index) != native_read_u8(magic, index) do sqFail(context, 26, 0, "not a SQLite 3 database"); out file end
+        index = index + 1
+    end
+    if native_read_u8(source, 15) != 0 do sqFail(context, 26, 15, "invalid SQLite header terminator"); out file end
+    var pageSize = sqReadBE(context, source, size, 16, 2)
+    if pageSize == 1 do pageSize = 65536 end
+    if pageSize < 512 || pageSize > 65536 || (pageSize and (pageSize - 1)) != 0 do sqFail(context, 11, 16, "invalid SQLite page size"); out file end
+    file.pageSize = pageSize
+    file.reserved = native_read_u8(source, 20)
+    file.usable = pageSize - file.reserved
+    file.pages = size / pageSize
+    if size mod pageSize != 0 || file.pages == 0 || file.pages > 4294967294 || file.usable < 480 do sqFail(context, 11, 16, "invalid SQLite file/page size"); out file end
+    if native_read_u8(source, 18) != 1 || native_read_u8(source, 19) != 1 do sqFail(context, 1000, 18, "WAL or unknown SQLite file version is unsupported"); out file end
+    if native_read_u8(source, 21) != 64 || native_read_u8(source, 22) != 32 || native_read_u8(source, 23) != 32 do sqFail(context, 11, 21, "invalid SQLite payload fractions"); out file end
+    let encoding = sqReadBE(context, source, size, 56, 4); schemaFormat = sqReadBE(context, source, size, 44, 4)
+    if encoding != 1 & encoding != 0 do sqFail(context, 1000, 56, "only UTF-8 SQLite files are supported"); out file end
+    if schemaFormat != 4 & schemaFormat != 0 do sqFail(context, 1000, 44, "unsupported SQLite schema format"); out file end
+    let recorded = sqReadBE(context, source, size, 28, 4)
+    if recorded > 0 & sqReadBE(context, source, size, 24, 4) == sqReadBE(context, source, size, 92, 4) do
+        if recorded > file.pages do sqFail(context, 11, 28, "SQLite page count exceeds file length"); out file end
+        file.pages = recorded
+    end
+    out file
+end.
+
+func sqLocalPayload(payload: int, usable: int) -> int:
+    if payload <= usable - 35 do out payload end
+    let minimum = ((usable - 12) * 32 / 255) - 23
+        candidate = minimum + ((payload - minimum) mod (usable - 4))
+    if candidate <= usable - 35 do out candidate end
+    out minimum
+end.
+
+func sqClaimPage -> bool:
+    ref context: SqContext; visited: Buffer; file: SqFile
+    in page: int
+    if page < 1 || page > file.pages do sqFail(context, 11, 0, "SQLite page pointer out of range"); out false end
+    if native_read_u8(visited.data, page - 1) != 0 do sqFail(context, 11, (page - 1) * file.pageSize, "duplicate or cyclic SQLite page pointer"); out false end
+    native_write_u8(visited.data, page - 1, 1)
+    out true
+end.
+
+func sqPushFrame:
+    ref stack: Buffer
+    in page: int; lower: int; upper: int; hasLower: int; hasUpper: int; depth: int
+    buffer_push_u64(stack, page); buffer_push_u64(stack, lower); buffer_push_u64(stack, upper)
+    buffer_push_u64(stack, hasLower); buffer_push_u64(stack, hasUpper); buffer_push_u64(stack, depth)
+end.
+
+func sqCellRange:
+    ref context: SqContext; occupied: Buffer
+    in start: int; count: int; base: int
+    if !sqNeed(context, occupied.len, start, count) do out end
+    var position = start
+    when position < start + count loop
+        if native_read_u8(occupied.data, position) != 0 do sqFail(context, 11, base + position, "overlapping SQLite cell/freeblock"); out end
+        native_write_u8(occupied.data, position, 1); position = position + 1
+    end
+end.
+
+func sqPageFragments:
+    ref context: SqContext; occupied: Buffer
+    in start: int; expected: int; base: int
+    var position = start; fragments = 0
+    when position < occupied.len & context.code == 0 loop
+        if native_read_u8(occupied.data, position) == 0 do
+            let first = position
+            when position < occupied.len & native_read_u8(occupied.data, position) == 0 loop position = position + 1 end
+            if position - first > 3 do sqFail(context, 11, base + first, "unlisted SQLite freeblock"); out end
+            fragments = fragments + position - first
+        else position = position + 1 end
+    end
+    if fragments != expected do sqFail(context, 11, base, "SQLite fragmented byte count mismatch") end
+end.
+
+func sqTableReadShared -> Buffer:
+    ref context: SqContext; file: SqFile; visited: Buffer
+    in root: int
+    var result = buffer_new(128); stack = buffer_new(256); occupied = buffer_new(file.usable)
+        leafDepth = -1; hasPrevious = false; previous = 0
+    sqPushFrame(stack, root, 0, 0, 0, 0, 0)
+    when stack.len > 0 & context.code == 0 loop
+        let frame = stack.len - 48; page = native_read_i64(stack.data, frame)
+            lower = native_read_i64(stack.data, frame + 8); upper = native_read_i64(stack.data, frame + 16)
+            hasLower = native_read_i64(stack.data, frame + 24); hasUpper = native_read_i64(stack.data, frame + 32)
+            depth = native_read_i64(stack.data, frame + 40)
+        stack.len = frame
+        if !sqClaimPage(context, visited, file, page) do break end
+        let base = (page - 1) * file.pageSize
+        var header = 0
+        if page == 1 do header = 100 end
+        let kind = native_read_u8(file.source, base + header)
+        if kind != 5 & kind != 13 do sqFail(context, 1000, base + header, "expected rowid table B-tree page"); break end
+        var headerSize = 8
+        if kind == 5 do headerSize = 12 end
+        let count = sqReadBE(context, file.source, file.size, base + header + 3, 2)
+            pointersEnd = header + headerSize + count * 2
+        var contentStart = sqReadBE(context, file.source, file.size, base + header + 5, 2)
+        if contentStart == 0 do contentStart = 65536 end
+        if pointersEnd > file.usable || contentStart < pointersEnd || contentStart > file.usable || native_read_u8(file.source, base + header + 7) > 60 do sqFail(context, 11, base + header, "invalid SQLite B-tree header"); break end
+        if count == 0 & page != root do sqFail(context, 11, base + header, "empty non-root SQLite page"); break end
+        occupied.len = 0; sqZeros(occupied, file.usable)
+        sqCellRange(context, occupied, 0, pointersEnd, base)
+        var freeblock = sqReadBE(context, file.source, file.size, base + header + 1, 2)
+        when freeblock != 0 & context.code == 0 loop
+            if freeblock < contentStart || !sqNeed(context, file.usable, freeblock, 4) do sqFail(context, 11, base + freeblock, "invalid SQLite freeblock"); break end
+            let next = sqReadBE(context, file.source, file.size, base + freeblock, 2)
+                length = sqReadBE(context, file.source, file.size, base + freeblock + 2, 2)
+            if length < 4 || (next != 0 & next <= freeblock) do sqFail(context, 11, base + freeblock, "invalid SQLite freeblock chain"); break end
+            sqCellRange(context, occupied, freeblock, length, base)
+            freeblock = next
+        end
+        if kind == 5 do
+            var children = buffer_new((count + 1) * 8); separatorKeys = buffer_new(count * 8); cellIndex = 0
+                lastKey = lower; hasKey = false
+            when cellIndex < count & context.code == 0 loop
+                let cell = sqReadBE(context, file.source, file.size, base + header + headerSize + cellIndex * 2, 2)
+                if cell < contentStart || !sqNeed(context, file.usable, cell, 5) do sqFail(context, 11, base + cell, "invalid interior table cell"); break end
+                buffer_push_u64(children, sqReadBE(context, file.source, file.size, base + cell, 4))
+                var position = cell + 4
+                let key = sqVarint(context, position, file.source + base, file.usable)
+                sqCellRange(context, occupied, cell, position - cell, base)
+                if (hasKey & key <= lastKey) || (hasLower != 0 & key <= lower) || (hasUpper != 0 & key > upper) do sqFail(context, 11, base + cell, "invalid SQLite separator order"); break end
+                buffer_push_u64(separatorKeys, key)
+                hasKey = true; lastKey = key
+                cellIndex = cellIndex + 1
+            end
+            buffer_push_u64(children, sqReadBE(context, file.source, file.size, base + header + 8, 4))
+            cellIndex = count
+            when cellIndex >= 0 & context.code == 0 loop
+                var childLower = lower; childUpper = upper; childHasLower = hasLower; childHasUpper = hasUpper
+                if cellIndex > 0 do childLower = native_read_i64(separatorKeys.data, (cellIndex - 1) * 8); childHasLower = 1 end
+                if cellIndex < count do childUpper = native_read_i64(separatorKeys.data, cellIndex * 8); childHasUpper = 1 end
+                sqPushFrame(stack, native_read_i64(children.data, cellIndex * 8), childLower, childUpper, childHasLower, childHasUpper, depth + 1)
+                cellIndex = cellIndex - 1
+            end
+            buffer_free(children); buffer_free(separatorKeys)
+            sqPageFragments(context, occupied, contentStart, native_read_u8(file.source, base + header + 7), base)
+            skip
+        end
+        if leafDepth < 0 do leafDepth = depth
+        eif leafDepth != depth do sqFail(context, 11, base, "unbalanced SQLite B-tree depth"); break end
+        var cellIndex = 0
+        when cellIndex < count & context.code == 0 loop
+            let cell = sqReadBE(context, file.source, file.size, base + header + 8 + cellIndex * 2, 2)
+            if cell < contentStart || !sqNeed(context, file.usable, cell, 1) do sqFail(context, 11, base + cell, "invalid table leaf cell"); break end
+            var position = cell
+            let payloadSize = sqVarint(context, position, file.source + base, file.usable)
+                rowid = sqVarint(context, position, file.source + base, file.usable)
+            if payloadSize < 0 || payloadSize > 2147483647 do sqFail(context, 11, base + cell, "invalid table payload length"); break end
+            if (hasPrevious & rowid <= previous) || (hasLower != 0 & rowid <= lower) || (hasUpper != 0 & rowid > upper) do sqFail(context, 11, base + cell, "invalid SQLite rowid order"); break end
+            let local = sqLocalPayload(payloadSize, file.usable)
+            var needed = local
+            if local < payloadSize do needed = needed + 4 end
+            if !sqNeed(context, file.usable, position, needed) do break end
+            var cellLength = position + needed - cell
+            if cellLength < 4 do cellLength = 4 end
+            sqCellRange(context, occupied, cell, cellLength, base)
+            if context.code != 0 do break end
+            # Grow from physical data, never preallocate an attacker-declared P.
+            var payload = buffer_new(file.usable)
+            buffer_write_bytes(payload, (file.source + base + position) as ptr, local)
+            if local < payloadSize do
+                var next = sqReadBE(context, file.source, file.size, base + position + local, 4)
+                when payload.len < payloadSize & context.code == 0 loop
+                    if !sqClaimPage(context, visited, file, next) do break end
+                    let overflowBase = (next - 1) * file.pageSize
+                    next = sqReadBE(context, file.source, file.size, overflowBase, 4)
+                    var take = payloadSize - payload.len
+                    if take > file.usable - 4 do take = file.usable - 4 end
+                    buffer_write_bytes(payload, (file.source + overflowBase + 4) as ptr, take)
+                end
+                if context.code == 0 & next != 0 do sqFail(context, 11, base + cell, "overflow chain has trailing pages") end
+            end
+            if context.code != 0 do buffer_free(payload); break end
+            buffer_push_u64(result, sqRecordNew(rowid, payload))
+            previous = rowid; hasPrevious = true
+            cellIndex = cellIndex + 1
+        end
+        sqPageFragments(context, occupied, contentStart, native_read_u8(file.source, base + header + 7), base)
+    end
+    buffer_free(occupied); buffer_free(stack)
+    if context.code != 0 do sqRecordsFree(result); result = buffer_new(128) end
+    out result
+end.
+
+func sqTableRead(ref context: SqContext, ref file: SqFile, root: int) -> Buffer:
+    var visited = buffer_new(file.pages)
+    sqZeros(visited, file.pages)
+    var rows = sqTableReadShared(context, file, visited, root)
+    buffer_free(visited)
+    out rows
+end.
+
+export SqFile, SqRecord, sqRecordNew, sqRecordFree, sqRecordsFree
+export sqView, sqLocalPayload, sqClaimPage, sqPushFrame, sqTableRead, sqTableReadShared

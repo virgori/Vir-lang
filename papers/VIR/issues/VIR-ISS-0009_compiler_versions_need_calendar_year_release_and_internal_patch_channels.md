@@ -3,11 +3,11 @@ id: "VIR-ISS-0009"
 type: "ISSUE"
 domain: "VIR"
 title: "Compiler versions need calendar-year release and internal patch channels"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-07"
-updated: "2026-10-07"
+updated: "2026-11-03"
 owners:
   - "language"
   - "compiler"
@@ -17,8 +17,10 @@ components:
   - "binary-distribution"
 related:
   issues: []
-  plans: []
-  reports: []
+  plans:
+    - "VIR-PLN-0006"
+  reports:
+    - "VIR-RPT-0006"
 supersedes: null
 superseded_by: null
 tags:
@@ -154,11 +156,11 @@ hành mà không giả vờ là một official release mới.
 
 ### Plans
 
-- None yet.
+- "VIR-PLN-0006"
 
 ### Reports
 
-- None yet.
+- "VIR-RPT-0006"
 
 ## 12. Revision History
 
@@ -169,3 +171,5 @@ hành mà không giả vờ là một official release mới.
 | 2026-10-07 | Added final CLI, sysroot, version-policy, generated-source, and VPS validation evidence |
 | 2026-10-07 | Clarified the `vYYYY.R.0` release-tag mapping and required prefix-free `YYYY.R` CLI/banner output |
 | 2026-10-07 | Verified the prefix-free `2026.1` release banner and final byte-identical bootstrap |
+| 2026-11-03 | Verified compiler calendar release and patch channels `2026.2.28 (self-hosted)`, completed VIR-PLN-0006 and VIR-RPT-0006, resolved issue |
+| 2026-11-03 | Independent acceptance: RESOLVED -> CLOSED. Historical v2026.1.0 tag records official 2026.1, tuple (2026,1,0), last_completed_issue VIR-ISS-0009. Later v2026.2.0 records official 2026.2; current 2026.2.28 CLI/metadata/version-policy/sync pass. This reconciles the historical official-release criterion without downgrading current metadata. Current binary hash matches the accepted fixed-point report; a new bootstrap was not run. Evidence: docs/evidence/acceptance-2026-11-03/README.md. |

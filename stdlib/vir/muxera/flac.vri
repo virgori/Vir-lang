@@ -1,0 +1,586 @@
+##
+ * stdlib/vir/muxera/flac.vri — Muxera RFC 9639 Compressed FLAC Encoder & Decoder
+ * =================================================================================
+ * STLB-PLN-0051 Phase 5: Pure-Vir RFC 9639 lossless FLAC stream encoder, prober,
+ * and decoder supporting CONSTANT, VERBATIM, and FIXED LPC (orders 0..4) with
+ * optimal Golomb-Rice entropy coding, CRC-8 frame headers, and CRC-16 footers.
+ ##
+module vir.muxera.flac
+
+include audio.math
+include audio.model
+include muxera.model
+include muxera.flacbit
+
+entity FlacProbeResult:
+    stream: StreamInfo,
+    minBlockSize: int,
+    maxBlockSize: int,
+    firstFrameOffset: int,
+    errorKind: MediaErrorKind
+end.
+
+entity RiceChoice:
+    order: int,
+    riceParam: int,
+    totalBits: int,
+    valid: bool
+end.
+
+func flacProbeError(err: MediaErrorKind) -> FlacProbeResult:
+    out FlacProbeResult(
+        stream: StreamInfo(
+            streamIndex: 0,
+            codec: MediaCodec.PcmS16Le,
+            sampleRate: 0,
+            channels: 0,
+            bitsPerSample: 0,
+            frameCount: 0,
+            timeBase: TimeBase(num: 1, den: 1)
+        ),
+        minBlockSize: 0,
+        maxBlockSize: 0,
+        firstFrameOffset: 0,
+        errorKind: err
+    )
+end.
+
+func evaluateFixedOrder(samples: ptr, count: int, bps: int, order: int, uBuf: ptr) -> RiceChoice:
+    if count <= order do
+        out RiceChoice(order: order, riceParam: 0, totalBits: 1000000000, valid: false)
+    end
+    let resCount = count - order
+    var absSum = 0
+    var maxU = 0
+    var i = order
+    when i < count loop
+        let pred = flacFixedPredict(samples, i, order)
+        let curS: int = samples[i]
+        let resid = curS - pred
+        let u = flacZigzagEncode(resid)
+        uBuf[i] = u
+        absSum = absSum + u
+        if u > maxU do maxU = u end
+        i = i + 1
+    end
+
+    # Estimate optimal Rice parameter k from mean zigzag residual, then test k-1..k+2
+    var meanU = absSum / resCount
+    var estK = 0
+    when meanU > 1 & estK < 14 loop
+        meanU = meanU shr 1
+        estK = estK + 1
+    end
+
+    var bestK = -1
+    var bestBits = 1000000000
+    var kMin = estK - 1
+    if kMin < 0 do kMin = 0 end
+    var kMax = estK + 2
+    if kMax > 14 do kMax = 14 end
+
+    var k = kMin
+    when k <= kMax loop
+        if (maxU shr k) <= 128 do
+            var bits = 8 + (order * bps) + 10 + resCount * (1 + k)
+            var j = order
+            when j < count loop
+                let u: int = uBuf[j]
+                bits = bits + (u shr k)
+                j = j + 1
+            end
+            if bits < bestBits do
+                bestBits = bits
+                bestK = k
+            end
+        end
+        k = k + 1
+    end
+
+    if bestK < 0 do
+        out RiceChoice(order: order, riceParam: 0, totalBits: 1000000000, valid: false)
+    end
+    out RiceChoice(order: order, riceParam: bestK, totalBits: bestBits, valid: true)
+end.
+
+func writeCompressedSubframe(ref bw: BitWriter, samples: ptr, count: int, bps: int):
+    # 1. Check CONSTANT subframe
+    let firstQ: int = samples[0]
+    var isConst = true
+    var i = 1
+    when i < count & isConst loop
+        let curQ: int = samples[i]
+        if curQ != firstQ do
+            isConst = false
+        end
+        i = i + 1
+    end
+    if isConst do
+        bitWriterWriteBits(bw, 0, 8)
+        bitWriterWriteSigned(bw, firstQ, bps)
+        out
+    end
+
+    # 2. Evaluate FIXED LPC orders 1..4 against VERBATIM cost (cache zigzag residuals!)
+    let verbatimBits = 8 + (count * bps)
+    var best = RiceChoice(order: -1, riceParam: 0, totalBits: verbatimBits, valid: false)
+    arena:
+        let uBuf = allocIntArray(count)
+        let bestU = allocIntArray(count)
+        var ord = 1
+        when ord <= 4 loop
+            let cand = evaluateFixedOrder(samples, count, bps, ord, uBuf)
+            if cand.valid & cand.totalBits < best.totalBits do
+                best = cand
+                var c = ord
+                when c < count loop
+                    bestU[c] = uBuf[c]
+                    c = c + 1
+                end
+            end
+            ord = ord + 1
+        end
+
+        if best.valid & best.order >= 0 do
+            let subHdr = (8 + best.order) shl 1
+            bitWriterWriteBits(bw, subHdr, 8)
+            var w = 0
+            when w < best.order loop
+                let wVal: int = samples[w]
+                bitWriterWriteSigned(bw, wVal, bps)
+                w = w + 1
+            end
+            bitWriterWriteBits(bw, 0, 2)
+            bitWriterWriteBits(bw, 0, 4)
+            bitWriterWriteBits(bw, best.riceParam, 4)
+            let k = best.riceParam
+            let remMask = (1 shl k) - 1
+            var s = best.order
+            when s < count loop
+                let u: int = bestU[s]
+                let q = u shr k
+                bitWriterWriteUnary(bw, q)
+                if k > 0 do
+                    bitWriterWriteBits(bw, u bit_and remMask, k)
+                end
+                s = s + 1
+            end
+            out
+        end
+    end
+
+    # 3. Fallback: VERBATIM subframe
+    bitWriterWriteBits(bw, 2, 8)
+    var v = 0
+    when v < count loop
+        let vVal: int = samples[v]
+        bitWriterWriteSigned(bw, vVal, bps)
+        v = v + 1
+    end
+end.
+
+func flacEncodeFrameInto:
+    in  audio: &AudioBuffer
+        bps: int
+        frameIdx: int
+        sampleOffset: int
+        curBlock: int
+        outBuf: &ByteBuffer
+    var bw = BitWriter(buf: outBuf, bytePos: 0, bitAcc: 0, bitCount: 0)
+    bitWriterWriteBits(bw, 255, 8)
+    bitWriterWriteBits(bw, 248, 8)
+    bitWriterWriteBits(bw, 112, 8)
+    bitWriterWriteBits(bw, (audio.channels - 1) shl 4, 8)
+    flacWriteUtf8(bw, frameIdx)
+    bitWriterWriteBits(bw, curBlock - 1, 16)
+    let crc8Val = flacCrc8(bw.buf, 0, bw.bytePos)
+    bitWriterWriteBits(bw, crc8Val, 8)
+
+    arena:
+        let chSamples = allocIntArray(curBlock)
+        let samplesArr = audio.samples
+        let stride = audio.frameStride
+        var ch = 0
+        when ch < audio.channels loop
+            let chBase = ch * stride + sampleOffset
+            var s = 0
+            when s < curBlock loop
+                let sv: float = samplesArr[chBase + s]
+                chSamples[s] = flacQuantizeSample(sv, bps)
+                s = s + 1
+            end
+            writeCompressedSubframe(bw, chSamples, curBlock, bps)
+            ch = ch + 1
+        end
+    end
+
+    bitWriterAlignByte(bw)
+    let crc16Val = flacCrc16(bw.buf, 0, bw.bytePos)
+    bitWriterWriteBits(bw, crc16Val, 16)
+    out bw.bytePos
+end.
+
+func flacEncode(audio: &AudioBuffer, bitsPerSample: int) -> ByteBuffer:
+    if !audioBufferIsValid(audio) || audio.frameCount <= 0 || audio.channels <= 0 || audio.channels > 8 do
+        out byteBufferCreate(0)
+    end
+    var bps = bitsPerSample
+    if bps != 8 & bps != 16 & bps != 24 do bps = 16 end
+    let bytesPerSample = bps / 8
+    var blockSize = 1024
+    if audio.frameCount < blockSize do blockSize = audio.frameCount end
+    var minBlock = blockSize
+    if minBlock < 16 do minBlock = 16 end
+    var maxBlock = blockSize
+    if maxBlock < 16 do maxBlock = 16 end
+
+    let numFrames = (audio.frameCount + blockSize - 1) / blockSize
+    let maxBytes = 64 + numFrames * (32 + audio.channels * 4) + audio.frameCount * audio.channels * bytesPerSample
+    var bw = bitWriterCreate(maxBytes)
+
+    # 1. "fLaC" magic + STREAMINFO metadata block (last=1, type=0, len=34)
+    bitWriterWriteBits(bw, 102, 8)
+    bitWriterWriteBits(bw, 76, 8)
+    bitWriterWriteBits(bw, 97, 8)
+    bitWriterWriteBits(bw, 67, 8)
+    bitWriterWriteBits(bw, 128, 8)
+    bitWriterWriteBits(bw, 34, 24)
+    bitWriterWriteBits(bw, minBlock, 16)
+    bitWriterWriteBits(bw, maxBlock, 16)
+    bitWriterWriteBits(bw, 0, 24)
+    bitWriterWriteBits(bw, 0, 24)
+    bitWriterWriteBits(bw, audio.sampleRate, 20)
+    bitWriterWriteBits(bw, audio.channels - 1, 3)
+    bitWriterWriteBits(bw, bps - 1, 5)
+    bitWriterWriteBits(bw, (audio.frameCount shr 32) bit_and 15, 4)
+    bitWriterWriteBits(bw, audio.frameCount bit_and 4294967295, 32)
+    var md5Idx = 0
+    when md5Idx < 16 loop
+        bitWriterWriteBits(bw, 0, 8)
+        md5Idx = md5Idx + 1
+    end
+
+    arena:
+        let chSamples = allocIntArray(blockSize)
+        var frameIdx = 0
+        var sampleOffset = 0
+        when sampleOffset < audio.frameCount loop
+            var curBlock = blockSize
+            if sampleOffset + curBlock > audio.frameCount do
+                curBlock = audio.frameCount - sampleOffset
+            end
+            let frameStart = bw.bytePos
+            # Sync 0xFFF8 (fixed-blocksize), blockSizeCode=7 (16-bit), srCode=0 (from STREAMINFO)
+            bitWriterWriteBits(bw, 255, 8)
+            bitWriterWriteBits(bw, 248, 8)
+            bitWriterWriteBits(bw, 112, 8)
+            bitWriterWriteBits(bw, (audio.channels - 1) shl 4, 8)
+            flacWriteUtf8(bw, frameIdx)
+            bitWriterWriteBits(bw, curBlock - 1, 16)
+            let crc8Val = flacCrc8(bw.buf, frameStart, bw.bytePos - frameStart)
+            bitWriterWriteBits(bw, crc8Val, 8)
+
+            var ch = 0
+            when ch < audio.channels loop
+                var s = 0
+                when s < curBlock loop
+                    let q = flacQuantizeSample(audioBufferGet(audio, ch, sampleOffset + s), bps)
+                    chSamples[s] = q
+                    s = s + 1
+                end
+                writeCompressedSubframe(bw, chSamples, curBlock, bps)
+                ch = ch + 1
+            end
+
+            bitWriterAlignByte(bw)
+            let crc16Val = flacCrc16(bw.buf, frameStart, bw.bytePos - frameStart)
+            bitWriterWriteBits(bw, crc16Val, 16)
+
+            sampleOffset = sampleOffset + curBlock
+            frameIdx = frameIdx + 1
+        end
+    end
+    out ByteBuffer(data: bw.buf.data, length: bw.bytePos, capacity: bw.buf.capacity)
+end.
+
+func flacProbe(bytes: &ByteBuffer) -> FlacProbeResult:
+    if bytes.data == null || bytes.length < 42 do
+        out flacProbeError(MediaErrorKind.TruncatedData)
+    end
+    if byteBufferReadU8(bytes, 0) != 102 || byteBufferReadU8(bytes, 1) != 76 ||
+       byteBufferReadU8(bytes, 2) != 97 || byteBufferReadU8(bytes, 3) != 67 do
+        out flacProbeError(MediaErrorKind.MalformedHeader)
+    end
+
+    var pos = 4
+    var hasStreamInfo = false
+    var minBlock = 0
+    var maxBlock = 0
+    var sr = 0
+    var channels = 0
+    var bps = 0
+    var totalSamples = 0
+    var isLast = false
+
+    when !isLast loop
+        if pos + 4 > bytes.length do out flacProbeError(MediaErrorKind.TruncatedData) end
+        let hdr = byteBufferReadU8(bytes, pos)
+        isLast = (hdr bit_and 128) != 0
+        let blockType = hdr bit_and 127
+        let blockLen = (byteBufferReadU8(bytes, pos + 1) shl 16) bit_or
+                       (byteBufferReadU8(bytes, pos + 2) shl 8) bit_or
+                       byteBufferReadU8(bytes, pos + 3)
+        pos = pos + 4
+        if pos + blockLen > bytes.length do out flacProbeError(MediaErrorKind.TruncatedData) end
+        if blockType == 0 do
+            if blockLen < 34 do out flacProbeError(MediaErrorKind.MalformedHeader) end
+            minBlock = (byteBufferReadU8(bytes, pos) shl 8) bit_or byteBufferReadU8(bytes, pos + 1)
+            maxBlock = (byteBufferReadU8(bytes, pos + 2) shl 8) bit_or byteBufferReadU8(bytes, pos + 3)
+            let b10 = byteBufferReadU8(bytes, pos + 10)
+            let b11 = byteBufferReadU8(bytes, pos + 11)
+            let b12 = byteBufferReadU8(bytes, pos + 12)
+            let b13 = byteBufferReadU8(bytes, pos + 13)
+            sr = (b10 shl 12) bit_or (b11 shl 4) bit_or (b12 shr 4)
+            channels = ((b12 shr 1) bit_and 7) + 1
+            bps = (((b12 bit_and 1) shl 4) bit_or (b13 shr 4)) + 1
+            totalSamples = ((b13 bit_and 15) shl 32) bit_or
+                           (byteBufferReadU8(bytes, pos + 14) shl 24) bit_or
+                           (byteBufferReadU8(bytes, pos + 15) shl 16) bit_or
+                           (byteBufferReadU8(bytes, pos + 16) shl 8) bit_or
+                           byteBufferReadU8(bytes, pos + 17)
+            hasStreamInfo = true
+        end
+        pos = pos + blockLen
+    end
+
+    if !hasStreamInfo || sr <= 0 || channels <= 0 || channels > 8 || (bps != 8 & bps != 16 & bps != 24) do
+        out flacProbeError(MediaErrorKind.UnsupportedFormat)
+    end
+    var codec = MediaCodec.PcmS16Le
+    if bps == 8 do codec = MediaCodec.PcmU8 end
+    if bps == 24 do codec = MediaCodec.PcmS24Le end
+
+    out FlacProbeResult(
+        stream: StreamInfo(
+            streamIndex: 0,
+            codec: codec,
+            sampleRate: sr,
+            channels: channels,
+            bitsPerSample: bps,
+            frameCount: totalSamples,
+            timeBase: TimeBase(num: 1, den: sr)
+        ),
+        minBlockSize: minBlock,
+        maxBlockSize: maxBlock,
+        firstFrameOffset: pos,
+        errorKind: MediaErrorKind.None
+    )
+end.
+
+func decodeSubframe(ref br: BitReader, dstSamples: ptr, blockSamples: int, bps: int) -> MediaErrorKind:
+    let padBit = bitReaderReadBits(br, 1)
+    let subType = bitReaderReadBits(br, 6)
+    let wastedFlag = bitReaderReadBits(br, 1)
+    if br.failed || padBit != 0 || wastedFlag != 0 do
+        out MediaErrorKind.MalformedHeader
+    end
+    if subType == 0 do
+        # CONSTANT
+        let val = bitReaderReadSigned(br, bps)
+        if br.failed do out MediaErrorKind.TruncatedData end
+        var i = 0
+        when i < blockSamples loop
+            dstSamples[i] = val
+            i = i + 1
+        end
+        out MediaErrorKind.None
+    end
+    if subType == 1 do
+        # VERBATIM
+        var i = 0
+        when i < blockSamples loop
+            let val = bitReaderReadSigned(br, bps)
+            if br.failed do out MediaErrorKind.TruncatedData end
+            dstSamples[i] = val
+            i = i + 1
+        end
+        out MediaErrorKind.None
+    end
+    if subType >= 8 & subType <= 12 do
+        # FIXED LPC order 0..4
+        let order = subType - 8
+        if order > blockSamples do out MediaErrorKind.MalformedHeader end
+        var w = 0
+        when w < order loop
+            let val = bitReaderReadSigned(br, bps)
+            if br.failed do out MediaErrorKind.TruncatedData end
+            dstSamples[w] = val
+            w = w + 1
+        end
+        let codingMethod = bitReaderReadBits(br, 2)
+        if br.failed || (codingMethod != 0 & codingMethod != 1) do
+            out MediaErrorKind.UnsupportedFormat
+        end
+        var paramBits = 5
+        var escVal = 31
+        if codingMethod == 0 do
+            paramBits = 4
+            escVal = 15
+        end
+        let partOrder = bitReaderReadBits(br, 4)
+        if br.failed || partOrder < 0 || partOrder > 8 do
+            out MediaErrorKind.UnsupportedFormat
+        end
+        let numParts = 1 shl partOrder
+        let partSamples = blockSamples / numParts
+        var sampleIdx = order
+        var p = 0
+        when p < numParts loop
+            let riceK = bitReaderReadBits(br, paramBits)
+            if br.failed do out MediaErrorKind.TruncatedData end
+            var countInPart = partSamples
+            if p == 0 do countInPart = partSamples - order end
+            if riceK == escVal do
+                let rawBits = bitReaderReadBits(br, 5)
+                var j = 0
+                when j < countInPart loop
+                    let resid = bitReaderReadSigned(br, rawBits)
+                    if br.failed do out MediaErrorKind.TruncatedData end
+                    let pred = flacFixedPredict(dstSamples, sampleIdx, order)
+                    dstSamples[sampleIdx] = pred + resid
+                    sampleIdx = sampleIdx + 1
+                    j = j + 1
+                end
+            else
+                var j = 0
+                when j < countInPart loop
+                    let q = bitReaderReadUnary(br)
+                    var rem = 0
+                    if riceK > 0 do rem = bitReaderReadBits(br, riceK) end
+                    if br.failed do out MediaErrorKind.TruncatedData end
+                    let u = (q shl riceK) bit_or rem
+                    let resid = flacZigzagDecode(u)
+                    let pred = flacFixedPredict(dstSamples, sampleIdx, order)
+                    dstSamples[sampleIdx] = pred + resid
+                    sampleIdx = sampleIdx + 1
+                    j = j + 1
+                end
+            end
+            p = p + 1
+        end
+        out MediaErrorKind.None
+    end
+    out MediaErrorKind.UnsupportedFormat
+end.
+
+func flacDecode(bytes: &ByteBuffer) -> MediaFrame:
+    let probe = flacProbe(bytes)
+    if probe.errorKind != MediaErrorKind.None do
+        out mediaFrameError(probe.errorKind)
+    end
+    let total = probe.stream.frameCount
+    let channels = probe.stream.channels
+    let bps = probe.stream.bitsPerSample
+    var audio = audioBufferCreate(channels, total, probe.stream.sampleRate)
+    var maxBufLen = probe.maxBlockSize
+    if maxBufLen < 1024 do maxBufLen = 1024 end
+    var decodeErr = MediaErrorKind.None
+
+    arena:
+        let tmpSamples = allocIntArray(maxBufLen)
+        var pos = probe.firstFrameOffset
+        var outSample = 0
+        when outSample < total & decodeErr == MediaErrorKind.None loop
+            if pos + 7 > bytes.length do
+                decodeErr = MediaErrorKind.TruncatedData
+            else
+                let frameStart = pos
+                let sync0 = byteBufferReadU8(bytes, pos)
+                let sync1 = byteBufferReadU8(bytes, pos + 1)
+                if sync0 != 255 || (sync1 bit_and 252) != 248 do
+                    decodeErr = MediaErrorKind.MalformedHeader
+                else
+                    let bsCode = (byteBufferReadU8(bytes, pos + 2) shr 4) bit_and 15
+                    pos = pos + 4
+                    let utfLen = flacReadUtf8Len(byteBufferReadU8(bytes, pos))
+                    if utfLen <= 0 || pos + utfLen + 3 > bytes.length do
+                        decodeErr = MediaErrorKind.MalformedHeader
+                    else
+                        pos = pos + utfLen
+                        var blockSamples = 0
+                        if bsCode == 7 do
+                            blockSamples = ((byteBufferReadU8(bytes, pos) shl 8) bit_or byteBufferReadU8(bytes, pos + 1)) + 1
+                            pos = pos + 2
+                        else
+                            if bsCode == 6 do
+                                blockSamples = byteBufferReadU8(bytes, pos) + 1
+                                pos = pos + 1
+                            else
+                                decodeErr = MediaErrorKind.UnsupportedFormat
+                            end
+                        end
+                        if decodeErr == MediaErrorKind.None & blockSamples > maxBufLen do
+                            decodeErr = MediaErrorKind.BufferOverflow
+                        end
+                        if decodeErr == MediaErrorKind.None do
+                            let expectedCrc8 = byteBufferReadU8(bytes, pos)
+                            if expectedCrc8 != flacCrc8(bytes, frameStart, pos - frameStart) do
+                                decodeErr = MediaErrorKind.MalformedHeader
+                            end
+                            pos = pos + 1
+                        end
+                        if decodeErr == MediaErrorKind.None do
+                            var br = bitReaderFromBuffer(bytes, pos)
+                            var ch = 0
+                            when ch < channels & decodeErr == MediaErrorKind.None loop
+                                let subErr = decodeSubframe(br, tmpSamples, blockSamples, bps)
+                                if subErr != MediaErrorKind.None do
+                                    decodeErr = subErr
+                                else
+                                    var s = 0
+                                    when s < blockSamples loop
+                                        if outSample + s < total do
+                                            let tmpV: int = tmpSamples[s]
+                                            audioBufferSet(audio, ch, outSample + s, flacDequantizeSample(tmpV, bps))
+                                        end
+                                        s = s + 1
+                                    end
+                                end
+                                ch = ch + 1
+                            end
+                            if decodeErr == MediaErrorKind.None do
+                                bitReaderAlignByte(br)
+                                pos = br.bytePos
+                                if pos + 2 > bytes.length do
+                                    decodeErr = MediaErrorKind.TruncatedData
+                                else
+                                    let expectedCrc16 = (byteBufferReadU8(bytes, pos) shl 8) bit_or byteBufferReadU8(bytes, pos + 1)
+                                    if expectedCrc16 != flacCrc16(bytes, frameStart, pos - frameStart) do
+                                        decodeErr = MediaErrorKind.MalformedHeader
+                                    end
+                                    pos = pos + 2
+                                    outSample = outSample + blockSamples
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if decodeErr != MediaErrorKind.None do
+        out mediaFrameError(decodeErr)
+    end
+
+    out MediaFrame(
+        streamIndex: 0,
+        pts: 0,
+        duration: total,
+        timeBase: TimeBase(num: 1, den: probe.stream.sampleRate),
+        audio: audio,
+        errorKind: MediaErrorKind.None
+    )
+end.
+
+export FlacProbeResult, flacCrc8, flacCrc16, flacQuantizeSample, decodeSubframe, flacEncodeFrameInto, flacEncode, flacProbe, flacDecode

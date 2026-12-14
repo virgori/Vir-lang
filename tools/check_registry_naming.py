@@ -14,7 +14,7 @@ import os
 import re
 from pathlib import Path
 
-FORBIDDEN_ABBREVIATIONS = {"buf", "len"}
+FORBIDDEN_ABBREVIATIONS = {"buf", "len", "addr", "cfg", "idx", "str"}
 
 def check_file(path: Path) -> list[str]:
     errors = []
@@ -91,15 +91,11 @@ def main():
     repo_root = Path(__file__).resolve().parent.parent
     registry_dir = repo_root / "stdlib" / "registry"
 
-    # Files in scope for STLB-ISS-0034
-    target_files = [
-        registry_dir / "rand.md",
-        registry_dir / "crypto.md",
-    ]
-
-    # Mode to check specific files or all
+    # Check all registry files by default, or specific files if passed
     if len(sys.argv) > 1:
         target_files = [Path(arg) for arg in sys.argv[1:]]
+    else:
+        target_files = sorted(registry_dir.glob("*.md"))
 
     all_errors = []
     for f in target_files:

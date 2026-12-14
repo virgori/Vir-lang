@@ -13,31 +13,43 @@ include parser
 include symbol_table
 include scope_tree
 include type_table
+include infer_name_hash
+include names_lookup
+include binding_identity
 
 # Hash ONLY global scope (id 0). Prior passes leave thousands of orphan
 # Func/Block ScopeNodes in scopes.scopes; allocating 256 buckets per id
 # made rebuild O(scopes×256) vec_new — the real pass-5 hang.
-const PASS5_BUCKETS: int = 256
 var g_pass5_global_buckets: i64 = 0
+var
+    g_pass5_binding_slots: i64 = 0
+    g_pass5_binding_generation: i64 = 0
+    g_pass5_foreign_expression: i64 = 0
 
-func pass5_hash_name(name: &string):
-    n = fat_str_len(name)
-    if n <= 0 do
-        out 0
+func pass5BeginBindings:
+    g_pass5_binding_generation = bindingGeneration()
+    g_pass5_binding_slots = avec_new_zeroed_rt(bindingCount())
+end.
+
+func pass5EndBindings:
+    g_pass5_binding_slots = 0
+    g_pass5_binding_generation = 0
+end.
+
+func pass5RememberBinding(declaration: &AstNode, symbol: i64):
+    let identity = declaration.binding_id
+    if symbol >= 0 & identity > 0 & identity <= vec_len_rt(g_pass5_binding_slots) do
+        if declaration.binding_generation == g_pass5_binding_generation do
+            vec_set_rt(g_pass5_binding_slots, identity - 1, symbol + 1)
+        end
     end
-    # Mix pointer + length — avoids O(len) byte reads on every lookup.
-    h = (name as i64) * 131 + n * 17
-    if h < 0 do
-        h = 0 - h
-    end
-    out h mod PASS5_BUCKETS
 end.
 
 func pass5_global_map_new():
-    buckets = vec_new_rt()
+    buckets = avec_new_cap_rt(PASS5_BUCKETS)
     var bi = 0
     when bi < PASS5_BUCKETS loop
-        buckets = vec_push_rt(buckets, vec_new_rt())
+        buckets = vec_push_rt(buckets, avec_new_rt())
         bi = bi + 1
     end
     out buckets
@@ -59,20 +71,20 @@ end.
 
 func pass5_rebuild_index(ref symbols: SymbolTable, ref scopes: ScopeTree):
     g_pass5_global_buckets = pass5_global_map_new()
-    scopes_vec = native_read_i64(scopes as i64, 0)
-    syms_vec = native_read_i64(symbols as i64, 0)
+    let scopes_vec = scopes.scopes
+    let syms_vec = symbols.symbols
     if vec_len_rt(scopes_vec) == 0 do
         out 0
     end
     # Scope 0 only — holds builtins + top-level decls (the O(n²) hotspot).
-    scope_node = vec_get_rt(scopes_vec, 0)
-    sym_list = native_read_i64(scope_node as i64, 16)
+    let scope_node = vec_get_rt(scopes_vec, 0) as ScopeNode
+    let sym_list = scope_node.symbols
     count = vec_len_rt(sym_list)
     var i = 0
     when i < count loop
         sym_id = vec_get_rt(sym_list, i)
-        sym = vec_get_rt(syms_vec, sym_id)
-        sym_name = native_read_i64(sym as i64, 8) as string
+        let sym = vec_get_rt(syms_vec, sym_id) as SymbolNode
+        let sym_name = sym.name_id as string
         pass5_index_global(sym_name, sym_id)
         i = i + 1
     end
@@ -81,7 +93,7 @@ end.
 func pass5_find_func_ast(ref symbols: SymbolTable, name: &string):
     let sym_id = pass5_lookup_global(symbols, name)
     if sym_id < 0 do out 0 as AstNode end
-    let syms_vec = native_read_i64(symbols as i64, 0)
+    let syms_vec = symbols.symbols
     let sym = vec_get_rt(syms_vec, sym_id) as SymbolNode
     if (sym as i64) == 0 do out 0 as AstNode end
     out sym.ast_id as AstNode
@@ -94,46 +106,14 @@ func pass5_lookup_global(ref symbols: SymbolTable, name: &string):
     bid = pass5_hash_name(name)
     bucket = vec_get_rt(g_pass5_global_buckets, bid)
     count = vec_len_rt(bucket)
-    syms_vec = native_read_i64(symbols as i64, 0)
+    let syms_vec = symbols.symbols
     name_ptr = name as i64
     var i = 0
     when i < count loop
         sym_id = vec_get_rt(bucket, i)
-        sym = vec_get_rt(syms_vec, sym_id)
-        sym_name_ptr = native_read_i64(sym as i64, 8)
+        let sym = vec_get_rt(syms_vec, sym_id) as SymbolNode
+        let sym_name_ptr = sym.name_id
         # Pointer identity first (same AST / register handle).
-        if sym_name_ptr == name_ptr do
-            out sym_id
-        end
-        if fat_str_eq(sym_name_ptr as string, name) == 1 do
-            out sym_id
-        end
-        i = i + 1
-    end
-    out -1
-end.
-
-func pass5_lookup_scope_linear(ref symbols: SymbolTable, ref scopes: ScopeTree, scope_id: int, name: &string):
-    if scope_id <= 0 do
-        out -1
-    end
-    scopes_vec = native_read_i64(scopes as i64, 0)
-    if scope_id >= vec_len_rt(scopes_vec) do
-        out -1
-    end
-    scope_node = vec_get_rt(scopes_vec, scope_id)
-    sym_list = native_read_i64(scope_node as i64, 16)
-    count = vec_len_rt(sym_list)
-    if count == 0 do
-        out -1
-    end
-    syms_vec = native_read_i64(symbols as i64, 0)
-    name_ptr = name as i64
-    var i = 0
-    when i < count loop
-        sym_id = vec_get_rt(sym_list, i)
-        sym = vec_get_rt(syms_vec, sym_id)
-        sym_name_ptr = native_read_i64(sym as i64, 8)
         if sym_name_ptr == name_ptr do
             out sym_id
         end
@@ -151,19 +131,52 @@ func pass5_lookup(ref symbols: SymbolTable, ref scopes: ScopeTree, start_scope: 
     end
     # Inner scopes shadow globals (match pass 3 name resolution).
     curr = start_scope
-    scopes_vec = native_read_i64(scopes as i64, 0)
+    let scopes_vec = scopes.scopes
+    let syms_vec = symbols.symbols
     when curr >= 0 loop
         if curr == 0 do
+            let g_hit = pass3_lookup_global(symbols, scopes, name)
+            if g_hit != -1 do
+                out g_hit
+            end
             out pass5_lookup_global(symbols, name)
         end
-        found2 = pass5_lookup_scope_linear(symbols, scopes, curr, name)
+        if curr >= vec_len_rt(scopes_vec) do out -1 end
+        let scope_node = vec_get_rt(scopes_vec, curr) as ScopeNode
+        let found2 = symbolLookupLocalName(syms_vec, scope_node as i64, name)
         if found2 != -1 do
             out found2
         end
-        scope_node = vec_get_rt(scopes_vec, curr)
-        curr = native_read_i64(scope_node as i64, 8)
+        curr = scope_node.parent_id
     end
     out -1
+end.
+
+func pass5LookupReference:
+    ref
+        symbols: SymbolTable
+        scopes: ScopeTree
+    in node: &AstNode
+    let start = scope_current_id(scopes)
+    let identity = node.binding_id
+    if identity > 0 & identity <= vec_len_rt(g_pass5_binding_slots) do
+        if node.binding_generation == g_pass5_binding_generation & g_pass5_foreign_expression == 0 do
+            let id = vec_get_rt(g_pass5_binding_slots, identity - 1) - 1
+            if id >= 0 do
+                let sym = vec_get_rt(symbols.symbols, id) as SymbolNode
+                # Root bindings still require the module and import policy.
+                let owner = sym.scope_id
+                if owner > 0 & fat_str_eq(sym.name_id as string, node.name) == 1 do
+                    var scope = start
+                    when scope > 0 loop
+                        if scope == owner do out id end
+                        scope = scope_get_parent(scopes, scope)
+                    end
+                end
+            end
+        end
+    end
+    out pass5_lookup(symbols, scopes, start, node.name)
 end.
 
 func pass5_register_local(ref symbols: SymbolTable, ref scopes: ScopeTree, name: &string, ty: TypeKind):
@@ -171,18 +184,27 @@ func pass5_register_local(ref symbols: SymbolTable, ref scopes: ScopeTree, name:
         out 0
     end
     curr = scope_current_id(scopes)
-    found = pass5_lookup(symbols, scopes, curr, name)
+    var reg_name = name as i64
+    if curr == 0 & is_isolated_module(g_pass3_cur_module) == 1 do
+        reg_name = fat_str_concat(fat_str_concat(g_pass3_cur_module, fat_str_new(".")), name) as i64
+    end
+    found = -1
+    if curr == 0 do
+        found = pass5_lookup_global(symbols, reg_name as string)
+    else
+        found = pass5_lookup(symbols, scopes, curr, name)
+    end
     if found != -1 do
-        local_syms = native_read_i64(symbols as i64, 0)
-        sym = vec_get_rt(local_syms, found)
-        if sym.type_id == 0 and ty != TypeKind.Void do
-            native_write_i64(sym as i64, 16, ty as i64)
+        let local_syms = symbols.symbols
+        var existing_sym = vec_get_rt(local_syms, found) as SymbolNode
+        if existing_sym.kind != SymbolKind.Module & existing_sym.type_id == 0 & ty != TypeKind.Void do
+            existing_sym.type_id = ty as i64
         end
         out found
     end
     sym = SymbolNode (
         kind: SymbolKind.Variable,
-        name_id: name as i64,
+        name_id: reg_name,
         type_id: ty as i64,
         scope_id: curr,
         ast_id: 0,
@@ -195,7 +217,7 @@ func pass5_register_local(ref symbols: SymbolTable, ref scopes: ScopeTree, name:
     sym_id = symbol_alloc(symbols, sym)
     scope_add_symbol(scopes, curr, sym_id)
     if curr == 0 do
-        pass5_index_global(name, sym_id)
+        pass5_index_global(reg_name as string, sym_id)
     end
     out sym_id
 end.

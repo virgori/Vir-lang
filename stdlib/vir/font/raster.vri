@@ -1,0 +1,856 @@
+##
+ * vir/font/raster.vri — TrueType Glyph Mask Rasterizer
+ * ====================================================
+ * Pure Vir implementation with zero C wrappers.
+ * Extracts simple & composite outlines from TrueType glyf tables,
+ * evaluates quadratic Beziers, and rasterizes an 8-bit coverage mask
+ * with 4x4 supersampled grayscale antialiasing.
+ ##
+
+include types
+import Result, Success, Failure, isFailure, unwrap from result
+import alloc, alloc_zeroed, free from alloc
+import mem_copy from copy
+import abs, min, max, clamp from math
+import Font, GlyphMetrics, glyphMetrics, fontReadU8, fontReadU16, fontReadI16, fontReadU32 from font
+
+# ═══════════════════════════════════════════════════════
+# GlyphMask Entity
+# ═══════════════════════════════════════════════════════
+
+entity GlyphMask:
+    width:      int,
+    height:     int,
+    bearingX:   int,
+    bearingY:   int,
+    advance:    int,
+    byteCount:  int,
+    data:       ptr
+end.
+
+func freeGlyphMask(m: &GlyphMask):
+    if (m.data as int) != 0 do
+        free(m.data)
+        m.data = null as ptr
+        m.width = 0
+        m.height = 0
+        m.byteCount = 0
+    end
+end.
+
+# ═══════════════════════════════════════════════════════
+# Outline Point Buffer
+# ═══════════════════════════════════════════════════════
+
+entity GlyphOutline:
+    numPoints:   int,
+    numContours: int,
+    pointsX:     ptr,
+    pointsY:     ptr,
+    onCurve:     ptr,
+    endPoints:   ptr
+end.
+
+func freeGlyphOutline(o: &GlyphOutline):
+    if (o.pointsX as int) != 0 do free(o.pointsX) end
+    if (o.pointsY as int) != 0 do free(o.pointsY) end
+    if (o.onCurve as int) != 0 do free(o.onCurve) end
+    if (o.endPoints as int) != 0 do free(o.endPoints) end
+    o.pointsX = null as ptr
+    o.pointsY = null as ptr
+    o.onCurve = null as ptr
+    o.endPoints = null as ptr
+    o.numPoints = 0
+    o.numContours = 0
+end.
+
+entity FlattenedOutline:
+    numPoints:   int,
+    numContours: int,
+    pointsX:     ptr,
+    pointsY:     ptr,
+    endPoints:   ptr
+end.
+
+func freeFlattenedOutline(o: &FlattenedOutline):
+    if (o.pointsX as int) != 0 do free(o.pointsX) end
+    if (o.pointsY as int) != 0 do free(o.pointsY) end
+    if (o.endPoints as int) != 0 do free(o.endPoints) end
+    o.pointsX = null as ptr
+    o.pointsY = null as ptr
+    o.endPoints = null as ptr
+    o.numPoints = 0
+    o.numContours = 0
+end.
+
+# ═══════════════════════════════════════════════════════
+# TrueType Simple Glyph Outline Extraction
+# ═══════════════════════════════════════════════════════
+
+func extractSimpleGlyph(f: &Font, glyphOffset: int, numContours: int, glyphEnd: int) -> Result:
+    let data = f.data
+    let len = f.byteLen
+    var pos = glyphOffset + 10
+
+    if pos + numContours * 2 > glyphEnd || pos + numContours * 2 > len do
+        out Failure("truncated simple glyph: contour end points exceed boundary")
+    end
+
+    let endPts = alloc_zeroed(numContours * 8) as ptr
+    let epPtr = endPts as int
+    var maxEndPt = 0
+    var ci = 0
+    when ci < numContours loop
+        let ep = fontReadU16(data, len, pos)
+        native_write_i64(epPtr, ci * 8, ep)
+        if ep > maxEndPt do maxEndPt = ep end
+        pos = pos + 2
+        ci = ci + 1
+    end
+
+    let numPoints = maxEndPt + 1
+    if numPoints <= 0 || numPoints > 65535 do
+        free(endPts)
+        out Failure("invalid glyph point count in simple glyph")
+    end
+
+    if pos + 2 > glyphEnd || pos + 2 > len do
+        free(endPts)
+        out Failure("truncated simple glyph: instruction length exceeds boundary")
+    end
+
+    # Skip instructions
+    let instructionLen = fontReadU16(data, len, pos)
+    pos = pos + 2 + instructionLen
+    if pos > glyphEnd || pos > len do
+        free(endPts)
+        out Failure("truncated simple glyph: instructions exceed boundary")
+    end
+
+    # Read point flags
+    let flags = alloc_zeroed(numPoints) as ptr
+    let flPtr = flags as int
+    var ptIdx = 0
+    when ptIdx < numPoints loop
+        if pos >= glyphEnd || pos >= len do
+            free(flags)
+            free(endPts)
+            out Failure("truncated simple glyph: flags exceed boundary")
+        end
+        let flagByte = fontReadU8(data, len, pos)
+        pos = pos + 1
+        native_write_u8(flPtr, ptIdx, flagByte)
+        ptIdx = ptIdx + 1
+
+        # Check REPEAT flag (0x08)
+        if (flagByte bit_and 0x08) != 0 do
+            if pos >= glyphEnd || pos >= len do
+                free(flags)
+                free(endPts)
+                out Failure("truncated simple glyph: repeat count exceeds boundary")
+            end
+            let repeatCount = fontReadU8(data, len, pos)
+            pos = pos + 1
+            var r = 0
+            when r < repeatCount & ptIdx < numPoints loop
+                native_write_u8(flPtr, ptIdx, flagByte)
+                ptIdx = ptIdx + 1
+                r = r + 1
+            end
+        end
+    end
+
+    let ptsX = alloc_zeroed(numPoints * 8) as ptr
+    let ptsY = alloc_zeroed(numPoints * 8) as ptr
+    let onC  = alloc_zeroed(numPoints * 8) as ptr
+    let pxPtr = ptsX as int
+    let pyPtr = ptsY as int
+    let ocPtr = onC as int
+
+    # Read X coordinates (delta encoded)
+    var curX = 0
+    var pi = 0
+    when pi < numPoints loop
+        let fl = native_read_u8(flPtr, pi)
+        let isOnCurve = (fl bit_and 0x01) != 0
+        var ocVal = 0
+        if isOnCurve do ocVal = 1 end
+        native_write_i64(ocPtr, pi * 8, ocVal)
+
+        let isShort = (fl bit_and 0x02) != 0
+        let isSameOrPos = (fl bit_and 0x10) != 0
+
+        if isShort do
+            if pos >= glyphEnd || pos >= len do
+                free(ptsX); free(ptsY); free(onC); free(flags); free(endPts)
+                out Failure("truncated simple glyph: X coordinate byte exceeds boundary")
+            end
+            let dxVal = fontReadU8(data, len, pos)
+            pos = pos + 1
+            if isSameOrPos do
+                curX = curX + dxVal
+            else
+                curX = curX - dxVal
+            end
+        else
+            if !isSameOrPos do
+                if pos + 2 > glyphEnd || pos + 2 > len do
+                    free(ptsX); free(ptsY); free(onC); free(flags); free(endPts)
+                    out Failure("truncated simple glyph: X coordinate word exceeds boundary")
+                end
+                let dxVal = fontReadI16(data, len, pos)
+                pos = pos + 2
+                curX = curX + dxVal
+            end
+        end
+        native_write_i64(pxPtr, pi * 8, curX)
+        pi = pi + 1
+    end
+
+    # Read Y coordinates (delta encoded)
+    var curY = 0
+    pi = 0
+    when pi < numPoints loop
+        let fl = native_read_u8(flPtr, pi)
+        let isShort = (fl bit_and 0x04) != 0
+        let isSameOrPos = (fl bit_and 0x20) != 0
+
+        if isShort do
+            if pos >= glyphEnd || pos >= len do
+                free(ptsX); free(ptsY); free(onC); free(flags); free(endPts)
+                out Failure("truncated simple glyph: Y coordinate byte exceeds boundary")
+            end
+            let dyVal = fontReadU8(data, len, pos)
+            pos = pos + 1
+            if isSameOrPos do
+                curY = curY + dyVal
+            else
+                curY = curY - dyVal
+            end
+        else
+            if !isSameOrPos do
+                if pos + 2 > glyphEnd || pos + 2 > len do
+                    free(ptsX); free(ptsY); free(onC); free(flags); free(endPts)
+                    out Failure("truncated simple glyph: Y coordinate word exceeds boundary")
+                end
+                let dyVal = fontReadI16(data, len, pos)
+                pos = pos + 2
+                curY = curY + dyVal
+            end
+        end
+        native_write_i64(pyPtr, pi * 8, curY)
+        pi = pi + 1
+    end
+
+    free(flags)
+
+    out Success(GlyphOutline (
+        numPoints: numPoints,
+        numContours: numContours,
+        pointsX: ptsX,
+        pointsY: ptsY,
+        onCurve: onC,
+        endPoints: endPts
+    ))
+end.
+
+# ═══════════════════════════════════════════════════════
+# TrueType Composite Glyph Outline Extraction
+# ═══════════════════════════════════════════════════════
+
+func extractCompositeGlyph(f: &Font, glyphOffset: int, depth: int) -> Result:
+    if depth > 8 do
+        out Failure("composite glyph recursion depth exceeded")
+    end
+    let data = f.data
+    let len = f.byteLen
+    var pos = glyphOffset + 10
+
+    let maxCap = 65536
+    let maxContours = 65536
+    let pxBuf = alloc_zeroed(maxCap * 8) as ptr
+    let pyBuf = alloc_zeroed(maxCap * 8) as ptr
+    let ocBuf = alloc_zeroed(maxCap * 8) as ptr
+    let epBuf = alloc_zeroed(maxContours * 8) as ptr
+
+    var outOutline = GlyphOutline (
+        numPoints: 0,
+        numContours: 0,
+        pointsX: pxBuf,
+        pointsY: pyBuf,
+        onCurve: ocBuf,
+        endPoints: epBuf
+    )
+
+    var moreComponents = 1
+    when moreComponents != 0 loop
+        if pos + 4 > len do
+            freeGlyphOutline(&outOutline)
+            out Failure("unexpected EOF reading composite glyph header")
+        end
+        let flags = fontReadU16(data, len, pos)
+        let compGlyph = fontReadU16(data, len, pos + 2)
+        pos = pos + 4
+
+        if (flags bit_and 0x0020) == 0 do
+            moreComponents = 0
+        end
+
+        var isXyValues = (flags bit_and 0x0002) != 0
+        var isWords = (flags bit_and 0x0001) != 0
+
+        var arg1 = 0
+        var arg2 = 0
+        if isWords do
+            if isXyValues do
+                arg1 = fontReadI16(data, len, pos)
+                arg2 = fontReadI16(data, len, pos + 2)
+            else
+                arg1 = fontReadU16(data, len, pos)
+                arg2 = fontReadU16(data, len, pos + 2)
+            end
+            pos = pos + 4
+        else
+            if isXyValues do
+                var b1 = fontReadU8(data, len, pos)
+                if (b1 bit_and 0x80) != 0 do b1 = b1 - 256 end
+                arg1 = b1
+                var b2 = fontReadU8(data, len, pos + 1)
+                if (b2 bit_and 0x80) != 0 do b2 = b2 - 256 end
+                arg2 = b2
+            else
+                arg1 = fontReadU8(data, len, pos)
+                arg2 = fontReadU8(data, len, pos + 1)
+            end
+            pos = pos + 2
+        end
+
+        # OpenType 2x2 Affine Matrix:
+        # [x'] = [xScale  scale10] [x] + [dx]
+        # [y'] = [scale01 yScale ] [y] + [dy]
+        var xScale  = 16384
+        var scale01 = 0
+        var scale10 = 0
+        var yScale  = 16384
+
+        if (flags bit_and 0x0008) != 0 do
+            # WE_HAVE_A_SCALE (1 i16 value)
+            let s = fontReadI16(data, len, pos)
+            xScale = s
+            yScale = s
+            pos = pos + 2
+        eif (flags bit_and 0x0040) != 0 do
+            # WE_HAVE_AN_X_AND_Y_SCALE (2 i16 values)
+            xScale = fontReadI16(data, len, pos)
+            yScale = fontReadI16(data, len, pos + 2)
+            pos = pos + 4
+        eif (flags bit_and 0x0080) != 0 do
+            # WE_HAVE_A_TWO_BY_TWO (4 i16 values: xScale, scale01, scale10, yScale)
+            xScale  = fontReadI16(data, len, pos)
+            scale01 = fontReadI16(data, len, pos + 2)
+            scale10 = fontReadI16(data, len, pos + 4)
+            yScale  = fontReadI16(data, len, pos + 6)
+            pos = pos + 8
+        end
+
+        let childRes = extractGlyphOutline(f, compGlyph, depth + 1)
+        if isFailure(childRes) do
+            freeGlyphOutline(&outOutline)
+            out childRes
+        end
+        var child: GlyphOutline = unwrap(childRes)
+
+        var dx = 0
+        var dy = 0
+        if isXyValues do
+            dx = arg1
+            dy = arg2
+        else
+            # Point attachment: arg1 is parent point index, arg2 is child point index
+            let parentPtIdx = arg1
+            let childPtIdx = arg2
+            if parentPtIdx < 0 || parentPtIdx >= outOutline.numPoints || childPtIdx < 0 || childPtIdx >= child.numPoints do
+                freeGlyphOutline(&child)
+                freeGlyphOutline(&outOutline)
+                out Failure("invalid point attachment index in composite glyph")
+            end
+
+            let parentX = native_read_i64(outOutline.pointsX as int, parentPtIdx * 8)
+            let parentY = native_read_i64(outOutline.pointsY as int, parentPtIdx * 8)
+            let childX = native_read_i64(child.pointsX as int, childPtIdx * 8)
+            let childY = native_read_i64(child.pointsY as int, childPtIdx * 8)
+
+            let transformedChildX = (xScale * childX + scale10 * childY) / 16384
+            let transformedChildY = (scale01 * childX + yScale * childY) / 16384
+
+            dx = parentX - transformedChildX
+            dy = parentY - transformedChildY
+        end
+
+        if child.numPoints > 0 do
+            if outOutline.numPoints + child.numPoints > maxCap || outOutline.numContours + child.numContours > maxContours do
+                freeGlyphOutline(&child)
+                freeGlyphOutline(&outOutline)
+                out Failure("composite glyph exceeded maximum point/contour capacity")
+            end
+
+            let pxP = outOutline.pointsX as int
+            let pyP = outOutline.pointsY as int
+            let ocP = outOutline.onCurve as int
+            let epP = outOutline.endPoints as int
+
+            let cPxP = child.pointsX as int
+            let cPyP = child.pointsY as int
+            let cOcP = child.onCurve as int
+            let cEpP = child.endPoints as int
+
+            var pi = 0
+            when pi < child.numPoints loop
+                let cx = native_read_i64(cPxP, pi * 8)
+                let cy = native_read_i64(cPyP, pi * 8)
+                let onC = native_read_i64(cOcP, pi * 8)
+
+                # Correct OpenType affine transformation
+                let tx = (xScale * cx + scale10 * cy) / 16384 + dx
+                let ty = (scale01 * cx + yScale * cy) / 16384 + dy
+
+                let dstPt = outOutline.numPoints + pi
+                native_write_i64(pxP, dstPt * 8, tx)
+                native_write_i64(pyP, dstPt * 8, ty)
+                native_write_i64(ocP, dstPt * 8, onC)
+                pi = pi + 1
+            end
+
+            var ci = 0
+            when ci < child.numContours loop
+                let ep = native_read_i64(cEpP, ci * 8)
+                let dstC = outOutline.numContours + ci
+                native_write_i64(epP, dstC * 8, outOutline.numPoints + ep)
+                ci = ci + 1
+            end
+
+            outOutline.numPoints = outOutline.numPoints + child.numPoints
+            outOutline.numContours = outOutline.numContours + child.numContours
+        end
+        freeGlyphOutline(&child)
+    end
+
+    out Success(outOutline)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Unified Glyph Outline Extraction
+# ═══════════════════════════════════════════════════════
+
+func extractGlyphOutline(f: &Font, glyphId: int, depth: int) -> Result:
+    if depth > 8 do
+        out Failure("composite glyph recursion depth exceeded")
+    end
+    if glyphId < 0 || glyphId >= f.numGlyphs || (f.data as int) == 0 do
+        out Failure("invalid glyph index in outline extraction")
+    end
+
+    var gOff = 0
+    var nextOff = 0
+    if f.locaFormat == 0 do
+        gOff = fontReadU16(f.data, f.byteLen, f.locaOffset + glyphId * 2) * 2
+        nextOff = fontReadU16(f.data, f.byteLen, f.locaOffset + (glyphId + 1) * 2) * 2
+    else
+        gOff = fontReadU32(f.data, f.byteLen, f.locaOffset + glyphId * 4)
+        nextOff = fontReadU32(f.data, f.byteLen, f.locaOffset + (glyphId + 1) * 4)
+    end
+
+    if gOff == nextOff || f.glyfOffset == 0 do
+        out Success(GlyphOutline (
+            numPoints: 0,
+            numContours: 0,
+            pointsX: null as ptr,
+            pointsY: null as ptr,
+            onCurve: null as ptr,
+            endPoints: null as ptr
+        ))
+    end
+
+    let glyphLen = nextOff - gOff
+    if glyphLen < 10 do
+        out Failure("truncated glyph header")
+    end
+
+    let actualGlyph = f.glyfOffset + gOff
+    let glyphEnd = actualGlyph + glyphLen
+    if glyphEnd > f.byteLen do
+        out Failure("glyph offset exceeds font data boundary")
+    end
+
+    let numContours = fontReadI16(f.data, f.byteLen, actualGlyph)
+
+    if numContours > 0 do
+        out extractSimpleGlyph(f, actualGlyph, numContours, glyphEnd)
+    eif numContours < 0 do
+        out extractCompositeGlyph(f, actualGlyph, depth)
+    else
+        out Success(GlyphOutline (
+            numPoints: 0,
+            numContours: 0,
+            pointsX: null as ptr,
+            pointsY: null as ptr,
+            onCurve: null as ptr,
+            endPoints: null as ptr
+        ))
+    end
+end.
+
+# ═══════════════════════════════════════════════════════
+# Quadratic Bézier Flattening (General TrueType Contours)
+# ═══════════════════════════════════════════════════════
+
+func flattenGlyphOutline(outline: &GlyphOutline) -> FlattenedOutline:
+    if outline.numPoints <= 0 || outline.numContours <= 0 do
+        out FlattenedOutline (
+            numPoints: 0,
+            numContours: 0,
+            pointsX: null as ptr,
+            pointsY: null as ptr,
+            endPoints: null as ptr
+        )
+    end
+
+    let maxFlatPts = outline.numPoints * 6 + 64
+    let fPx = alloc_zeroed(maxFlatPts * 8) as ptr
+    let fPy = alloc_zeroed(maxFlatPts * 8) as ptr
+    let fEp = alloc_zeroed(outline.numContours * 8) as ptr
+
+    let fPxP = fPx as int
+    let fPyP = fPy as int
+    let fEpP = fEp as int
+
+    let pxPtr = outline.pointsX as int
+    let pyPtr = outline.pointsY as int
+    let ocPtr = outline.onCurve as int
+    let epPtr = outline.endPoints as int
+
+    var totalFlat = 0
+    var cIdx = 0
+    var startPt = 0
+    when cIdx < outline.numContours loop
+        let endPt = native_read_i64(epPtr, cIdx * 8)
+        let contourLen = endPt - startPt + 1
+        if contourLen >= 2 do
+            # 1. Expand contour: insert implied on-curve midpoints between adjacent off-curve points
+            let maxExp = contourLen * 2 + 8
+            let expX = alloc_zeroed(maxExp * 8) as ptr
+            let expY = alloc_zeroed(maxExp * 8) as ptr
+            let expOn = alloc_zeroed(maxExp * 8) as ptr
+            let expXP = expX as int
+            let expYP = expY as int
+            let expOnP = expOn as int
+
+            var expCount = 0
+            var i = 0
+            when i < contourLen loop
+                let curPt = startPt + i
+                let cx = native_read_i64(pxPtr, curPt * 8)
+                let cy = native_read_i64(pyPtr, curPt * 8)
+                let con = native_read_i64(ocPtr, curPt * 8)
+
+                native_write_i64(expXP, expCount * 8, cx)
+                native_write_i64(expYP, expCount * 8, cy)
+                native_write_i64(expOnP, expCount * 8, con)
+                expCount = expCount + 1
+
+                let nextPt = startPt + ((i + 1) mod contourLen)
+                let nx = native_read_i64(pxPtr, nextPt * 8)
+                let ny = native_read_i64(pyPtr, nextPt * 8)
+                let non = native_read_i64(ocPtr, nextPt * 8)
+
+                if con == 0 & non == 0 do
+                    # Insert implied on-curve midpoint
+                    native_write_i64(expXP, expCount * 8, (cx + nx) / 2)
+                    native_write_i64(expYP, expCount * 8, (cy + ny) / 2)
+                    native_write_i64(expOnP, expCount * 8, 1)
+                    expCount = expCount + 1
+                end
+                i = i + 1
+            end
+
+            # 2. Find first on-curve point in expanded contour
+            var startOn = 0
+            when startOn < expCount & native_read_i64(expOnP, startOn * 8) == 0 loop
+                startOn = startOn + 1
+            end
+
+            let startVertexX = native_read_i64(expXP, startOn * 8)
+            let startVertexY = native_read_i64(expYP, startOn * 8)
+
+            native_write_i64(fPxP, totalFlat * 8, startVertexX)
+            native_write_i64(fPyP, totalFlat * 8, startVertexY)
+            totalFlat = totalFlat + 1
+
+            var currX = startVertexX
+            var currY = startVertexY
+
+            var step = 1
+            when step <= expCount loop
+                let idx = (startOn + step) mod expCount
+                let pOn = native_read_i64(expOnP, idx * 8)
+
+                if pOn != 0 do
+                    # Next point is ON-curve: straight line
+                    let endX = native_read_i64(expXP, idx * 8)
+                    let endY = native_read_i64(expYP, idx * 8)
+                    if idx != startOn do
+                        native_write_i64(fPxP, totalFlat * 8, endX)
+                        native_write_i64(fPyP, totalFlat * 8, endY)
+                        totalFlat = totalFlat + 1
+                    end
+                    currX = endX
+                    currY = endY
+                    step = step + 1
+                else
+                    # Point idx is OFF-curve control point; next point is guaranteed ON-curve
+                    let ctrlX = native_read_i64(expXP, idx * 8)
+                    let ctrlY = native_read_i64(expYP, idx * 8)
+                    let nextIdx = (startOn + step + 1) mod expCount
+                    let endX = native_read_i64(expXP, nextIdx * 8)
+                    let endY = native_read_i64(expYP, nextIdx * 8)
+
+                    # Subdivide quadratic Bézier into 4 segments
+                    let qx1 = (9 * currX + 6 * ctrlX + endX) / 16
+                    let qy1 = (9 * currY + 6 * ctrlY + endY) / 16
+                    native_write_i64(fPxP, totalFlat * 8, qx1)
+                    native_write_i64(fPyP, totalFlat * 8, qy1)
+                    totalFlat = totalFlat + 1
+
+                    let qx2 = (currX + 2 * ctrlX + endX) / 4
+                    let qy2 = (currY + 2 * ctrlY + endY) / 4
+                    native_write_i64(fPxP, totalFlat * 8, qx2)
+                    native_write_i64(fPyP, totalFlat * 8, qy2)
+                    totalFlat = totalFlat + 1
+
+                    let qx3 = (currX + 6 * ctrlX + 9 * endX) / 16
+                    let qy3 = (currY + 6 * ctrlY + 9 * endY) / 16
+                    native_write_i64(fPxP, totalFlat * 8, qx3)
+                    native_write_i64(fPyP, totalFlat * 8, qy3)
+                    totalFlat = totalFlat + 1
+
+                    if nextIdx != startOn do
+                        native_write_i64(fPxP, totalFlat * 8, endX)
+                        native_write_i64(fPyP, totalFlat * 8, endY)
+                        totalFlat = totalFlat + 1
+                    end
+                    currX = endX
+                    currY = endY
+                    step = step + 2
+                end
+            end
+
+            free(expX)
+            free(expY)
+            free(expOn)
+        end
+
+        native_write_i64(fEpP, cIdx * 8, totalFlat - 1)
+        startPt = endPt + 1
+        cIdx = cIdx + 1
+    end
+
+    out FlattenedOutline (
+        numPoints: totalFlat,
+        numContours: outline.numContours,
+        pointsX: fPx,
+        pointsY: fPy,
+        endPoints: fEp
+    )
+end.
+
+# ═══════════════════════════════════════════════════════
+# Glyph Rasterization (4x4 Supersampled Antialiased Mask)
+# ═══════════════════════════════════════════════════════
+
+func rasterizeGlyph(f: &Font, glyphId: int, pixelSize: int) -> Result:
+    if glyphId < 0 || glyphId >= f.numGlyphs || (f.data as int) == 0 do
+        out Failure("invalid glyph index")
+    end
+    if pixelSize <= 0 do
+        out Failure("pixel size must be positive")
+    end
+
+    let gm = glyphMetrics(f, glyphId)
+    let advance = (gm.advanceWidth * pixelSize) / f.unitsPerEm
+
+    let outlineRes = extractGlyphOutline(f, glyphId, 0)
+    if isFailure(outlineRes) do
+        out outlineRes
+    end
+    var outline: GlyphOutline = unwrap(outlineRes)
+
+    if outline.numPoints <= 0 || outline.numContours <= 0 do
+        freeGlyphOutline(&outline)
+        out Success(GlyphMask (
+            width: 0,
+            height: 0,
+            bearingX: (gm.leftSideBearing * pixelSize) / f.unitsPerEm,
+            bearingY: (gm.yMax * pixelSize) / f.unitsPerEm,
+            advance: advance,
+            byteCount: 0,
+            data: null as ptr
+        ))
+    end
+
+    let bearingX = (gm.leftSideBearing * pixelSize) / f.unitsPerEm
+    let bearingY = (gm.yMax * pixelSize) / f.unitsPerEm
+
+    let rawW = ((gm.xMax - gm.xMin) * pixelSize) / f.unitsPerEm
+    let rawH = ((gm.yMax - gm.yMin) * pixelSize) / f.unitsPerEm
+    let maskWidth = max(1, rawW + 2)
+    let maskHeight = max(1, rawH + 2)
+    let byteCount = maskWidth * maskHeight
+    let maskBuf = alloc_zeroed(byteCount) as ptr
+    let mbPtr = maskBuf as int
+
+    var flat = flattenGlyphOutline(&outline)
+    freeGlyphOutline(&outline)
+
+    if flat.numPoints >= 2 do
+        let subH = maskHeight * 4
+        let subW = maskWidth * 4
+
+        let subPtsX = alloc_zeroed(flat.numPoints * 8) as ptr
+        let subPtsY = alloc_zeroed(flat.numPoints * 8) as ptr
+        let spxP = subPtsX as int
+        let spyP = subPtsY as int
+
+        let fpxP = flat.pointsX as int
+        let fpyP = flat.pointsY as int
+        let fepP = flat.endPoints as int
+
+        var vi = 0
+        when vi < flat.numPoints loop
+            let gx = native_read_i64(fpxP, vi * 8)
+            let gy = native_read_i64(fpyP, vi * 8)
+            let sx = ((gx - gm.xMin) * pixelSize * 4) / f.unitsPerEm
+            let sy = ((gm.yMax - gy) * pixelSize * 4) / f.unitsPerEm
+            native_write_i64(spxP, vi * 8, sx)
+            native_write_i64(spyP, vi * 8, sy)
+            vi = vi + 1
+        end
+
+        let accBuf = alloc_zeroed(byteCount) as ptr
+        let abPtr = accBuf as int
+
+        let nodeCap = flat.numPoints * 2 + 64
+        let scanNodes = alloc_zeroed(nodeCap * 8) as ptr
+        let snPtr = scanNodes as int
+
+        var scanY = 0
+        when scanY < subH loop
+            let pixelY = scanY / 4
+            var nodeCount = 0
+
+            var cIdx = 0
+            var startPt = 0
+            when cIdx < flat.numContours loop
+                let endPt = native_read_i64(fepP, cIdx * 8)
+                if endPt >= startPt do
+                    var prevPt = endPt
+                    var pIdx = startPt
+                    when pIdx <= endPt loop
+                        let x0 = native_read_i64(spxP, prevPt * 8)
+                        let y0 = native_read_i64(spyP, prevPt * 8)
+                        let x1 = native_read_i64(spxP, pIdx * 8)
+                        let y1 = native_read_i64(spyP, pIdx * 8)
+
+                        var matched = false
+                        if (y0 <= scanY & y1 > scanY) || (y1 <= scanY & y0 > scanY) do
+                            matched = true
+                        end
+
+                        if matched do
+                            let interX = x0 + ((scanY - y0) * (x1 - x0)) / (y1 - y0)
+                            if nodeCount < nodeCap do
+                                native_write_i64(snPtr, nodeCount * 8, interX)
+                                nodeCount = nodeCount + 1
+                            end
+                        end
+
+                        prevPt = pIdx
+                        pIdx = pIdx + 1
+                    end
+                end
+                startPt = endPt + 1
+                cIdx = cIdx + 1
+            end
+
+            # Sort nodes ascending
+            var s1 = 0
+            when s1 < nodeCount - 1 loop
+                var s2 = 0
+                when s2 < nodeCount - 1 - s1 loop
+                    let vA = native_read_i64(snPtr, s2 * 8)
+                    let vB = native_read_i64(snPtr, (s2 + 1) * 8)
+                    if vA > vB do
+                        native_write_i64(snPtr, s2 * 8, vB)
+                        native_write_i64(snPtr, (s2 + 1) * 8, vA)
+                    end
+                    s2 = s2 + 1
+                end
+                s1 = s1 + 1
+            end
+
+            # Fill horizontal spans
+            var pairIdx = 0
+            when pairIdx < nodeCount - 1 loop
+                let spanX0 = max(0, native_read_i64(snPtr, pairIdx * 8))
+                let spanX1 = min(subW - 1, native_read_i64(snPtr, (pairIdx + 1) * 8))
+                if spanX0 <= spanX1 do
+                    var sx = spanX0
+                    when sx <= spanX1 loop
+                        let px = sx / 4
+                        if px >= 0 & px < maskWidth do
+                            let cell = pixelY * maskWidth + px
+                            let curC = native_read_u8(abPtr, cell)
+                            if curC < 16 do
+                                native_write_u8(abPtr, cell, curC + 1)
+                            end
+                        end
+                        sx = sx + 1
+                    end
+                end
+                pairIdx = pairIdx + 2
+            end
+
+            scanY = scanY + 1
+        end
+
+        # Resolve 4x4 coverage (0..16) to 8-bit grayscale (0..255)
+        var pi = 0
+        when pi < byteCount loop
+            let c = native_read_u8(abPtr, pi)
+            if c >= 16 do
+                native_write_u8(mbPtr, pi, 255)
+            eif c > 0 do
+                native_write_u8(mbPtr, pi, (c * 255) / 16)
+            end
+            pi = pi + 1
+        end
+
+        free(scanNodes)
+        free(accBuf)
+        free(subPtsX)
+        free(subPtsY)
+    end
+
+    freeFlattenedOutline(&flat)
+
+    out Success(GlyphMask (
+        width: maskWidth,
+        height: maskHeight,
+        bearingX: bearingX,
+        bearingY: bearingY,
+        advance: advance,
+        byteCount: byteCount,
+        data: maskBuf
+    ))
+end.
+
+export GlyphMask, freeGlyphMask, rasterizeGlyph

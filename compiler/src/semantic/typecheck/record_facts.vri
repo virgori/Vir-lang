@@ -1,0 +1,459 @@
+##
+ * compiler/src/semantic/typecheck/record_facts.vri — Pass 6 Canonical TypeId Fact Recorder
+ * =========================================================================================
+ * VIRC-ISS-0121: Captures canonical structural TypeIds and operator dispatch modes
+ * for every declaration, binding, and expression while Pass 6 lexical scopes are live.
+ ##
+
+include typecheck_context
+include typecheck_compatibility
+include typecheck_lookup
+include typecheck_type_str
+include typecheck_inference
+include typecheck_tensor
+include binding_identity
+include sem_facts
+include sem_types_intern
+
+func pass6_resolve_kind_hint(ref symbols: SymbolTable, ref scopes: ScopeTree, type_str: &string, fallback: TypeKind) -> TypeKind:
+    if (type_str as i64) == 0 || fat_str_len(type_str) == 0 do out fallback end
+    let k = pass6_resolve_ffi_type(type_str)
+    if k != TypeKind.Void do out k end
+    var resolved = fallback
+    arena:
+        let unw = typecheck_unwrap_type_name_arena(type_str)
+            base = typecheck_extract_base_name_arena(unw)
+        if pass6_find_enum_ast(symbols, scopes, base) != 0 do
+            resolved = TypeKind.Enum
+        eif pass6_find_entity_ast(symbols, scopes, base) != 0 do
+            resolved = TypeKind.Entity
+        end
+    end
+    out resolved
+end.
+
+func pass6_record_decl_fact(ref symbols: SymbolTable, ref scopes: ScopeTree, decl: &AstNode, type_str: &string, kind_hint: TypeKind, init_expr: &AstNode) -> i64:
+    if (decl as i64) == 0 do out SEM_TID_UNRESOLVED end
+    var tid: i64 = SEM_TID_UNRESOLVED
+    if (type_str as i64) != 0 do
+        if fat_str_len(type_str) > 0 do
+            let kh = pass6_resolve_kind_hint(symbols, scopes, type_str, kind_hint)
+            tid = sem_type_intern_str(type_str, kh)
+        end
+    end
+    if tid <= 0 & (init_expr as i64) != 0 do
+        tid = sem_node_tid(init_expr)
+    end
+    if tid <= 0 & kind_hint != TypeKind.Void do
+        tid = sem_type_intern_from_kind(kind_hint)
+    end
+    if tid <= 0 do
+        tid = SEM_TID_INT
+    end
+    sem_binding_set(decl, tid)
+    out tid
+end.
+
+func pass6_record_for_range_binding(ref symbols: SymbolTable, ref scopes: ScopeTree, node: &AstNode):
+    if (node as i64) == 0 do out end
+    let nc = vec_len_rt(node.children)
+    if nc >= 3 do
+        sem_binding_set(node, SEM_TID_INT)
+    eif nc == 2 do
+        let iter_expr = vec_get_rt(node.children, 0) as AstNode
+            iter_tid = sem_node_tid(iter_expr)
+        var elem_tid = sem_type_elem(sem_type_unwrap_ref(iter_tid))
+        if elem_tid <= 0 do elem_tid = SEM_TID_INT end
+        sem_binding_set(node, elem_tid)
+    end
+end.
+
+func pass6_lookup_var_tid(ref symbols: SymbolTable, ref scopes: ScopeTree, var_name: &string) -> i64:
+    if (var_name as i64) == 0 || fat_str_len(var_name) == 0 do out SEM_TID_UNRESOLVED end
+    if g_pass6_current_entity_name != 0 & fat_cstr_eq(var_name, "this") == 1 do
+        out sem_type_intern_str(g_pass6_current_entity_name as string, TypeKind.Entity)
+    end
+    let sid = pass6_lookup_chain(symbols, scopes, scope_current_id(scopes), var_name)
+    if sid >= 0 do
+        let sym = pass6_symbol_at(symbols, sid) as SymbolNode
+        if (sym as i64) != 0 do
+            if sym.ast_id != 0 do
+                let btid = sem_binding_tid(sym.ast_id as AstNode)
+                if btid > 0 do out btid end
+                let decl_node = sym.ast_id as AstNode
+                if fat_str_len(decl_node.name2) > 0 do
+                    out sem_type_intern_str(decl_node.name2, pass6_resolve_kind_hint(symbols, scopes, decl_node.name2, sym.type_id as TypeKind))
+                end
+            end
+            if sym.type_id != 0 do
+                let ktid = sem_type_intern_from_kind(sym.type_id as TypeKind)
+                if ktid > 0 do out ktid end
+            end
+        end
+    end
+    let vts = pass6_get_var_type(var_name)
+    if (vts as i64) != 0 do
+        if fat_str_len(vts) > 0 do
+            out sem_type_intern_str(vts, pass6_resolve_kind_hint(symbols, scopes, vts, TypeKind.Void))
+        end
+    end
+    out SEM_TID_UNRESOLVED
+end.
+
+func pass6_record_node_fact(ref symbols: SymbolTable, ref scopes: ScopeTree, node: &AstNode) -> i64:
+    if (node as i64) == 0 do out SEM_TID_UNRESOLVED end
+    let nt = node.node_type
+
+    # Fast paths for literals
+    if nt == AstType.LiteralInt || nt == AstType.SizeofExpr do
+        sem_node_set(node, SEM_TID_INT)
+        out SEM_TID_INT
+    end
+    if nt == AstType.LiteralFloat || nt == AstType.PercentExpr do
+        sem_node_set(node, SEM_TID_F64)
+        out SEM_TID_F64
+    end
+    if nt == AstType.LiteralBool do
+        sem_node_set(node, SEM_TID_BOOL)
+        out SEM_TID_BOOL
+    end
+    if nt == AstType.LiteralStr || nt == AstType.InterpExpr do
+        sem_node_set(node, SEM_TID_STRING)
+        out SEM_TID_STRING
+    end
+    if nt == AstType.LiteralNone do
+        sem_node_set(node, SEM_TID_NONE)
+        out SEM_TID_NONE
+    end
+    if nt == AstType.DictLiteral do
+        sem_node_set(node, SEM_TID_DICT)
+        out SEM_TID_DICT
+    end
+
+    # Identifier — resolve method-body bindings and read canonical BindingId fact first
+    if nt == AstType.Identifier do
+        if g_pass6_current_entity_name != 0 do
+            if fat_cstr_eq(node.name, "this") == 1 do
+                let this_tid = sem_type_intern_str(g_pass6_current_entity_name as string, TypeKind.Entity)
+                sem_node_set(node, this_tid)
+                out this_tid
+            end
+            if bindingDeclaration(node) == 0 do
+                let m_sid = pass6_lookup_chain(symbols, scopes, scope_current_id(scopes), node.name)
+                if m_sid >= 0 do
+                    let m_sym = pass6_symbol_at(symbols, m_sid) as SymbolNode
+                    if (m_sym as i64) != 0 do
+                        if m_sym.ast_id != 0 do
+                            bindingResolve(node, m_sym.ast_id as AstNode)
+                        end
+                    end
+                end
+            end
+        end
+        let btid = sem_binding_tid(node)
+        if btid > 0 do
+            sem_node_set(node, btid)
+            out btid
+        end
+        var s_t = pass6_get_expr_type_str(symbols, scopes, node)
+        var tid = SEM_TID_UNRESOLVED
+        if fat_str_len(s_t) > 0 do
+            tid = sem_type_intern_str(s_t, pass6_resolve_kind_hint(symbols, scopes, s_t, TypeKind.Void))
+        else
+            s_t = pass6_get_receiver_entity_name(symbols, scopes, node)
+            if fat_str_len(s_t) > 0 do
+                tid = sem_type_intern_str(s_t, TypeKind.Entity)
+            else
+                let k_t = pass6_infer_type(symbols, scopes, node)
+                if k_t == TypeKind.Array do
+                    tid = sem_type_intern_array(SEM_TID_INT)
+                eif k_t != TypeKind.Void do
+                    tid = sem_type_intern_from_kind(k_t)
+                end
+            end
+        end
+        if tid <= 0 do tid = SEM_TID_INT end
+        sem_node_set(node, tid)
+        out tid
+    end
+
+    # Binary operators & comparisons — record canonical TypeId AND semantic op_mode!
+    if nt == AstType.BinOp || nt == AstType.Compare do
+        let nc = vec_len_rt(node.children)
+        var l_tid: i64 = SEM_TID_INT
+            r_tid: i64 = SEM_TID_INT
+        if nc >= 2 do
+            l_tid = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+            r_tid = sem_node_tid(vec_get_rt(node.children, 1) as AstNode)
+            if l_tid <= 0 do l_tid = pass6_record_node_fact(symbols, scopes, vec_get_rt(node.children, 0) as AstNode) end
+            if r_tid <= 0 do r_tid = pass6_record_node_fact(symbols, scopes, vec_get_rt(node.children, 1) as AstNode) end
+        end
+        let op_mode = sem_resolve_binop_mode(node.op, l_tid, r_tid)
+        var res_tid: i64 = SEM_TID_INT
+        if nt == AstType.Compare || node.op == OpType.Eq || node.op == OpType.Ne ||
+           node.op == OpType.Gt || node.op == OpType.Lt || node.op == OpType.Ge ||
+           node.op == OpType.Le || node.op == OpType.SafeEq || node.op == OpType.SafeNe ||
+           node.op == OpType.Land || node.op == OpType.Lor || node.op == OpType.PatternOp ||
+           ((node.op == OpType.AndOp || node.op == OpType.OrOp) & sem_type_is_bool(l_tid) & sem_type_is_bool(r_tid)) do
+            res_tid = SEM_TID_BOOL
+        eif op_mode == SEM_OP_TENSOR do
+            if fat_str_len(node.name2) > 0 do
+                res_tid = sem_type_intern_str(node.name2, TypeKind.Tensor)
+            else
+                res_tid = l_tid
+            end
+        eif op_mode == SEM_OP_FLUX do
+            res_tid = l_tid
+        eif op_mode == SEM_OP_STRING do
+            res_tid = SEM_TID_STRING
+        eif op_mode == SEM_OP_F32 do
+            res_tid = SEM_TID_F32
+        eif op_mode == SEM_OP_FLOAT do
+            res_tid = SEM_TID_F64
+        eif node.op == OpType.PowOp & node.int_val == 1 do
+            res_tid = SEM_TID_F64
+        eif op_mode == SEM_OP_UNSIGNED do
+            res_tid = l_tid
+        else
+            res_tid = SEM_TID_INT
+        end
+        sem_node_set_op(node, res_tid, op_mode)
+        out res_tid
+    end
+
+    if nt == AstType.UnaryNot do
+        sem_node_set(node, SEM_TID_BOOL)
+        out SEM_TID_BOOL
+    end
+
+    if nt == AstType.UnaryMinus do
+        var child_tid: i64 = SEM_TID_INT
+        if vec_len_rt(node.children) >= 1 do
+            child_tid = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+            if child_tid <= 0 do child_tid = SEM_TID_INT end
+        end
+        if fat_str_len(node.name2) > 0 & is_tensor_type_str(node.name2) do
+            child_tid = sem_type_intern_str(node.name2, TypeKind.Tensor)
+        end
+        sem_node_set(node, child_tid)
+        out child_tid
+    end
+
+    if nt == AstType.CastExpr do
+        let c_kh = pass6_resolve_kind_hint(symbols, scopes, node.name, TypeKind.Int)
+        let c_tid = sem_type_intern_str(node.name, c_kh)
+        sem_node_set(node, c_tid)
+        out c_tid
+    end
+
+    if nt == AstType.ArrayLiteral do
+        var elem_tid: i64 = SEM_TID_INT
+        if vec_len_rt(node.children) > 0 do
+            let c0_tid = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+            if c0_tid > 0 do elem_tid = c0_tid end
+        end
+        let arr_tid = sem_type_intern_array(elem_tid)
+        sem_node_set(node, arr_tid)
+        out arr_tid
+    end
+
+    if nt == AstType.TupleExpr do
+        let nc = vec_len_rt(node.children)
+        var elem_tids = vec_new_rt()
+            ci = 0
+        when ci < nc loop
+            var et = sem_node_tid(vec_get_rt(node.children, ci) as AstNode)
+            if et <= 0 do et = SEM_TID_INT end
+            elem_tids = vec_push_rt(elem_tids, et)
+            ci = ci + 1
+        end
+        let tup_tid = sem_type_intern_tuple(elem_tids)
+        sem_node_set(node, tup_tid)
+        out tup_tid
+    end
+
+    if nt == AstType.EntityLiteral do
+        var etid: i64 = SEM_TID_UNRESOLVED
+        if fat_str_len(node.name2) > 0 do
+            arena:
+                let ename = fat_str_concat_arena(node.name as i64, fat_str_concat_arena(fat_str_new_arena(" of (") as i64, fat_str_concat_arena(node.name2 as i64, fat_str_new_arena(")") as i64)))
+                etid = sem_type_intern_str(ename as string, TypeKind.Entity)
+            end
+        else
+            etid = sem_type_intern_str(node.name, TypeKind.Entity)
+        end
+        sem_node_set(node, etid)
+        out etid
+    end
+
+    if nt == AstType.EnumConstruct do
+        let etid = sem_type_intern_str(node.name2, TypeKind.Enum)
+        sem_node_set(node, etid)
+        out etid
+    end
+
+    if nt == AstType.EnumAccess do
+        let etid = sem_type_intern_str(node.name, TypeKind.Enum)
+        sem_node_set(node, etid)
+        out etid
+    end
+
+    if nt == AstType.QuantizeExpr do
+        var qstr = node.name2
+        if fat_str_len(qstr) == 0 do qstr = g_pass6_quantized_tensor_type as string end
+        let qtid = sem_type_intern_str(qstr, TypeKind.QuantizedTensor)
+        sem_node_set(node, qtid)
+        out qtid
+    end
+
+    if nt == AstType.AddrOf do
+        var inner_tid: i64 = SEM_TID_INT
+        if vec_len_rt(node.children) >= 1 do
+            let ct = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+            if ct > 0 do inner_tid = ct end
+        end
+        var is_mut = 0
+        if fat_cstr_eq(node.name, "mut") == 1 || node.int_val == 1 do is_mut = 1 end
+        let rtid = sem_type_intern_ref(inner_tid, is_mut)
+        sem_node_set(node, rtid)
+        out rtid
+    end
+
+    if nt == AstType.Call || nt == AstType.BuiltinCall || nt == AstType.MethodCall ||
+       nt == AstType.FieldAccess || nt == AstType.IndexAccess || nt == AstType.ExprIndex ||
+       nt == AstType.SwizzleExpr || nt == AstType.MapExpr || nt == AstType.BundleExpr ||
+       nt == AstType.AwaitExpr || nt == AstType.TaskExpr || nt == AstType.WaitExpr || nt == AstType.RecvExpr ||
+       nt == AstType.SafeAccessExpr || nt == AstType.ExistExpr || nt == AstType.PatternExpr ||
+       nt == AstType.NamedArg || nt == AstType.InputExpr do
+        var aux_tid: i64 = SEM_TID_UNRESOLVED
+        if nt == AstType.Call do
+            aux_tid = pass6_lookup_var_tid(symbols, scopes, node.name)
+        eif nt == AstType.IndexAccess do
+            aux_tid = pass6_lookup_var_tid(symbols, scopes, node.name)
+        eif nt == AstType.ExprIndex & vec_len_rt(node.children) >= 1 do
+            aux_tid = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+        eif nt == AstType.FieldAccess & vec_len_rt(node.children) >= 1 do
+            aux_tid = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+        end
+
+        # O(1) fast paths using already-computed child TypeIds (avoids O(n^2) subtree re-walks)
+        if nt == AstType.NamedArg & vec_len_rt(node.children) >= 1 do
+            var na_tid = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+            if na_tid <= 0 do na_tid = SEM_TID_INT end
+            sem_node_set_full(node, na_tid, SEM_OP_NONE, aux_tid)
+            out na_tid
+        end
+        if (nt == AstType.IndexAccess || nt == AstType.ExprIndex) & aux_tid > 0 do
+            let u_aux = sem_type_unwrap_ref(aux_tid)
+            if sem_type_is_tensor(u_aux) || sem_type_is_flux(u_aux) || sem_type_is_array(u_aux) do
+                let et = sem_type_elem(u_aux)
+                if et > 0 do
+                    sem_node_set_full(node, et, SEM_OP_NONE, aux_tid)
+                    out et
+                end
+            end
+        end
+        if nt == AstType.FieldAccess & aux_tid > 0 & fat_cstr_eq(node.name, "grad") == 1 do
+            if sem_type_is_tensor(sem_type_unwrap_ref(aux_tid)) do
+                sem_node_set_full(node, aux_tid, SEM_OP_NONE, aux_tid)
+                out aux_tid
+            end
+        end
+        if nt == AstType.MethodCall & vec_len_rt(node.children) >= 1 & fat_cstr_eq(node.name, "relu") == 1 do
+            let r_tid = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+            if sem_type_is_tensor(sem_type_unwrap_ref(r_tid)) do
+                sem_node_set_full(node, r_tid, SEM_OP_NONE, aux_tid)
+                out r_tid
+            end
+        end
+
+        var tid = SEM_TID_UNRESOLVED
+        if nt == AstType.Call & fat_cstr_eq(node.name, "flux") == 1 do
+            let fnc = vec_len_rt(node.children)
+            var felem: i64 = SEM_TID_INT
+            if fnc > 0 do
+                let fc0_tid = sem_node_tid(vec_get_rt(node.children, 0) as AstNode)
+                if sem_type_is_float(fc0_tid) do felem = fc0_tid end
+            end
+            tid = sem_type_intern_flux(felem, fnc)
+        end
+        if tid <= 0 & nt == AstType.Call & fat_cstr_eq(node.name, "native_load") == 1 & fat_str_len(node.name2) > 0 do
+            tid = sem_type_intern_str(node.name2, TypeKind.Void)
+        end
+        if tid <= 0 & nt == AstType.Call & is_quantized_type_str(node.name2 as int) do
+            tid = sem_type_intern_str(node.name2, TypeKind.QuantizedTensor)
+        end
+        if tid <= 0 do
+            var tstr = pass6_get_expr_type_str(symbols, scopes, node)
+            if fat_str_len(tstr) > 0 do
+                tid = sem_type_intern_str(tstr, pass6_resolve_kind_hint(symbols, scopes, tstr, TypeKind.Void))
+            eif nt == AstType.Call & fat_str_len(node.name2) > 0 do
+                # Unannotated generic call (e.g., `vec_get of (float)`): Pass 5 infers
+                # the unspecialized body as Int; keep polymorphic SEM_TID_VOID so
+                # typed bindings do not emit a bogus int->float SCVTF conversion.
+                tid = SEM_TID_VOID
+            else
+                let tk = pass6_infer_type(symbols, scopes, node)
+                if tk != TypeKind.Void do
+                    tid = sem_type_intern_from_kind(tk)
+                end
+            end
+        end
+        if tid <= 0 do
+            if nt == AstType.Call || nt == AstType.BuiltinCall || nt == AstType.MethodCall do
+                tid = SEM_TID_VOID
+            else
+                tid = SEM_TID_INT
+            end
+        end
+        sem_node_set_full(node, tid, SEM_OP_NONE, aux_tid)
+        out tid
+    end
+
+    if nt == AstType.Assign do
+        let nc_as = vec_len_rt(node.children)
+        var target_name = node.name
+        if nc_as >= 2 do
+            target_name = (vec_get_rt(node.children, 0) as AstNode).name
+        end
+        var target_tid = pass6_lookup_var_tid(symbols, scopes, target_name)
+        if target_tid <= 0 & nc_as >= 1 do
+            target_tid = sem_node_tid(vec_get_rt(node.children, nc_as - 1) as AstNode)
+        end
+        sem_node_set_full(node, SEM_TID_VOID, SEM_OP_NONE, target_tid)
+        out SEM_TID_VOID
+    end
+
+    if nt == AstType.IndexAssign do
+        let base_tid = pass6_lookup_var_tid(symbols, scopes, node.name)
+        sem_node_set_full(node, SEM_TID_VOID, SEM_OP_NONE, base_tid)
+        out SEM_TID_VOID
+    end
+
+    if nt == AstType.FieldAssign do
+        var base_tid: i64 = SEM_TID_UNRESOLVED
+        if vec_len_rt(node.children) >= 2 do
+            base_tid = sem_node_tid(vec_get_rt(node.children, 1) as AstNode)
+        end
+        if base_tid <= 0 do
+            base_tid = pass6_lookup_var_tid(symbols, scopes, node.name)
+        end
+        sem_node_set_full(node, SEM_TID_VOID, SEM_OP_NONE, base_tid)
+        out SEM_TID_VOID
+    end
+
+    out sem_node_tid(node)
+end.
+
+func pass6_record_subtree_facts(ref symbols: SymbolTable, ref scopes: ScopeTree, node: &AstNode):
+    if (node as i64) == 0 do out end
+    let nc = vec_len_rt(node.children)
+    var i = 0
+    when i < nc loop
+        pass6_record_subtree_facts(symbols, scopes, vec_get_rt(node.children, i) as AstNode)
+        i = i + 1
+    end
+    pass6_record_node_fact(symbols, scopes, node)
+end.
+
+export pass6_resolve_kind_hint, pass6_record_decl_fact, pass6_record_for_range_binding, pass6_record_node_fact, pass6_record_subtree_facts

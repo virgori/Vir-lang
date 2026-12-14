@@ -3,12 +3,12 @@ id: "VIRON-SPC-0002"
 type: "SPEC"
 domain: "VIRON"
 title: "Viron v2.0 Architecture — Canonical Module Resolution & Visibility"
-status: "DRAFT"
-version: "1.0.0"
+status: "ACTIVE"
+version: "1.1.0"
 language: "vi"
 spec_class: "SPECIFICATION"
 created: "2026-10-02"
-updated: "2026-10-02"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components: []
@@ -180,8 +180,14 @@ help:
     check available modules by running: viron resolve vir.crypto
 ```
 
+## Đối Soát Triển Khai Hiện Hành (Viron 2.1.0)
+
+- Mọi dự án và archive Viron sử dụng `module.list` bắt buộc (`root = <dir>` + ánh xạ module tường minh); `viron check`, `viron build`, `viron resolve`, và `viron package` đều xác thực `module.list` và từ chối manifest/registry lỗi bằng mã chẩn đoán `VIR4001`/`VIR4002`.
+- Khi `virc` chưa nhận cờ `--module-map`, Viron phát hành và kiểm chứng trực tiếp `module.list` cùng `--sysroot` để bảo đảm định danh module bất biến theo CWD.
+
 ## 99. Revision History
 
 | Date | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1.0.0 | Migrated from `docs/viron/module-resolution.md` and assigned stable ID `VIRON-SPC-0002` |
+| 2026-12-08 | 1.1.0 | Reconciled mandatory `module.list` + `--sysroot` resolution contract (`VIRON-RPT-0004`) and promoted `DRAFT` → `ACTIVE`. |

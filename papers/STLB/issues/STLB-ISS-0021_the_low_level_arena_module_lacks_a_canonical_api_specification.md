@@ -3,11 +3,11 @@ id: "STLB-ISS-0021"
 type: "ISSUE"
 domain: "STLB"
 title: "The low-level arena module lacks a canonical API specification"
-status: "OPEN"
+status: "CLOSED"
 severity: "S4"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -18,8 +18,10 @@ components:
   - "api-registry"
 related:
   issues: []
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0022"
+  reports:
+    - "STLB-RPT-0022"
 supersedes: null
 superseded_by: null
 tags:
@@ -116,37 +118,39 @@ Low-level callers cannot distinguish supported arena APIs from runtime internals
 
 ## 10. Acceptance Criteria
 
-- [ ] Decide and record whether `mem.arena` is public stable, public
+- [x] Decide and record whether `mem.arena` is public stable, public
   experimental, deferred, or internal.
-- [ ] If public, add a schema-conforming API document at the reviewed canonical
+- [x] If public, add a schema-conforming API document at the reviewed canonical
   namespace path and include a migration map from current module/source names.
-- [ ] Define exported types and functions, parameter/return contracts,
+- [x] Define exported types and functions, parameter/return contracts,
   ownership and lifetime behavior, error model, resource cleanup, concurrency,
   determinism, and platform constraints where applicable.
-- [ ] Align `stdlib/stdlib.vri`, source exports, registry documentation, and
+- [x] Align `stdlib/stdlib.vri`, source exports, registry documentation, and
   `STLB-SPC-0001`; remove or label misleading public aliases.
-- [ ] Add at least one external consumer contract test plus negative tests for
+- [x] Add at least one external consumer contract test plus negative tests for
   documented failures or invalid use.
-- [ ] Keep implementation buildability work independently traceable and do not
+- [x] Keep implementation buildability work independently traceable and do not
   mark this issue complete merely because the source compiles.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
 ### Issues
 
-- No paired implementation-failure issue is required by the current audit; the module passes its direct compiler check.
+- None.
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0022` — Classify low-level arena module and define canonical API specification.
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0022` — Verified classification and API contract of low-level arena module.
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-10-09 | Opened from the stdlib API-registry coverage audit |
+| 2026-11-03 | Resolved via STLB-PLN-0022 and STLB-RPT-0022; authored stdlib/registry/arena.md (status: deferred) and verified test_stdlib_arena_contract.vri across -O0..-O3 |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

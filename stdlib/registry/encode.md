@@ -3,18 +3,24 @@ module: encode
 title: Encode
 summary: Encoding bridges UTF-8 ↔ UTF-16LE / UTF-32LE — namespace encode.*.
 source:
-  - name: encode
+  - name: str.encode
     path: vir/str/encode.vri
     notes: stdlib name str.encode
-status: closed
+status: draft
 notes: >-
   Bridges only; UTF-8 codec stays in unicode. Public Slice in / Buffer out.
   Wire form UTF-16LE and UTF-32LE explicit; no silent host endian; no auto BOM.
   Strict default; asciiLossy explicitly named. Failure → ErrorKind.InvalidData.
-  No .vri until map applied.
+  Implemented strict bridges use shared str.unicode codec (Unicode 17.0.0).
 ---
 
 # Encode
+
+Implemented under STLB-ISS-0041. All four bridges accept `Slice`, return
+`Result of (Buffer)`, validate trailing bytes/scalars/surrogate pairs, preserve
+embedded NUL, and use explicit LE bytes. `asciiLossy` replaces each non-ASCII
+scalar with `?`; malformed UTF-8 panics rather than silently skipping bytes.
+Native evidence: `tests/strict_v2/string_utf8_contract_e2e.vri`.
 
 Conversion **between** UTF-8 and other Unicode encoding forms.
 

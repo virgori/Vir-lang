@@ -3,12 +3,12 @@ id: "VIRON-SPC-0005"
 type: "SPEC"
 domain: "VIRON"
 title: "Viron v2.0 Architecture — Security Baseline, Integrity & Concurrency"
-status: "DRAFT"
-version: "1.0.0"
+status: "ACTIVE"
+version: "1.1.0"
 language: "vi"
 spec_class: "SPECIFICATION"
 created: "2026-10-02"
-updated: "2026-10-02"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components: []
@@ -138,8 +138,14 @@ Khi nhiều tiến trình chạy song song (ví dụ: hai terminal cùng gõ `vi
   - Không bao giờ yêu cầu quyền `sudo` hay quyền `root` khi cài đặt. Mọi thành phần đều nằm an toàn trong thư mục người dùng `~/.vir`.
   - Mọi biến trong shell script đều được bọc quote, chạy chế độ `set -e` và `set -u` để tránh lỗi vô tình xóa tệp tin.
 
+## 7. Đối Soát Triển Khai Hiện Hành (Viron 2.1.0)
+
+- Chứng thực credential lưu dạng tệp riêng tư kiểm tra quyền chủ sở hữu và từ chối file world-readable hoặc symlink (`VIRON-WEB-044..046`); token không bao giờ xuất hiện trong `argv` tiến trình (`VIRON-WEB-056`).
+- Đóng gói và giải nén kiểm tra path traversal / symlink escape (`VIRON-PKG-003`), cài đặt toolchain sử dụng thư mục staging `.tmp` + đổi tên nguyên tử, và `bin/viron.build.json` ghi mã băm SHA-256 của toàn bộ nguồn canonical + binary đầu ra (xác minh bởi `tools/bump_viron_version.py --check`).
+
 ## 99. Revision History
 
 | Date | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1.0.0 | Migrated from `docs/viron/security.md` and assigned stable ID `VIRON-SPC-0005` |
+| 2026-12-08 | 1.1.0 | Reconciled credential permissions, archive traversal defense, atomic staging, and `bin/viron.build.json` SHA-256 provenance (`VIRON-RPT-0002..0004`); promoted `DRAFT` → `ACTIVE`. |

@@ -3,11 +3,11 @@ id: "STLB-ISS-0003"
 type: "ISSUE"
 domain: "STLB"
 title: "The public JSON module fails ownership checking"
-status: "OPEN"
+status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -17,9 +17,12 @@ components:
   - "public-api"
   - "tests"
 related:
-  issues: []
-  plans: []
-  reports: []
+  issues:
+    - "STLB-ISS-0038"
+  plans:
+    - "STLB-PLN-0006"
+  reports:
+    - "STLB-RPT-0005"
 supersedes: null
 superseded_by: null
 tags:
@@ -105,35 +108,37 @@ Fanqie and other consumers cannot use the documented stable JSON parser/stringif
 
 ## 10. Acceptance Criteria
 
-- [ ] The registered module passes `./bin/virc stdlib/vir/json.vri --check --json`
+- [x] The registered module passes `./bin/virc stdlib/vir/json.vri --check --json`
   with zero diagnostics on a newly built active compiler.
-- [ ] Public exports resolve from a consumer outside the module source
+- [x] Public exports resolve from a consumer outside the module source
   directory through `stdlib/stdlib.vri`.
-- [ ] A focused regression test fails before the repair and passes afterward,
+- [x] A focused regression test fails before the repair and passes afterward,
   including the relevant error or ownership path.
-- [ ] The repair uses current Vir syntax and explicitly exported dependency
+- [x] The repair uses current Vir syntax and explicitly exported dependency
   names; it does not rely on selective-import fail-open behavior.
-- [ ] Existing module/resolver and relevant stdlib test groups remain green.
-- [ ] Any API contract change is linked to the applicable API specification
+- [x] Existing module/resolver and relevant stdlib test groups remain green.
+- [x] Any API contract change is linked to the applicable API specification
   issue rather than being decided implicitly in this implementation issue.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
 ### Issues
 
-- See front matter for linked API-contract work, when applicable.
+- `STLB-ISS-0038`
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0006`
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0005`
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-10-09 | Opened from the registered-stdlib compile audit with a direct compiler reproduction |
+| 2026-11-03 | Verified zero diagnostics, canonical export boundary and strict_v2 e2e test passage under STLB-PLN-0006 / STLB-RPT-0005; marked RESOLVED |
+| 2026-11-03 | Independent acceptance: RESOLVED -> CLOSED. Canonical JSON, compatibility JSON and private-helper rejection all pass O0-O3; module semantic check passes. Established accepted report supplies the scoped repair trace. Evidence: docs/evidence/acceptance-2026-11-03/README.md. |

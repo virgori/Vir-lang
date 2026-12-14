@@ -1,103 +1,85 @@
 ##
  * vir/math/optim.vri — Gradient-Based Optimizers
  * =================================================
- * Production-grade optimizers for neural network training.
+ * Contiguous f64 parameter/gradient optimizers for training loops.
  *
- * Algorithms implemented
- *
- *   1. SGD + Nesterov Momentum
- *      - Classical heavy-ball momentum: v = μv - lr·g, θ += v
- *      - Nesterov lookahead variant for faster convergence
- *
- *   2. Adam (Kingma & Ba, 2014) with fixes
- *      - Decoupled weight decay (AdamW, Loshchilov & Hutter 2019)
- *      - AMSGrad (Reddi et al. 2018) — monotonic v_hat for convergence guarantee
- *      - Bias correction with numerically stable formulation
- *
- *   3. VirAdam — CUSTOM ALGORITHM [Vir-native]
- *      ┌─────────────────────────────────────────────────┐
- *      │ Novel: Dual-rate adaptive with gradient noise    │
- *      │ estimation. Detects gradient signal-to-noise     │
- *      │ ratio (SNR) per-parameter and auto-adjusts:      │
- *      │   - High SNR → aggressive lr (exploit)           │
- *      │   - Low SNR → conservative lr (explore)          │
- *      │ Uses exponential moving variance of gradients    │
- *      │ vs moving mean² to estimate SNR without extra    │
- *      │ backward pass. O(1) extra memory per param.      │
- *      │                                                   │
- *      │ Advantage over Adam: converges faster on noisy   │
- *      │ minibatch gradients, doesn't need lr warmup.     │
- *      │ Advantage over AdaHessian: no Hessian cost.     │
- *      └─────────────────────────────────────────────────┘
- *
+ * Algorithms implemented:
+ *   1. SGD + Momentum (with optional Nesterov lookahead and L2 weight decay)
+ *   2. Adam / AdamW (decoupled weight decay) with optional AMSGrad
+ *   3. VirAdam (SNR-adaptive per-parameter scaling)
  *   4. LARS (Layer-wise Adaptive Rate Scaling)
- *      - Scales lr per-layer by ||θ||/||g|| ratio
- *      - Critical for large-batch training (batch > 8K)
+ *   5. Learning rate schedules and gradient clipping helpers
  *
- * Memory: all state buffers are contiguous f64 arrays.
- * In-place param update: θ is modified directly (no copy).
+ * Memory: state buffers are contiguous heap-allocated f64 arrays; parameter
+ * updates occur in place on caller-owned f64 parameter buffers.
  ##
 
 include types
-include alloc
 import alloc, alloc_zeroed, free from alloc
-include basic
-import abs_f, sqrt, max_f, min_f from basic
-include vector
-import Vector, vec_new, vec_get, vec_set, vec_len from vector
-include vector
-import vec_free, vec_norm2, vec_scale_inplace from vector
+import sqrt, cos from math
+
+func _optimLoadFloat(buffer: ptr, index: int) -> float:
+    out native_load of (float)(buffer, index)
+end.
 
 # ═══════════════════════════════════════════════════════
 # SGD with Momentum (+ Nesterov)
 # ═══════════════════════════════════════════════════════
 
 entity SGD:
-    lr:         float     # learning rate,
-        momentum:   float     # momentum coefficient μ (0 = no momentum),
-        dampening:  float     # dampening for momentum,
-        nesterov:   bool    # use Nesterov accelerated gradient,
-        weight_decay: float   # L2 regularization,
-        velocity:   ptr     # float[n] — momentum buffer,
-        n:          int   # number of parameters,
-        step_count: int
+    lr: float,
+    momentum: float,
+    dampening: float,
+    nesterov: bool,
+    weight_decay: float,
+    velocity: ptr,
+    n: int,
+    step_count: int
 end.
-func sgd_new:
-    in  n: int
-        lr: float
-        momentum: float
-        nesterov: bool
-        weight_decay: float
-    vel = alloc_zeroed(n * size_of of (float)())
-    out SGD {
-        lr: lr, momentum: momentum, dampening: 0.0,
-        nesterov: nesterov, weight_decay: weight_decay,
-        velocity: vel, n: n, step_count: 0
-    }
-end.
-func sgd_free(opt: SGD):
-    if opt.velocity != null do free(opt.velocity) end
-    opt.velocity = null
-end.
-func sgd_step:
-    in  opt: SGD
-        params: ptr
-        grads: ptr
-    # θ = θ - lr · d_p, where d_p includes momentum + weight decay
-    # PyTorch-exact SGD algorithm for compatibility
-    opt.step_count = opt.step_count + 1
-    i = 0
-    when i < opt.n loop
-        g = native_load of (float)(grads, i)
-        p = native_load of (float)(params, i)
 
-        # Weight decay (L2 penalty)
+func sgd_new(n: int, lr: float, momentum: float, nesterov: bool, weight_decay: float) -> SGD:
+    if n <= 0 do
+        panic("math.optim: sgd_new requires positive parameter count")
+    end
+    let vel = alloc_zeroed(n * 8)
+    out SGD(
+        lr: lr,
+        momentum: momentum,
+        dampening: 0.0,
+        nesterov: nesterov,
+        weight_decay: weight_decay,
+        velocity: vel,
+        n: n,
+        step_count: 0
+    )
+end.
+
+func sgd_free(ref opt: SGD):
+    if opt.velocity != null do
+        free(opt.velocity)
+    end
+    opt.velocity = null
+    opt.n = 0
+    opt.step_count = 0
+end.
+
+func sgd_step(ref opt: SGD, params: ptr, grads: ptr):
+    if opt.n <= 0 || params == null || grads == null do
+        panic("math.optim: sgd_step requires valid parameter and gradient buffers")
+    end
+    opt.step_count = opt.step_count + 1
+    var i = 0
+    when i < opt.n loop
+        var
+            g = _optimLoadFloat(grads, i)
+            p = _optimLoadFloat(params, i)
+
         if opt.weight_decay > 0.0 do
             g = g + opt.weight_decay * p
         end
 
         if opt.momentum > 0.0 do
-            v = native_load of (float)(opt.velocity, i)
+            var v = _optimLoadFloat(opt.velocity, i)
             if opt.step_count > 1 do
                 v = opt.momentum * v + (1.0 - opt.dampening) * g
             else
@@ -116,337 +98,347 @@ func sgd_step:
         i = i + 1
     end
 end.
+
 # ═══════════════════════════════════════════════════════
-# Adam / AdamW with AMSGrad
+# Adam / AdamW with optional AMSGrad
 # ═══════════════════════════════════════════════════════
 
 entity Adam:
-    lr:         float,
-        beta1:      float     # first moment decay (default 0.9),
-        beta2:      float     # second moment decay (default 0.999),
-        eps:        float     # numerical stability (default 1e-8),
-        weight_decay: float   # decoupled weight decay (AdamW),
-        amsgrad:    bool    # use AMSGrad variant,
-        m:          ptr     # float[n] — first moment (mean of gradients),
-        v:          ptr     # float[n] — second moment (mean of gradient²),
-        v_max:      ptr     # float[n] — max second moment (AMSGrad only),
-        n:          int,
-        step_count: int
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    amsgrad: bool,
+    m: ptr,
+    v: ptr,
+    v_max: ptr,
+    n: int,
+    step_count: int
 end.
-func adam_new(n: int, lr: float, beta1: float, beta2: float, eps: float,
-             weight_decay: float, amsgrad: bool) -> Adam
-    m_buf = alloc_zeroed(n * size_of of (float)())
-    v_buf = alloc_zeroed(n * size_of of (float)())
-    v_max_buf = null
-    if amsgrad do
-        v_max_buf = alloc_zeroed(n * size_of of (float)())
+
+func adam_new(n: int, lr: float, beta1: float, beta2: float, eps: float, weight_decay: float, amsgrad: bool) -> Adam:
+    if n <= 0 do
+        panic("math.optim: adam_new requires positive parameter count")
     end
-    out Adam {
-        lr: lr, beta1: beta1, beta2: beta2, eps: eps,
-        weight_decay: weight_decay, amsgrad: amsgrad,
-        m: m_buf, v: v_buf, v_max: v_max_buf,
-        n: n, step_count: 0
-    }
+    let
+        mBuf = alloc_zeroed(n * 8)
+        vBuf = alloc_zeroed(n * 8)
+    var vMaxBuf = null
+    if amsgrad do
+        vMaxBuf = alloc_zeroed(n * 8)
+    end
+    out Adam(
+        lr: lr,
+        beta1: beta1,
+        beta2: beta2,
+        eps: eps,
+        weight_decay: weight_decay,
+        amsgrad: amsgrad,
+        m: mBuf,
+        v: vBuf,
+        v_max: vMaxBuf,
+        n: n,
+        step_count: 0
+    )
 end.
-func adam_free(opt: Adam):
+
+func adam_free(ref opt: Adam):
     if opt.m != null do free(opt.m) end
     if opt.v != null do free(opt.v) end
     if opt.v_max != null do free(opt.v_max) end
     opt.m = null
     opt.v = null
     opt.v_max = null
+    opt.n = 0
+    opt.step_count = 0
 end.
-func adam_step:
-    in  opt: Adam
-        params: ptr
-        grads: ptr
+
+func adam_step(ref opt: Adam, params: ptr, grads: ptr):
+    if opt.n <= 0 || params == null || grads == null || opt.m == null || opt.v == null do
+        panic("math.optim: adam_step requires valid optimizer, parameter, and gradient buffers")
+    end
     opt.step_count = opt.step_count + 1
-    t = to_f64(opt.step_count)
+    let
+        t = opt.step_count as float
+        bc1 = 1.0 - _pow_fast(opt.beta1, t)
+        bc2 = 1.0 - _pow_fast(opt.beta2, t)
+        stepSize = opt.lr / bc1
 
-    # Bias correction factors
-    bc1 = 1.0 - _pow_fast(opt.beta1, t)
-    bc2 = 1.0 - _pow_fast(opt.beta2, t)
-    step_size = opt.lr / bc1
-
-    i = 0
+    var i = 0
     when i < opt.n loop
-        g = native_load of (float)(grads, i)
-        p = native_load of (float)(params, i)
+        let g = _optimLoadFloat(grads, i)
+        var p = _optimLoadFloat(params, i)
 
-        # Decoupled weight decay (AdamW)
         if opt.weight_decay > 0.0 do
             p = p - opt.lr * opt.weight_decay * p
         end
 
-        # Update biased first moment: m = β₁·m + (1-β₁)·g
-        mi = opt.beta1 * native_load of (float)(opt.m, i) + (1.0 - opt.beta1) * g
+        let
+            mi = opt.beta1 * _optimLoadFloat(opt.m, i) + (1.0 - opt.beta1) * g
+            vi = opt.beta2 * _optimLoadFloat(opt.v, i) + (1.0 - opt.beta2) * g * g
         native_store of (float)(opt.m, i, mi)
-
-        # Update biased second moment: v = β₂·v + (1-β₂)·g²
-        vi = opt.beta2 * native_load of (float)(opt.v, i) + (1.0 - opt.beta2) * g * g
         native_store of (float)(opt.v, i, vi)
 
-        denom = 0.0
+        var denom = 0.0
         if opt.amsgrad do
-            # AMSGrad: use max of all past v
-            vm = native_load of (float)(opt.v_max, i)
-            if vi > vm do vm = vi end
+            var vm = _optimLoadFloat(opt.v_max, i)
+            if vi > vm do
+                vm = vi
+            end
             native_store of (float)(opt.v_max, i, vm)
             denom = sqrt(vm / bc2) + opt.eps
         else
             denom = sqrt(vi / bc2) + opt.eps
         end
 
-        native_store of (float)(params, i, p - step_size * mi / denom)
+        native_store of (float)(params, i, p - stepSize * mi / denom)
         i = i + 1
     end
 end.
+
 # ═══════════════════════════════════════════════════════
-# VirAdam — CUSTOM: SNR-Adaptive Optimizer
+# VirAdam — SNR-Adaptive Optimizer
 # ═══════════════════════════════════════════════════════
-#
-# Novel algorithm: estimates gradient Signal-to-Noise Ratio
-# per parameter using exponential moving statistics
-#
-#   signal = EMA(g)²          ← squared mean gradient
-#   noise  = EMA(g²) - signal ← gradient variance
-#   SNR_i  = signal / (noise + ε)
-#
-# Adaptive learning rate per parameter
-#   lr_i = lr_base × clip(SNR_i / SNR_target, min_scale, max_scale)
-#
-# High SNR → gradient is reliable → larger step
-# Low SNR  → gradient is noisy → smaller step (don't overshoot)
-#
-# Advantage: self-tuning — no lr warmup needed, no lr schedule.
-# Cost: same as Adam + 1 extra f64 per param (for SNR EMA).
 
 entity VirAdam:
-    lr:         float,
-        beta1:      float,
-        beta2:      float,
-        eps:        float,
-        weight_decay: float,
-        snr_target: float     # target SNR (default 5.0),
-        snr_beta:   float     # EMA decay for SNR estimate (default 0.99),
-        min_scale:  float     # min lr multiplier (default 0.1),
-        max_scale:  float     # max lr multiplier (default 10.0),
-        m:          ptr     # float[n] first moment,
-        v:          ptr     # float[n] second moment,
-        snr_ema:    ptr     # float[n] running SNR estimate,
-        n:          int,
-        step_count: int
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    snr_target: float,
+    snr_beta: float,
+    min_scale: float,
+    max_scale: float,
+    m: ptr,
+    v: ptr,
+    snr_ema: ptr,
+    n: int,
+    step_count: int
 end.
-func viradam_new(n: int, lr: float):
-    m_buf = alloc_zeroed(n * size_of of (float)())
-    v_buf = alloc_zeroed(n * size_of of (float)())
-    snr_buf = alloc_zeroed(n * size_of of (float)())
-    out VirAdam (
-        lr: lr, beta1: 0.9, beta2: 0.999, eps: 1e-8,
-        weight_decay: 0.01, snr_target: 5.0, snr_beta: 0.99,
-        min_scale: 0.1, max_scale: 10.0,
-        m: m_buf, v: v_buf, snr_ema: snr_buf,
-        n: n, step_count: 0
+
+func viradam_new(n: int, lr: float) -> VirAdam:
+    if n <= 0 do
+        panic("math.optim: viradam_new requires positive parameter count")
+    end
+    let
+        mBuf = alloc_zeroed(n * 8)
+        vBuf = alloc_zeroed(n * 8)
+        snrBuf = alloc_zeroed(n * 8)
+    out VirAdam(
+        lr: lr,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.01,
+        snr_target: 5.0,
+        snr_beta: 0.99,
+        min_scale: 0.1,
+        max_scale: 10.0,
+        m: mBuf,
+        v: vBuf,
+        snr_ema: snrBuf,
+        n: n,
+        step_count: 0
     )
 end.
-func viradam_free(opt: VirAdam):
+
+func viradam_free(ref opt: VirAdam):
     if opt.m != null do free(opt.m) end
     if opt.v != null do free(opt.v) end
     if opt.snr_ema != null do free(opt.snr_ema) end
     opt.m = null
     opt.v = null
     opt.snr_ema = null
+    opt.n = 0
+    opt.step_count = 0
 end.
-func viradam_step:
-    in  opt: VirAdam
-        params: ptr
-        grads: ptr
+
+func viradam_step(ref opt: VirAdam, params: ptr, grads: ptr):
+    if opt.n <= 0 || params == null || grads == null do
+        panic("math.optim: viradam_step requires valid buffers")
+    end
     opt.step_count = opt.step_count + 1
-    t = to_f64(opt.step_count)
-    bc1 = 1.0 - _pow_fast(opt.beta1, t)
-    bc2 = 1.0 - _pow_fast(opt.beta2, t)
+    let
+        t = opt.step_count as float
+        bc1 = 1.0 - _pow_fast(opt.beta1, t)
+        bc2 = 1.0 - _pow_fast(opt.beta2, t)
 
-    i = 0
+    var i = 0
     when i < opt.n loop
-        g = native_load of (float)(grads, i)
-        p = native_load of (float)(params, i)
+        let g = _optimLoadFloat(grads, i)
+        var p = _optimLoadFloat(params, i)
 
-        # Decoupled weight decay
         if opt.weight_decay > 0.0 do
             p = p - opt.lr * opt.weight_decay * p
         end
 
-        # Standard Adam moments
-        mi = opt.beta1 * native_load of (float)(opt.m, i) + (1.0 - opt.beta1) * g
-        vi = opt.beta2 * native_load of (float)(opt.v, i) + (1.0 - opt.beta2) * g * g
+        let
+            mi = opt.beta1 * _optimLoadFloat(opt.m, i) + (1.0 - opt.beta1) * g
+            vi = opt.beta2 * _optimLoadFloat(opt.v, i) + (1.0 - opt.beta2) * g * g
         native_store of (float)(opt.m, i, mi)
         native_store of (float)(opt.v, i, vi)
 
-        # Bias-corrected moments
-        m_hat = mi / bc1
-        v_hat = vi / bc2
+        let
+            mHat = mi / bc1
+            vHat = vi / bc2
+            signal = mHat * mHat
+        var noise = vHat - signal
+        if noise < opt.eps do
+            noise = opt.eps
+        end
+        let
+            snr = signal / noise
+            snrPrev = _optimLoadFloat(opt.snr_ema, i)
+            snrSmooth = opt.snr_beta * snrPrev + (1.0 - opt.snr_beta) * snr
+        native_store of (float)(opt.snr_ema, i, snrSmooth)
 
-        # ── SNR estimation ──
-        # signal = m_hat², noise = v_hat - m_hat²
-        signal = m_hat * m_hat
-        noise = v_hat - signal
-        if noise < opt.eps do noise = opt.eps end
-        snr = signal / noise
-
-        # EMA of SNR for stability
-        snr_prev = native_load of (float)(opt.snr_ema, i)
-        snr_smooth = opt.snr_beta * snr_prev + (1.0 - opt.snr_beta) * snr
-        native_store of (float)(opt.snr_ema, i, snr_smooth)
-
-        # Adaptive lr scale
-        scale = snr_smooth / opt.snr_target
+        var scale = snrSmooth / opt.snr_target
         if scale < opt.min_scale do scale = opt.min_scale end
         if scale > opt.max_scale do scale = opt.max_scale end
 
-        lr_i = opt.lr * scale
-        step = lr_i * m_hat / (sqrt(v_hat) + opt.eps)
-
+        let
+            lrI = opt.lr * scale
+            step = lrI * mHat / (sqrt(vHat) + opt.eps)
         native_store of (float)(params, i, p - step)
         i = i + 1
     end
 end.
+
 # ═══════════════════════════════════════════════════════
 # LARS — Layer-wise Adaptive Rate Scaling
 # ═══════════════════════════════════════════════════════
-#
-# For large-batch training. Scales lr per layer
-#   local_lr = trust × ||θ|| / (||g|| + λ||θ||)
-#
-# This prevents layers with small weights from getting
-# disproportionately large updates.
 
-func lars_step(params: ptr, grads: ptr, n: int,
-               lr: float, momentum: float, weight_decay: float,
-               trust: float, velocity: ptr)
-    # Compute ||params|| and ||grads||
-    p_norm = 0.0
-    g_norm = 0.0
-    i = 0
+func lars_step(params: ptr, grads: ptr, n: int, lr: float, momentum: float, weight_decay: float, trust: float, velocity: ptr):
+    if n <= 0 || params == null || grads == null || velocity == null do
+        panic("math.optim: lars_step requires valid buffers")
+    end
+    var
+        pNorm = 0.0
+        gNorm = 0.0
+        i = 0
     when i < n loop
-        p = native_load of (float)(params, i)
-        g = native_load of (float)(grads, i)
-        p_norm = p_norm + p * p
-        g_norm = g_norm + g * g
+        let
+            p = _optimLoadFloat(params, i)
+            g = _optimLoadFloat(grads, i)
+        pNorm = pNorm + p * p
+        gNorm = gNorm + g * g
         i = i + 1
     end
-    p_norm = sqrt(p_norm)
-    g_norm = sqrt(g_norm)
+    pNorm = sqrt(pNorm)
+    gNorm = sqrt(gNorm)
 
-    # Local learning rate
-    local_lr = lr
-    if p_norm > 0.0 and g_norm > 0.0 do
-        local_lr = lr * trust * p_norm / (g_norm + weight_decay * p_norm)
+    var localLr = lr
+    if pNorm > 0.0 & gNorm > 0.0 do
+        localLr = lr * trust * pNorm / (gNorm + weight_decay * pNorm)
     end
 
-    # SGD with momentum using local_lr
     i = 0
     when i < n loop
-        g = native_load of (float)(grads, i)
-        p = native_load of (float)(params, i)
+        var g = _optimLoadFloat(grads, i)
+        let p = _optimLoadFloat(params, i)
         if weight_decay > 0.0 do
             g = g + weight_decay * p
         end
-        v = momentum * native_load of (float)(velocity, i) + local_lr * g
+        let v = momentum * _optimLoadFloat(velocity, i) + localLr * g
         native_store of (float)(velocity, i, v)
         native_store of (float)(params, i, p - v)
         i = i + 1
     end
 end.
+
 # ═══════════════════════════════════════════════════════
 # Learning Rate Schedulers
 # ═══════════════════════════════════════════════════════
 
-func lr_cosine_decay:
-    in  base_lr: float
-        step: int
-        total_steps: int
-        min_lr: float
-    # Cosine annealing: lr = min_lr + 0.5(base - min)(1 + cos(π·t/T))
-    if step >= total_steps do out min_lr end
-    progress = to_f64(step) / to_f64(total_steps)
-    cos_val = native_cos(progress * 3.14159265358979323846)
-    out min_lr + 0.5 * (base_lr - min_lr) * (1.0 + cos_val)
+func lr_cosine_decay(base_lr: float, step: int, total_steps: int, min_lr: float) -> float:
+    if total_steps <= 0 || step >= total_steps do
+        out min_lr
+    end
+    if step <= 0 do
+        out base_lr
+    end
+    let
+        progress = (step as float) / (total_steps as float)
+        cosVal = cos(progress * 3.14159265358979323846)
+    out min_lr + 0.5 * (base_lr - min_lr) * (1.0 + cosVal)
 end.
-func lr_warmup_cosine(base_lr: float, step: int, warmup_steps: int,
-                      total_steps: int, min_lr: float) -> float
-    # Linear warmup then cosine decay
-    if step < warmup_steps do
-        out base_lr * to_f64(step) / to_f64(warmup_steps)
+
+func lr_warmup_cosine(base_lr: float, step: int, warmup_steps: int, total_steps: int, min_lr: float) -> float:
+    if warmup_steps > 0 & step < warmup_steps do
+        if step <= 0 do
+            out 0.0
+        end
+        out base_lr * (step as float) / (warmup_steps as float)
     end
     out lr_cosine_decay(base_lr, step - warmup_steps, total_steps - warmup_steps, min_lr)
 end.
-func lr_exponential_decay:
-    in  base_lr: float
-        step: int
-        decay_rate: float
-        decay_steps: int
-    # lr = base_lr × decay_rate^(step / decay_steps)
-    exponent = to_f64(step) / to_f64(decay_steps)
+
+func lr_exponential_decay(base_lr: float, step: int, decay_rate: float, decay_steps: int) -> float:
+    if decay_steps <= 0 || step <= 0 do
+        out base_lr
+    end
+    let exponent = (step as float) / (decay_steps as float)
     out base_lr * _pow_fast(decay_rate, exponent)
 end.
+
 # ═══════════════════════════════════════════════════════
 # Gradient Clipping
 # ═══════════════════════════════════════════════════════
 
-func clip_grad_norm:
-    in  grads: ptr
-        n: int
-        max_norm: float
-    # Clip gradient by global L2 norm. Returns the original norm.
-    total_norm = 0.0
-    i = 0
+func clip_grad_norm(grads: ptr, n: int, max_norm: float) -> float:
+    if n < 0 || (n > 0 & grads == null) do
+        panic("math.optim: clip_grad_norm requires valid gradient buffer")
+    end
+    var
+        totalNorm = 0.0
+        i = 0
     when i < n loop
-        g = native_load of (float)(grads, i)
-        total_norm = total_norm + g * g
+        let g = _optimLoadFloat(grads, i)
+        totalNorm = totalNorm + g * g
         i = i + 1
     end
-    total_norm = sqrt(total_norm)
+    totalNorm = sqrt(totalNorm)
 
-    if total_norm > max_norm do
-        scale = max_norm / (total_norm + 1e-6)
+    if max_norm > 0.0 & totalNorm > max_norm do
+        let scale = max_norm / (totalNorm + 1e-6)
         i = 0
         when i < n loop
-            native_store of (float)(grads, i, native_load of (float)(grads, i) * scale)
+            native_store of (float)(grads, i, _optimLoadFloat(grads, i) * scale)
             i = i + 1
         end
     end
-    out total_norm
+    out totalNorm
 end.
-func clip_grad_value:
-    in  grads: ptr
-        n: int
-        clip_value: float
-    # Clamp each gradient to [-clip_value, clip_value].
-    i = 0
+
+func clip_grad_value(grads: ptr, n: int, clip_value: float):
+    if n < 0 || (n > 0 & grads == null) do
+        panic("math.optim: clip_grad_value requires valid gradient buffer")
+    end
+    var i = 0
     when i < n loop
-        g = native_load of (float)(grads, i)
+        var g = _optimLoadFloat(grads, i)
         if g > clip_value do g = clip_value end
-        if g < -clip_value do g = -clip_value end
+        if g < (0.0 - clip_value) do g = 0.0 - clip_value end
         native_store of (float)(grads, i, g)
         i = i + 1
     end
 end.
+
 # ═══════════════════════════════════════════════════════
 # Internal helpers
 # ═══════════════════════════════════════════════════════
 
-func _pow_fast(base: float, exp: float):
-    # Fast power for small integer-like exponents (β^t).
-    # Uses repeated squaring when exp is effectively integer.
-    if exp == 0.0 do out 1.0 end
-    if exp == 1.0 do out base end
-
-    # For bias correction, exp is always a positive integer (step count)
-    n = to_i64(exp)
-    result = 1.0
-    b = base
+func _pow_fast(base: float, exponent: float) -> float:
+    if exponent == 0.0 do out 1.0 end
+    if exponent == 1.0 do out base end
+    var
+        n = exponent as int
+        result = 1.0
+        b = base
     when n > 0 loop
-        if n mod 2 == 1 do
+        if (n mod 2) == 1 do
             result = result * b
         end
         b = b * b
@@ -454,6 +446,7 @@ func _pow_fast(base: float, exp: float):
     end
     out result
 end.
+
 export SGD, sgd_new, sgd_free, sgd_step
 export Adam, adam_new, adam_free, adam_step
 export VirAdam, viradam_new, viradam_free, viradam_step

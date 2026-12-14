@@ -1,0 +1,294 @@
+# SQLite index B-trees (page types 2/10). Interior records are actual keys,
+# not copies of leaf separators. Format authority: sqlite.org/fileformat.html.
+include types
+import Buffer, buffer_new, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import mem_copy from copy
+import SqContext, sqFail, sqNeed, sqReadBE, sqWriteBE, sqAppendBE, sqVarint, sqPutVarint, sqZeros from sqlite.codec
+import SqFile, SqRecord, sqRecordNew, sqRecordFree, sqRecordsFree, sqClaimPage from sqlite.btree
+import sqAllocatePage from sqlite.writer
+
+func sqIndexLocal(payload: int, usable: int) -> int:
+    let maximum = ((usable - 12) * 64 / 255) - 23
+    if payload <= maximum do out payload end
+    let minimum = ((usable - 12) * 32 / 255) - 23
+        candidate = minimum + ((payload - minimum) mod (usable - 4))
+    if candidate <= maximum do out candidate end
+    out minimum
+end.
+
+func sqIndexRange:
+    ref context: SqContext; occupied: Buffer
+    in start: int; size: int; base: int
+    if !sqNeed(context, occupied.len, start, size) do out end
+    var position = start
+    when position < start + size loop
+        if native_read_u8(occupied.data, position) != 0 do sqFail(context, 11, base + position, "overlapping SQLite index cell/freeblock"); out end
+        native_write_u8(occupied.data, position, 1); position = position + 1
+    end
+end.
+
+func sqIndexPayload -> Buffer:
+    ref context: SqContext; file: SqFile; visited: Buffer; position: int
+    in base: int
+    let size = sqVarint(context, position, file.source + base, file.usable)
+    var payload = buffer_new(file.usable)
+    if size < 0 || size > 2147483647 do sqFail(context, 11, base + position, "invalid SQLite index payload size"); out payload end
+    let local = sqIndexLocal(size, file.usable)
+    var needed = local
+    if local < size do needed = needed + 4 end
+    if !sqNeed(context, file.usable, position, needed) do out payload end
+    buffer_write_bytes(payload, (file.source + base + position) as ptr, local)
+    if local < size do
+        var next = sqReadBE(context, file.source, file.size, base + position + local, 4)
+        when payload.len < size & context.code == 0 loop
+            if !sqClaimPage(context, visited, file, next) do break end
+            let overflow = (next - 1) * file.pageSize
+            next = sqReadBE(context, file.source, file.size, overflow, 4)
+            var take = size - payload.len
+            if take > file.usable - 4 do take = file.usable - 4 end
+            buffer_write_bytes(payload, (file.source + overflow + 4) as ptr, take)
+        end
+        if context.code == 0 & next != 0 do sqFail(context, 11, base + position, "SQLite index overflow chain has trailing pages") end
+    end
+    position = position + needed
+    out payload
+end.
+
+func sqIndexReadShared -> Buffer:
+    ref context: SqContext; file: SqFile; visited: Buffer
+    in root: int
+    var result = buffer_new(64); stack = buffer_new(64); occupied = buffer_new(file.usable); leafDepth = -1
+    # Frames are page/record, address, depth. Record frames own their payload.
+    buffer_push_u64(stack, 0); buffer_push_u64(stack, root); buffer_push_u64(stack, 0)
+    when stack.len > 0 & context.code == 0 loop
+        let event = native_read_i64(stack.data, stack.len - 24)
+            address = native_read_i64(stack.data, stack.len - 16); depth = native_read_i64(stack.data, stack.len - 8)
+        stack.len = stack.len - 24
+        if event == 1 do buffer_push_u64(result, address); skip end
+        if !sqClaimPage(context, visited, file, address) do break end
+        if address == 1 do sqFail(context, 11, 0, "SQLite schema root cannot be an index page"); break end
+        let base = (address - 1) * file.pageSize; kind = native_read_u8(file.source, base)
+        if kind != 2 & kind != 10 do sqFail(context, 11, base, "expected SQLite index B-tree page"); break end
+        var header = 8
+        if kind == 2 do header = 12 end
+        let count = sqReadBE(context, file.source, file.size, base + 3, 2); pointersEnd = header + count * 2
+        var content = sqReadBE(context, file.source, file.size, base + 5, 2)
+        if content == 0 do content = 65536 end
+        if pointersEnd > file.usable || content < pointersEnd || content > file.usable || native_read_u8(file.source, base + 7) > 60 || count == 0 & address != root do
+            sqFail(context, 11, base, "invalid SQLite index page header"); break
+        end
+        occupied.len = 0; sqZeros(occupied, file.usable)
+        sqIndexRange(context, occupied, 0, pointersEnd, base)
+        var freeblock = sqReadBE(context, file.source, file.size, base + 1, 2)
+        when freeblock != 0 & context.code == 0 loop
+            if freeblock < content || !sqNeed(context, file.usable, freeblock, 4) do sqFail(context, 11, base + freeblock, "invalid SQLite index freeblock"); break end
+            let next = sqReadBE(context, file.source, file.size, base + freeblock, 2)
+                size = sqReadBE(context, file.source, file.size, base + freeblock + 2, 2)
+            if size < 4 || next != 0 & next <= freeblock do sqFail(context, 11, base + freeblock, "invalid SQLite index freeblock chain"); break end
+            sqIndexRange(context, occupied, freeblock, size, base); freeblock = next
+        end
+        var records = buffer_new(64); children = buffer_new(64); index = 0
+        when index < count & context.code == 0 loop
+            let cell = sqReadBE(context, file.source, file.size, base + header + index * 2, 2)
+            var position = cell
+            if cell < content || !sqNeed(context, file.usable, cell, 1) do sqFail(context, 11, base + cell, "invalid SQLite index cell pointer"); break end
+            if kind == 2 do
+                if !sqNeed(context, file.usable, cell, 5) do break end
+                buffer_push_u64(children, sqReadBE(context, file.source, file.size, base + cell, 4)); position = position + 4
+            end
+            var payload = sqIndexPayload(context, file, visited, position, base)
+            var size = position - cell
+            if size < 4 do size = 4 end
+            sqIndexRange(context, occupied, cell, size, base)
+            buffer_push_u64(records, sqRecordNew(0, payload)); index = index + 1
+        end
+        if kind == 10 do
+            if leafDepth < 0 do leafDepth = depth
+            eif depth != leafDepth do sqFail(context, 11, base, "unbalanced SQLite index B-tree depth") end
+        end
+        var position = content; fragments = 0
+        when position < file.usable & context.code == 0 loop
+            if native_read_u8(occupied.data, position) == 0 do
+                let first = position
+                when position < file.usable & native_read_u8(occupied.data, position) == 0 loop position = position + 1 end
+                if position - first > 3 do sqFail(context, 11, base + first, "unlisted SQLite index freeblock"); break end
+                fragments = fragments + position - first
+            else position = position + 1 end
+        end
+        if fragments != native_read_u8(file.source, base + 7) do sqFail(context, 11, base, "SQLite index fragment count mismatch") end
+        if context.code == 0 do
+            if kind == 2 do
+                buffer_push_u64(stack, 0); buffer_push_u64(stack, sqReadBE(context, file.source, file.size, base + 8, 4)); buffer_push_u64(stack, depth + 1)
+            end
+            index = count - 1
+            when index >= 0 loop
+                buffer_push_u64(stack, 1); buffer_push_u64(stack, native_read_i64(records.data, index * 8)); buffer_push_u64(stack, depth)
+                if kind == 2 do
+                    buffer_push_u64(stack, 0); buffer_push_u64(stack, native_read_i64(children.data, index * 8)); buffer_push_u64(stack, depth + 1)
+                end
+                index = index - 1
+            end
+            buffer_free(records)
+        else sqRecordsFree(records) end
+        buffer_free(children)
+    end
+    var position = 0
+    when position < stack.len loop
+        if native_read_i64(stack.data, position) == 1 do sqRecordFree(native_read_i64(stack.data, position + 8)) end
+        position = position + 24
+    end
+    buffer_free(stack); buffer_free(occupied)
+    if context.code != 0 do sqRecordsFree(result); result = buffer_new(64) end
+    out result
+end.
+
+func sqIndexRead(ref context: SqContext, ref file: SqFile, root: int) -> Buffer:
+    var visited = buffer_new(file.pages)
+    sqZeros(visited, file.pages)
+    var result = sqIndexReadShared(context, file, visited, root)
+    buffer_free(visited)
+    out result
+end.
+
+func sqIndexEncode -> Buffer:
+    ref context: SqContext; image: Buffer; payload: Buffer
+    in pageSize: int
+    var cell = buffer_new(pageSize)
+    let local = sqIndexLocal(payload.len, pageSize)
+    sqPutVarint(cell, payload.len); buffer_write_bytes(cell, payload.data, local)
+    if local < payload.len do
+        var position = local; previous = 0; first = 0
+        when position < payload.len loop
+            let page = sqAllocatePage(image, pageSize)
+            if first == 0 do first = page end
+            if previous != 0 do sqWriteBE(image.data as int, (previous - 1) * pageSize, 4, page) end
+            var take = payload.len - position
+            if take > pageSize - 4 do take = pageSize - 4 end
+            mem_copy(image.data + (page - 1) * pageSize + 4, payload.data + position, take)
+            previous = page; position = position + take
+        end
+        sqAppendBE(cell, 4, first)
+    end
+    out cell
+end.
+
+func sqIndexLeafBytes(ref cells: Buffer, first: int, count: int) -> int:
+    var bytes = 8; index = 0
+    when index < count loop
+        let cell = native_read_i64(cells.data, (first + index) * 8) as SqRecord
+        var size = cell.payload.len
+        if size < 4 do size = 4 end
+        bytes = bytes + 2 + size; index = index + 1
+    end
+    out bytes
+end.
+
+func sqIndexLeaf:
+    ref image: Buffer; cells: Buffer
+    in pageSize: int; page: int; first: int; count: int
+    let base = (page - 1) * pageSize
+    var content = pageSize; index = 0
+    native_write_u8(image.data, base, 10); sqWriteBE(image.data as int, base + 3, 2, count)
+    sqWriteBE(image.data as int, base + 1, 2, 0); native_write_u8(image.data, base + 7, 0)
+    when index < count loop
+        let cell = native_read_i64(cells.data, (first + index) * 8) as SqRecord
+        var size = cell.payload.len
+        if size < 4 do size = 4 end
+        content = content - size
+        mem_copy(image.data + base + content, cell.payload.data, cell.payload.len)
+        sqWriteBE(image.data as int, base + 8 + index * 2, 2, content); index = index + 1
+    end
+    sqWriteBE(image.data as int, base + 5, 2, content and 65535)
+end.
+
+func sqIndexInteriorBytes -> int:
+    ref children: Buffer; cells: Buffer
+    in first: int; count: int
+    var bytes = 12; index = 0
+    when index + 1 < count loop
+        let separator = native_read_i64(children.data, (first + index) * 16 + 8)
+            cell = native_read_i64(cells.data, separator * 8) as SqRecord
+        bytes = bytes + 6 + cell.payload.len; index = index + 1
+    end
+    out bytes
+end.
+
+func sqIndexInterior:
+    ref image: Buffer; children: Buffer; cells: Buffer
+    in pageSize: int; page: int; first: int; count: int
+    let base = (page - 1) * pageSize
+    var content = pageSize; index = 0
+    native_write_u8(image.data, base, 2); sqWriteBE(image.data as int, base + 3, 2, count - 1)
+    sqWriteBE(image.data as int, base + 1, 2, 0); native_write_u8(image.data, base + 7, 0)
+    sqWriteBE(image.data as int, base + 8, 4, native_read_i64(children.data, (first + count - 1) * 16))
+    when index + 1 < count loop
+        let separator = native_read_i64(children.data, (first + index) * 16 + 8)
+            cell = native_read_i64(cells.data, separator * 8) as SqRecord
+        content = content - 4 - cell.payload.len
+        sqWriteBE(image.data as int, base + content, 4, native_read_i64(children.data, (first + index) * 16))
+        mem_copy(image.data + base + content + 4, cell.payload.data, cell.payload.len)
+        sqWriteBE(image.data as int, base + 12 + index * 2, 2, content); index = index + 1
+    end
+    sqWriteBE(image.data as int, base + 5, 2, content and 65535)
+end.
+
+func sqBuildIndex:
+    ref context: SqContext; image: Buffer; records: Buffer
+    in pageSize: int; root: int
+    if root <= 1 || root > image.len / pageSize do sqFail(context, 11, 0, "invalid SQLite index root"); out end
+    var cells = buffer_new(64); index = 0
+    when index < records.len loop
+        var entry = native_read_i64(records.data, index) as SqRecord
+        var encoded = sqIndexEncode(context, image, entry.payload, pageSize)
+        buffer_push_u64(cells, sqRecordNew(0, encoded)); index = index + 8
+    end
+    let total = cells.len / 8
+    if sqIndexLeafBytes(cells, 0, total) <= pageSize do
+        sqIndexLeaf(image, cells, pageSize, root, 0, total); sqRecordsFree(cells); out
+    end
+    var children = buffer_new(64); first = 0
+    when first < total & context.code == 0 loop
+        var count = 0
+        when first + count < total loop
+            if sqIndexLeafBytes(cells, first, count + 1) > pageSize do break end
+            count = count + 1
+        end
+        let consumed = count
+        var separator = -1
+        if first + count < total do separator = first + count - 1; count = count - 1 end
+        if count < 1 do sqFail(context, 11, 0, "SQLite index cell cannot fit a page"); break end
+        let page = sqAllocatePage(image, pageSize)
+        sqIndexLeaf(image, cells, pageSize, page, first, count)
+        buffer_push_u64(children, page); buffer_push_u64(children, separator)
+        first = first + consumed
+    end
+    when context.code == 0 loop
+        let count = children.len / 16
+        if sqIndexInteriorBytes(children, cells, 0, count) <= pageSize do sqIndexInterior(image, children, cells, pageSize, root, 0, count); break end
+        var groups = buffer_new(64); start = 0
+        when start < count loop
+            var take = 1
+            when start + take < count loop
+                if sqIndexInteriorBytes(children, cells, start, take + 1) > pageSize do break end
+                take = take + 1
+            end
+            buffer_push_u64(groups, take); start = start + take
+        end
+        if native_read_i64(groups.data, groups.len - 8) == 1 do
+            let previous = native_read_i64(groups.data, groups.len - 16)
+            native_write_i64(groups.data, groups.len - 16, previous - 1); native_write_i64(groups.data, groups.len - 8, 2)
+        end
+        var parents = buffer_new(64); group = 0
+        start = 0
+        when group < groups.len loop
+            let take = native_read_i64(groups.data, group); page = sqAllocatePage(image, pageSize)
+            sqIndexInterior(image, children, cells, pageSize, page, start, take)
+            buffer_push_u64(parents, page); buffer_push_u64(parents, native_read_i64(children.data, (start + take - 1) * 16 + 8))
+            start = start + take; group = group + 8
+        end
+        buffer_free(children); buffer_free(groups); children = parents
+    end
+    buffer_free(children); sqRecordsFree(cells)
+end.
+
+export sqIndexLocal, sqIndexRead, sqIndexReadShared, sqBuildIndex

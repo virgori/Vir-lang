@@ -1,0 +1,658 @@
+##
+ * compiler/src/main/driver/pipeline/step_parallel.vri — Multi-Core Streaming Parallel ARM64 Compilation
+ * VIRC-ISS-0150 / VIRC-ISS-0153: POSIX COW sys_fork + MAP_SHARED parallel per-function streaming
+ * AST -> Typed HIR -> MIR -> SSA -> MIR opt -> LIR -> RegAlloc -> MC -> ARM64 inside native arena:
+ * scopes with strict contiguous-chunk deterministic stitching (-j 1 == -j 4 == -j 8 bit-exact).
+ ##
+
+const VIRC_PARALLEL_CHUNK_CAP: int = 16777216  # 16 MiB virtual per chunk (demand-paged)
+const VIRC_PARALLEL_MAX_CHUNKS: int = 64
+
+func vircParallelPlatformSupported() -> int:
+    let plat = sys_platform()
+    if plat == Platform.MacOS_ARM64 || plat == Platform.Linux_ARM64 || plat == Platform.Linux_x86_64 || plat == Platform.Linux_RISCV64 do
+        out 1
+    end
+    out 0
+end.
+
+func vircParallelShmFlags() -> int:
+    if sys_platform() == Platform.MacOS_ARM64 do
+        out 0x1001  # MAP_SHARED | MAP_ANON
+    end
+    out 0x21  # MAP_SHARED | MAP_ANONYMOUS
+end.
+
+func vircResolveWorkerCount(item_count: int) -> int:
+    if vircParallelPlatformSupported() == 0 do out 1 end
+    if g_compile_jobs == 1 do out 1 end
+    if item_count < 128 do out 1 end
+    var jobs = g_compile_jobs
+    if jobs <= 0 do jobs = 4 end
+    if jobs > 16 do jobs = 16 end
+    let max_by_items = item_count / 32
+    if jobs > max_by_items do jobs = max_by_items end
+    if jobs < 1 do jobs = 1 end
+    out jobs
+end.
+
+func vircParallelIsElfForeign(target_fmt: int, target_arch: int, f_name: int) -> int:
+    if target_fmt != ObjectFormat.ELF do out 0 end
+    if target_arch != TargetArch.X86_64 & target_arch != TargetArch.ARM64 do out 0 end
+    let n_ffi = ffi_import_count()
+    var ffi_i = 0
+    when ffi_i < n_ffi loop
+        if ffi_import_kind(ffi_i) == FFI_KIND_FOREIGN &
+           fat_cstr_eq(ffi_import_name(ffi_i) as int, f_name as string) == 1 do
+            out 1
+        end
+        ffi_i = ffi_i + 1
+    end
+    out 0
+end.
+
+func vircParallelChunkCount(func_count: int, workers: int) -> int:
+    var c = workers * 8
+    if c < 16 do c = 16 end
+    if c > VIRC_PARALLEL_MAX_CHUNKS do c = VIRC_PARALLEL_MAX_CHUNKS end
+    let max_by_funcs = func_count / 16
+    if c > max_by_funcs do c = max_by_funcs end
+    if c < workers do c = workers end
+    out c
+end.
+
+func vircParallelEmitFuncStrings(mc_mod: &MCModule, lfid: int, f_strs: i64, is_worker: int):
+    if f_strs <= 0 do out end
+    let n_strs = vec_len_rt(f_strs)
+    var s_i = 0
+    when s_i < n_strs loop
+        let str_sym = lir_mc_string_symbol(lfid, s_i)
+        if str_sym != 0 do
+            mc_verify_register_symbol_cstr(str_sym)
+        end
+        let s_val = vec_get_rt(f_strs, s_i)
+        if is_worker == 1 do
+            mc_arm64_stream_add_str_frag(str_sym, s_val)
+        else
+            let s_len = fat_str_len(s_val)
+            var str_b = bvec_new_cap(s_len + 9)
+            str_b = bvec_push(str_b, s_len and 255)
+            str_b = bvec_push(str_b, (s_len shr 8) and 255)
+            str_b = bvec_push(str_b, (s_len shr 16) and 255)
+            str_b = bvec_push(str_b, (s_len shr 24) and 255)
+            str_b = bvec_push(str_b, (s_len shr 32) and 255)
+            str_b = bvec_push(str_b, (s_len shr 40) and 255)
+            str_b = bvec_push(str_b, (s_len shr 48) and 255)
+            str_b = bvec_push(str_b, (s_len shr 56) and 255)
+            var sbi = 0
+            when sbi < s_len loop
+                str_b = bvec_push(str_b, fat_str_byte_at(s_val, sbi))
+                sbi = sbi + 1
+            end
+            str_b = bvec_push(str_b, 0)
+            let str_sym_name = str_sym as string
+            let df = mc_data_fragment_new(str_sym_name, str_b, 8, 1, 0)
+            mc_module_add_data(mc_mod, df)
+            mc_module_add_symbol(mc_mod, mc_symbol_new(str_sym_name, 0, 0, 8, 1))
+        end
+        s_i = s_i + 1
+    end
+end.
+
+func vircParallelLowerWorkItem(fid: int, ast_node: i64, kind: int, qual_name: i64, mod_name: i64, ent_name: i64) -> i64:
+    if kind == VIRC_WORK_GLOBAL_INIT do
+        out ast_build_global_init_func() as i64
+    end
+    let node = ast_node as AstNode
+    let saved_mod = g_ast_to_mir_cur_module
+    g_ast_to_mir_cur_module = mod_name as string
+    var mf: i64 = 0
+    if kind == VIRC_WORK_METHOD do
+        let old_mname = node.name
+        let old_mmeta = node.name2
+        g_current_entity_name = ent_name
+        node.name = qual_name as string
+        node.name2 = fat_str_new("method")
+        mf = ast_lower_func(fid, node) as i64
+        node.name = old_mname
+        node.name2 = old_mmeta
+        g_current_entity_name = 0
+    else
+        let old_name = node.name
+        node.name = qual_name as string
+        if kind == VIRC_WORK_ASYNC_CTOR do
+            mf = coro_lower_ctor(fid, node) as i64
+        eif kind == VIRC_WORK_ASYNC_POLL do
+            mf = ast_lower_coro_poll(fid, node) as i64
+        else
+            mf = ast_lower_func(fid, node) as i64
+        end
+        node.name = old_name
+    end
+    g_ast_to_mir_cur_module = saved_mod
+    out mf
+end.
+
+# Stream one AST work item from AST -> HIR -> MIR -> SSA -> MIR opt -> LIR -> RegAlloc -> MC -> ARM64 bytes
+# inside a single per-function native arena: scope (O(1) bulk reclamation on exit).
+func vircParallelCompileWorkItem(mc_mod: &MCModule, fid: int, ast_node: i64, kind: int,
+                                 qual_name: i64, mod_name: i64, ent_name: i64,
+                                 target_arch: int, target_abi: int, target_fmt: int,
+                                 opt_level: int, is_worker: int) -> int:
+    var ok = 1
+    var fn_hwm = 0
+    arena:
+        let mf = vircParallelLowerWorkItem(fid, ast_node, kind, qual_name, mod_name, ent_name)
+        let raw_fname = mir_func_name(mf)
+        let f_name = fat_str_to_cstr(raw_fname as int)
+        if vircParallelIsElfForeign(target_fmt, target_arch, f_name) == 0 do
+            let blocks1 = mir_build_cfg(mir_func_blocks(mf))
+            var entry_idx = mir_func_entry_block(mf)
+            if entry_idx < 0 || entry_idx >= vec_len_rt(blocks1) do
+                entry_idx = 0
+            end
+            let blocks2 = mir_compute_dominators(blocks1, entry_idx)
+            let blocks3 = mir_insert_phi_nodes(mf, blocks2)
+            var (mf2, blocks4) = mir_rename_variables(mf, blocks3)
+            if mir_verify_memory_contract(blocks4) == false do
+                pipeline_report_mir_verify_failure("before optimizer")
+                ok = 0
+            else
+                mir_opt_set_current_func(mf2)
+                var blocks5 = blocks4
+                let skip_optional_opt = bind_no_opt_contains(mir_func_name(mf2))
+                if opt_level >= 1 & not skip_optional_opt do
+                    blocks5 = mir_opt_run_spec_pipeline(blocks4, opt_level)
+                    blocks5 = opt_backend_run_mir_post(blocks5, target_arch, opt_level)
+                    if mir_verify_memory_contract(blocks5) == false do
+                        pipeline_report_mir_verify_failure("after optimizer")
+                        ok = 0
+                    end
+                end
+                if ok == 1 do
+                    var lf = lir_lower_func(mf2, blocks5) as i64
+                    virc_release_mir_func_vecs(mf2 as i64, blocks5)
+                    if not skip_optional_opt do
+                        lf = optBackendRunLirPreLevel(lf, target_arch, opt_level) as i64
+                    end
+                    var lf2 = lf
+                    let intervals = lir_compute_liveness(lf)
+                    if opt_level == 0 & get_lir_regalloc_mutate_mode() == 0 & not skip_optional_opt do
+                        var (colored_lf, phys_map, stack_map) = lir_allocate_registers_linear_scan(lf, intervals)
+                        lf2 = colored_lf as i64
+                        if phys_map > 0 do vec_free_rt(phys_map) end
+                        if stack_map > 0 do vec_free_rt(stack_map) end
+                    else
+                        var (colored_lf, phys_map, stack_map) = lir_allocate_registers_color(lf, intervals)
+                        lf2 = colored_lf as i64
+                        if phys_map > 0 do vec_free_rt(phys_map) end
+                        if stack_map > 0 do vec_free_rt(stack_map) end
+                    end
+                    if intervals > 0 do lir_free_intervals(intervals) end
+                    if not skip_optional_opt do
+                        lf2 = opt_backend_run_lir_post(lf2, target_arch, opt_level) as i64
+                    end
+                    if virc_verify_single_lir_func_typed_memory(lf2) == 0 do
+                        compilerFailure(0, "invalid typed memory metadata in LIR" as int, "virc: error: invalid typed memory metadata in LIR" as int)
+                        virc_release_lir_func_vecs(lf2)
+                        ok = 0
+                    else
+                        vircParallelEmitFuncStrings(mc_mod, lir_func_id(lf2), lir_func_strings(lf2), is_worker)
+                        let mc_insts = lir_func_to_mc(lf2, 0 - 1, target_arch, target_abi)
+                        if mc_insts == 0 do
+                            compilerFailure(0, "unresolved symbol during MCInst lowering" as int, "virc: error: unresolved symbol during MCInst lowering" as int)
+                            virc_release_lir_func_vecs(lf2)
+                            ok = 0
+                        else
+                            let tmp_fn = MCFunction(name: f_name as string, instructions: mc_insts, is_global: 1, align: 4)
+                            let enc_rc = mc_arm64_stream_encode_func(tmp_fn)
+                            let final_insts = mc_function_instructions(tmp_fn)
+                            if final_insts > 0 do vec_free_rt(final_insts) end
+                            if enc_rc == (0 - 1) do
+                                compilerFailure(0, "ARM64 conditional branch relaxation failed" as int, "virc: error: ARM64 conditional branch relaxation failed" as int)
+                                ok = 0
+                            eif enc_rc == (0 - 2) do
+                                print_ln("virc: linker error: unresolved direct function call")
+                                print_ln("virc: linker error: unresolved function address")
+                                compilerFailure(0, "MCInst verification failed" as int, "virc: error: MCInst verification failed" as int)
+                                ok = 0
+                            eif enc_rc == 0 do
+                                compilerFailure("E-CODEGEN-EMPTY" as int, "target backend emitted no machine code" as int, "virc: error [E-CODEGEN-EMPTY]: target backend emitted no machine code" as int)
+                                ok = 0
+                            end
+                            virc_release_lir_func_vecs(lf2)
+                        end
+                    end
+                end
+            end
+        end
+        fn_hwm = rt_bump_curr()
+    end
+    # Return OS physical pages immediately after rare monster functions (> 4 MiB bump spike).
+    if fn_hwm - rt_bump_curr() > 4194304 do
+        rt_bump_reclaim_os_pages(fn_hwm)
+    end
+    out ok
+end.
+
+entity VircParallelCtx:
+    mc_mod: i64,
+    w_vecs: i64,
+    chunk_starts: i64,
+    chunk_ends: i64,
+    chunk_count: int,
+    chunk_cap: int,
+    ctrl_shm: i64,
+    pool_shm: i64,
+    target_arch: int,
+    target_abi: int,
+    target_fmt: int,
+    opt_level: int,
+    cache_dir: int,
+    g_h1: i64,
+    g_h2: i64
+end.
+
+func vircParallelCompileChunkIntoShm(pctx: &VircParallelCtx, cid: int) -> int:
+    let mc_mod = pctx.mc_mod as MCModule
+    let w_vecs = pctx.w_vecs
+    let w_fids = native_read_i64(w_vecs, 0)
+    let w_nodes = native_read_i64(w_vecs, 8)
+    let w_kinds = native_read_i64(w_vecs, 16)
+    let w_names = native_read_i64(w_vecs, 24)
+    let w_mods = native_read_i64(w_vecs, 32)
+    let w_ents = native_read_i64(w_vecs, 40)
+    let c_start = vec_get_rt(pctx.chunk_starts, cid) as int
+    let c_end = vec_get_rt(pctx.chunk_ends, cid) as int
+    let chunk_cap = pctx.chunk_cap
+    let c_shm = pctx.pool_shm + (cid * chunk_cap)
+    let cache_dir = pctx.cache_dir
+    var h1: i64 = 0
+    var h2: i64 = 0
+    if cache_dir != 0 do
+        vrmComputeChunkHash(pctx.g_h1, pctx.g_h2, w_vecs, c_start, c_end)
+        h1 = g_vrm_h1
+        h2 = g_vrm_h2
+        if vrmCacheTryLoad(cache_dir, h1, h2, c_shm, chunk_cap) == 1 do
+            out 2  # cache hit
+        end
+    end
+    mc_arm64_stream_begin(mc_mod)
+    mc_set_bump_mode(1)
+    var idx = c_start
+    var chunk_ok = 1
+    when idx < c_end & chunk_ok == 1 loop
+        let ok_i = vircParallelCompileWorkItem(
+            mc_mod,
+            vec_get_rt(w_fids, idx) as int,
+            vec_get_rt(w_nodes, idx),
+            vec_get_rt(w_kinds, idx) as int,
+            vec_get_rt(w_names, idx),
+            vec_get_rt(w_mods, idx),
+            vec_get_rt(w_ents, idx),
+            pctx.target_arch, pctx.target_abi, pctx.target_fmt, pctx.opt_level, 1
+        )
+        if ok_i == 0 do chunk_ok = 0 end
+        idx = idx + 1
+    end
+    mc_set_bump_mode(0)
+    if chunk_ok == 0 do
+        native_write_i64(c_shm, 0, 0 - 2)
+        out 0
+    end
+    if mc_arm64_stream_serialize_chunk(c_shm, chunk_cap) != 1 do
+        out 0 - 1
+    end
+    if cache_dir != 0 do
+        let _st = vrmCacheStore(cache_dir, h1, h2, c_shm)
+    end
+    out 1  # compiled & serialized (cache miss or uncached)
+end.
+
+func vircParallelRunWorker(pctx: &VircParallelCtx):
+    let chunk_count = pctx.chunk_count
+    let ctrl_shm = pctx.ctrl_shm
+    let cache_dir = pctx.cache_dir
+    when 1 == 1 loop
+        let cid = atomic_add64(ctrl_shm, 1) as int
+        if cid >= chunk_count do break end
+        let rc = vircParallelCompileChunkIntoShm(pctx, cid)
+        if rc == 0 do sys_exit(1) end
+        if rc < 0 do sys_exit(2) end
+        if cache_dir != 0 do
+            if rc == 2 do
+                let _ah = atomic_add64(ctrl_shm + 8, 1)
+            else
+                let _am = atomic_add64(ctrl_shm + 16, 1)
+            end
+        end
+    end
+    sys_exit(0)
+end.
+
+func virc_step_parallel_arm64_compile(cfg: CompilerConfig, input_path: int, ast: &AstNode, target_spec: &TargetSpec, output_path: int, verbose: int) -> int:
+    let target_arch = target_spec_arch(target_spec) as int
+    let target_os = target_spec_os(target_spec) as int
+    let target_abi = target_spec_abi(target_spec) as int
+    let target_fmt = target_spec_format(target_spec) as int
+    let dialect = target_spec_dialect(target_spec) as int
+    let opt_level = g_mir_opt_level
+
+    set_codegen_spec(target_spec)
+    set_codegen_target(target_arch)
+    g_lir_target_is_linux = 0
+    if target_os == TargetOS.Linux do g_lir_target_is_linux = 1 end
+
+    let provider = target_spec_provider(target_spec as i64)
+    g_lir_target_is_darwin_libsystem = 0
+    if provider == RuntimeProvider.DarwinLibSystem do
+        g_lir_target_is_darwin_libsystem = 1
+        ffi_register_darwin_libsystem_runtime()
+    end
+
+    cliUiPhaseBegin(6)
+    mc_verify_reset()
+    let mc_mod = mc_module_new(target_arch, target_os, target_abi, target_fmt, dialect)
+    mc_module_set_provider(mc_mod, provider)
+
+    if verbose == 1 do
+        print_ln("virc: pipeline — preparing streaming parallel AST -> ARM64 worklist...")
+    end
+    set_ast_lower_verbose(verbose)
+    ast_lower_program_prepare(ast)
+    pipeline_validate_ffi_target_contract()
+    let (w_fids, w_nodes, w_kinds, w_names, w_mods, w_ents, inline_mir_funcs, entry_ok) =
+        vircParallelBuildWorklist(mc_mod, ast, target_arch, target_fmt, opt_level)
+    set_ast_lower_verbose(0)
+
+    let func_count = vec_len_rt(w_fids)
+    if func_count <= 0 do
+        compilerFailure(0, "pipeline produced no LIR functions" as int, "virc: error: pipeline produced no LIR functions" as int)
+        out 1
+    end
+    if entry_ok == 0 do
+        compilerFailure(0, "executable has no main function in LIR" as int, "virc: error: executable has no main function in LIR" as int)
+        out 1
+    end
+
+    if opt_level >= 2 & vec_len_rt(inline_mir_funcs) > 0 do
+        mir_opt_set_program(inline_mir_funcs)
+        let _prewarm = mir_program_find_func(inline_mir_funcs, "__virc_prewarm_idx__")
+    else
+        mir_opt_set_program(0 - 1)
+    end
+    cliUiPhaseEnd(6, func_count, "funcs" as int)
+
+    let trace_env = cliEnvironmentGet("VIR_MC_TRACE_BRANCH_RELAX" as int)
+    if trace_env > 0 & rt_streq(trace_env, "0" as int) == 0 do
+        mc_arm64_set_trace_branch_relax(1)
+    else
+        mc_arm64_set_trace_branch_relax(0)
+    end
+
+    let cache_dir = vrmCacheResolveDir()
+    if cache_dir != 0 do
+        let _cd_ok = vrmCacheEnsureDir(cache_dir)
+    end
+    let workers = vircResolveWorkerCount(func_count)
+    cliUiPhaseBegin(7)
+
+    if workers <= 1 & cache_dir == 0 do
+        mc_arm64_stream_begin(mc_mod)
+        mc_set_bump_mode(1)
+        var i = 0
+        when i < func_count loop
+            let ok_i = vircParallelCompileWorkItem(
+                mc_mod,
+                vec_get_rt(w_fids, i) as int,
+                vec_get_rt(w_nodes, i),
+                vec_get_rt(w_kinds, i) as int,
+                vec_get_rt(w_names, i),
+                vec_get_rt(w_mods, i),
+                vec_get_rt(w_ents, i),
+                target_arch, target_abi, target_fmt, opt_level, 0
+            )
+            if ok_i == 0 do
+                mc_set_bump_mode(0)
+                out 1
+            end
+            i = i + 1
+        end
+        mc_set_bump_mode(0)
+        cliUiPhaseEnd(7, func_count, "funcs" as int)
+        if g_phase_timings == 1 do
+            let d6 = cliUiPhaseDurationNs(6)
+            let d7 = cliUiPhaseDurationNs(7)
+            var lower_ns = 0
+            if d6 > 0 do lower_ns = lower_ns + d6 end
+            if d7 > 0 do lower_ns = lower_ns + d7 end
+            if lower_ns > 0 do g_phase_lower_us = lower_ns / 1000 end
+        end
+        out virc_step_emit_and_link_from_mc(cfg, mc_mod, target_spec, output_path, verbose, 1)
+    end
+
+    if verbose == 1 do
+        arena:
+            var sb = sb_new_arena()
+            sb = sb_append(sb, "virc: pipeline — parallel streaming ARM64 compile on ")
+            sb = sb_append_int(sb, func_count)
+            sb = sb_append(sb, " function(s) across ")
+            sb = sb_append_int(sb, workers)
+            sb = sb_append(sb, " worker(s)...")
+            print_ln(sb_to_string(sb))
+        end
+    end
+
+    var g_h1: i64 = 0
+    var g_h2: i64 = 0
+    if cache_dir != 0 do
+        let t_flags = (target_arch as i64) bit_or ((target_os as i64) shl 8) bit_or
+                      ((target_abi as i64) shl 16) bit_or ((target_fmt as i64) shl 24) bit_or
+                      ((provider as i64) shl 32)
+        vrmComputeGlobalHash(ast, t_flags, opt_level,
+                             w_kinds, w_nodes, w_names)
+        g_h1 = g_vrm_h1
+        g_h2 = g_vrm_h2
+    end
+
+    let shm_flags = vircParallelShmFlags()
+    var chunk_cap = VIRC_PARALLEL_CHUNK_CAP
+    if cache_dir != 0 do chunk_cap = VRM_CHUNK_CAP end
+
+    let ctrl_shm = sys_mmap(0, 4096, 3, shm_flags, 0 - 1, 0)
+    if ctrl_shm <= 0 do
+        compilerFailure(0, "failed to allocate shared control page for parallel workers" as int, "virc: error: failed to allocate shared control page for parallel workers" as int)
+        out 1
+    end
+    native_write_i64(ctrl_shm, 0, 0)
+    native_write_i64(ctrl_shm, 8, 0)
+    native_write_i64(ctrl_shm, 16, 0)
+
+    var all_ok = 1
+    var chunk_count = 0
+    var pool_shm: i64 = 0
+    var pool_bytes = 0
+    arena:
+        var chunk_starts: i64 = 0
+        var chunk_ends: i64 = 0
+        if cache_dir != 0 do
+            let (ms, me, mc) = vrmBuildModuleChunks(w_nodes, w_kinds, func_count)
+            chunk_starts = ms
+            chunk_ends = me
+            chunk_count = mc
+        else
+            chunk_count = vircParallelChunkCount(func_count, workers)
+            # Compute superlinear-weighted contiguous chunks [chunk_starts[c], chunk_ends[c])
+            # from AST node counts so fast P-cores dynamically steal chunks while merge stays 0..C-1.
+            var total_weight = 0
+            var fn_weights = avec_new_cap_rt(func_count)
+            var wi_cnt = 0
+            when wi_cnt < func_count loop
+                let fw = vircParallelWorkWeight(vec_get_rt(w_kinds, wi_cnt) as int, vec_get_rt(w_nodes, wi_cnt))
+                fn_weights = vec_push_rt(fn_weights, fw)
+                total_weight = total_weight + fw
+                wi_cnt = wi_cnt + 1
+            end
+            chunk_starts = avec_new_cap_rt(chunk_count)
+            chunk_ends = avec_new_cap_rt(chunk_count)
+            var cur_idx = 0
+            var acc_w = 0
+            var ci = 0
+            when ci < chunk_count loop
+                chunk_starts = vec_push_rt(chunk_starts, cur_idx)
+                if ci == chunk_count - 1 do
+                    cur_idx = func_count
+                else
+                    let target_w = ((ci + 1) * total_weight) / chunk_count
+                    when cur_idx < func_count & acc_w < target_w loop
+                        acc_w = acc_w + vec_get_rt(fn_weights, cur_idx)
+                        cur_idx = cur_idx + 1
+                    end
+                end
+                chunk_ends = vec_push_rt(chunk_ends, cur_idx)
+                ci = ci + 1
+            end
+        end
+
+        pool_bytes = chunk_count * chunk_cap
+        pool_shm = sys_mmap(0, pool_bytes, 3, shm_flags, 0 - 1, 0)
+        if pool_shm <= 0 do
+            all_ok = 0
+        else
+            var zi = 0
+            when zi < chunk_count loop
+                native_write_i64(pool_shm + (zi * chunk_cap), 0, 0)
+                zi = zi + 1
+            end
+            let w_vecs = alloc(48)
+            native_write_i64(w_vecs, 0, w_fids)
+            native_write_i64(w_vecs, 8, w_nodes)
+            native_write_i64(w_vecs, 16, w_kinds)
+            native_write_i64(w_vecs, 24, w_names)
+            native_write_i64(w_vecs, 32, w_mods)
+            native_write_i64(w_vecs, 40, w_ents)
+            let pctx = VircParallelCtx(
+                mc_mod: mc_mod as i64,
+                w_vecs: w_vecs,
+                chunk_starts: chunk_starts,
+                chunk_ends: chunk_ends,
+                chunk_count: chunk_count,
+                chunk_cap: chunk_cap,
+                ctrl_shm: ctrl_shm,
+                pool_shm: pool_shm,
+                target_arch: target_arch,
+                target_abi: target_abi,
+                target_fmt: target_fmt,
+                opt_level: opt_level,
+                cache_dir: cache_dir,
+                g_h1: g_h1,
+                g_h2: g_h2
+            )
+            if workers <= 1 do
+                var ci = 0
+                when ci < chunk_count & all_ok == 1 loop
+                    let rc = vircParallelCompileChunkIntoShm(pctx, ci)
+                    if rc <= 0 do
+                        all_ok = 0
+                    eif cache_dir != 0 do
+                        if rc == 2 do
+                            native_write_i64(ctrl_shm, 8, native_read_i64(ctrl_shm, 8) + 1)
+                        else
+                            native_write_i64(ctrl_shm, 16, native_read_i64(ctrl_shm, 16) + 1)
+                        end
+                    end
+                    ci = ci + 1
+                end
+            else
+                var pids = avec_new_zeroed_rt(workers)
+                let parent_pid = sys_getpid()
+                var fork_err = 0
+                var w = 0
+                when w < workers & fork_err == 0 loop
+                    let child_pid = sys_fork()
+                    if sys_getpid() != parent_pid do
+                        vircParallelRunWorker(pctx)
+                    end
+                    if child_pid <= 0 do
+                        fork_err = 1
+                    else
+                        vec_set_rt(pids, w, child_pid)
+                    end
+                    w = w + 1
+                end
+
+                let status_buf = alloc(8)
+                if fork_err != 0 do all_ok = 0 end
+                w = 0
+                when w < workers loop
+                    let pid_w = vec_get_rt(pids, w)
+                    if pid_w > 0 do
+                        native_write_i64(status_buf, 0, 0)
+                        let _wr = sys_wait4(pid_w, status_buf, 0)
+                        let raw_st = native_read_i64(status_buf, 0) bit_and 0xFFFF
+                        if raw_st != 0 do
+                            all_ok = 0
+                            var sb_e = sb_new_arena()
+                            sb_e = sb_append(sb_e, "virc: worker ")
+                            sb_e = sb_append_int(sb_e, w)
+                            sb_e = sb_append(sb_e, " exited with wait4 status=")
+                            sb_e = sb_append_int(sb_e, raw_st as int)
+                            print_ln(sb_to_string(sb_e))
+                        end
+                    end
+                    w = w + 1
+                end
+            end
+        end
+    end
+
+    let cache_hits = native_read_i64(ctrl_shm, 8)
+    let cache_misses = native_read_i64(ctrl_shm, 16)
+    sys_munmap(ctrl_shm, 4096)
+
+    if cache_dir != 0 & verbose == 1 & all_ok == 1 do
+        arena:
+            var sb_c = sb_new_arena()
+            sb_c = sb_append(sb_c, "virc: vrm cache — ")
+            sb_c = sb_append_int(sb_c, cache_hits as int)
+            sb_c = sb_append(sb_c, " hit(s), ")
+            sb_c = sb_append_int(sb_c, cache_misses as int)
+            sb_c = sb_append(sb_c, " miss(es)")
+            print_ln(sb_to_string(sb_c))
+        end
+    end
+
+    if all_ok == 0 do
+        if pool_shm > 0 do sys_munmap(pool_shm, pool_bytes) end
+        compilerFailure(0, "parallel compilation worker failed" as int, "virc: error: parallel compilation worker failed" as int)
+        out 1
+    end
+
+    # Stitch worker chunks in strict ascending order 0 .. chunk_count-1 for bit-exact output.
+    mc_arm64_stream_begin(mc_mod)
+    var merge_i = 0
+    when merge_i < chunk_count loop
+        let c_shm = pool_shm + (merge_i * chunk_cap)
+        if mc_arm64_stream_merge_chunk(c_shm) == 0 do
+            all_ok = 0
+        end
+        merge_i = merge_i + 1
+    end
+    sys_munmap(pool_shm, pool_bytes)
+
+    if all_ok == 0 do
+        compilerFailure(0, "failed to merge parallel worker output chunk" as int, "virc: error: failed to merge parallel worker output chunk" as int)
+        out 1
+    end
+
+    cliUiPhaseEnd(7, func_count, "funcs" as int)
+    if g_phase_timings == 1 do
+        let d6 = cliUiPhaseDurationNs(6)
+        let d7 = cliUiPhaseDurationNs(7)
+        var lower_ns = 0
+        if d6 > 0 do lower_ns = lower_ns + d6 end
+        if d7 > 0 do lower_ns = lower_ns + d7 end
+        if lower_ns > 0 do g_phase_lower_us = lower_ns / 1000 end
+    end
+    out virc_step_emit_and_link_from_mc(cfg, mc_mod, target_spec, output_path, verbose, 1)
+end.

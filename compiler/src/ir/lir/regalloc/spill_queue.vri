@@ -1,0 +1,185 @@
+# Indexed spill selection for a single IRC round. All storage belongs to the
+# round arena. Positions and pending stamps are indexed by vreg.
+include types_prelude
+include rt_vec_rt
+
+const irc_spill_cost_limit: i64 = 999999999999999
+
+entity IrcSpillQueue:
+    heap: i64,
+    position: i64,
+    score: i64,
+    rank: i64,
+    left_epoch: i64,
+    pending: i64,
+    pending_epoch: i64,
+    epoch: i64,
+    next_rank: i64
+end.
+
+func irc_spill_queue(n_nodes: i64) -> IrcSpillQueue:
+    out IrcSpillQueue(
+        avec_new_rt(),
+        avec_new_filled_rt(n_nodes, -1),
+        avec_new_zeroed_rt(n_nodes),
+        avec_new_filled_rt(n_nodes, -1),
+        avec_new_zeroed_rt(n_nodes),
+        avec_new_cap_rt(n_nodes),
+        avec_new_zeroed_rt(n_nodes),
+        1,
+        0
+    )
+end.
+
+func irc_spill_dirty(queue_id: i64, node: i64):
+    let queue = queue_id as IrcSpillQueue
+    let epoch = queue.epoch
+    if vec_get_rt(queue.pending_epoch, node) != epoch do
+        vec_set_rt(queue.pending_epoch, node, epoch)
+        # There is at most one pending entry per vreg.
+        vec_push_rt(queue.pending, node)
+    end
+end.
+
+func irc_spill_enter(queue_id: i64, node: i64):
+    let queue = queue_id as IrcSpillQueue
+    # A re-entry before compaction keeps the earlier legacy list occurrence.
+    if vec_get_rt(queue.rank, node) < 0 || vec_get_rt(queue.left_epoch, node) != queue.epoch do
+        let rank = queue.next_rank
+        vec_set_rt(queue.rank, node, rank)
+        queue.next_rank = rank + 1
+    end
+    irc_spill_dirty(queue_id, node)
+end.
+
+func irc_spill_leave(queue_id: i64, node: i64):
+    let queue = queue_id as IrcSpillQueue
+    vec_set_rt(queue.left_epoch, node, queue.epoch)
+    irc_spill_dirty(queue_id, node)
+end.
+
+func irc_spill_precedes:
+    in score: i64
+       rank: i64
+       left: i64
+       right: i64
+    let
+        left_score = vec_get_rt(score, left)
+        right_score = vec_get_rt(score, right)
+    if left_score != right_score do out left_score < right_score end
+    out vec_get_rt(rank, left) < vec_get_rt(rank, right)
+end.
+
+func irc_spill_sift_up(queue: &IrcSpillQueue, start: i64) -> i64:
+    let
+        heap = queue.heap
+        position = queue.position
+        score = queue.score
+        rank = queue.rank
+        node = vec_get_rt(heap, start)
+    var slot = start
+    when slot > 0 loop
+        let
+            parent_slot = (slot - 1) / 2
+            parent = vec_get_rt(heap, parent_slot)
+        if !irc_spill_precedes(score, rank, node, parent) do break end
+        vec_set_rt(heap, slot, parent)
+        vec_set_rt(position, parent, slot)
+        slot = parent_slot
+    end
+    vec_set_rt(heap, slot, node)
+    vec_set_rt(position, node, slot)
+    out slot
+end.
+
+func irc_spill_sift_down(queue: &IrcSpillQueue, start: i64):
+    let
+        heap = queue.heap
+        position = queue.position
+        score = queue.score
+        rank = queue.rank
+        size = vec_len_rt(heap)
+        node = vec_get_rt(heap, start)
+    var slot = start
+    when 2 * slot + 1 < size loop
+        var child_slot = 2 * slot + 1
+        let right_slot = child_slot + 1
+        if right_slot < size do
+            if irc_spill_precedes(score, rank, vec_get_rt(heap, right_slot), vec_get_rt(heap, child_slot)) do
+                child_slot = right_slot
+            end
+        end
+        let child = vec_get_rt(heap, child_slot)
+        if !irc_spill_precedes(score, rank, child, node) do break end
+        vec_set_rt(heap, slot, child)
+        vec_set_rt(position, child, slot)
+        slot = child_slot
+    end
+    vec_set_rt(heap, slot, node)
+    vec_set_rt(position, node, slot)
+end.
+
+func irc_spill_choose:
+    in queue_id: i64
+       node_state: i64
+       degree: i64
+       weight: i64
+    let
+        queue = queue_id as IrcSpillQueue
+        pending = queue.pending
+        count = vec_len_rt(pending)
+        position = queue.position
+        score = queue.score
+        initial = queue.epoch == 1
+    var
+        heap = queue.heap
+        i = 0
+    when i < count loop
+        let
+            node = vec_get_rt(pending, i)
+            slot = vec_get_rt(position, node)
+        if vec_get_rt(node_state, node) == 3 do
+            let cost = (vec_get_rt(weight, node) * 1000) / (vec_get_rt(degree, node) + 1)
+            if slot < 0 do
+                let end_slot = vec_len_rt(heap)
+                vec_set_rt(score, node, cost)
+                vec_set_rt(position, node, end_slot)
+                heap = vec_push_rt(heap, node)
+                queue.heap = heap
+                if !initial do irc_spill_sift_up(queue, end_slot) end
+            else
+                let previous_cost = vec_get_rt(score, node)
+                vec_set_rt(score, node, cost)
+                if cost < previous_cost do
+                    irc_spill_sift_up(queue, slot)
+                eif cost > previous_cost do
+                    irc_spill_sift_down(queue, slot)
+                end
+            end
+        eif slot >= 0 do
+            let
+                last_slot = vec_len_rt(heap) - 1
+                replacement = vec_pop_rt(heap)
+            vec_set_rt(position, node, -1)
+            if slot != last_slot do
+                vec_set_rt(heap, slot, replacement)
+                irc_spill_sift_down(queue, irc_spill_sift_up(queue, slot))
+            end
+        end
+        i = i + 1
+    end
+    if initial do
+        var parent = vec_len_rt(heap) / 2 - 1
+        when parent >= 0 loop
+            irc_spill_sift_down(queue, parent)
+            parent = parent - 1
+        end
+    end
+    vec_clear_rt(pending)
+    queue.epoch = queue.epoch + 1
+
+    if vec_len_rt(heap) == 0 do out -1 end
+    let best = vec_get_rt(heap, 0)
+    if vec_get_rt(score, best) >= irc_spill_cost_limit do out -1 end
+    out best
+end.

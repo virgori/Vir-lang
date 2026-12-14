@@ -1,0 +1,260 @@
+##
+ * stdlib/vir/muxera/codec.vri — Muxera PCM Codec & Channel Remixing
+ * ===================================================================
+ * STLB-PLN-0051 Phase 3: Lossless/quantized PCM decode & encode for
+ * U8, S16Le, S24Le, S32Le, and IEEE-754 F32Le plus channel remixing.
+ ##
+module vir.muxera.codec
+
+include audio.math
+include audio.model
+include muxera.model
+
+func pcmDecodeSample(raw: &ByteBuffer, offset: int, codec: MediaCodec) -> float:
+    if codec == MediaCodec.PcmU8 do
+        let u = byteBufferReadU8(raw, offset)
+        out ((u - 128) as float) / 128.0
+    end
+    if codec == MediaCodec.PcmS16Le do
+        let s = byteBufferReadI16Le(raw, offset)
+        out (s as float) / 32768.0
+    end
+    if codec == MediaCodec.PcmS24Le do
+        let s = byteBufferReadI24Le(raw, offset)
+        out (s as float) / 8388608.0
+    end
+    if codec == MediaCodec.PcmS32Le do
+        let s = byteBufferReadI32Le(raw, offset)
+        out (s as float) / 2147483648.0
+    end
+    out byteBufferReadF32Le(raw, offset)
+end.
+
+func pcmEncodeSample(raw: &ByteBuffer, offset: int, sample: float, codec: MediaCodec):
+    let clamped = mathClamp(sample, -1.0, 1.0)
+    if codec == MediaCodec.PcmU8 do
+        var q = mathRound(clamped * 128.0) as int
+        q = q + 128
+        if q < 0 do q = 0 end
+        if q > 255 do q = 255 end
+        byteBufferWriteU8(raw, offset, q)
+    else
+        if codec == MediaCodec.PcmS16Le do
+            var q = mathRound(clamped * 32767.0) as int
+            if q < -32768 do q = -32768 end
+            if q > 32767 do q = 32767 end
+            byteBufferWriteI16Le(raw, offset, q)
+        else
+            if codec == MediaCodec.PcmS24Le do
+                var q = mathRound(clamped * 8388607.0) as int
+                if q < -8388608 do q = -8388608 end
+                if q > 8388607 do q = 8388607 end
+                byteBufferWriteI24Le(raw, offset, q)
+            else
+                if codec == MediaCodec.PcmS32Le do
+                    var q = mathRound(clamped * 2147483647.0) as int
+                    if q < -2147483648 do q = -2147483648 end
+                    if q > 2147483647 do q = 2147483647 end
+                    byteBufferWriteI32Le(raw, offset, q)
+                else
+                    byteBufferWriteF32Le(raw, offset, sample)
+                end
+            end
+        end
+    end
+end.
+
+func pcmDecode(raw: &ByteBuffer, offset: int, byteLen: int, stream: &StreamInfo) -> MediaFrame:
+    if stream.channels <= 0 || stream.sampleRate <= 0 || offset < 0 || byteLen < 0 do
+        out mediaFrameError(MediaErrorKind.InvalidArgument)
+    end
+    if offset + byteLen > raw.length do
+        out mediaFrameError(MediaErrorKind.TruncatedData)
+    end
+    let bps = codecBytesPerSample(stream.codec)
+    let blockAlign = stream.channels * bps
+    if blockAlign <= 0 do
+        out mediaFrameError(MediaErrorKind.UnsupportedFormat)
+    end
+    let frames = byteLen / blockAlign
+    let audio = audioBufferCreate(stream.channels, frames, stream.sampleRate)
+    let dstSamples = audio.samples
+    let dstStride = audio.frameStride
+    let rawAddr = raw.data as int
+    let nCh = stream.channels
+
+    if stream.codec == MediaCodec.PcmS24Le do
+        let invScale24 = 1.0 / 8388608.0
+        var f = 0
+        when f < frames loop
+            let frameBase = offset + f * blockAlign
+            var ch = 0
+            when ch < nCh loop
+                let p = frameBase + ch * 3
+                let b0 = native_read_u8(rawAddr, p)
+                let b1 = native_read_u8(rawAddr, p + 1)
+                let b2 = native_read_u8(rawAddr, p + 2)
+                var s24 = b0 bit_or (b1 shl 8) bit_or (b2 shl 16)
+                if s24 >= 8388608 do s24 = s24 - 16777216 end
+                dstSamples[ch * dstStride + f] = (s24 as float) * invScale24
+                ch = ch + 1
+            end
+            f = f + 1
+        end
+    eif stream.codec == MediaCodec.PcmS16Le do
+        let invScale16 = 1.0 / 32768.0
+        var f = 0
+        when f < frames loop
+            let frameBase = offset + f * blockAlign
+            var ch = 0
+            when ch < nCh loop
+                let p = frameBase + ch * 2
+                let b0 = native_read_u8(rawAddr, p)
+                let b1 = native_read_u8(rawAddr, p + 1)
+                var s16 = b0 bit_or (b1 shl 8)
+                if s16 >= 32768 do s16 = s16 - 65536 end
+                dstSamples[ch * dstStride + f] = (s16 as float) * invScale16
+                ch = ch + 1
+            end
+            f = f + 1
+        end
+    else
+        var f = 0
+        when f < frames loop
+            var ch = 0
+            when ch < nCh loop
+                let pos = offset + (f * blockAlign) + (ch * bps)
+                let sample = pcmDecodeSample(raw, pos, stream.codec)
+                dstSamples[ch * dstStride + f] = sample
+                ch = ch + 1
+            end
+            f = f + 1
+        end
+    end
+    out MediaFrame(
+        streamIndex: stream.streamIndex,
+        pts: 0,
+        duration: frames,
+        timeBase: TimeBase(num: 1, den: stream.sampleRate),
+        audio: audio,
+        errorKind: MediaErrorKind.None
+    )
+end.
+
+func pcmEncode(audio: &AudioBuffer, codec: MediaCodec) -> ByteBuffer:
+    if !audioBufferIsValid(audio) || audio.frameCount <= 0 do
+        out byteBufferCreate(0)
+    end
+    let bps = codecBytesPerSample(codec)
+    let nCh = audio.channels
+    let frames = audio.frameCount
+    let blockAlign = nCh * bps
+    let totalBytes = frames * blockAlign
+    let outBuf = byteBufferCreate(totalBytes)
+    let outAddr = outBuf.data as int
+    let srcSamples = audio.samples
+    let srcStride = audio.frameStride
+
+    if codec == MediaCodec.PcmS24Le do
+        var f = 0
+        when f < frames loop
+            let frameBase = f * blockAlign
+            var ch = 0
+            when ch < nCh loop
+                var sv: float = srcSamples[ch * srcStride + f]
+                if sv < -1.0 do sv = -1.0 end
+                if sv > 1.0 do sv = 1.0 end
+                var q = 0
+                if sv >= 0.0 do
+                    q = (sv * 8388607.0 + 0.5) as int
+                else
+                    q = (sv * 8388607.0 - 0.5) as int
+                end
+                if q < -8388608 do q = -8388608 end
+                if q > 8388607 do q = 8388607 end
+                let u = q bit_and 16777215
+                let p = frameBase + ch * 3
+                native_write_u8(outAddr, p, u bit_and 255)
+                native_write_u8(outAddr, p + 1, (u shr 8) bit_and 255)
+                native_write_u8(outAddr, p + 2, (u shr 16) bit_and 255)
+                ch = ch + 1
+            end
+            f = f + 1
+        end
+    eif codec == MediaCodec.PcmS16Le do
+        var f = 0
+        when f < frames loop
+            let frameBase = f * blockAlign
+            var ch = 0
+            when ch < nCh loop
+                var sv: float = srcSamples[ch * srcStride + f]
+                if sv < -1.0 do sv = -1.0 end
+                if sv > 1.0 do sv = 1.0 end
+                var q = 0
+                if sv >= 0.0 do
+                    q = (sv * 32767.0 + 0.5) as int
+                else
+                    q = (sv * 32767.0 - 0.5) as int
+                end
+                if q < -32768 do q = -32768 end
+                if q > 32767 do q = 32767 end
+                let u = q bit_and 65535
+                let p = frameBase + ch * 2
+                native_write_u8(outAddr, p, u bit_and 255)
+                native_write_u8(outAddr, p + 1, (u shr 8) bit_and 255)
+                ch = ch + 1
+            end
+            f = f + 1
+        end
+    else
+        var f = 0
+        when f < frames loop
+            var ch = 0
+            when ch < nCh loop
+                let pos = (f * blockAlign) + (ch * bps)
+                pcmEncodeSample(outBuf, pos, audioBufferGet(audio, ch, f), codec)
+                ch = ch + 1
+            end
+            f = f + 1
+        end
+    end
+    out outBuf
+end.
+
+func audioRemixChannels(buf: &AudioBuffer, targetChannels: int) -> AudioBuffer:
+    if !audioBufferIsValid(buf) || targetChannels <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if buf.channels == targetChannels do
+        out audioBufferClone(buf)
+    end
+    if targetChannels == 1 do
+        out audioBufferToMono(buf)
+    end
+    let dst = audioBufferCreate(targetChannels, buf.frameCount, buf.sampleRate)
+    var f = 0
+    when f < buf.frameCount loop
+        if buf.channels == 1 do
+            let s = audioBufferGet(buf, 0, f)
+            var ch = 0
+            when ch < targetChannels loop
+                audioBufferSet(dst, ch, f, s)
+                ch = ch + 1
+            end
+        else
+            var ch = 0
+            when ch < targetChannels loop
+                if ch < buf.channels do
+                    audioBufferSet(dst, ch, f, audioBufferGet(buf, ch, f))
+                else
+                    audioBufferSet(dst, ch, f, 0.0)
+                end
+                ch = ch + 1
+            end
+        end
+        f = f + 1
+    end
+    out dst
+end.
+
+export pcmDecodeSample, pcmEncodeSample, pcmDecode, pcmEncode, audioRemixChannels

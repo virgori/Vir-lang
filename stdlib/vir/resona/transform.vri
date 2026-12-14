@@ -1,0 +1,482 @@
+##
+ * stdlib/vir/resona/transform.vri — Resona STFT, ISTFT & Decibel Conversions
+ * ============================================================================
+ * STLB-PLN-0052 Phase 3: Clean-room pure-Vir STFT/ISTFT and amplitude/power/dB
+ * conversions with librosa-compatible framing, reflect padding, and COLA
+ * overlap-add reconstruction.
+ ##
+module vir.resona.transform
+
+include audio.math
+include audio.model
+include audio.window
+include audio.fourier
+include audio.workspace
+
+enum PadMode:
+    Reflect = 1,
+    Constant = 2
+end.
+
+entity StftConfig:
+    fftSize: int,
+    hopLength: int,
+    winLength: int,
+    windowKind: WindowKind,
+    center: bool,
+    padMode: PadMode,
+    kaiserBeta: float
+end.
+
+func stftDefaultConfig(fftSize: int, hopLength: int) -> StftConfig:
+    var nFft = fftSize
+    if nFft <= 0 do nFft = 2048 end
+    var hop = hopLength
+    if hop <= 0 do hop = nFft / 4 end
+    if hop <= 0 do hop = 1 end
+    out StftConfig(
+        fftSize: nFft,
+        hopLength: hop,
+        winLength: nFft,
+        windowKind: WindowKind.Hann,
+        center: true,
+        padMode: PadMode.Reflect,
+        kaiserBeta: 8.6
+    )
+end.
+
+func stftConfigIsValid(cfg: &StftConfig) -> bool:
+    if cfg.fftSize <= 0 || cfg.hopLength <= 0 do out false end
+    if cfg.winLength <= 0 || cfg.winLength > cfg.fftSize do out false end
+    out true
+end.
+
+func stftFrameCount:
+    in  sampleCount: int
+        fftSize: int
+        hopLength: int
+        center: bool
+    if sampleCount <= 0 || fftSize <= 0 || hopLength <= 0 do out 0 end
+    if center do
+        let padded = sampleCount + fftSize
+        if padded < fftSize do out 0 end
+        out 1 + ((padded - fftSize) / hopLength)
+    end
+    if sampleCount < fftSize do out 0 end
+    out 1 + ((sampleCount - fftSize) / hopLength)
+end.
+
+func reflectIndex(index: int, length: int) -> int:
+    if length <= 1 do out 0 end
+    var idx = index
+    let period = 2 * (length - 1)
+    when idx < 0 loop
+        idx = 0 - idx
+        if idx >= length do
+            idx = idx mod period
+            if idx >= length do
+                idx = period - idx
+            end
+        end
+    end
+    when idx >= length loop
+        idx = idx mod period
+        if idx >= length do
+            idx = period - idx
+        end
+    end
+    out idx
+end.
+
+func sampleWithPadding:
+    in  samples: ptr
+        sampleCount: int
+        index: int
+        padMode: PadMode
+    if sampleCount <= 0 || samples == null do out 0.0 end
+    if index >= 0 & index < sampleCount do
+        out readSample(samples, index)
+    end
+    if padMode == PadMode.Constant do
+        out 0.0
+    end
+    let reflected = reflectIndex(index, sampleCount)
+    out readSample(samples, reflected)
+end.
+
+func buildCenteredWindow:
+    in  fftSize: int
+        winLength: int
+        windowKind: WindowKind
+        kaiserBeta: float
+    let paddedWin = allocFloatArray(fftSize)
+    arena:
+        let rawWin = makeWindow(winLength, windowKind, true, kaiserBeta)
+        let leftPad = (fftSize - winLength) / 2
+        var i = 0
+        when i < winLength loop
+            writeSample(paddedWin, leftPad + i, readSample(rawWin, i))
+            i = i + 1
+        end
+    end
+    out paddedWin
+end.
+
+func stft(buf: &AudioBuffer, cfg: &StftConfig) -> Spectrogram:
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || !stftConfigIsValid(cfg) || buf.frameCount <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Complex)
+    end
+    let nFft = cfg.fftSize
+    let hop = cfg.hopLength
+    let frames = stftFrameCount(buf.frameCount, nFft, hop, cfg.center)
+    let bins = (nFft / 2) + 1
+    let spec = spectrogramCreate(frames, bins, nFft, hop, buf.sampleRate, cfg.center, SpectrogramKind.Complex)
+    if frames <= 0 do out spec end
+
+    arena:
+        let win = buildCenteredWindow(nFft, cfg.winLength, cfg.windowKind, cfg.kaiserBeta)
+        let realBuf = allocFloatArray(nFft)
+        let imagBuf = allocFloatArray(nFft)
+        let usePlan = isPowerOfTwo(nFft)
+        let plan = fftPlanCreate(nFft)
+        let srcSamples = buf.samples
+        let srcCount = buf.frameCount
+        let specRe = spec.realData
+        let specIm = spec.imagData
+        var padOffset = 0
+        if cfg.center do padOffset = nFft / 2 end
+
+        var f = 0
+        when f < frames loop
+            let startIdx = (f * hop) - padOffset
+            if startIdx >= 0 & (startIdx + nFft) <= srcCount do
+                var n = 0
+                when n < nFft loop
+                    let s: float = srcSamples[startIdx + n]
+                    let w: float = win[n]
+                    realBuf[n] = s * w
+                    imagBuf[n] = 0.0
+                    n = n + 1
+                end
+            else
+                var n = 0
+                when n < nFft loop
+                    let s = sampleWithPadding(srcSamples, srcCount, startIdx + n, cfg.padMode)
+                    let w: float = win[n]
+                    realBuf[n] = s * w
+                    imagBuf[n] = 0.0
+                    n = n + 1
+                end
+            end
+            if usePlan do
+                fftExecutePlan(plan, realBuf, imagBuf, false)
+            else
+                fftComplexInPlace(realBuf, imagBuf, nFft, false)
+            end
+            let rowBase = f * bins
+            var k = 0
+            when k < bins loop
+                specRe[rowBase + k] = realBuf[k]
+                specIm[rowBase + k] = imagBuf[k]
+                k = k + 1
+            end
+            f = f + 1
+        end
+    end
+    out spec
+end.
+
+func istft:
+    in  spec: &Spectrogram
+        cfg: &StftConfig
+        targetLength: int
+    if spec.frameCount <= 0 || spec.binCount <= 0 || !stftConfigIsValid(cfg) do
+        out audioBufferCreate(0, 0, 0)
+    end
+    let nFft = spec.fftSize
+    let hop = spec.hopLength
+    let frames = spec.frameCount
+    let bins = spec.binCount
+    if nFft <= 0 || hop <= 0 || bins != (nFft / 2) + 1 do
+        out audioBufferCreate(0, 0, 0)
+    end
+
+    let expectedLen = nFft + hop * (frames - 1)
+    var startCut = 0
+    var outLen = expectedLen
+    if spec.centered do
+        startCut = nFft / 2
+        outLen = expectedLen - nFft
+    end
+    if targetLength > 0 do
+        outLen = targetLength
+    end
+    if outLen < 0 do outLen = 0 end
+
+    let result = audioBufferCreate(1, outLen, spec.sampleRate)
+    arena:
+        let accum = allocFloatArray(expectedLen)
+        let norm = allocFloatArray(expectedLen)
+        let win = buildCenteredWindow(nFft, cfg.winLength, cfg.windowKind, cfg.kaiserBeta)
+        let realBuf = allocFloatArray(nFft)
+        let imagBuf = allocFloatArray(nFft)
+
+        var f = 0
+        when f < frames loop
+            var k = 0
+            when k < bins loop
+                let kr = spectrogramGetReal(spec, f, k)
+                let ki = spectrogramGetImag(spec, f, k)
+                writeSample(realBuf, k, kr)
+                writeSample(imagBuf, k, ki)
+                if k > 0 & (nFft - k) > k do
+                    writeSample(realBuf, nFft - k, kr)
+                    writeSample(imagBuf, nFft - k, 0.0 - ki)
+                end
+                k = k + 1
+            end
+            fftComplexInPlace(realBuf, imagBuf, nFft, true)
+
+            let base = f * hop
+            var n = 0
+            when n < nFft loop
+                let w = readSample(win, n)
+                let pos = base + n
+                writeSample(accum, pos, readSample(accum, pos) + readSample(realBuf, n) * w)
+                writeSample(norm, pos, readSample(norm, pos) + w * w)
+                n = n + 1
+            end
+            f = f + 1
+        end
+
+        var i = 0
+        when i < outLen loop
+            let src = startCut + i
+            if src >= 0 & src < expectedLen do
+                let denom = readSample(norm, src)
+                if denom > 1.0e-12 do
+                    audioBufferSet(result, 0, i, readSample(accum, src) / denom)
+                else
+                    audioBufferSet(result, 0, i, 0.0)
+                end
+            end
+            i = i + 1
+        end
+    end
+    out result
+end.
+
+func spectrogramMagnitude(spec: &Spectrogram) -> Spectrogram:
+    let mag = spectrogramCreate(
+        spec.frameCount,
+        spec.binCount,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Magnitude
+    )
+    var f = 0
+    when f < spec.frameCount loop
+        var k = 0
+        when k < spec.binCount loop
+            let r = spectrogramGetReal(spec, f, k)
+            if spec.kind == SpectrogramKind.Complex do
+                let im = spectrogramGetImag(spec, f, k)
+                spectrogramSetValue(mag, f, k, mathSqrt(r * r + im * im))
+            else
+                spectrogramSetValue(mag, f, k, mathAbs(r))
+            end
+            k = k + 1
+        end
+        f = f + 1
+    end
+    out mag
+end.
+
+func spectrogramPower(spec: &Spectrogram, exponent: float) -> Spectrogram:
+    let pwr = spectrogramCreate(
+        spec.frameCount,
+        spec.binCount,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Power
+    )
+    var f = 0
+    when f < spec.frameCount loop
+        var k = 0
+        when k < spec.binCount loop
+            let r = spectrogramGetReal(spec, f, k)
+            var v = 0.0
+            if spec.kind == SpectrogramKind.Complex do
+                let im = spectrogramGetImag(spec, f, k)
+                let sq = r * r + im * im
+                if mathAbs(exponent - 2.0) < 1.0e-12 do
+                    v = sq
+                else
+                    if mathAbs(exponent - 1.0) < 1.0e-12 do
+                        v = mathSqrt(sq)
+                    else
+                        v = mathPow(mathSqrt(sq), exponent)
+                    end
+                end
+            else
+                let m = mathAbs(r)
+                if mathAbs(exponent - 2.0) < 1.0e-12 do
+                    v = m * m
+                else
+                    if mathAbs(exponent - 1.0) < 1.0e-12 do
+                        v = m
+                    else
+                        v = mathPow(m, exponent)
+                    end
+                end
+            end
+            spectrogramSetValue(pwr, f, k, v)
+            k = k + 1
+        end
+        f = f + 1
+    end
+    out pwr
+end.
+
+func powerToDb:
+    in  spec: &Spectrogram
+        refValue: float
+        amin: float
+        topDb: float
+    let db = spectrogramCreate(
+        spec.frameCount,
+        spec.binCount,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Decibel
+    )
+    if spec.frameCount <= 0 || spec.binCount <= 0 do out db end
+    var floorVal = amin
+    if floorVal <= 0.0 do floorVal = 1.0e-10 end
+    var refClamped = mathAbs(refValue)
+    if refClamped < floorVal do refClamped = floorVal end
+    let refDb = 10.0 * mathLog10(refClamped)
+
+    var maxDb = -1.0e30
+    var f = 0
+    when f < spec.frameCount loop
+        var k = 0
+        when k < spec.binCount loop
+            var val = mathAbs(spectrogramGetReal(spec, f, k))
+            if val < floorVal do val = floorVal end
+            let cur = 10.0 * mathLog10(val) - refDb
+            spectrogramSetValue(db, f, k, cur)
+            if cur > maxDb do maxDb = cur end
+            k = k + 1
+        end
+        f = f + 1
+    end
+
+    if topDb >= 0.0 do
+        let minAllowed = maxDb - topDb
+        var f2 = 0
+        when f2 < spec.frameCount loop
+            var k2 = 0
+            when k2 < spec.binCount loop
+                let v = spectrogramGetReal(db, f2, k2)
+                if v < minAllowed do
+                    spectrogramSetValue(db, f2, k2, minAllowed)
+                end
+                k2 = k2 + 1
+            end
+            f2 = f2 + 1
+        end
+    end
+    out db
+end.
+
+func amplitudeToDb:
+    in  spec: &Spectrogram
+        refValue: float
+        amin: float
+        topDb: float
+    let db = spectrogramCreate(
+        spec.frameCount,
+        spec.binCount,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Decibel
+    )
+    if spec.frameCount <= 0 || spec.binCount <= 0 do out db end
+    var floorVal = amin
+    if floorVal <= 0.0 do floorVal = 1.0e-5 end
+    let pwrFloor = floorVal * floorVal
+    let pwrRef = refValue * refValue
+    arena:
+        let pwr = spectrogramPower(spec, 2.0)
+        let tmpDb = powerToDb(pwr, pwrRef, pwrFloor, topDb)
+        var f = 0
+        when f < tmpDb.frameCount loop
+            var k = 0
+            when k < tmpDb.binCount loop
+                spectrogramSetValue(db, f, k, spectrogramGetReal(tmpDb, f, k))
+                k = k + 1
+            end
+            f = f + 1
+        end
+    end
+    out db
+end.
+
+func dbToPower(spec: &Spectrogram, refValue: float) -> Spectrogram:
+    let pwr = spectrogramCreate(
+        spec.frameCount,
+        spec.binCount,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Power
+    )
+    var f = 0
+    when f < spec.frameCount loop
+        var k = 0
+        when k < spec.binCount loop
+            let dbVal = spectrogramGetReal(spec, f, k)
+            spectrogramSetValue(pwr, f, k, refValue * mathPow(10.0, dbVal * 0.1))
+            k = k + 1
+        end
+        f = f + 1
+    end
+    out pwr
+end.
+
+func dbToAmplitude(spec: &Spectrogram, refValue: float) -> Spectrogram:
+    let amp = spectrogramCreate(
+        spec.frameCount,
+        spec.binCount,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Magnitude
+    )
+    var f = 0
+    when f < spec.frameCount loop
+        var k = 0
+        when k < spec.binCount loop
+            let dbVal = spectrogramGetReal(spec, f, k)
+            spectrogramSetValue(amp, f, k, refValue * mathPow(10.0, dbVal * 0.05))
+            k = k + 1
+        end
+        f = f + 1
+    end
+    out amp
+end.
+
+export PadMode, StftConfig, stftDefaultConfig, stftConfigIsValid, stftFrameCount
+export reflectIndex, sampleWithPadding, stft, istft
+export spectrogramMagnitude, spectrogramPower, powerToDb, amplitudeToDb, dbToPower, dbToAmplitude

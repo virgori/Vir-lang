@@ -4,11 +4,11 @@ type: "SPEC"
 domain: "VIR"
 title: "Runtime Separation — Language / Compiler / Library"
 status: "ACTIVE"
-version: "1.0.0"
+version: "1.2.0"
 language: "en"
 spec_class: "ARCHITECTURE"
 created: "2026-08-27"
-updated: "2026-10-02"
+updated: "2026-12-03"
 owners:
   - "VIR"
   - "VIRC"
@@ -17,9 +17,15 @@ components: []
 aliases:
   - "docs/RUNTIME_SEPARATION.md"
 related:
-  issues: []
-  plans: []
-  reports: []
+  issues:
+    - "VIR-ISS-0012"
+    - "VIR-ISS-0023"
+    - "VIR-ISS-0024"
+  plans:
+    - "VIR-PLN-0016"
+    - "VIR-PLN-0017"
+  reports:
+    - "VIR-RPT-0018"
 supersedes: null
 superseded_by: null
 tags:
@@ -28,19 +34,29 @@ tags:
 
 # VIR-SPC-0007 — Runtime Separation — Language / Compiler / Library
 
-*Status: Design note (summary) | Normative full spec: [VIR_EXECUTION_MODEL.md](VIR-SPC-0008_execution_model.md) | Language Spec v2.0 §1.1*
+*ACTIVE boundary specification. VIR-SPC-0017/0018 §1.2 and the focused ACTIVE
+VIR-SPC-0028 contract govern source execution semantics. VIR-SPC-0008 remains
+a detailed DRAFT; it cannot override ACTIVE specifications.*
 
 Vir must remain replaceable at the execution layer without changing the language.
-This document is a **short English summary**. The authoritative, detailed execution-model specification is **[VIR_EXECUTION_MODEL.md](VIR-SPC-0008_execution_model.md)**.
+The scheduler separation below concerns execution of the compiled program,
+not the compiler host's own compilation scheduling.
 
 ---
 
 ## 1. Hard boundary
 
+The approved ownership matrix in VIR-SPC-0017/0018 §1.2 and the active
+VIR-SPC-0028 capability contract govern async/task/port integration. Compiler
+knowledge of suspension/frame/ownership primitives is required; knowledge of
+one particular scheduling policy is not. Task handles/results have native
+semantics while the scheduling unit and executor implementation belong to the
+library. These distinctions qualify the shorthand used below.
+
 | Layer | Responsibility | Must not own |
 |-------|----------------|--------------|
 | **Language** | Syntax, type system, ownership, lifetime, memory model | A single mandated scheduler or allocator policy |
-| **Compiler** | Analysis, optimization, codegen; Arena / watermark / Static | Worker, Scheduler, ArenaPool, mailbox, green threads |
+| **Compiler (generated-program execution)** | Analysis, optimization, codegen; Arena / watermark / Static | A mandated application Worker, Scheduler, ArenaPool, mailbox or green-thread runtime |
 | **Library** | Thread, async executor, scheduler, actor, work stealing, ArenaPool | Changing language semantics |
 
 Goal: swap concurrency / allocator implementations **without** changing the language or the compiler core.
@@ -77,17 +93,31 @@ vir/thread/spin        # kernel / bare-metal
 vir/thread/none        # embedded — serialize parallel regions
 ```
 
-User selection is an `include`, not a language dialect:
-
-```vir
-include std.thread.pthread
-# or
-include std.thread.worksteal
-```
+An import makes a provider available; it MUST NOT select or replace an executor
+implicitly. Execution requires explicit provider binding, with inheritance
+only from an already-bound task under VIR-SPC-0028. The provider paths above
+are architectural examples, not a declaration of registered module APIs.
 
 Future competing packages (`vir-thread-io_uring`, `vir-thread-fiber`, `vir-thread-seastar`, …) plug in the same way: new library, same language, same compiler.
 
 ---
+
+### 2.1. Compiler-host workers and opt-in JIT
+
+The compiler MAY schedule its own work on native threads while preserving the
+mandatory AST → HIR → MIR → LIR chain, semantic dependency barriers and
+deterministic artifacts/diagnostics. Its approved design uses immutable worker
+snapshots/local caches, deterministic coordinator publication, private job
+scratch, artifact-owned regions and budgeted work-stealing. An embedded JIT
+compilation service shares that host budget with distinct queues/contexts;
+program execution threads do not implicitly become compilation workers.
+
+This host scheduling does not bind an application executor, make an import
+select a runtime, require cross-process pools, or put compiler workers in every
+generated binary. Application executor choice remains explicit and replaceable
+under VIR-SPC-0028. JIT generation activation and OSR are opt-in capabilities
+under VIR-SPC-0001/0002/0003 §8; their safepoint/metadata contract does not
+mandate one application scheduling policy.
 
 ## 3. Arena vs ArenaPool
 
@@ -166,4 +196,6 @@ This keeps “write close to the metal” compatible with opt-in high-level conc
 
 | Date | Version | Change |
 |---|---|---|
+| 2026-11-20 | 1.1.0 | Linked approved VIR-ISS-0012 ownership boundary; separated native task semantics from library scheduling and removed import-order-based provider selection. |
 | 2026-10-02 | 1.0.0 | Migrated from `docs/RUNTIME_SEPARATION.md` and assigned stable ID `VIR-SPC-0007` |
+| 2026-12-03 | 1.2.0 | VIR-ISS-0023/0024/0025: distinguished compiler-host workers and opt-in JIT from application executors and absence cost; clarified that DRAFT SPC-0008 cannot override ACTIVE contracts. |

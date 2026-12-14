@@ -16,7 +16,8 @@ components:
 aliases:
   - "Vir/virgex/spec/VPS_SPEC_v2.md"
 related:
-  issues: []
+  issues:
+    - "VIR-ISS-0010"
   plans: []
   reports: []
 supersedes: null

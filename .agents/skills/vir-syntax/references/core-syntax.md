@@ -10,6 +10,14 @@ One list separator rule applies to statements and declaration/parameter groups:
 newline or `;`. Multiple items on the same line require `;`. A comma remains a
 flat-list separator for constructs whose grammar defines it.
 
+In a `var`/`let`/`const` declaration mode, a bare `name = expression` is
+resolved left-to-right at its exact source position. An accessible symbol makes
+it assignment; otherwise it declares a new binding inheriting the active kind.
+Assignment failure is terminal, and a bare outer name is assigned rather than
+shadowed. Use explicit declaration syntax to shadow. Indentation is formatting
+only and must never change this classification. Outside a declaration mode, an
+unresolved bare assignment introduces an implicit mutable `var`.
+
 ```vir
 func classify(value: int) -> int:
     if value < 0 do

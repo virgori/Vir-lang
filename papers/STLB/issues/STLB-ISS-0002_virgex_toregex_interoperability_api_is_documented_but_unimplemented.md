@@ -3,11 +3,11 @@ id: "STLB-ISS-0002"
 type: "ISSUE"
 domain: "STLB"
 title: "Virgex toRegex interoperability API is documented but unimplemented"
-status: "OPEN"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-10-08"
-updated: "2026-10-08"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -17,9 +17,12 @@ components:
   - "interoperability"
 related:
   issues:
+    - "STLB-ISS-0037"
     - "VIR-ISS-0010"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0034"
+  reports:
+    - "STLB-RPT-0034"
 supersedes: null
 superseded_by: null
 tags:
@@ -154,22 +157,22 @@ the regex manually—so severity is S3 and planned priority is P2.
 
 ## 10. Acceptance Criteria
 
-- [ ] Specify the target regex dialect, byte/Unicode model, escaping rules,
+- [x] Specify the target regex dialect, byte/Unicode model, escaping rules,
       anchor behavior, and capture policy for `virgex.toRegex`.
-- [ ] Expose `virgex.toRegex` through the public namespace with the documented
+- [x] Expose `virgex.toRegex` through the public namespace with the documented
       `Result`-based failure contract; the minimal reproduction compiles.
-- [ ] Translate every construct in active VPS 2.1: literals, standard and
+- [x] Translate every construct in active VPS 2.1: literals, standard and
       negated atoms, digit-range atoms, all quantifier forms, prefix optional,
       groups and alternation, leading/trailing anchors, literal-space tokens,
       and single/block escapes.
-- [ ] Reject malformed or untranslatable VPS without identity echo, partial
+- [x] Reject malformed or untranslatable VPS without identity echo, partial
       output, panic, or silent token loss.
-- [ ] Add differential tests that compile the emitted regex and compare
+- [x] Add differential tests that compile the emitted regex and compare
       full-match/search behavior with the source VPS over positive, negative,
       empty, escaped-symbol, and extraction-sensitive fixtures.
-- [ ] Update `stdlib/registry/virgex.md` to describe the implemented behavior
+- [x] Update `stdlib/registry/virgex.md` to describe the implemented behavior
       and remove stale stub claims.
-- [ ] Run the focused Virgex/Regex equivalence and parser suites, then
+- [x] Run the focused Virgex/Regex equivalence and parser suites, then
       `./paper registry --check` and `./paper validate`.
 
 ## 11. Related Papers
@@ -181,11 +184,11 @@ the regex manually—so severity is S3 and planned priority is P2.
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0034` — Implement Virgex toRegex interoperability API.
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0034` — Verified implementation of Virgex toRegex interoperability API.
 
 ## 12. Revision History
 
@@ -193,3 +196,6 @@ the regex manually—so severity is S3 and planned priority is P2.
 |---|---|
 | 2026-10-08 | Opened with compiler reproduction, source/registry mismatch evidence, and measurable VPS 2.1 translation criteria |
 | 2026-10-08 | Linked VIR-ISS-0010 |
+| 2026-10-15 | Linked STLB-ISS-0037 |
+| 2026-11-03 | Resolved via STLB-PLN-0034 and verified in STLB-RPT-0034 across all optimization tiers |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

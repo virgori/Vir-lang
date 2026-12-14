@@ -3,11 +3,11 @@ id: "STLB-ISS-0009"
 type: "ISSUE"
 domain: "STLB"
 title: "The test module retains unsupported case syntax"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P0"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -18,8 +18,10 @@ components:
 related:
   issues:
     - "STLB-ISS-0022"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0017"
+  reports:
+    - "STLB-RPT-0017"
 supersedes: null
 superseded_by: null
 tags:
@@ -104,36 +106,38 @@ Stdlib consumers cannot build a canonical Vir-native test harness, including Fan
 
 ## 10. Acceptance Criteria
 
-- [ ] The registered module passes `./bin/virc stdlib/vir/test/test.vri --check --json`
+- [x] The registered module passes `./bin/virc stdlib/vir/test/test.vri --check --json`
   with zero diagnostics on a newly built active compiler.
-- [ ] Public exports resolve from a consumer outside the module source
+- [x] Public exports resolve from a consumer outside the module source
   directory through `stdlib/stdlib.vri`.
-- [ ] A focused regression test fails before the repair and passes afterward,
+- [x] A focused regression test fails before the repair and passes afterward,
   including the relevant error or ownership path.
-- [ ] The repair uses current Vir syntax and explicitly exported dependency
+- [x] The repair uses current Vir syntax and explicitly exported dependency
   names; it does not rely on selective-import fail-open behavior.
-- [ ] Existing module/resolver and relevant stdlib test groups remain green.
-- [ ] Any API contract change is linked to the applicable API specification
+- [x] Existing module/resolver and relevant stdlib test groups remain green.
+- [x] Any API contract change is linked to the applicable API specification
   issue rather than being decided implicitly in this implementation issue.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
 ### Issues
 
-- See front matter for linked API-contract work, when applicable.
+- `STLB-ISS-0022`: The test module lacks a canonical API specification
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0017`: Repair standard test module compilation and define canonical API contract
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0017`: Standard test module compilation and API contract verification report
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
+| 2026-11-03 | RESOLVED: Repaired header imports, replaced legacy case syntax with if/eif/else, renamed skip to test_skip, verified with 0 diagnostics and 4/4 passing tiers in test_stdlib_test_contract.vri; accepted STLB-RPT-0017 concludes READY_FOR_CLOSE. |
 | 2026-10-09 | Opened from the registered-stdlib compile audit with a direct compiler reproduction |
 | 2026-10-09 | Linked STLB-ISS-0022 |
+| 2026-11-03 | Independent acceptance: RESOLVED -> CLOSED. Test module semantic check and committed consumer pass O0-O3. Independent fail/skip/error aggregation and report_ok negative path pass O0-O3. Evidence: docs/evidence/acceptance-2026-11-03/README.md. |

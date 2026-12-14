@@ -5,10 +5,10 @@ summary: RFC 3986 URL parse, stringify, and encoding — namespace url.*
 source:
   - name: url
     path: vir/url.vri
-  - name: url.impl
+  - name: net.url
     path: vir/net/url.vri
     notes: implementation
-status: stable
+status: draft
 ---
 
 # Url

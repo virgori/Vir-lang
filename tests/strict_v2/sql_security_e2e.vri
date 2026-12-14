@@ -1,0 +1,149 @@
+# EXPECT_START
+# PASS SQL injection boundaries arity binary data and ownership
+# EXPECT_END
+import sql, SqlBuilder, SqlStatement, SqlValue, SqlError from sql
+import Result from result
+import Slice from slice
+import Buffer, buffer_new, buffer_push, buffer_free from buffer
+import str_byte_len, str_from_bytes, str_free from string.legacy
+
+func sqlFailure:
+    ref query: SqlBuilder
+    in dialect: int; code: int
+    case query.compile(dialect)
+        Result.Success(value):
+            var statement: SqlStatement = value as SqlStatement
+            print(statement.sqlText())
+            statement.free()
+            panic("unsafe or invalid query accepted")
+        Result.Failure(problem):
+            let failure = problem as SqlError
+            if (failure.code as int) != code do print(failure.message); print(failure.code as int); panic("wrong SQL error code") end
+    end
+end.
+
+func main:
+    var badTable = sql.select("users; DROP TABLE users --")
+    sqlFailure(badTable, sql.sqlite() as int, 6)
+    badTable.free()
+    var badColumn = sql.select("users")
+    badColumn.column("id) OR 1=1 --")
+    sqlFailure(badColumn, sql.postgres() as int, 6)
+    badColumn.free()
+    var badOperator = sql.select("users")
+    badOperator.where("id", 99, sql.integer(1))
+    sqlFailure(badOperator, sql.sqlite() as int, 7)
+    badOperator.free()
+    var multiple = sql.raw("SELECT ?1; DELETE FROM users")
+    multiple.bind(sql.integer(1))
+    sqlFailure(multiple, sql.sqlite() as int, 4)
+    multiple.free()
+    var missing = sql.raw("SELECT ?1, ?2")
+    missing.bind(sql.integer(1))
+    sqlFailure(missing, sql.sqlite() as int, 5)
+    missing.free()
+    var extra = sql.raw("SELECT 1")
+    extra.bind(sql.integer(1))
+    sqlFailure(extra, sql.postgres() as int, 5)
+    extra.free()
+    var gap = sql.raw("SELECT ?2")
+    gap.bind(sql.integer(1))
+    gap.bind(sql.integer(2))
+    sqlFailure(gap, sql.postgres() as int, 5)
+    gap.free()
+    var hugeIndex = sql.raw("SELECT ?9223372036854775807")
+    sqlFailure(hugeIndex, sql.sqlite() as int, 5)
+    hugeIndex.free()
+
+    # Repeated and out-of-order placeholders must preserve values per dialect.
+    var reordered = sql.raw("SELECT ?2, '?ignored;sql', ?1, ?2 /* ?3 ignored */")
+    reordered.bind(sql.text("first"))
+    reordered.bind(sql.text("second"))
+    var mysql = reordered.build(sql.mysql())
+    var postgres = reordered.build(sql.postgres())
+    reordered.free()
+    if mysql.parameterCount() != 3 || postgres.parameterCount() != 2 do panic("dialect parameter order") end
+    var mysqlFirst = mysql.parameter(0); mysqlSecond = mysql.parameter(1); mysqlThird = mysql.parameter(2)
+    if mysqlFirst.asText() != "second" || mysqlSecond.asText() != "first" || mysqlThird.asText() != "second" do panic("positional parameter permutation") end
+    mysqlFirst.free(); mysqlSecond.free(); mysqlThird.free()
+    var retained = postgres.parameter(1)
+    mysql.free(); postgres.free()
+    if retained.asText() != "second" do panic("parameter lifetime after statement release") end
+    retained.free()
+
+    # Binary-safe copied inputs; text NUL is permitted by SQLite but not PostgreSQL.
+    var bytes = buffer_new(3)
+    buffer_push(bytes, 65); buffer_push(bytes, 0); buffer_push(bytes, 255)
+    var binary = sql.raw("SELECT ?1, ?2, ?3, ?4, ?5")
+    binary.bind(sql.blob(Slice(data: bytes.data, len: bytes.len)))
+    binary.bind(sql.integer(-9223372036854775807 - 1))
+    binary.bind(sql.real(-1.125))
+    binary.bind(sql.boolean(true))
+    binary.bind(sql.null())
+    buffer_free(bytes)
+    var statement = binary.build(sql.sqlite())
+    binary.free()
+    var blob = statement.parameter(0); number = statement.parameter(1); realNumber = statement.parameter(2)
+        boolean = statement.parameter(3); nothing = statement.parameter(4)
+    statement.free()
+    var copied = blob.asBytes()
+    if copied.len != 3 || native_read_u8(copied.data, 1) != 0 || native_read_u8(copied.data, 2) != 255 do panic("blob lost bytes") end
+    if number.asInt() != -9223372036854775807 - 1 || realNumber.asReal() != -1.125 || !boolean.asBool() || (nothing.kind() as int) != 0 do panic("parameter types changed") end
+    buffer_free(copied)
+    blob.free(); number.free(); realNumber.free(); boolean.free(); nothing.free()
+
+    var nul = sql.raw("SELECT ?1")
+    var nulBytes = buffer_new(3)
+    buffer_push(nulBytes, 97); buffer_push(nulBytes, 0); buffer_push(nulBytes, 98)
+    let nulText = (str_from_bytes(nulBytes.data, nulBytes.len) as ptr) as int
+    nul.bind(sql.text(nulText as string))
+    var nulSource = sql.raw(nulText as string)
+    sqlFailure(nulSource, sql.sqlite() as int, 1)
+    nulSource.free()
+    str_free(nulText as string); buffer_free(nulBytes)
+    sqlFailure(nul, sql.postgres() as int, 1)
+    var nulStatement = nul.build(sql.sqlite())
+    var nulParameter = nulStatement.parameter(0)
+    if nulParameter.byteLength() != 3 do panic("NUL text clipped") end
+    nulParameter.free(); nulStatement.free(); nul.free()
+
+    var rawInjection = sql.select("users")
+    rawInjection.whereEqual("name", sql.text("x'); DROP TABLE users; -- \\ ' $$$$ ?1 Việt 😀"))
+    var protected = rawInjection.build(sql.sqlite())
+    let protectedText = (protected.sqlText() as ptr) as int
+    if (protectedText as string) != "SELECT * FROM \"users\" WHERE \"name\" = ?1" do panic("value leaked into SQL source") end
+    str_free(protectedText as string)
+    protected.free(); rawInjection.free()
+
+    # NULL comparisons must use SQL's null semantics without a phantom binding.
+    var nullable = sql.select("users")
+    nullable.whereEqual("deleted_at", sql.null())
+    var nullQuery = nullable.build(sql.sqlite())
+    if nullQuery.parameterCount() != 0 do panic("phantom NULL parameter") end
+    nullable.free(); nullQuery.free()
+
+    # Dialect failures must leave a valid builder reusable for another dialect.
+    var returning = sql.insertInto("users")
+    returning.set("name", sql.text("safe"))
+    returning.returning("id")
+    sqlFailure(returning, sql.mysql() as int, 8)
+    var returningStatement = returning.build(sql.postgres())
+    returningStatement.free(); returning.free()
+    var concatenated = sql.raw("SELECT 'a' || 'b'")
+    sqlFailure(concatenated, sql.mysql() as int, 8)
+    var concatenatedStatement = concatenated.build(sql.sqlite())
+    concatenatedStatement.free(); concatenated.free()
+    var dollarString = sql.raw("SELECT $$$$a;?$$$$")
+    sqlFailure(dollarString, sql.sqlite() as int, 8)
+    var dollarStatement = dollarString.build(sql.postgres())
+    dollarStatement.free(); dollarString.free()
+    var wrongEncoding = buffer_new(1)
+    buffer_push(wrongEncoding, 255)
+    let wrongText = (str_from_bytes(wrongEncoding.data, wrongEncoding.len) as ptr) as int
+    var invalidText = sql.raw("SELECT ?1")
+    invalidText.bind(sql.text(wrongText as string))
+    str_free(wrongText as string); buffer_free(wrongEncoding)
+    sqlFailure(invalidText, sql.sqlite() as int, 1)
+    invalidText.free()
+    print("PASS SQL injection boundaries arity binary data and ownership")
+end.

@@ -13,18 +13,16 @@ module vir.compiler.pe
 
 include types_prelude
 include rt_vec_rt
+include rt_string_rt
 include rt_io
+include mc
 include mc_module
-
-# ═══════════════════════════════════════════════════════
-# PE Constants
-# ═══════════════════════════════════════════════════════
-
-const IMAGE_FILE_MACHINE_AMD64: int = 0x8664
-const IMAGE_FILE_MACHINE_ARM64: int = 0xAA64
-
-const PE_FILE_ALIGN: int = 512
-const PE_SEC_ALIGN:  int = 4096
+include pe_layout
+include pe_rdata
+include pe_unwind
+include pe_stubs_x86_64
+include pe_stubs_arm64
+include pe_reloc
 
 # ═══════════════════════════════════════════════════════
 # PeBuilder Entity
@@ -34,7 +32,11 @@ entity PeBuilder:
     buf: int,          # bvec byte buffer
     arch: int,         # 1=x86_64, 0/3=ARM64
     text_code: int,    # bvec with machine code
-    entry_offset: int  # offset of entry in .text
+    entry_offset: int, # offset of entry in .text
+    global_init_offset: int, # offset of __vir_global_init in .text (-1 if none)
+    data_sections: i64,# vec of EncodedSection
+    relocations: i64,  # vec of MCRelocation
+    symbols: i64       # vec of MCSymbol
 end.
 
 func pe_new(arch: int):
@@ -42,161 +44,27 @@ func pe_new(arch: int):
         buf: bvec_new(),
         arch: arch,
         text_code: bvec_new(),
-        entry_offset: 0
+        entry_offset: 0,
+        global_init_offset: 0 - 1,
+        data_sections: vec_new_rt(),
+        relocations: vec_new_rt(),
+        symbols: vec_new_rt()
     )
 end.
 
-# ═══════════════════════════════════════════════════════
-# .rdata Import Tables & Hint/Name Generator
-# ═══════════════════════════════════════════════════════
-
-func pe_build_rdata(rdata_rva: int) -> int:
-    var rdata = bvec_new()
-
-    # RVAs of Hint/Name entries
-    let rva_exit_process    = rdata_rva + 152
-    let rva_get_std_handle  = rdata_rva + 166
-    let rva_write_file      = rdata_rva + 182
-    let rva_virtual_alloc   = rdata_rva + 194
-    let rva_virtual_free    = rdata_rva + 210
-
-    # 1. IAT (Import Address Table) — 48 bytes (offset 0..47)
-    rdata = bvec_push_u64_le(rdata, rva_exit_process)
-    rdata = bvec_push_u64_le(rdata, rva_get_std_handle)
-    rdata = bvec_push_u64_le(rdata, rva_write_file)
-    rdata = bvec_push_u64_le(rdata, rva_virtual_alloc)
-    rdata = bvec_push_u64_le(rdata, rva_virtual_free)
-    rdata = bvec_push_u64_le(rdata, 0) # null terminator
-
-    # 2. ILT (Import Lookup Table) — 48 bytes (offset 48..95)
-    rdata = bvec_push_u64_le(rdata, rva_exit_process)
-    rdata = bvec_push_u64_le(rdata, rva_get_std_handle)
-    rdata = bvec_push_u64_le(rdata, rva_write_file)
-    rdata = bvec_push_u64_le(rdata, rva_virtual_alloc)
-    rdata = bvec_push_u64_le(rdata, rva_virtual_free)
-    rdata = bvec_push_u64_le(rdata, 0) # null terminator
-
-    # 3. IDT (Import Directory Table) — 40 bytes (offset 96..135)
-    # Descriptor 0: KERNEL32.dll
-    rdata = bvec_push_u32_le(rdata, rdata_rva + 48)  # OriginalFirstThunk (ILT)
-    rdata = bvec_push_u32_le(rdata, 0)               # TimeDateStamp
-    rdata = bvec_push_u32_le(rdata, 0)               # ForwarderChain
-    rdata = bvec_push_u32_le(rdata, rdata_rva + 136) # Name (KERNEL32.dll)
-    rdata = bvec_push_u32_le(rdata, rdata_rva + 0)   # FirstThunk (IAT)
-    # Descriptor 1: Null terminator (20 bytes of zeros)
-    var zi = 0
-    when zi < 5 loop
-        rdata = bvec_push_u32_le(rdata, 0)
-        zi = zi + 1
-    end
-
-    # 4. DLL Name String (offset 136..149: 14 bytes)
-    # "KERNEL32.dll\0" + 1 pad byte
-    rdata = bvec_push(rdata, 0x4B) # 'K'
-    rdata = bvec_push(rdata, 0x45) # 'E'
-    rdata = bvec_push(rdata, 0x52) # 'R'
-    rdata = bvec_push(rdata, 0x4E) # 'N'
-    rdata = bvec_push(rdata, 0x45) # 'E'
-    rdata = bvec_push(rdata, 0x4C) # 'L'
-    rdata = bvec_push(rdata, 0x33) # '3'
-    rdata = bvec_push(rdata, 0x32) # '2'
-    rdata = bvec_push(rdata, 0x2E) # '.'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 14 bytes (ends at offset 150)
-
-    # 2 bytes pad to offset 152
-    rdata = bvec_push(rdata, 0)
-    rdata = bvec_push(rdata, 0)
-
-    # 5. Hint/Name Entries
-    # Hint 0: ExitProcess (offset 152..165: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x45) # 'E'
-    rdata = bvec_push(rdata, 0x78) # 'x'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x50) # 'P'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 1: GetStdHandle (offset 166..181: 16 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x47) # 'G'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x53) # 'S'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x48) # 'H'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 2: WriteFile (offset 182..193: 12 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x57) # 'W'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 3: VirtualAlloc (offset 194..209: 16 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x56) # 'V'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x75) # 'u'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 4: VirtualFree (offset 210..223: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x56) # 'V'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x75) # 'u'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    out rdata
+func pe_build_rdata(rdata_rva: int, arch: int, text: int, funcs: int) -> int:
+    var rdata = pe_build_rdata_imports(rdata_rva)
+    out pe_build_xdata(rdata, rdata_rva, arch, text, funcs)
 end.
+
+
+
 
 # ═══════════════════════════════════════════════════════
 # Append Import Thunks and Startup Stub
 # ═══════════════════════════════════════════════════════
 
-func pe_append_thunks(b: PeBuilder, rdata_rva: int):
+func pe_attach_runtime_stubs(b: PeBuilder, rdata_rva: int):
     var text = b.text_code
     var off = bvec_len(text)
     when (off mod 16) != 0 loop
@@ -210,119 +78,12 @@ func pe_append_thunks(b: PeBuilder, rdata_rva: int):
 
     let start_offset = off
     let user_entry = b.entry_offset
+    let global_init = b.global_init_offset
 
     if b.arch == 1 do
-        # x86-64 _start:
-        # sub rsp, 40 (0x48, 0x83, 0xEC, 0x28)
-        text = bvec_push(text, 0x48)
-        text = bvec_push(text, 0x83)
-        text = bvec_push(text, 0xEC)
-        text = bvec_push(text, 0x28)
-
-        # call user_entry (rel32)
-        let cur_call_main = bvec_len(text)
-        let rel_main = user_entry - (cur_call_main + 5)
-        text = bvec_push(text, 0xE8)
-        text = bvec_push_u32_le(text, rel_main)
-
-        # mov ecx, eax (0x89, 0xC1)
-        text = bvec_push(text, 0x89)
-        text = bvec_push(text, 0xC1)
-
-        # call ExitProcess thunk at start_offset + 32
-        let thunk0_off = start_offset + 32
-        let cur_call_exit = bvec_len(text)
-        let rel_exit = thunk0_off - (cur_call_exit + 5)
-        text = bvec_push(text, 0xE8)
-        text = bvec_push_u32_le(text, rel_exit)
-
-        # add rsp, 40 (0x48, 0x83, 0xC4, 0x28)
-        text = bvec_push(text, 0x48)
-        text = bvec_push(text, 0x83)
-        text = bvec_push(text, 0xC4)
-        text = bvec_push(text, 0x28)
-
-        # ret (0xC3)
-        text = bvec_push(text, 0xC3)
-
-        # Pad with 0xCC up to start_offset + 32
-        when bvec_len(text) < thunk0_off loop
-            text = bvec_push(text, 0xCC)
-        end
-
-        # 5 x86-64 thunks: each 8 bytes (FF 25 <disp32> CC CC)
-        var k = 0
-        when k < 5 loop
-            let thunk_off = bvec_len(text)
-            let thunk_rva = PE_SEC_ALIGN + thunk_off
-            let iat_entry_rva = rdata_rva + (k * 8)
-            let disp32 = iat_entry_rva - (thunk_rva + 6)
-            text = bvec_push(text, 0xFF)
-            text = bvec_push(text, 0x25)
-            text = bvec_push_u32_le(text, disp32)
-            text = bvec_push(text, 0xCC)
-            text = bvec_push(text, 0xCC)
-            k = k + 1
-        end
+        text = pe_append_stubs_x86_64(text, start_offset, user_entry, global_init, rdata_rva)
     else
-        # ARM64 _start:
-        # stp x29, x30, [sp, -16]! (0xA9BF7BFD)
-        text = bvec_push_u32_le(text, 0xA9BF7BFD)
-        # mov x29, sp (0x910003FD)
-        text = bvec_push_u32_le(text, 0x910003FD)
-
-        # bl user_entry
-        let cur_bl_main = bvec_len(text)
-        let delta_main = user_entry - cur_bl_main
-        let imm26_main = (delta_main shr 2) and 0x3FFFFFF
-        text = bvec_push_u32_le(text, 0x94000000 or imm26_main)
-
-        # bl ExitProcess thunk at start_offset + 32
-        let thunk0_off = start_offset + 32
-        let cur_bl_exit = bvec_len(text)
-        let delta_exit = thunk0_off - cur_bl_exit
-        let imm26_exit = (delta_exit shr 2) and 0x3FFFFFF
-        text = bvec_push_u32_le(text, 0x94000000 or imm26_exit)
-
-        # ldp x29, x30, [sp], 16 (0xA8C17BFD)
-        text = bvec_push_u32_le(text, 0xA8C17BFD)
-        # ret (0xD65F03C0)
-        text = bvec_push_u32_le(text, 0xD65F03C0)
-
-        # Pad with NOP (0xD503201F) up to start_offset + 32
-        when bvec_len(text) < thunk0_off loop
-            text = bvec_push_u32_le(text, 0xD503201F)
-        end
-
-        # 5 ARM64 thunks: each 16 bytes (adrp, ldr, br, nop)
-        var k = 0
-        when k < 5 loop
-            let thunk_off = bvec_len(text)
-            let thunk_rva = PE_SEC_ALIGN + thunk_off
-            let iat_entry_rva = rdata_rva + (k * 8)
-
-            let pc_page = thunk_rva and (0 - 4096)
-            let target_page = iat_entry_rva and (0 - 4096)
-            let page_delta = target_page - pc_page
-            let page_imm = ((page_delta - (page_delta mod 4096)) / 4096) and 0x1FFFFF
-            let immlo = page_imm and 3
-            let immhi = (page_imm shr 2) and 0x7FFFF
-            let adrp_word = 0x90000000 or (immlo shl 29) or (immhi shl 5) or 16
-            text = bvec_push_u32_le(text, adrp_word)
-
-            let page_off = iat_entry_rva and 0xFFF
-            let imm12 = (page_off / 8) and 0xFFF
-            let ldr_word = 0xF9400210 or (imm12 shl 10)
-            text = bvec_push_u32_le(text, ldr_word)
-
-            let br_word = 0xD61F0200 # br x16
-            text = bvec_push_u32_le(text, br_word)
-
-            let nop_word = 0xD503201F # nop
-            text = bvec_push_u32_le(text, nop_word)
-
-            k = k + 1
-        end
+        text = pe_append_stubs_arm64(text, start_offset, user_entry, global_init, rdata_rva)
     end
 
     b.text_code = text
@@ -335,14 +96,16 @@ end.
 # ═══════════════════════════════════════════════════════
 
 func pe_emit(b: PeBuilder):
-    # 1. Estimate raw_code_size and compute rdata_rva
-    let est_len = bvec_len(b.text_code) + 128
-    var est_raw = ((est_len + PE_FILE_ALIGN - 1) / PE_FILE_ALIGN) * PE_FILE_ALIGN
-    if est_raw < 512 do est_raw = 512 end
-    let rdata_rva = PE_SEC_ALIGN + ((est_raw + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
+    # 1. Compute exact final text length and rdata_rva without section gaps
+    var align_pad = 0
+    if (bvec_len(b.text_code) mod 16) != 0 do
+        align_pad = 16 - (bvec_len(b.text_code) mod 16)
+    end
+    let exact_code_len = bvec_len(b.text_code) + align_pad + PE_STUB_END
+    let rdata_rva = PE_SEC_ALIGN + ((exact_code_len + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
 
-    # 2. Append thunks and _start
-    b = pe_append_thunks(b, rdata_rva)
+    # 2. Append runtime stubs and _start
+    b = pe_attach_runtime_stubs(b, rdata_rva)
 
     let code_len = bvec_len(b.text_code)
     var raw_code_size = ((code_len + PE_FILE_ALIGN - 1) / PE_FILE_ALIGN) * PE_FILE_ALIGN
@@ -350,12 +113,83 @@ func pe_emit(b: PeBuilder):
         raw_code_size = 512
     end
 
-    # 3. Build .rdata section (IAT, ILT, IDT, names)
-    let rdata_bytes = pe_build_rdata(rdata_rva)
+    # Detect functions in .text (user functions + _start)
+    let funcs = pe_detect_functions(b.text_code, b.entry_offset, b.arch)
+
+    # 3. Build .rdata section (IAT, ILT, IDT, names, relocation slot, .xdata)
+    var rdata_bytes = pe_build_rdata(rdata_rva, b.arch, b.text_code, funcs)
+
+    # 4. Append user data fragments (string literals) to .rdata
+    var data_sym_names = vec_new_rt()
+    var data_sym_rvas = vec_new_rt()
+    let dsecs = b.data_sections
+    if dsecs != 0 do
+        let n_secs = vec_len_rt(dsecs)
+        var s_idx = 1
+        when s_idx < n_secs loop
+            let dsec = vec_get_rt(dsecs, s_idx) as EncodedSection
+            let ds_name = encoded_section_name(dsec)
+            let ds_bytes = encoded_section_bytes(dsec)
+            let ds_rva = rdata_rva + bvec_len(rdata_bytes)
+            var sym_off = 0
+            if b.symbols != 0 do
+                var si = 0
+                let n_syms = vec_len_rt(b.symbols)
+                when si < n_syms loop
+                    let s = vec_get_rt(b.symbols, si) as MCSymbol
+                    if rt_streq(mc_symbol_name(s) as int, ds_name as int) == 1 do
+                        sym_off = mc_symbol_offset(s)
+                        si = n_syms
+                    end
+                    si = si + 1
+                end
+            end
+            data_sym_names = vec_push_rt(data_sym_names, ds_name as i64)
+            data_sym_rvas = vec_push_rt(data_sym_rvas, (ds_rva + sym_off) as i64)
+            if ds_bytes != 0 do
+                let ds_len = bvec_len(ds_bytes)
+                var bi = 0
+                when bi < ds_len loop
+                    rdata_bytes = bvec_push(rdata_bytes, bvec_get(ds_bytes, bi))
+                    bi = bi + 1
+                end
+            end
+            when (bvec_len(rdata_bytes) mod 8) != 0 loop
+                rdata_bytes = bvec_push(rdata_bytes, 0)
+            end
+            s_idx = s_idx + 1
+        end
+    end
+
+    # Pad .rdata to 16-byte alignment
+    when (bvec_len(rdata_bytes) mod 16) != 0 loop
+        rdata_bytes = bvec_push(rdata_bytes, 0)
+    end
+
+    # Resolve relocations for data references (e.g. string literals)
+    pe_resolve_relocations(b.text_code, b.relocations, data_sym_names, data_sym_rvas)
     let rdata_len = bvec_len(rdata_bytes)
     var raw_rdata_size = ((rdata_len + PE_FILE_ALIGN - 1) / PE_FILE_ALIGN) * PE_FILE_ALIGN
     if raw_rdata_size < 512 do
         raw_rdata_size = 512
+    end
+
+    # 4. Build .pdata section (Exception Directory)
+    let pdata_rva = rdata_rva + ((raw_rdata_size + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
+    let pdata_bytes = pe_build_pdata(b.arch, funcs)
+    let pdata_len = bvec_len(pdata_bytes)
+    var raw_pdata_size = ((pdata_len + PE_FILE_ALIGN - 1) / PE_FILE_ALIGN) * PE_FILE_ALIGN
+    if raw_pdata_size < 512 do
+        raw_pdata_size = 512
+    end
+
+    # 5. Build .reloc section (Base Relocation Table)
+    let reloc_rva = pdata_rva + ((raw_pdata_size + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
+    let reloc_bytes = pe_build_reloc(rdata_rva)
+    let reloc_len = bvec_len(reloc_bytes)
+    var raw_reloc_size = ((reloc_len + PE_FILE_ALIGN - 1) / PE_FILE_ALIGN) * PE_FILE_ALIGN
+    if raw_reloc_size < 512 do
+        raw_reloc_size = 512
     end
 
     var machine_type = IMAGE_FILE_MACHINE_ARM64
@@ -364,7 +198,9 @@ func pe_emit(b: PeBuilder):
     end
 
     let entry_rva = PE_SEC_ALIGN + b.entry_offset
-    let image_size = rdata_rva + ((raw_rdata_size + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
+    let image_size = reloc_rva + ((raw_reloc_size + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
+    let raw_header_size = 1024
+    let total_init_data = raw_rdata_size + raw_pdata_size + raw_reloc_size
 
     var buf = bvec_new()
 
@@ -390,7 +226,7 @@ func pe_emit(b: PeBuilder):
 
     # ── 4. COFF File Header (20 bytes at 0x84) ──
     buf = bvec_push_u16_le(buf, machine_type)       # Machine
-    buf = bvec_push_u16_le(buf, 2)                  # NumberOfSections = 2 (.text, .rdata)
+    buf = bvec_push_u16_le(buf, 4)                  # NumberOfSections = 4 (.text, .rdata, .pdata, .reloc)
     buf = bvec_push_u32_le(buf, 0)                  # TimeDateStamp
     buf = bvec_push_u32_le(buf, 0)                  # PointerToSymbolTable
     buf = bvec_push_u32_le(buf, 0)                  # NumberOfSymbols
@@ -402,7 +238,7 @@ func pe_emit(b: PeBuilder):
     buf = bvec_push(buf, 1)                         # MajorLinkerVersion
     buf = bvec_push(buf, 0)                         # MinorLinkerVersion
     buf = bvec_push_u32_le(buf, raw_code_size)      # SizeOfCode
-    buf = bvec_push_u32_le(buf, raw_rdata_size)     # SizeOfInitializedData
+    buf = bvec_push_u32_le(buf, total_init_data)    # SizeOfInitializedData
     buf = bvec_push_u32_le(buf, 0)                  # SizeOfUninitializedData
     buf = bvec_push_u32_le(buf, entry_rva)          # AddressOfEntryPoint
     buf = bvec_push_u32_le(buf, PE_SEC_ALIGN)       # BaseOfCode (RVA = 0x1000)
@@ -419,15 +255,15 @@ func pe_emit(b: PeBuilder):
     buf = bvec_push_u16_le(buf, 0)                  # MinorSubsystemVersion
     buf = bvec_push_u32_le(buf, 0)                  # Win32VersionValue
     buf = bvec_push_u32_le(buf, image_size)         # SizeOfImage
-    buf = bvec_push_u32_le(buf, PE_FILE_ALIGN)      # SizeOfHeaders = 512
+    buf = bvec_push_u32_le(buf, raw_header_size)    # SizeOfHeaders = 1024
     buf = bvec_push_u32_le(buf, 0)                  # CheckSum
     buf = bvec_push_u16_le(buf, 3)                  # Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI (Console)
-    buf = bvec_push_u16_le(buf, 0x8160)             # DllCharacteristics: DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER
+    buf = bvec_push_u16_le(buf, 0x8120)             # DllCharacteristics: NX_COMPAT | TERMINAL_SERVER (DYNAMIC_BASE cleared)
 
-    buf = bvec_push_u64_le(buf, 0x100000)           # SizeOfStackReserve = 1MB
-    buf = bvec_push_u64_le(buf, 0x1000)             # SizeOfStackCommit = 4KB
-    buf = bvec_push_u64_le(buf, 0x100000)           # SizeOfHeapReserve = 1MB
-    buf = bvec_push_u64_le(buf, 0x1000)             # SizeOfHeapCommit = 4KB
+    buf = bvec_push_u64_le(buf, 0x1000000)          # SizeOfStackReserve = 16MB
+    buf = bvec_push_u64_le(buf, 0x10000)            # SizeOfStackCommit = 64KB
+    buf = bvec_push_u64_le(buf, 0x60000000)         # SizeOfHeapReserve = 1.5GB
+    buf = bvec_push_u64_le(buf, 0x10000)            # SizeOfHeapCommit = 64KB
     buf = bvec_push_u32_le(buf, 0)                  # LoaderFlags
     buf = bvec_push_u32_le(buf, 16)                 # NumberOfRvaAndSizes = 16
 
@@ -437,21 +273,37 @@ func pe_emit(b: PeBuilder):
     buf = bvec_push_u32_le(buf, 0)
 
     # Directory 1: Import Table (RVA to IDT, size 40)
-    buf = bvec_push_u32_le(buf, rdata_rva + 96)
+    buf = bvec_push_u32_le(buf, rdata_rva + PE_RDATA_IDT_OFFSET)
     buf = bvec_push_u32_le(buf, 40)
 
-    # Directories 2..11: zeros (10 * 8 = 80 bytes)
+    # Directory 2: Resource Table (0, 0)
+    buf = bvec_push_u32_le(buf, 0)
+    buf = bvec_push_u32_le(buf, 0)
+
+    # Directory 3: Exception Table (RVA to .pdata, size pdata_len)
+    buf = bvec_push_u32_le(buf, pdata_rva)
+    buf = bvec_push_u32_le(buf, pdata_len)
+
+    # Directory 4: Certificate Table (0, 0)
+    buf = bvec_push_u32_le(buf, 0)
+    buf = bvec_push_u32_le(buf, 0)
+
+    # Directory 5: Base Relocation Table (RVA to .reloc, size reloc_len)
+    buf = bvec_push_u32_le(buf, reloc_rva)
+    buf = bvec_push_u32_le(buf, reloc_len)
+
+    # Directories 6..11: zeros (6 * 8 = 48 bytes = 12 u32s)
     var ddi = 0
-    when ddi < 20 loop
+    when ddi < 12 loop
         buf = bvec_push_u32_le(buf, 0)
         ddi = ddi + 1
     end
 
-    # Directory 12: IAT (RVA to IAT, size 48)
+    # Directory 12: IAT (RVA to IAT, size PE_RDATA_IAT_SIZE)
     buf = bvec_push_u32_le(buf, rdata_rva + 0)
-    buf = bvec_push_u32_le(buf, 48)
+    buf = bvec_push_u32_le(buf, PE_RDATA_IAT_SIZE)
 
-    # Directories 13..15: zeros (3 * 8 = 24 bytes)
+    # Directories 13..15: zeros (3 * 8 = 24 bytes = 6 u32s)
     var ddj = 0
     when ddj < 6 loop
         buf = bvec_push_u32_le(buf, 0)
@@ -472,7 +324,7 @@ func pe_emit(b: PeBuilder):
     buf = bvec_push_u32_le(buf, code_len)           # VirtualSize
     buf = bvec_push_u32_le(buf, PE_SEC_ALIGN)       # VirtualAddress (RVA = 0x1000)
     buf = bvec_push_u32_le(buf, raw_code_size)      # SizeOfRawData
-    buf = bvec_push_u32_le(buf, PE_FILE_ALIGN)      # PointerToRawData (file offset 512)
+    buf = bvec_push_u32_le(buf, raw_header_size)    # PointerToRawData (file offset 1024)
     buf = bvec_push_u32_le(buf, 0)                  # PointerToRelocations
     buf = bvec_push_u32_le(buf, 0)                  # PointerToLinenumbers
     buf = bvec_push_u16_le(buf, 0)                  # NumberOfRelocations
@@ -489,24 +341,64 @@ func pe_emit(b: PeBuilder):
     buf = bvec_push(buf, 0)
     buf = bvec_push(buf, 0)
 
-    buf = bvec_push_u32_le(buf, rdata_len)                     # VirtualSize
-    buf = bvec_push_u32_le(buf, rdata_rva)                     # VirtualAddress
-    buf = bvec_push_u32_le(buf, raw_rdata_size)                # SizeOfRawData
-    buf = bvec_push_u32_le(buf, PE_FILE_ALIGN + raw_code_size) # PointerToRawData
-    buf = bvec_push_u32_le(buf, 0)                             # PointerToRelocations
-    buf = bvec_push_u32_le(buf, 0)                             # PointerToLinenumbers
-    buf = bvec_push_u16_le(buf, 0)                             # NumberOfRelocations
-    buf = bvec_push_u16_le(buf, 0)                             # NumberOfLinenumbers
-    buf = bvec_push_u32_le(buf, 0x40000040)                    # Characteristics: INITIALIZED_DATA | READ
+    buf = bvec_push_u32_le(buf, rdata_len)                                      # VirtualSize
+    buf = bvec_push_u32_le(buf, rdata_rva)                                      # VirtualAddress
+    buf = bvec_push_u32_le(buf, raw_rdata_size)                                 # SizeOfRawData
+    buf = bvec_push_u32_le(buf, raw_header_size + raw_code_size)                # PointerToRawData
+    buf = bvec_push_u32_le(buf, 0)                                              # PointerToRelocations
+    buf = bvec_push_u32_le(buf, 0)                                              # PointerToLinenumbers
+    buf = bvec_push_u16_le(buf, 0)                                              # NumberOfRelocations
+    buf = bvec_push_u16_le(buf, 0)                                              # NumberOfLinenumbers
+    buf = bvec_push_u32_le(buf, 0x40000040)                                     # Characteristics: INITIALIZED_DATA | READ
 
-    # ── 7. Header Padding to 512 bytes ──
+    # Section Header 3: .pdata (40 bytes at 0x1D8)
+    buf = bvec_push(buf, 0x2E) # '.'
+    buf = bvec_push(buf, 0x70) # 'p'
+    buf = bvec_push(buf, 0x64) # 'd'
+    buf = bvec_push(buf, 0x61) # 'a'
+    buf = bvec_push(buf, 0x74) # 't'
+    buf = bvec_push(buf, 0x61) # 'a'
+    buf = bvec_push(buf, 0)
+    buf = bvec_push(buf, 0)
+
+    buf = bvec_push_u32_le(buf, pdata_len)                                      # VirtualSize
+    buf = bvec_push_u32_le(buf, pdata_rva)                                      # VirtualAddress
+    buf = bvec_push_u32_le(buf, raw_pdata_size)                                 # SizeOfRawData
+    buf = bvec_push_u32_le(buf, raw_header_size + raw_code_size + raw_rdata_size) # PointerToRawData
+    buf = bvec_push_u32_le(buf, 0)                                              # PointerToRelocations
+    buf = bvec_push_u32_le(buf, 0)                                              # PointerToLinenumbers
+    buf = bvec_push_u16_le(buf, 0)                                              # NumberOfRelocations
+    buf = bvec_push_u16_le(buf, 0)                                              # NumberOfLinenumbers
+    buf = bvec_push_u32_le(buf, 0x40000040)                                     # Characteristics: INITIALIZED_DATA | READ
+
+    # Section Header 4: .reloc (40 bytes at 0x200)
+    buf = bvec_push(buf, 0x2E) # '.'
+    buf = bvec_push(buf, 0x72) # 'r'
+    buf = bvec_push(buf, 0x65) # 'e'
+    buf = bvec_push(buf, 0x6C) # 'l'
+    buf = bvec_push(buf, 0x6F) # 'o'
+    buf = bvec_push(buf, 0x63) # 'c'
+    buf = bvec_push(buf, 0)
+    buf = bvec_push(buf, 0)
+
+    buf = bvec_push_u32_le(buf, reloc_len)                                                     # VirtualSize
+    buf = bvec_push_u32_le(buf, reloc_rva)                                                     # VirtualAddress
+    buf = bvec_push_u32_le(buf, raw_reloc_size)                                                # SizeOfRawData
+    buf = bvec_push_u32_le(buf, raw_header_size + raw_code_size + raw_rdata_size + raw_pdata_size) # PointerToRawData
+    buf = bvec_push_u32_le(buf, 0)                                                             # PointerToRelocations
+    buf = bvec_push_u32_le(buf, 0)                                                             # PointerToLinenumbers
+    buf = bvec_push_u16_le(buf, 0)                                                             # NumberOfRelocations
+    buf = bvec_push_u16_le(buf, 0)                                                             # NumberOfLinenumbers
+    buf = bvec_push_u32_le(buf, 0x42000040)                                                    # Characteristics: INITIALIZED_DATA | READ | DISCARDABLE
+
+    # ── 7. Header Padding to raw_header_size (1024 bytes) ──
     var pi = bvec_len(buf)
-    when pi < PE_FILE_ALIGN loop
+    when pi < raw_header_size loop
         buf = bvec_push(buf, 0)
         pi = pi + 1
     end
 
-    # ── 8. Section Data: .text at file offset 512 ──
+    # ── 8. Section Data: .text at file offset raw_header_size (1024) ──
     var ci = 0
     when ci < code_len loop
         buf = bvec_push(buf, bvec_get(b.text_code, ci))
@@ -515,13 +407,13 @@ func pe_emit(b: PeBuilder):
 
     # Pad .text raw data to raw_code_size
     var cpi = bvec_len(buf)
-    let text_end_file_off = PE_FILE_ALIGN + raw_code_size
+    let text_end_file_off = raw_header_size + raw_code_size
     when cpi < text_end_file_off loop
         buf = bvec_push(buf, 0)
         cpi = cpi + 1
     end
 
-    # ── 9. Section Data: .rdata at file offset 512 + raw_code_size ──
+    # ── 9. Section Data: .rdata ──
     var rdi = 0
     when rdi < rdata_len loop
         buf = bvec_push(buf, bvec_get(rdata_bytes, rdi))
@@ -530,10 +422,40 @@ func pe_emit(b: PeBuilder):
 
     # Pad .rdata raw data to raw_rdata_size
     var rpi = bvec_len(buf)
-    let total_file_target = PE_FILE_ALIGN + raw_code_size + raw_rdata_size
-    when rpi < total_file_target loop
+    let rdata_end_file_off = text_end_file_off + raw_rdata_size
+    when rpi < rdata_end_file_off loop
         buf = bvec_push(buf, 0)
         rpi = rpi + 1
+    end
+
+    # ── 10. Section Data: .pdata ──
+    var pdi = 0
+    when pdi < pdata_len loop
+        buf = bvec_push(buf, bvec_get(pdata_bytes, pdi))
+        pdi = pdi + 1
+    end
+
+    # Pad .pdata raw data to raw_pdata_size
+    var ppi = bvec_len(buf)
+    let pdata_end_file_off = rdata_end_file_off + raw_pdata_size
+    when ppi < pdata_end_file_off loop
+        buf = bvec_push(buf, 0)
+        ppi = ppi + 1
+    end
+
+    # ── 11. Section Data: .reloc ──
+    var rli = 0
+    when rli < reloc_len loop
+        buf = bvec_push(buf, bvec_get(reloc_bytes, rli))
+        rli = rli + 1
+    end
+
+    # Pad .reloc raw data to raw_reloc_size
+    var rlpi = bvec_len(buf)
+    let reloc_end_file_off = pdata_end_file_off + raw_reloc_size
+    when rlpi < reloc_end_file_off loop
+        buf = bvec_push(buf, 0)
+        rlpi = rlpi + 1
     end
 
     b.buf = buf
@@ -550,18 +472,22 @@ end.
 func pe_from_encoded_module(em: &EncodedModule) -> PeBuilder:
     let arch_mc = encoded_module_arch(em)
     var arch_idx = 0
-    if arch_mc == TargetArch.X86_64 or arch_mc == 1 do
+    if arch_mc == TargetArch.X86_64 || arch_mc == 1 do
         arch_idx = 1
     end
     var pb = pe_new(arch_idx)
     let secs = encoded_module_sections(em)
-    if secs != 0 and vec_len_rt(secs) > 0 do
+    if secs != 0 & vec_len_rt(secs) > 0 do
         let sec0 = vec_get_rt(secs, 0) as EncodedSection
         let c_data = encoded_section_bytes(sec0)
         pb.text_code = c_data
     end
+    pb.data_sections = secs
+    pb.relocations = encoded_module_relocations(em)
+    pb.symbols = encoded_module_symbols(em)
     let c_entry = encoded_module_entry_offset(em)
     pb.entry_offset = c_entry as i64
+    pb.global_init_offset = encoded_module_global_init_offset(em)
     out pb
 end.
 

@@ -5,7 +5,7 @@ summary: Borrowed binary view (ptr, len) — namespace-only slice.*.
 source:
   - name: slice
     path: vir/mem/slice.vri
-status: closed
+status: stable
 notes: >-
   Separate from buffer.md — Slice does not own storage. Namespace-only like
   buffer/path. Indexing is get/set (not byte — avoids Reader.byte confusion).
@@ -225,7 +225,7 @@ Sets every byte in `s` to `value` (via `mem_set` today).
 
 | ID | Symbol | Signature | Status |
 |---|---|---|---|
-| `slice.new` | `slice.new` | `slice.new(data: ptr, len: int) -> Slice` | proposed |
+| `slice.new` | `slice.new` | `slice.new(data: ptr, length: int) -> Slice` | proposed |
 | `slice.empty` | `slice.empty` | `slice.empty() -> Slice` | proposed |
 | `slice.get` | `slice.get` | `slice.get(s: Slice, i: int) -> int` | proposed |
 | `slice.set` | `slice.set` | `slice.set(s: Slice, i: int, value: int) -> void` | proposed |
@@ -248,10 +248,10 @@ previous: slice_new
 -->
 
 ```vir
-slice.new(data: ptr, len: int) -> Slice
+slice.new(data: ptr, length: int) -> Slice
 ```
 
-Constructs a borrowed view over `len` bytes at `data`.
+Constructs a borrowed view over `length` bytes at `data`.
 
 ### Parameters
 
@@ -259,7 +259,7 @@ Constructs a borrowed view over `len` bytes at `data`.
 
 Start of existing memory (caller-owned / buffer-owned).
 
-#### `len: int`
+#### `length: int`
 
 Byte length of the view.
 
@@ -269,7 +269,7 @@ Byte length of the view.
 
 ### Errors
 
-None at construction; invalid `data`/`len` is undefined later.
+None at construction; invalid `data`/`length` is undefined later.
 
 ### Semantics
 

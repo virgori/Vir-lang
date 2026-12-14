@@ -1,0 +1,356 @@
+##
+ * stdlib/vir/resona/chroma.vri — Resona Pitch-Class Chromagram & Constant-Q Transform
+ * ====================================================================================
+ * STLB-PLN-0052 Phase 4-5: MIDI/Hz conversions, STFT-based 12-bin Chromagram with
+ * Gaussian pitch-class weighting, and true Constant-Q Transform (CQT) with
+ * frequency-adaptive Hann-windowed complex kernels.
+ ##
+module vir.resona.chroma
+
+include audio.math
+include audio.model
+include resona.transform
+
+func hzToMidi(freqHz: float) -> float:
+    if freqHz <= 0.0 do out 0.0 end
+    out 69.0 + 12.0 * mathLog2(freqHz / 440.0)
+end.
+
+func midiToHz(midi: float) -> float:
+    out 440.0 * mathPow(2.0, (midi - 69.0) / 12.0)
+end.
+
+func chromaWeightMatrix:
+    in  sampleRate: int
+        fftSize: int
+        nChroma: int
+        tuningOffset: float
+    let bins = (fftSize / 2) + 1
+    let weights = allocFloatArray(nChroma * bins)
+    let binStep = (sampleRate as float) / (fftSize as float)
+    let nChromaF = nChroma as float
+    let octaveCenter = 5.0
+    let octaveWidth = 2.0
+
+    # Compute librosa-exact adaptive bin-width Gaussian weights, L2-normalize each column,
+    # and apply octave weighting AFTER column normalization (matching librosa.filters.chroma).
+    var k = 1
+    when k < bins loop
+        let freq = (k as float) * binStep
+        let midi = hzToMidi(freq) - tuningOffset
+        let rawClass = midi * (nChromaF / 12.0)
+
+        # Adaptive bandwidth from adjacent bin spacing in chroma coordinates (librosa.filters.chroma)
+        var binDelta = 1.0
+        if k + 1 < bins do
+            let nextMidi = hzToMidi(((k + 1) as float) * binStep) - tuningOffset
+            let dNext = (nextMidi - midi) * (nChromaF / 12.0)
+            if dNext > binDelta do binDelta = dNext end
+        end
+        let invWidth = 2.0 / binDelta
+
+        var colSq = 0.0
+        var c = 0
+        when c < nChroma loop
+            let diff = rawClass - (c as float)
+            let wrapped = diff - nChromaF * mathRound(diff / nChromaF)
+            let z = wrapped * invWidth
+            let w = mathExp(-0.5 * z * z)
+            writeSample(weights, c * bins + k, w)
+            colSq = colSq + w * w
+            c = c + 1
+        end
+
+        # L2-normalize column first, then scale by octave Gaussian envelope
+        let octPos = (midi - 12.0) / 12.0
+        var octGain = 1.0
+        if octaveWidth > 0.0 do
+            let dOct = (octPos - octaveCenter) / octaveWidth
+            octGain = mathExp(-0.5 * dOct * dOct)
+        end
+        if colSq > 1.0e-12 do
+            let scale = octGain / mathSqrt(colSq)
+            var c1 = 0
+            when c1 < nChroma loop
+                writeSample(weights, c1 * bins + k, readSample(weights, c1 * bins + k) * scale)
+                c1 = c1 + 1
+            end
+        end
+        k = k + 1
+    end
+    out weights
+end.
+
+func estimateTuning(spec: &Spectrogram, binsPerOctave: int) -> float:
+    if spec.frameCount <= 0 || spec.binCount < 4 || spec.fftSize <= 0 || spec.sampleRate <= 0 do
+        out 0.0
+    end
+    var bpo = binsPerOctave
+    if bpo <= 0 do bpo = 12 end
+    let bpoF = bpo as float
+    let binStep = (spec.sampleRate as float) / (spec.fftSize as float)
+    let histBins = 100
+    var bestOffset = 0.0
+
+    arena:
+        let hist = allocFloatArray(histBins)
+        let nBins = spec.binCount
+        let nFrames = spec.frameCount
+        let isComplex = spec.kind == SpectrogramKind.Complex
+        let specRe = spec.realData
+        let specIm = spec.imagData
+
+        # Pass 1: Find max squared magnitude (zero mathSqrt calls!)
+        var maxSq = 0.0
+        if isComplex do
+            var f0 = 0
+            when f0 < nFrames loop
+                let row0 = f0 * nBins
+                var k0 = 1
+                when k0 < nBins - 1 loop
+                    let r: float = specRe[row0 + k0]
+                    let im: float = specIm[row0 + k0]
+                    let m2 = r * r + im * im
+                    if m2 > maxSq do maxSq = m2 end
+                    k0 = k0 + 1
+                end
+                f0 = f0 + 1
+            end
+        else
+            var f0 = 0
+            when f0 < nFrames loop
+                let row0 = f0 * nBins
+                var k0 = 1
+                when k0 < nBins - 1 loop
+                    let r: float = specRe[row0 + k0]
+                    let m2 = r * r
+                    if m2 > maxSq do maxSq = m2 end
+                    k0 = k0 + 1
+                end
+                f0 = f0 + 1
+            end
+        end
+        let threshSq = maxSq * 0.0025
+
+        # Only scan bins inside [80 Hz, 4000 Hz] and only call mathSqrt on true local peaks!
+        var kLo = mathCeil(80.0 / binStep) as int
+        if kLo < 2 do kLo = 2 end
+        var kHi = mathFloor(4000.0 / binStep) as int
+        if kHi >= nBins - 1 do kHi = nBins - 2 end
+
+        var f = 0
+        when f < nFrames loop
+            let row = f * nBins
+            var k = kLo
+            when k <= kHi loop
+                let rC: float = specRe[row + k]
+                var c2 = rC * rC
+                if isComplex do
+                    let iC: float = specIm[row + k]
+                    c2 = c2 + iC * iC
+                end
+                if c2 > threshSq do
+                    let rM: float = specRe[row + k - 1]
+                    var m2 = rM * rM
+                    if isComplex do
+                        let iM: float = specIm[row + k - 1]
+                        m2 = m2 + iM * iM
+                    end
+                    if c2 >= m2 do
+                        let rP: float = specRe[row + k + 1]
+                        var p2 = rP * rP
+                        if isComplex do
+                            let iP: float = specIm[row + k + 1]
+                            p2 = p2 + iP * iP
+                        end
+                        if c2 >= p2 do
+                            let mM = mathSqrt(m2)
+                            let mC = mathSqrt(c2)
+                            let mP = mathSqrt(p2)
+                            var refinedK = k as float
+                            let denom = mM - 2.0 * mC + mP
+                            if mathAbs(denom) > 1.0e-12 do
+                                refinedK = refinedK + mathClamp(0.5 * (mM - mP) / denom, -0.5, 0.5)
+                            end
+                            let rFreq = refinedK * binStep
+                            let octCoord = bpoF * mathLog2(rFreq / 440.0)
+                            let residual = octCoord - mathRound(octCoord)
+                            let idx = mathFloor((residual + 0.5) * (histBins as float)) as int
+                            if idx >= 0 & idx < histBins do
+                                let hCur: float = hist[idx]
+                                hist[idx] = hCur + mC
+                            end
+                        end
+                    end
+                end
+                k = k + 1
+            end
+            f = f + 1
+        end
+
+        var bestBin = histBins / 2
+        var bestWeight = 0.0
+        var b = 0
+        when b < histBins loop
+            let w = readSample(hist, b)
+            if w > bestWeight do
+                bestWeight = w
+                bestBin = b
+            end
+            b = b + 1
+        end
+        if bestWeight > 0.0 do
+            bestOffset = (((bestBin as float) + 0.5) / (histBins as float)) - 0.5
+        end
+    end
+    out bestOffset
+end.
+
+func chromaStft:
+    in  spec: &Spectrogram
+        tuningOffset: float
+        nChroma: int
+        normPower: float
+    if spec.frameCount <= 0 || spec.binCount <= 0 || spec.fftSize <= 0 || nChroma <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Magnitude)
+    end
+    let chroma = spectrogramCreate(
+        spec.frameCount,
+        nChroma,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Magnitude
+    )
+    arena:
+        let weights = chromaWeightMatrix(spec.sampleRate, spec.fftSize, nChroma, tuningOffset)
+        let bins = spec.binCount
+        let rowEnergy = allocFloatArray(bins)
+
+        var f = 0
+        when f < spec.frameCount loop
+            rowEnergy[0] = 0.0
+            var kE = 1
+            when kE < bins loop
+                let r = spectrogramGetReal(spec, f, kE)
+                var energy = 0.0
+                if spec.kind == SpectrogramKind.Complex do
+                    let im = spectrogramGetImag(spec, f, kE)
+                    energy = r * r + im * im
+                else
+                    if spec.kind == SpectrogramKind.Power do
+                        energy = mathAbs(r)
+                    else
+                        energy = r * r
+                    end
+                end
+                rowEnergy[kE] = energy
+                kE = kE + 1
+            end
+
+            var maxVal = 0.0
+            var l2Sum = 0.0
+            var c = 0
+            when c < nChroma loop
+                let wBase = c * bins
+                var acc = 0.0
+                var k = 0
+                when k < bins loop
+                    let w: float = weights[wBase + k]
+                    let e: float = rowEnergy[k]
+                    acc = acc + w * e
+                    k = k + 1
+                end
+                spectrogramSetValue(chroma, f, c, acc)
+                if acc > maxVal do maxVal = acc end
+                l2Sum = l2Sum + acc * acc
+                c = c + 1
+            end
+
+            if normPower > 0.0 do
+                var denom = maxVal
+                if mathAbs(normPower - 2.0) < 1.0e-9 do
+                    denom = mathSqrt(l2Sum)
+                end
+                if denom > 1.0e-12 do
+                    let invDen = 1.0 / denom
+                    var c2 = 0
+                    when c2 < nChroma loop
+                        spectrogramSetValue(chroma, f, c2, spectrogramGetReal(chroma, f, c2) * invDen)
+                        c2 = c2 + 1
+                    end
+                end
+            end
+            f = f + 1
+        end
+    end
+    out chroma
+end.
+
+func cqtSpectrogram:
+    in  buf: &AudioBuffer
+        hopLength: int
+        fMin: float
+        nBins: int
+        binsPerOctave: int
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 || hopLength <= 0 || fMin <= 0.0 || nBins <= 0 || binsPerOctave <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Complex)
+    end
+    let srF = buf.sampleRate as float
+    let nyquist = srF * 0.5
+    let frames = 1 + (buf.frameCount / hopLength)
+    let spec = spectrogramCreate(frames, nBins, 0, hopLength, buf.sampleRate, true, SpectrogramKind.Complex)
+    let qFactor = 1.0 / (mathPow(2.0, 1.0 / (binsPerOctave as float)) - 1.0)
+
+    var b = 0
+    when b < nBins loop
+        let fk = fMin * mathPow(2.0, (b as float) / (binsPerOctave as float))
+        if fk < nyquist do
+            arena:
+                var winLen = mathCeil((qFactor * srF) / fk) as int
+                if winLen < 8 do winLen = 8 end
+                if winLen > 4096 do winLen = 4096 end
+                let halfWin = winLen / 2
+                let normScale = 1.0 / mathSqrt(winLen as float)
+                let cosKernel = allocFloatArray(winLen)
+                let sinKernel = allocFloatArray(winLen)
+                let omega = (mathTwoPi * fk) / srF
+                let winDen = winLen as float
+
+                var n = 0
+                when n < winLen loop
+                    let wHann = 0.5 * (1.0 - mathCos((mathTwoPi * (n as float)) / winDen))
+                    let centeredN = (n - halfWin) as float
+                    let angle = omega * centeredN
+                    writeSample(cosKernel, n, wHann * mathCos(angle) * normScale)
+                    writeSample(sinKernel, n, 0.0 - wHann * mathSin(angle) * normScale)
+                    n = n + 1
+                end
+
+                var f = 0
+                when f < frames loop
+                    let centerSample = f * hopLength
+                    var reAcc = 0.0
+                    var imAcc = 0.0
+                    var m = 0
+                    when m < winLen loop
+                        let sIdx = centerSample + m - halfWin
+                        if sIdx >= 0 & sIdx < buf.frameCount do
+                            let sample = audioBufferGet(buf, 0, sIdx)
+                            reAcc = reAcc + sample * readSample(cosKernel, m)
+                            imAcc = imAcc + sample * readSample(sinKernel, m)
+                        end
+                        m = m + 1
+                    end
+                    spectrogramSetComplex(spec, f, b, reAcc, imAcc)
+                    f = f + 1
+                end
+            end
+        end
+        b = b + 1
+    end
+    out spec
+end.
+
+export hzToMidi, midiToHz, estimateTuning, chromaStft, cqtSpectrogram

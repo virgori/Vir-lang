@@ -1,0 +1,1244 @@
+##
+ * compiler/src/lower/ast_to_mir/coro.vri — Stackless Coroutine & MPSC Port ABI Lowering
+ * =====================================================================================
+ * Implements VIRC-SPC-0010 (ACTIVE v1.0.0) and VIR-SPC-0028 (ACTIVE v1.2.0):
+ *   - CoroFrame 128-byte canonical header + spilled local slots
+ *   - Executor-neutral poll/resume state machine dispatch
+ *   - Cooperative cancellation, single-execution ensure/revert cleanup
+ *   - Explicit executor inheritance via frame[+56], zero global scheduler
+ *   - Unified 96-byte MpscPortHeader for language port/send/recv and stdlib trySend
+ ##
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include parser
+include mir
+include ast_to_mir_context
+include ast_to_mir_builder
+
+# ═══════════════════════════════════════════════════════
+# Canonical CoroFrame Header Offsets (VIRC-SPC-0010 §2.2)
+# ═══════════════════════════════════════════════════════
+
+const CORO_ABI_MAGIC: i64      = 6217593840562356225
+const CORO_HEADER_SIZE: i64    = 128
+const CORO_TEMP_SLOTS: i64     = 16
+
+const CORO_OFF_MAGIC: i64      = 0
+const CORO_OFF_POLL_FN: i64    = 8
+const CORO_OFF_STATE: i64      = 16
+const CORO_OFF_STATUS: i64     = 24
+const CORO_OFF_FLAGS: i64      = 32
+const CORO_OFF_RESULT: i64     = 40
+const CORO_OFF_ERROR: i64      = 48
+const CORO_OFF_EXECUTOR: i64   = 56
+const CORO_OFF_EXEC_ID: i64    = 64
+const CORO_OFF_GEN: i64        = 72
+const CORO_OFF_CHILD: i64      = 80
+const CORO_OFF_WAITER: i64     = 88
+const CORO_OFF_WAIT_CTX: i64   = 96
+const CORO_OFF_DEADLINE: i64   = 104
+const CORO_OFF_SLOTS: i64      = 112
+const CORO_OFF_OWNER_PIN: i64  = 120
+
+const CORO_STATUS_READY: i64     = 0
+const CORO_STATUS_RUNNING: i64   = 1
+const CORO_STATUS_SUSPENDED: i64 = 2
+const CORO_STATUS_COMPLETED: i64 = 3
+const CORO_STATUS_FAILED: i64    = 4
+const CORO_STATUS_CANCELLED: i64 = 5
+
+const CORO_FLAG_CANCEL: i64       = 1
+const CORO_FLAG_IS_QUIET: i64     = 2
+const CORO_FLAG_CLEANUP_DONE: i64 = 4
+const CORO_FLAG_RESULT_TAKEN: i64 = 8
+const CORO_FLAG_REPOLL: i64       = 16
+const CORO_FLAG_DETACHED: i64     = 32
+const CORO_FLAG_SPAWNED: i64      = 64
+
+const POLL_PENDING: i64   = 0
+const POLL_READY: i64     = 1
+const POLL_FAILED: i64    = 2
+const POLL_CANCELLED: i64 = 3
+
+# ═══════════════════════════════════════════════════════
+# Executor VTable Offsets (VIRC-SPC-0010 §2.4)
+# ═══════════════════════════════════════════════════════
+
+const EXEC_OFF_MAGIC: i64     = 0
+const EXEC_OFF_ID: i64        = 8
+const EXEC_OFF_CAPS: i64      = 16
+const EXEC_OFF_SPAWN: i64     = 24
+const EXEC_OFF_WAKE: i64      = 32
+const EXEC_OFF_WAIT: i64      = 40
+const EXEC_OFF_CANCEL: i64    = 48
+const EXEC_OFF_STEP: i64      = 56
+const EXEC_OFF_NOW_NS: i64    = 64
+const EXEC_OFF_SHUTDOWN: i64  = 72
+const EXEC_OFF_QUIET_ERR: i64 = 80
+
+const EXEC_CAP_CROSS_WAKE: i64 = 8
+const EXEC_ERR_CROSS_EXEC: i64 = -4
+const EXEC_ERR_TAKEN: i64      = -5
+
+# ═══════════════════════════════════════════════════════
+# Unified MpscPortHeader Offsets (96 Bytes)
+# ═══════════════════════════════════════════════════════
+
+const PORT_ABI_MAGIC: i64        = 6217593840562552833
+const PORT_HEADER_SIZE: i64      = 96
+const PORT_OFF_MAGIC: i64        = 0
+const PORT_OFF_CAP: i64          = 8
+const PORT_OFF_BUF: i64          = 16
+const PORT_OFF_BUF_CAP: i64      = 24
+const PORT_OFF_HEAD: i64         = 32
+const PORT_OFF_TAIL: i64         = 40
+const PORT_OFF_LEN: i64          = 48
+const PORT_OFF_CLOSED: i64       = 56
+const PORT_OFF_LOCK: i64         = 64
+const PORT_OFF_RECV_WAITER: i64  = 72
+const PORT_OFF_SEND_WAITERS: i64 = 80
+const PORT_OFF_FLAGS: i64        = 88
+
+const CORO_BID_ALLOC: i64        = 3
+const CORO_BID_FREE: i64         = 4
+const CORO_BID_ATOMIC_LOAD: i64  = 40
+const CORO_BID_ATOMIC_STORE: i64 = 41
+const CORO_BID_ATOMIC_CAS: i64   = 42
+
+# ═══════════════════════════════════════════════════════
+# Per-Function Coroutine Lowering State
+# ═══════════════════════════════════════════════════════
+
+var g_coro_active: i64 = 0
+var g_coro_frame_vreg: i64 = -1
+var g_coro_waker_vreg: i64 = -1
+var g_coro_cancel_block: i64 = -1
+var g_coro_slot_names: i64 = 0
+var g_coro_resume_blocks: i64 = 0
+var g_coro_temp_base: i64 = 0
+var g_coro_next_temp: i64 = 0
+
+func coro_reset_state():
+	g_coro_active = 0
+	g_coro_frame_vreg = 0 - 1
+	g_coro_waker_vreg = 0 - 1
+	g_coro_cancel_block = 0 - 1
+	g_coro_temp_base = 0
+	g_coro_next_temp = 0
+	if g_coro_slot_names == 0 do g_coro_slot_names = vec_new_rt() else vec_clear_rt(g_coro_slot_names) end
+	if g_coro_resume_blocks == 0 do g_coro_resume_blocks = vec_new_rt() else vec_clear_rt(g_coro_resume_blocks) end
+end.
+
+func coro_add_slot_name(name: string):
+	if (name as i64) == 0 || fat_str_len(name) == 0 do out 0 end
+	let n = vec_len_rt(g_coro_slot_names)
+	var i = 0
+	when i < n loop
+		if fat_str_eq(vec_get_rt(g_coro_slot_names, i) as string, name) == 1 do
+			out i
+		end
+		i = i + 1
+	end
+	g_coro_slot_names = vec_push_rt(g_coro_slot_names, name as i64)
+	out n
+end.
+
+func coro_collect_slots_walk(node: &AstNode):
+	if (node as i64) == 0 do out 0 end
+	let nt = ast_node_type_of(node)
+	if nt == AstType.VarDecl || nt == AstType.ConstDecl || nt == AstType.ForRange || nt == AstType.SelectArm || nt == AstType.PortDecl do
+		let nm = ast_node_name(node)
+		if (nm as i64) != 0 & fat_str_len(nm) > 0 do
+			coro_add_slot_name(nm)
+		end
+		if nt == AstType.VarDecl || nt == AstType.ConstDecl do
+			if ast_node_int_val(node) == 16384 do
+				let dch = ast_node_child_count(node)
+				var di = 0
+				when di < dch - 1 loop
+					let dn = ast_node_child(node, di)
+					if ast_node_type_of(dn) == AstType.Identifier do
+						coro_add_slot_name(ast_node_name(dn))
+					end
+					di = di + 1
+				end
+			end
+		end
+	eif nt == AstType.TryStmt do
+		coro_add_slot_name(fat_str_new("err"))
+	eif nt == AstType.Assign do
+		let anm = ast_node_name(node)
+		if (anm as i64) != 0 & fat_str_len(anm) > 0 do
+			if global_slot_lookup(anm) < 0 do
+				coro_add_slot_name(anm)
+			end
+		end
+	end
+	let nc = ast_node_child_count(node)
+	var i = 0
+	when i < nc loop
+		coro_collect_slots_walk(ast_node_child(node, i))
+		i = i + 1
+	end
+	out 0
+end.
+
+func coro_collect_slots(ast_func: &AstNode) -> i64:
+	if g_coro_slot_names == 0 do g_coro_slot_names = vec_new_rt() else vec_clear_rt(g_coro_slot_names) end
+	let nc = ast_node_child_count(ast_func)
+	var i = 0
+	when i < nc loop
+		let ch = ast_node_child(ast_func, i)
+		let ct = ast_node_type_of(ch)
+		if ct == AstType.Identifier || ct == AstType.RefParam || ct == AstType.ParamDef || ct == AstType.OutParam do
+			coro_add_slot_name(ast_node_name(ch))
+		end
+		i = i + 1
+	end
+	var bi = 0
+	when bi < nc loop
+		let ch = ast_node_child(ast_func, bi)
+		let ct = ast_node_type_of(ch)
+		if ct == AstType.Block || ct == AstType.EnsureBlock || ct == AstType.RevertBlock do
+			coro_collect_slots_walk(ch)
+		end
+		bi = bi + 1
+	end
+	g_coro_temp_base = vec_len_rt(g_coro_slot_names)
+	g_coro_next_temp = 0
+	out g_coro_temp_base + CORO_TEMP_SLOTS
+end.
+
+func coro_alloc_temp_slot() -> i64:
+	let slot = g_coro_temp_base + g_coro_next_temp
+	g_coro_next_temp = g_coro_next_temp + 1
+	if g_coro_next_temp >= CORO_TEMP_SLOTS do
+		g_coro_next_temp = 0
+	end
+	out CORO_HEADER_SIZE + slot * 8
+end.
+
+# ═══════════════════════════════════════════════════════
+# Low-Level MIR Emission Helpers
+# ═══════════════════════════════════════════════════════
+
+func coro_emit_addr(b: &MirBuilder, base_vreg: i64, offset: i64):
+	if offset == 0 do
+		out (b, base_vreg)
+	end
+	var (b1, addr_v) = builder_new_vreg(b)
+	b1 = builder_add_instr(b1, mir_instr_new(MirOp.Add, mir_opnd_vreg(addr_v), mir_opnd_vreg(base_vreg), mir_opnd_imm(offset)))
+	out (b1, addr_v)
+end.
+
+func coro_emit_load(b: &MirBuilder, dst_v: i64, base_vreg: i64, offset: i64):
+	var (b1, addr_v) = coro_emit_addr(b, base_vreg, offset)
+	out emit_load(b1, dst_v, mir_opnd_vreg(addr_v))
+end.
+
+func coro_emit_load_new(b: &MirBuilder, base_vreg: i64, offset: i64):
+	var (b1, dst_v) = builder_new_vreg(b)
+	b1 = coro_emit_load(b1, dst_v, base_vreg, offset)
+	out (b1, dst_v)
+end.
+
+func coro_emit_store(b: &MirBuilder, base_vreg: i64, offset: i64, val_opnd: &MirOperand):
+	var (b1, addr_v) = coro_emit_addr(b, base_vreg, offset)
+	out emit_store(b1, mir_opnd_vreg(addr_v), val_opnd)
+end.
+
+func coro_emit_atomic_load(b: &MirBuilder, base_vreg: i64, offset: i64):
+	var (b1, addr_v) = coro_emit_addr(b, base_vreg, offset)
+	b1 = emit_set_arg(b1, 0, mir_opnd_vreg(addr_v))
+	var (b2, dst_v) = builder_new_vreg(b1)
+	b2 = emit_intrinsic(b2, MIR_INTR_BUILTIN, mir_opnd_vreg(dst_v), mir_opnd_imm(CORO_BID_ATOMIC_LOAD))
+	out (b2, dst_v)
+end.
+
+func coro_emit_atomic_store(b: &MirBuilder, base_vreg: i64, offset: i64, val_opnd: &MirOperand):
+	var (b1, addr_v) = coro_emit_addr(b, base_vreg, offset)
+	b1 = emit_set_arg(b1, 0, mir_opnd_vreg(addr_v))
+	b1 = emit_set_arg(b1, 1, val_opnd)
+	var (b2, tmp_v) = builder_new_vreg(b1)
+	out emit_intrinsic(b2, MIR_INTR_BUILTIN, mir_opnd_vreg(tmp_v), mir_opnd_imm(CORO_BID_ATOMIC_STORE))
+end.
+
+func coro_emit_atomic_cas(b: &MirBuilder, base_vreg: i64, offset: i64, exp_opnd: &MirOperand, des_opnd: &MirOperand):
+	var (b1, addr_v) = coro_emit_addr(b, base_vreg, offset)
+	b1 = emit_set_arg(b1, 0, mir_opnd_vreg(addr_v))
+	b1 = emit_set_arg(b1, 1, exp_opnd)
+	b1 = emit_set_arg(b1, 2, des_opnd)
+	var (b2, ok_v) = builder_new_vreg(b1)
+	b2 = emit_intrinsic(b2, MIR_INTR_BUILTIN, mir_opnd_vreg(ok_v), mir_opnd_imm(CORO_BID_ATOMIC_CAS))
+	out (b2, ok_v)
+end.
+
+func coro_emit_alloc(b: &MirBuilder, size_opnd: &MirOperand):
+	var b1 = emit_set_arg(b, 0, size_opnd)
+	var (b2, ptr_v) = builder_new_vreg(b1)
+	b2 = emit_intrinsic(b2, MIR_INTR_BUILTIN, mir_opnd_vreg(ptr_v), mir_opnd_imm(CORO_BID_ALLOC))
+	out (b2, ptr_v)
+end.
+
+func coro_emit_free(b: &MirBuilder, ptr_opnd: &MirOperand):
+	var b1 = emit_set_arg(b, 0, ptr_opnd)
+	var (b2, tmp_v) = builder_new_vreg(b1)
+	out emit_intrinsic(b2, MIR_INTR_BUILTIN, mir_opnd_vreg(tmp_v), mir_opnd_imm(CORO_BID_FREE))
+end.
+
+func coro_emit_indirect_call_1(b: &MirBuilder, fn_vreg: i64, a0: &MirOperand):
+	var b1 = emit_set_arg(b, 0, a0)
+	var (b2, dst_v) = builder_new_vreg(b1)
+	b2 = builder_add_instr(b2, mir_instr_new(MirOp.Call, mir_opnd_vreg(dst_v), mir_opnd_imm(1), mir_opnd_vreg(fn_vreg)))
+	out (b2, dst_v)
+end.
+
+func coro_emit_indirect_call_2(b: &MirBuilder, fn_vreg: i64, a0: &MirOperand, a1: &MirOperand):
+	var b1 = emit_set_arg(b, 0, a0)
+	b1 = emit_set_arg(b1, 1, a1)
+	var (b2, dst_v) = builder_new_vreg(b1)
+	b2 = builder_add_instr(b2, mir_instr_new(MirOp.Call, mir_opnd_vreg(dst_v), mir_opnd_imm(2), mir_opnd_vreg(fn_vreg)))
+	out (b2, dst_v)
+end.
+
+func coro_emit_indirect_call_3(b: &MirBuilder, fn_vreg: i64, a0: &MirOperand, a1: &MirOperand, a2: &MirOperand):
+	var b1 = emit_set_arg(b, 0, a0)
+	b1 = emit_set_arg(b1, 1, a1)
+	b1 = emit_set_arg(b1, 2, a2)
+	var (b2, dst_v) = builder_new_vreg(b1)
+	b2 = builder_add_instr(b2, mir_instr_new(MirOp.Call, mir_opnd_vreg(dst_v), mir_opnd_imm(3), mir_opnd_vreg(fn_vreg)))
+	out (b2, dst_v)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Frame Spill / Reload & Wake Helpers
+# ═══════════════════════════════════════════════════════
+
+func coro_spill_all_locals(b: &MirBuilder):
+	if g_coro_active == 0 || g_coro_frame_vreg < 0 do out b end
+	let n = vec_len_rt(g_coro_slot_names)
+	var cur_b = b
+	var i = 0
+	when i < n loop
+		let nm = vec_get_rt(g_coro_slot_names, i) as string
+		let vr = get_var_vreg(cur_b, nm)
+		if vr >= 0 do
+			cur_b = coro_emit_store(cur_b, g_coro_frame_vreg, CORO_HEADER_SIZE + i * 8, mir_opnd_vreg(vr))
+		end
+		i = i + 1
+	end
+	out cur_b
+end.
+
+func coro_reload_all_locals(b: &MirBuilder):
+	if g_coro_active == 0 || g_coro_frame_vreg < 0 do out b end
+	let n = vec_len_rt(g_coro_slot_names)
+	var cur_b = b
+	var i = 0
+	when i < n loop
+		let nm = vec_get_rt(g_coro_slot_names, i) as string
+		let vr = get_var_vreg(cur_b, nm)
+		if vr >= 0 do
+			cur_b = coro_emit_load(cur_b, vr, g_coro_frame_vreg, CORO_HEADER_SIZE + i * 8)
+		end
+		i = i + 1
+	end
+	out cur_b
+end.
+
+func coro_register_resume_block(b: &MirBuilder):
+	var (b1, blk_id) = builder_add_block(b)
+	let state_id = vec_len_rt(g_coro_resume_blocks) + 1
+	g_coro_resume_blocks = vec_push_rt(g_coro_resume_blocks, blk_id)
+	out (b1, state_id, blk_id)
+end.
+
+func coro_emit_wake_frame(b: &MirBuilder, target_vreg: i64):
+	var (b1, check_exec_blk) = builder_add_block(b)
+	var (b2, do_wake_blk) = builder_add_block(b1)
+	var (b3, done_blk) = builder_add_block(b2)
+	var (b4, is_nz) = builder_new_vreg(b3)
+	b4 = builder_add_instr(b4, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(is_nz), mir_opnd_vreg(target_vreg), mir_opnd_imm(0)))
+	b4 = emit_jump_if(b4, mir_opnd_vreg(is_nz), check_exec_blk, done_blk)
+
+	b4 = builder_set_current_block(b4, check_exec_blk)
+	var (b5, exec_v) = coro_emit_load_new(b4, target_vreg, CORO_OFF_EXECUTOR)
+	var (b6, has_exec) = builder_new_vreg(b5)
+	b6 = builder_add_instr(b6, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(has_exec), mir_opnd_vreg(exec_v), mir_opnd_imm(0)))
+	b6 = emit_jump_if(b6, mir_opnd_vreg(has_exec), do_wake_blk, done_blk)
+
+	b6 = builder_set_current_block(b6, do_wake_blk)
+	var (b7, wake_fn) = coro_emit_load_new(b6, exec_v, EXEC_OFF_WAKE)
+	var (b8, gen_v) = coro_emit_load_new(b7, target_vreg, CORO_OFF_GEN)
+	var (b9, _) = coro_emit_indirect_call_3(b8, wake_fn, mir_opnd_vreg(exec_v), mir_opnd_vreg(target_vreg), mir_opnd_vreg(gen_v))
+	b9 = emit_jump(b9, done_blk)
+
+	b9 = builder_set_current_block(b9, done_blk)
+	out b9
+end.
+
+func coro_emit_now_ns(b: &MirBuilder):
+	var (b1, dst_v) = builder_new_vreg(b)
+	b1 = emit_move(b1, dst_v, mir_opnd_imm(0))
+	var (b2, exec_v) = coro_emit_load_new(b1, g_coro_frame_vreg, CORO_OFF_EXECUTOR)
+	var (b3, call_blk) = builder_add_block(b2)
+	var (b4, done_blk) = builder_add_block(b3)
+	var (b5, has_exec) = builder_new_vreg(b4)
+	b5 = builder_add_instr(b5, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(has_exec), mir_opnd_vreg(exec_v), mir_opnd_imm(0)))
+	b5 = emit_jump_if(b5, mir_opnd_vreg(has_exec), call_blk, done_blk)
+
+	b5 = builder_set_current_block(b5, call_blk)
+	var (b6, now_fn) = coro_emit_load_new(b5, exec_v, EXEC_OFF_NOW_NS)
+	var (b7, call2_blk) = builder_add_block(b6)
+	var (b8, has_fn) = builder_new_vreg(b7)
+	b8 = builder_add_instr(b8, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(has_fn), mir_opnd_vreg(now_fn), mir_opnd_imm(0)))
+	b8 = emit_jump_if(b8, mir_opnd_vreg(has_fn), call2_blk, done_blk)
+
+	b8 = builder_set_current_block(b8, call2_blk)
+	var (b9, res_v) = coro_emit_indirect_call_1(b8, now_fn, mir_opnd_vreg(exec_v))
+	b9 = emit_move(b9, dst_v, mir_opnd_vreg(res_v))
+	b9 = emit_jump(b9, done_blk)
+
+	b9 = builder_set_current_block(b9, done_blk)
+	out (b9, dst_v)
+end.
+
+func coro_emit_cancel_check(b: &MirBuilder):
+	if g_coro_active == 0 || g_coro_cancel_block < 0 do out b end
+	var (b1, flags_v) = coro_emit_atomic_load(b, g_coro_frame_vreg, CORO_OFF_FLAGS)
+	var (b2, is_canc) = builder_new_vreg(b1)
+	b2 = builder_add_instr(b2, mir_instr_new(MirOp.And, mir_opnd_vreg(is_canc), mir_opnd_vreg(flags_v), mir_opnd_imm(CORO_FLAG_CANCEL)))
+	var (b3, cont_blk) = builder_add_block(b2)
+	b3 = emit_jump_if(b3, mir_opnd_vreg(is_canc), g_coro_cancel_block, cont_blk)
+	b3 = builder_set_current_block(b3, cont_blk)
+	out b3
+end.
+
+# ═══════════════════════════════════════════════════════
+# Coroutine Frame Constructor: fname(p0..pk) -> int
+# ═══════════════════════════════════════════════════════
+
+func coro_lower_ctor(func_id: i64, ast_func: &AstNode):
+	let fname = ast_node_name(ast_func)
+	let poll_name = fat_str_concat(fat_str_new("__vir_poll_"), fname)
+	let total_slots = coro_collect_slots(ast_func)
+	let frame_bytes = CORO_HEADER_SIZE + total_slots * 8
+
+	var b = builder_new(func_id, fname)
+	# Capture incoming ABI parameters BEFORE coro_emit_alloc clobbers argument registers!
+	let nc = ast_node_child_count(ast_func)
+	var param_vregs = avec_new_rt()
+	var pi = 0
+	var param_idx = 0
+	when pi < nc loop
+		let ch = ast_node_child(ast_func, pi)
+		let ct = ast_node_type_of(ch)
+		if ct == AstType.Identifier || ct == AstType.RefParam || ct == AstType.ParamDef || ct == AstType.OutParam do
+			var (bp, pv) = builder_new_vreg(b)
+			b = emit_intrinsic(bp, MIR_INTR_PARAM, mir_opnd_vreg(pv), mir_opnd_imm(param_idx))
+			param_vregs = vec_push_rt(param_vregs, pv)
+			param_idx = param_idx + 1
+		end
+		pi = pi + 1
+	end
+
+	var (b1, frame_v) = coro_emit_alloc(b, mir_opnd_imm(frame_bytes))
+	var (b2, poll_cid) = builder_intern(b1, poll_name)
+	var (b3, poll_addr_v) = builder_new_vreg(b2)
+	b3 = emit_intrinsic(b3, MIR_INTR_ADDR_OF, mir_opnd_vreg(poll_addr_v), mir_opnd_imm(poll_cid))
+
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_MAGIC, mir_opnd_imm(CORO_ABI_MAGIC))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_POLL_FN, mir_opnd_vreg(poll_addr_v))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_STATE, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_STATUS, mir_opnd_imm(CORO_STATUS_READY))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_FLAGS, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_RESULT, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_ERROR, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_EXECUTOR, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_EXEC_ID, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_GEN, mir_opnd_imm(1))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_CHILD, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_WAITER, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_WAIT_CTX, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_DEADLINE, mir_opnd_imm(0))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_SLOTS, mir_opnd_imm(total_slots))
+	b3 = coro_emit_store(b3, frame_v, CORO_OFF_OWNER_PIN, mir_opnd_imm(0))
+
+	# Spill captured parameters into slots 0..param_count-1
+	var sp_i = 0
+	when sp_i < param_idx loop
+		let pv = vec_get_rt(param_vregs, sp_i)
+		b3 = coro_emit_store(b3, frame_v, CORO_HEADER_SIZE + sp_i * 8, mir_opnd_vreg(pv))
+		sp_i = sp_i + 1
+	end
+
+	# Zero remaining local/temp slots
+	var si = param_idx
+	when si < total_slots loop
+		b3 = coro_emit_store(b3, frame_v, CORO_HEADER_SIZE + si * 8, mir_opnd_imm(0))
+		si = si + 1
+	end
+
+	b3 = builder_add_instr(b3, mir_instr_new(MirOp.Return, mir_opnd_none(), mir_opnd_vreg(frame_v), mir_opnd_none()))
+	var f_out = builder_func(b3) as MirFunc
+	f_out.next_vreg = (b3 as MirBuilder).vreg_counter
+	out f_out
+end.
+
+# ═══════════════════════════════════════════════════════
+# State-Machine Dispatch Chain
+# ═══════════════════════════════════════════════════════
+
+func coro_emit_dispatch_chain(b: &MirBuilder, dispatch_blk: i64, start_blk: i64, terminal_blk: i64):
+	var cur_b = builder_set_current_block(b, dispatch_blk)
+	var (b1, state_v) = coro_emit_load_new(cur_b, g_coro_frame_vreg, CORO_OFF_STATE)
+	let n_res = vec_len_rt(g_coro_resume_blocks)
+	var (b2, is_zero) = builder_new_vreg(b1)
+	b2 = builder_add_instr(b2, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(is_zero), mir_opnd_vreg(state_v), mir_opnd_imm(0)))
+	if n_res == 0 do
+		b2 = emit_jump_if(b2, mir_opnd_vreg(is_zero), start_blk, terminal_blk)
+		out b2
+	end
+	var (b3, next_chk) = builder_add_block(b2)
+	b3 = emit_jump_if(b3, mir_opnd_vreg(is_zero), start_blk, next_chk)
+	cur_b = b3
+	var i = 0
+	when i < n_res loop
+		cur_b = builder_set_current_block(cur_b, next_chk)
+		let target_blk = vec_get_rt(g_coro_resume_blocks, i)
+		let st_val = i + 1
+		var (bc, cmp_v) = builder_new_vreg(cur_b)
+		bc = builder_add_instr(bc, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(cmp_v), mir_opnd_vreg(state_v), mir_opnd_imm(st_val)))
+		if i + 1 < n_res do
+			var (bn, n_blk) = builder_add_block(bc)
+			bn = emit_jump_if(bn, mir_opnd_vreg(cmp_v), target_blk, n_blk)
+			next_chk = n_blk
+			cur_b = bn
+		else
+			bc = emit_jump_if(bc, mir_opnd_vreg(cmp_v), target_blk, terminal_blk)
+			cur_b = bc
+		end
+		i = i + 1
+	end
+	out cur_b
+end.
+
+# ═══════════════════════════════════════════════════════
+# Suspension Point Lowerers
+# ═══════════════════════════════════════════════════════
+
+func coro_emit_await_pass(b: &MirBuilder):
+	var cur_b = coro_emit_cancel_check(b)
+	cur_b = coro_spill_all_locals(cur_b)
+	var (b1, state_id, resume_blk) = coro_register_resume_block(cur_b)
+	b1 = coro_emit_store(b1, g_coro_frame_vreg, CORO_OFF_STATE, mir_opnd_imm(state_id))
+	# Request re-enqueue at back of ready queue when poll returns POLL_PENDING
+	b1 = coro_emit_wake_frame(b1, g_coro_frame_vreg)
+	b1 = builder_add_instr(b1, mir_instr_new(MirOp.Return, mir_opnd_none(), mir_opnd_imm(POLL_PENDING), mir_opnd_none()))
+
+	b1 = builder_set_current_block(b1, resume_blk)
+	b1 = coro_reload_all_locals(b1)
+	b1 = coro_emit_cancel_check(b1)
+	var (b2, dst_v) = builder_new_vreg(b1)
+	b2 = emit_move(b2, dst_v, mir_opnd_imm(0))
+	out (b2, dst_v)
+end.
+
+func coro_emit_await_frame(b: &MirBuilder, child_opnd: &MirOperand, consume_once: i64):
+	var (b0, child_v) = builder_new_vreg(b)
+	b0 = emit_move(b0, child_v, child_opnd)
+	# Inherit executor onto direct unscheduled child frame if unbound
+	var (b1, c_exec) = coro_emit_load_new(b0, child_v, CORO_OFF_EXECUTOR)
+	var (b2, inherit_blk) = builder_add_block(b1)
+	var (b3, check_aff_blk) = builder_add_block(b2)
+	var (b4, enter_loop_blk) = builder_add_block(b3)
+	var (b5, is_unbound) = builder_new_vreg(b4)
+	b5 = builder_add_instr(b5, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(is_unbound), mir_opnd_vreg(c_exec), mir_opnd_imm(0)))
+	b5 = emit_jump_if(b5, mir_opnd_vreg(is_unbound), inherit_blk, check_aff_blk)
+
+	b5 = builder_set_current_block(b5, inherit_blk)
+	var (b6, my_exec) = coro_emit_load_new(b5, g_coro_frame_vreg, CORO_OFF_EXECUTOR)
+	var (b7, my_eid) = coro_emit_load_new(b6, g_coro_frame_vreg, CORO_OFF_EXEC_ID)
+	b7 = coro_emit_store(b7, child_v, CORO_OFF_EXECUTOR, mir_opnd_vreg(my_exec))
+	b7 = coro_emit_store(b7, child_v, CORO_OFF_EXEC_ID, mir_opnd_vreg(my_eid))
+	b7 = emit_jump(b7, enter_loop_blk)
+
+	# Cross-executor affiliation verification (VIR-SPC-0028 §2.3)
+	b7 = builder_set_current_block(b7, check_aff_blk)
+	var (b8, c_eid) = coro_emit_load_new(b7, child_v, CORO_OFF_EXEC_ID)
+	var (b9, p_eid) = coro_emit_load_new(b8, g_coro_frame_vreg, CORO_OFF_EXEC_ID)
+	var (b10, same_exec) = builder_new_vreg(b9)
+	b10 = builder_add_instr(b10, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(same_exec), mir_opnd_vreg(c_eid), mir_opnd_vreg(p_eid)))
+	var (b11, check_cap_blk) = builder_add_block(b10)
+	b11 = emit_jump_if(b11, mir_opnd_vreg(same_exec), enter_loop_blk, check_cap_blk)
+
+	b11 = builder_set_current_block(b11, check_cap_blk)
+	var (b12, p_exec2) = coro_emit_load_new(b11, g_coro_frame_vreg, CORO_OFF_EXECUTOR)
+	var (b13, reject_blk) = builder_add_block(b12)
+	var (b14, has_p_exec) = builder_new_vreg(b13)
+	b14 = builder_add_instr(b14, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(has_p_exec), mir_opnd_vreg(p_exec2), mir_opnd_imm(0)))
+	var (b15, cap_test_blk) = builder_add_block(b14)
+	b15 = emit_jump_if(b15, mir_opnd_vreg(has_p_exec), cap_test_blk, reject_blk)
+
+	b15 = builder_set_current_block(b15, cap_test_blk)
+	var (b16, p_caps) = coro_emit_load_new(b15, p_exec2, EXEC_OFF_CAPS)
+	var (b17, has_cross) = builder_new_vreg(b16)
+	b17 = builder_add_instr(b17, mir_instr_new(MirOp.And, mir_opnd_vreg(has_cross), mir_opnd_vreg(p_caps), mir_opnd_imm(EXEC_CAP_CROSS_WAKE)))
+	b17 = emit_jump_if(b17, mir_opnd_vreg(has_cross), enter_loop_blk, reject_blk)
+
+	b17 = builder_set_current_block(b17, reject_blk)
+	if g_try_err_vreg >= 0 do
+		b17 = emit_move(b17, g_try_err_vreg, mir_opnd_imm(EXEC_ERR_CROSS_EXEC))
+	end
+	if g_try_revert_block >= 0 do
+		b17 = emit_jump(b17, g_try_revert_block)
+	else
+		b17 = emit_jump(b17, g_coro_cancel_block)
+	end
+
+	# Save child frame into frame[+80] and enter suspension state
+	b17 = builder_set_current_block(b17, enter_loop_blk)
+	b17 = coro_emit_store(b17, g_coro_frame_vreg, CORO_OFF_CHILD, mir_opnd_vreg(child_v))
+	b17 = coro_spill_all_locals(b17)
+	var (b18, state_id, resume_blk) = coro_register_resume_block(b17)
+	b18 = emit_jump(b18, resume_blk)
+
+	# Resume / poll loop block
+	b18 = builder_set_current_block(b18, resume_blk)
+	b18 = coro_reload_all_locals(b18)
+	var (b19, cur_child) = coro_emit_load_new(b18, g_coro_frame_vreg, CORO_OFF_CHILD)
+
+	# Check parent cooperative cancel: propagate cancel to child then unwind
+	var (b20, p_flags) = coro_emit_atomic_load(b19, g_coro_frame_vreg, CORO_OFF_FLAGS)
+	var (b21, p_canc) = builder_new_vreg(b20)
+	b21 = builder_add_instr(b21, mir_instr_new(MirOp.And, mir_opnd_vreg(p_canc), mir_opnd_vreg(p_flags), mir_opnd_imm(CORO_FLAG_CANCEL)))
+	var (b22, prop_cancel_blk) = builder_add_block(b21)
+	var (b23, status_chk_blk) = builder_add_block(b22)
+	b23 = emit_jump_if(b23, mir_opnd_vreg(p_canc), prop_cancel_blk, status_chk_blk)
+
+	b23 = builder_set_current_block(b23, prop_cancel_blk)
+	var (b24, cf_old) = coro_emit_atomic_load(b23, cur_child, CORO_OFF_FLAGS)
+	var (b25, cf_new) = builder_new_vreg(b24)
+	b25 = builder_add_instr(b25, mir_instr_new(MirOp.Or, mir_opnd_vreg(cf_new), mir_opnd_vreg(cf_old), mir_opnd_imm(CORO_FLAG_CANCEL)))
+	b25 = coro_emit_atomic_store(b25, cur_child, CORO_OFF_FLAGS, mir_opnd_vreg(cf_new))
+	b25 = coro_emit_store(b25, g_coro_frame_vreg, CORO_OFF_CHILD, mir_opnd_imm(0))
+	b25 = emit_jump(b25, g_coro_cancel_block)
+
+	# Check child terminal status
+	b25 = builder_set_current_block(b25, status_chk_blk)
+	var (b26, c_status) = coro_emit_atomic_load(b25, cur_child, CORO_OFF_STATUS)
+	var (b27, is_term) = builder_new_vreg(b26)
+	b27 = builder_add_instr(b27, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(is_term), mir_opnd_vreg(c_status), mir_opnd_imm(CORO_STATUS_COMPLETED)))
+	var (b28, terminal_blk) = builder_add_block(b27)
+	var (b29, not_done_blk) = builder_add_block(b28)
+	b29 = emit_jump_if(b29, mir_opnd_vreg(is_term), terminal_blk, not_done_blk)
+
+	# Not terminal: either inline poll (not spawned) or register waiter (spawned)
+	b29 = builder_set_current_block(b29, not_done_blk)
+	var (b30, c_flags2) = coro_emit_atomic_load(b29, cur_child, CORO_OFF_FLAGS)
+	var (b31, is_spawned) = builder_new_vreg(b30)
+	b31 = builder_add_instr(b31, mir_instr_new(MirOp.And, mir_opnd_vreg(is_spawned), mir_opnd_vreg(c_flags2), mir_opnd_imm(CORO_FLAG_SPAWNED)))
+	var (b32, wait_spawned_blk) = builder_add_block(b31)
+	var (b33, inline_poll_blk) = builder_add_block(b32)
+	var (b34, suspend_blk) = builder_add_block(b33)
+	b34 = emit_jump_if(b34, mir_opnd_vreg(is_spawned), wait_spawned_blk, inline_poll_blk)
+
+	# Direct inline poll of child future (set WAITER_FRAME so wake propagates up nested awaits)
+	b34 = builder_set_current_block(b34, inline_poll_blk)
+	b34 = coro_emit_atomic_store(b34, cur_child, CORO_OFF_WAITER, mir_opnd_vreg(g_coro_frame_vreg))
+	var (b35, c_poll_fn) = coro_emit_load_new(b34, cur_child, CORO_OFF_POLL_FN)
+	var (b36, poll_rc) = coro_emit_indirect_call_2(b35, c_poll_fn, mir_opnd_vreg(cur_child), mir_opnd_vreg(g_coro_waker_vreg))
+	var (b37, is_pend) = builder_new_vreg(b36)
+	b37 = builder_add_instr(b37, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(is_pend), mir_opnd_vreg(poll_rc), mir_opnd_imm(POLL_PENDING)))
+	b37 = emit_jump_if(b37, mir_opnd_vreg(is_pend), suspend_blk, status_chk_blk)
+
+	# Spawned task wait: register waiter + lost-wakeup re-check
+	b37 = builder_set_current_block(b37, wait_spawned_blk)
+	b37 = coro_emit_atomic_store(b37, cur_child, CORO_OFF_WAITER, mir_opnd_vreg(g_coro_frame_vreg))
+	var (b38, c_st2) = coro_emit_atomic_load(b37, cur_child, CORO_OFF_STATUS)
+	var (b39, now_term) = builder_new_vreg(b38)
+	b39 = builder_add_instr(b39, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(now_term), mir_opnd_vreg(c_st2), mir_opnd_imm(CORO_STATUS_COMPLETED)))
+	b39 = emit_jump_if(b39, mir_opnd_vreg(now_term), terminal_blk, suspend_blk)
+
+	# Suspend parent coroutine
+	b39 = builder_set_current_block(b39, suspend_blk)
+	b39 = coro_spill_all_locals(b39)
+	b39 = coro_emit_store(b39, g_coro_frame_vreg, CORO_OFF_STATE, mir_opnd_imm(state_id))
+	b39 = builder_add_instr(b39, mir_instr_new(MirOp.Return, mir_opnd_none(), mir_opnd_imm(POLL_PENDING), mir_opnd_none()))
+
+	# Terminal extraction
+	b39 = builder_set_current_block(b39, terminal_blk)
+	b39 = coro_emit_store(b39, g_coro_frame_vreg, CORO_OFF_CHILD, mir_opnd_imm(0))
+	var (b40, final_st) = coro_emit_atomic_load(b39, cur_child, CORO_OFF_STATUS)
+	var (b41, is_ok) = builder_new_vreg(b40)
+	b41 = builder_add_instr(b41, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(is_ok), mir_opnd_vreg(final_st), mir_opnd_imm(CORO_STATUS_COMPLETED)))
+	var (b42, ok_blk) = builder_add_block(b41)
+	var (b43, fail_blk) = builder_add_block(b42)
+	b43 = emit_jump_if(b43, mir_opnd_vreg(is_ok), ok_blk, fail_blk)
+
+	b43 = builder_set_current_block(b43, fail_blk)
+	var (b44, c_err) = coro_emit_load_new(b43, cur_child, CORO_OFF_ERROR)
+	if g_try_err_vreg >= 0 do
+		b44 = emit_move(b44, g_try_err_vreg, mir_opnd_vreg(c_err))
+	end
+	if g_try_revert_block >= 0 do
+		b44 = emit_jump(b44, g_try_revert_block)
+	else
+		b44 = emit_jump(b44, g_coro_cancel_block)
+	end
+
+	b44 = builder_set_current_block(b44, ok_blk)
+	if consume_once == 1 do
+		var (b45, tf) = coro_emit_atomic_load(b44, cur_child, CORO_OFF_FLAGS)
+		var (b46, already_taken) = builder_new_vreg(b45)
+		b46 = builder_add_instr(b46, mir_instr_new(MirOp.And, mir_opnd_vreg(already_taken), mir_opnd_vreg(tf), mir_opnd_imm(CORO_FLAG_RESULT_TAKEN)))
+		var (b47, taken_err_blk) = builder_add_block(b46)
+		var (b48, take_ok_blk) = builder_add_block(b47)
+		b48 = emit_jump_if(b48, mir_opnd_vreg(already_taken), taken_err_blk, take_ok_blk)
+
+		b48 = builder_set_current_block(b48, taken_err_blk)
+		if g_try_err_vreg >= 0 do
+			b48 = emit_move(b48, g_try_err_vreg, mir_opnd_imm(EXEC_ERR_TAKEN))
+		end
+		if g_try_revert_block >= 0 do
+			b48 = emit_jump(b48, g_try_revert_block)
+		else
+			b48 = emit_jump(b48, g_coro_cancel_block)
+		end
+
+		b48 = builder_set_current_block(b48, take_ok_blk)
+		var (b49, tf2) = builder_new_vreg(b48)
+		b49 = builder_add_instr(b49, mir_instr_new(MirOp.Or, mir_opnd_vreg(tf2), mir_opnd_vreg(tf), mir_opnd_imm(CORO_FLAG_RESULT_TAKEN)))
+		b44 = coro_emit_atomic_store(b49, cur_child, CORO_OFF_FLAGS, mir_opnd_vreg(tf2))
+	end
+	var (b50, res_v) = coro_emit_load_new(b44, cur_child, CORO_OFF_RESULT)
+	out (b50, res_v)
+end.
+
+func coro_emit_task_spawn(b: &MirBuilder, child_opnd: &MirOperand, is_quiet: i64):
+	var (b0, child_v) = builder_new_vreg(b)
+	b0 = emit_move(b0, child_v, child_opnd)
+	if g_coro_active == 1 & g_coro_frame_vreg >= 0 do
+		var (b1, exec_v) = coro_emit_load_new(b0, g_coro_frame_vreg, CORO_OFF_EXECUTOR)
+		var (b2, spawn_blk) = builder_add_block(b1)
+		var (b3, done_blk) = builder_add_block(b2)
+		var (b4, has_exec) = builder_new_vreg(b3)
+		b4 = builder_add_instr(b4, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(has_exec), mir_opnd_vreg(exec_v), mir_opnd_imm(0)))
+		b4 = emit_jump_if(b4, mir_opnd_vreg(has_exec), spawn_blk, done_blk)
+
+		b4 = builder_set_current_block(b4, spawn_blk)
+		var (b5, spawn_fn) = coro_emit_load_new(b4, exec_v, EXEC_OFF_SPAWN)
+		var (b6, _) = coro_emit_indirect_call_3(b5, spawn_fn, mir_opnd_vreg(exec_v), mir_opnd_vreg(child_v), mir_opnd_imm(is_quiet))
+		b6 = emit_jump(b6, done_blk)
+
+		b6 = builder_set_current_block(b6, done_blk)
+		out (b6, child_v)
+	end
+	out (b0, child_v)
+end.
+
+func coro_emit_wait_sync(b: &MirBuilder, handle_opnd: &MirOperand):
+	var (b0, handle_v) = builder_new_vreg(b)
+	b0 = emit_move(b0, handle_v, handle_opnd)
+	var (b1, dst_v) = builder_new_vreg(b0)
+	b1 = emit_move(b1, dst_v, mir_opnd_imm(0))
+	var (b2, exec_v) = coro_emit_load_new(b1, handle_v, CORO_OFF_EXECUTOR)
+	var (b3, call_blk) = builder_add_block(b2)
+	var (b4, done_blk) = builder_add_block(b3)
+	var (b5, has_exec) = builder_new_vreg(b4)
+	b5 = builder_add_instr(b5, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(has_exec), mir_opnd_vreg(exec_v), mir_opnd_imm(0)))
+	b5 = emit_jump_if(b5, mir_opnd_vreg(has_exec), call_blk, done_blk)
+
+	b5 = builder_set_current_block(b5, call_blk)
+	var (b6, wait_fn) = coro_emit_load_new(b5, exec_v, EXEC_OFF_WAIT)
+	var (b7, res_v) = coro_emit_indirect_call_2(b6, wait_fn, mir_opnd_vreg(exec_v), mir_opnd_vreg(handle_v))
+	b7 = emit_move(b7, dst_v, mir_opnd_vreg(res_v))
+	b7 = emit_jump(b7, done_blk)
+
+	b7 = builder_set_current_block(b7, done_blk)
+	out (b7, dst_v)
+end.
+
+func coro_emit_cancel_handle(b: &MirBuilder, handle_opnd: &MirOperand):
+	var (b0, handle_v) = builder_new_vreg(b)
+	b0 = emit_move(b0, handle_v, handle_opnd)
+	var (b1, exec_v) = coro_emit_load_new(b0, handle_v, CORO_OFF_EXECUTOR)
+	var (b2, call_blk) = builder_add_block(b1)
+	var (b3, fallback_blk) = builder_add_block(b2)
+	var (b4, done_blk) = builder_add_block(b3)
+	var (b5, has_exec) = builder_new_vreg(b4)
+	b5 = builder_add_instr(b5, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(has_exec), mir_opnd_vreg(exec_v), mir_opnd_imm(0)))
+	b5 = emit_jump_if(b5, mir_opnd_vreg(has_exec), call_blk, fallback_blk)
+
+	b5 = builder_set_current_block(b5, call_blk)
+	var (b6, cancel_fn) = coro_emit_load_new(b5, exec_v, EXEC_OFF_CANCEL)
+	var (b7, _) = coro_emit_indirect_call_2(b6, cancel_fn, mir_opnd_vreg(exec_v), mir_opnd_vreg(handle_v))
+	b7 = emit_jump(b7, done_blk)
+
+	b7 = builder_set_current_block(b7, fallback_blk)
+	var (b8, old_f) = coro_emit_atomic_load(b7, handle_v, CORO_OFF_FLAGS)
+	var (b9, new_f) = builder_new_vreg(b8)
+	b9 = builder_add_instr(b9, mir_instr_new(MirOp.Or, mir_opnd_vreg(new_f), mir_opnd_vreg(old_f), mir_opnd_imm(CORO_FLAG_CANCEL)))
+	b9 = coro_emit_atomic_store(b9, handle_v, CORO_OFF_FLAGS, mir_opnd_vreg(new_f))
+	b9 = emit_jump(b9, done_blk)
+
+	b9 = builder_set_current_block(b9, done_blk)
+	out b9
+end.
+
+# ═══════════════════════════════════════════════════════
+# Unified MPSC Port Allocation, Send & Recv Lowering
+# ═══════════════════════════════════════════════════════
+
+func coro_emit_alloc_port(b: &MirBuilder, cap_val: i64):
+	var init_cap = cap_val
+	if init_cap <= 0 do init_cap = 16 end
+	var (b1, port_v) = coro_emit_alloc(b, mir_opnd_imm(PORT_HEADER_SIZE))
+	var (b2, buf_v) = coro_emit_alloc(b1, mir_opnd_imm(init_cap * 8))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_MAGIC, mir_opnd_imm(PORT_ABI_MAGIC))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_CAP, mir_opnd_imm(cap_val))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_BUF, mir_opnd_vreg(buf_v))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_BUF_CAP, mir_opnd_imm(init_cap))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_HEAD, mir_opnd_imm(0))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_TAIL, mir_opnd_imm(0))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_LEN, mir_opnd_imm(0))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_CLOSED, mir_opnd_imm(0))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_LOCK, mir_opnd_imm(0))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_RECV_WAITER, mir_opnd_imm(0))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_SEND_WAITERS, mir_opnd_imm(0))
+	b2 = coro_emit_store(b2, port_v, PORT_OFF_FLAGS, mir_opnd_imm(0))
+	out (b2, port_v)
+end.
+
+func coro_emit_port_lock(b: &MirBuilder, port_v: i64):
+	var (b1, spin_blk) = builder_add_block(b)
+	var (b2, acquired_blk) = builder_add_block(b1)
+	b2 = emit_jump(b2, spin_blk)
+	b2 = builder_set_current_block(b2, spin_blk)
+	var (b3, ok_v) = coro_emit_atomic_cas(b2, port_v, PORT_OFF_LOCK, mir_opnd_imm(0), mir_opnd_imm(1))
+	b3 = emit_jump_if(b3, mir_opnd_vreg(ok_v), acquired_blk, spin_blk)
+	b3 = builder_set_current_block(b3, acquired_blk)
+	out b3
+end.
+
+func coro_emit_port_unlock(b: &MirBuilder, port_v: i64):
+	out coro_emit_atomic_store(b, port_v, PORT_OFF_LOCK, mir_opnd_imm(0))
+end.
+
+# Appends waiter_v to port's dynamic send-waiter ring/array [len, cap, w0, w1, ...]
+func coro_emit_port_add_send_waiter(b: &MirBuilder, port_v: i64, waiter_v: i64):
+	var (b1, sw_v) = coro_emit_load_new(b, port_v, PORT_OFF_SEND_WAITERS)
+	var (b2, alloc_blk) = builder_add_block(b1)
+	var (b3, check_grow_blk) = builder_add_block(b2)
+	var (b4, grow_blk) = builder_add_block(b3)
+	var (b5, push_blk) = builder_add_block(b4)
+	var (b6, need_alloc) = builder_new_vreg(b5)
+	b6 = builder_add_instr(b6, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(need_alloc), mir_opnd_vreg(sw_v), mir_opnd_imm(0)))
+	b6 = emit_jump_if(b6, mir_opnd_vreg(need_alloc), alloc_blk, check_grow_blk)
+
+	b6 = builder_set_current_block(b6, alloc_blk)
+	var (b7, new_sw) = coro_emit_alloc(b6, mir_opnd_imm((2 + 8) * 8))
+	b7 = coro_emit_store(b7, new_sw, 0, mir_opnd_imm(0))
+	b7 = coro_emit_store(b7, new_sw, 8, mir_opnd_imm(8))
+	b7 = coro_emit_store(b7, port_v, PORT_OFF_SEND_WAITERS, mir_opnd_vreg(new_sw))
+	b7 = emit_move(b7, sw_v, mir_opnd_vreg(new_sw))
+	b7 = emit_jump(b7, push_blk)
+
+	b7 = builder_set_current_block(b7, check_grow_blk)
+	var (b8, sw_len) = coro_emit_load_new(b7, sw_v, 0)
+	var (b9, sw_cap) = coro_emit_load_new(b8, sw_v, 8)
+	var (b10, need_grow) = builder_new_vreg(b9)
+	b10 = builder_add_instr(b10, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(need_grow), mir_opnd_vreg(sw_len), mir_opnd_vreg(sw_cap)))
+	b10 = emit_jump_if(b10, mir_opnd_vreg(need_grow), grow_blk, push_blk)
+
+	b10 = builder_set_current_block(b10, grow_blk)
+	var (b11, ncap) = builder_new_vreg(b10)
+	b11 = builder_add_instr(b11, mir_instr_new(MirOp.Mul, mir_opnd_vreg(ncap), mir_opnd_vreg(sw_cap), mir_opnd_imm(2)))
+	var (b12, nslots) = builder_new_vreg(b11)
+	b12 = builder_add_instr(b12, mir_instr_new(MirOp.Add, mir_opnd_vreg(nslots), mir_opnd_vreg(ncap), mir_opnd_imm(2)))
+	var (b13, nbytes) = builder_new_vreg(b12)
+	b13 = builder_add_instr(b13, mir_instr_new(MirOp.Mul, mir_opnd_vreg(nbytes), mir_opnd_vreg(nslots), mir_opnd_imm(8)))
+	var (b14, nbuf) = coro_emit_alloc(b13, mir_opnd_vreg(nbytes))
+	b14 = coro_emit_store(b14, nbuf, 0, mir_opnd_vreg(sw_len))
+	b14 = coro_emit_store(b14, nbuf, 8, mir_opnd_vreg(ncap))
+	var (b15, ci) = builder_new_vreg(b14)
+	b15 = emit_move(b15, ci, mir_opnd_imm(0))
+	var (b16, cp_cond) = builder_add_block(b15)
+	var (b17, cp_body) = builder_add_block(b16)
+	var (b18, cp_done) = builder_add_block(b17)
+	b18 = emit_jump(b18, cp_cond)
+
+	b18 = builder_set_current_block(b18, cp_cond)
+	var (b19, cp_ok) = builder_new_vreg(b18)
+	b19 = builder_add_instr(b19, mir_instr_new(MirOp.CmpLt, mir_opnd_vreg(cp_ok), mir_opnd_vreg(ci), mir_opnd_vreg(sw_len)))
+	b19 = emit_jump_if(b19, mir_opnd_vreg(cp_ok), cp_body, cp_done)
+
+	b19 = builder_set_current_block(b19, cp_body)
+	var (b20, coff) = builder_new_vreg(b19)
+	b20 = builder_add_instr(b20, mir_instr_new(MirOp.Mul, mir_opnd_vreg(coff), mir_opnd_vreg(ci), mir_opnd_imm(8)))
+	var (b21, coff2) = builder_new_vreg(b20)
+	b21 = builder_add_instr(b21, mir_instr_new(MirOp.Add, mir_opnd_vreg(coff2), mir_opnd_vreg(coff), mir_opnd_imm(16)))
+	var (b22, saddr) = builder_new_vreg(b21)
+	b22 = builder_add_instr(b22, mir_instr_new(MirOp.Add, mir_opnd_vreg(saddr), mir_opnd_vreg(sw_v), mir_opnd_vreg(coff2)))
+	var (b23, sval) = builder_new_vreg(b22)
+	b23 = emit_load(b23, sval, mir_opnd_vreg(saddr))
+	var (b24, daddr) = builder_new_vreg(b23)
+	b24 = builder_add_instr(b24, mir_instr_new(MirOp.Add, mir_opnd_vreg(daddr), mir_opnd_vreg(nbuf), mir_opnd_vreg(coff2)))
+	b24 = emit_store(b24, mir_opnd_vreg(daddr), mir_opnd_vreg(sval))
+	b24 = builder_add_instr(b24, mir_instr_new(MirOp.Add, mir_opnd_vreg(ci), mir_opnd_vreg(ci), mir_opnd_imm(1)))
+	b24 = emit_jump(b24, cp_cond)
+
+	b24 = builder_set_current_block(b24, cp_done)
+	b24 = coro_emit_store(b24, port_v, PORT_OFF_SEND_WAITERS, mir_opnd_vreg(nbuf))
+	b24 = emit_move(b24, sw_v, mir_opnd_vreg(nbuf))
+	b24 = emit_jump(b24, push_blk)
+
+	b24 = builder_set_current_block(b24, push_blk)
+	var (b25, cur_l) = coro_emit_load_new(b24, sw_v, 0)
+	var (b26, poff) = builder_new_vreg(b25)
+	b26 = builder_add_instr(b26, mir_instr_new(MirOp.Mul, mir_opnd_vreg(poff), mir_opnd_vreg(cur_l), mir_opnd_imm(8)))
+	var (b27, poff2) = builder_new_vreg(b26)
+	b27 = builder_add_instr(b27, mir_instr_new(MirOp.Add, mir_opnd_vreg(poff2), mir_opnd_vreg(poff), mir_opnd_imm(16)))
+	var (b28, paddr) = builder_new_vreg(b27)
+	b28 = builder_add_instr(b28, mir_instr_new(MirOp.Add, mir_opnd_vreg(paddr), mir_opnd_vreg(sw_v), mir_opnd_vreg(poff2)))
+	b28 = emit_store(b28, mir_opnd_vreg(paddr), mir_opnd_vreg(waiter_v))
+	var (b29, new_l) = builder_new_vreg(b28)
+	b29 = builder_add_instr(b29, mir_instr_new(MirOp.Add, mir_opnd_vreg(new_l), mir_opnd_vreg(cur_l), mir_opnd_imm(1)))
+	b29 = coro_emit_store(b29, sw_v, 0, mir_opnd_vreg(new_l))
+	out b29
+end.
+
+# Pops FIFO first waiting sender (returns 0 if none) while holding port lock
+func coro_emit_port_pop_send_waiter(b: &MirBuilder, port_v: i64):
+	var (b0, out_w) = builder_new_vreg(b)
+	b0 = emit_move(b0, out_w, mir_opnd_imm(0))
+	var (b1, sw_v) = coro_emit_load_new(b0, port_v, PORT_OFF_SEND_WAITERS)
+	var (b2, check_len_blk) = builder_add_block(b1)
+	var (b3, pop_blk) = builder_add_block(b2)
+	var (b4, done_blk) = builder_add_block(b3)
+	var (b5, has_sw) = builder_new_vreg(b4)
+	b5 = builder_add_instr(b5, mir_instr_new(MirOp.CmpNe, mir_opnd_vreg(has_sw), mir_opnd_vreg(sw_v), mir_opnd_imm(0)))
+	b5 = emit_jump_if(b5, mir_opnd_vreg(has_sw), check_len_blk, done_blk)
+
+	b5 = builder_set_current_block(b5, check_len_blk)
+	var (b6, sw_len) = coro_emit_load_new(b5, sw_v, 0)
+	var (b7, has_items) = builder_new_vreg(b6)
+	b7 = builder_add_instr(b7, mir_instr_new(MirOp.CmpGt, mir_opnd_vreg(has_items), mir_opnd_vreg(sw_len), mir_opnd_imm(0)))
+	b7 = emit_jump_if(b7, mir_opnd_vreg(has_items), pop_blk, done_blk)
+
+	b7 = builder_set_current_block(b7, pop_blk)
+	var (b8, w0) = coro_emit_load_new(b7, sw_v, 16)
+	b8 = emit_move(b8, out_w, mir_opnd_vreg(w0))
+	var (b9, new_len) = builder_new_vreg(b8)
+	b9 = builder_add_instr(b9, mir_instr_new(MirOp.Sub, mir_opnd_vreg(new_len), mir_opnd_vreg(sw_len), mir_opnd_imm(1)))
+	b9 = coro_emit_store(b9, sw_v, 0, mir_opnd_vreg(new_len))
+	var (b10, si) = builder_new_vreg(b9)
+	b10 = emit_move(b10, si, mir_opnd_imm(0))
+	var (b11, sh_cond) = builder_add_block(b10)
+	var (b12, sh_body) = builder_add_block(b11)
+	b12 = emit_jump(b12, sh_cond)
+
+	b12 = builder_set_current_block(b12, sh_cond)
+	var (b13, sh_ok) = builder_new_vreg(b12)
+	b13 = builder_add_instr(b13, mir_instr_new(MirOp.CmpLt, mir_opnd_vreg(sh_ok), mir_opnd_vreg(si), mir_opnd_vreg(new_len)))
+	b13 = emit_jump_if(b13, mir_opnd_vreg(sh_ok), sh_body, done_blk)
+
+	b13 = builder_set_current_block(b13, sh_body)
+	var (b14, off_d) = builder_new_vreg(b13)
+	b14 = builder_add_instr(b14, mir_instr_new(MirOp.Mul, mir_opnd_vreg(off_d), mir_opnd_vreg(si), mir_opnd_imm(8)))
+	var (b15, off_d2) = builder_new_vreg(b14)
+	b15 = builder_add_instr(b15, mir_instr_new(MirOp.Add, mir_opnd_vreg(off_d2), mir_opnd_vreg(off_d), mir_opnd_imm(16)))
+	var (b16, off_s2) = builder_new_vreg(b15)
+	b16 = builder_add_instr(b16, mir_instr_new(MirOp.Add, mir_opnd_vreg(off_s2), mir_opnd_vreg(off_d2), mir_opnd_imm(8)))
+	var (b17, s_addr) = builder_new_vreg(b16)
+	b17 = builder_add_instr(b17, mir_instr_new(MirOp.Add, mir_opnd_vreg(s_addr), mir_opnd_vreg(sw_v), mir_opnd_vreg(off_s2)))
+	var (b18, s_val) = builder_new_vreg(b17)
+	b18 = emit_load(b18, s_val, mir_opnd_vreg(s_addr))
+	var (b19, d_addr) = builder_new_vreg(b18)
+	b19 = builder_add_instr(b19, mir_instr_new(MirOp.Add, mir_opnd_vreg(d_addr), mir_opnd_vreg(sw_v), mir_opnd_vreg(off_d2)))
+	b19 = emit_store(b19, mir_opnd_vreg(d_addr), mir_opnd_vreg(s_val))
+	b19 = builder_add_instr(b19, mir_instr_new(MirOp.Add, mir_opnd_vreg(si), mir_opnd_vreg(si), mir_opnd_imm(1)))
+	b19 = emit_jump(b19, sh_cond)
+
+	b19 = builder_set_current_block(b19, done_blk)
+	out (b19, out_w)
+end.
+
+# Grows unbounded port ring buffer 2x while holding lock
+func coro_emit_port_grow_locked(b: &MirBuilder, port_v: i64):
+	var (b1, old_buf) = coro_emit_load_new(b, port_v, PORT_OFF_BUF)
+	var (b2, old_cap) = coro_emit_load_new(b1, port_v, PORT_OFF_BUF_CAP)
+	var (b3, old_head) = coro_emit_load_new(b2, port_v, PORT_OFF_HEAD)
+	var (b4, old_len) = coro_emit_load_new(b3, port_v, PORT_OFF_LEN)
+	var (b5, new_cap) = builder_new_vreg(b4)
+	b5 = builder_add_instr(b5, mir_instr_new(MirOp.Mul, mir_opnd_vreg(new_cap), mir_opnd_vreg(old_cap), mir_opnd_imm(2)))
+	var (b6, new_bytes) = builder_new_vreg(b5)
+	b6 = builder_add_instr(b6, mir_instr_new(MirOp.Mul, mir_opnd_vreg(new_bytes), mir_opnd_vreg(new_cap), mir_opnd_imm(8)))
+	var (b7, new_buf) = coro_emit_alloc(b6, mir_opnd_vreg(new_bytes))
+	var (b8, gi) = builder_new_vreg(b7)
+	b8 = emit_move(b8, gi, mir_opnd_imm(0))
+	var (b9, g_cond) = builder_add_block(b8)
+	var (b10, g_body) = builder_add_block(b9)
+	var (b11, g_done) = builder_add_block(b10)
+	b11 = emit_jump(b11, g_cond)
+
+	b11 = builder_set_current_block(b11, g_cond)
+	var (b12, g_ok) = builder_new_vreg(b11)
+	b12 = builder_add_instr(b12, mir_instr_new(MirOp.CmpLt, mir_opnd_vreg(g_ok), mir_opnd_vreg(gi), mir_opnd_vreg(old_len)))
+	b12 = emit_jump_if(b12, mir_opnd_vreg(g_ok), g_body, g_done)
+
+	b12 = builder_set_current_block(b12, g_body)
+	var (b13, sum_i) = builder_new_vreg(b12)
+	b13 = builder_add_instr(b13, mir_instr_new(MirOp.Add, mir_opnd_vreg(sum_i), mir_opnd_vreg(old_head), mir_opnd_vreg(gi)))
+	var (b14, src_idx) = builder_new_vreg(b13)
+	b14 = builder_add_instr(b14, mir_instr_new(MirOp.Mod, mir_opnd_vreg(src_idx), mir_opnd_vreg(sum_i), mir_opnd_vreg(old_cap)))
+	var (b15, src_off) = builder_new_vreg(b14)
+	b15 = builder_add_instr(b15, mir_instr_new(MirOp.Mul, mir_opnd_vreg(src_off), mir_opnd_vreg(src_idx), mir_opnd_imm(8)))
+	var (b16, src_addr) = builder_new_vreg(b15)
+	b16 = builder_add_instr(b16, mir_instr_new(MirOp.Add, mir_opnd_vreg(src_addr), mir_opnd_vreg(old_buf), mir_opnd_vreg(src_off)))
+	var (b17, val_v) = builder_new_vreg(b16)
+	b17 = emit_load(b17, val_v, mir_opnd_vreg(src_addr))
+	var (b18, dst_off) = builder_new_vreg(b17)
+	b18 = builder_add_instr(b18, mir_instr_new(MirOp.Mul, mir_opnd_vreg(dst_off), mir_opnd_vreg(gi), mir_opnd_imm(8)))
+	var (b19, dst_addr) = builder_new_vreg(b18)
+	b19 = builder_add_instr(b19, mir_instr_new(MirOp.Add, mir_opnd_vreg(dst_addr), mir_opnd_vreg(new_buf), mir_opnd_vreg(dst_off)))
+	b19 = emit_store(b19, mir_opnd_vreg(dst_addr), mir_opnd_vreg(val_v))
+	b19 = builder_add_instr(b19, mir_instr_new(MirOp.Add, mir_opnd_vreg(gi), mir_opnd_vreg(gi), mir_opnd_imm(1)))
+	b19 = emit_jump(b19, g_cond)
+
+	b19 = builder_set_current_block(b19, g_done)
+	b19 = coro_emit_store(b19, port_v, PORT_OFF_BUF, mir_opnd_vreg(new_buf))
+	b19 = coro_emit_store(b19, port_v, PORT_OFF_BUF_CAP, mir_opnd_vreg(new_cap))
+	b19 = coro_emit_store(b19, port_v, PORT_OFF_HEAD, mir_opnd_imm(0))
+	b19 = coro_emit_store(b19, port_v, PORT_OFF_TAIL, mir_opnd_vreg(old_len))
+	out b19
+end.
+
+func coro_emit_port_send(b: &MirBuilder, port_opnd: &MirOperand, msg_opnd: &MirOperand):
+	var (b0, port_v) = builder_new_vreg(b)
+	b0 = emit_move(b0, port_v, port_opnd)
+	var (b1, msg_v) = builder_new_vreg(b0)
+	b1 = emit_move(b1, msg_v, msg_opnd)
+
+	var state_id: i64 = 0
+	var p_slot_off: i64 = 0
+	var m_slot_off: i64 = 0
+	var retry_blk: i64 = 0 - 1
+	if g_coro_active == 1 do
+		p_slot_off = coro_alloc_temp_slot()
+		m_slot_off = coro_alloc_temp_slot()
+		b1 = coro_emit_store(b1, g_coro_frame_vreg, p_slot_off, mir_opnd_vreg(port_v))
+		b1 = coro_emit_store(b1, g_coro_frame_vreg, m_slot_off, mir_opnd_vreg(msg_v))
+		b1 = coro_spill_all_locals(b1)
+		var (bs, sid, rblk) = coro_register_resume_block(b1)
+		state_id = sid
+		retry_blk = rblk
+		b1 = emit_jump(bs, retry_blk)
+		b1 = builder_set_current_block(b1, retry_blk)
+		b1 = coro_reload_all_locals(b1)
+		b1 = coro_emit_cancel_check(b1)
+		b1 = coro_emit_load(b1, port_v, g_coro_frame_vreg, p_slot_off)
+		b1 = coro_emit_load(b1, msg_v, g_coro_frame_vreg, m_slot_off)
+	end
+
+	b1 = coro_emit_port_lock(b1, port_v)
+	var (b2, is_closed) = coro_emit_load_new(b1, port_v, PORT_OFF_CLOSED)
+	var (b3, closed_blk) = builder_add_block(b2)
+	var (b4, open_blk) = builder_add_block(b3)
+	var (b5, done_blk) = builder_add_block(b4)
+	b5 = emit_jump_if(b5, mir_opnd_vreg(is_closed), closed_blk, open_blk)
+
+	b5 = builder_set_current_block(b5, closed_blk)
+	b5 = coro_emit_port_unlock(b5, port_v)
+	if g_coro_active == 1 & g_try_revert_block >= 0 do
+		if g_try_err_vreg >= 0 do b5 = emit_move(b5, g_try_err_vreg, mir_opnd_imm(100)) end
+		b5 = emit_jump(b5, g_try_revert_block)
+	else
+		b5 = emit_jump(b5, done_blk)
+	end
+
+	b5 = builder_set_current_block(b5, open_blk)
+	var (b6, p_cap) = coro_emit_load_new(b5, port_v, PORT_OFF_CAP)
+	var (b7, p_len) = coro_emit_load_new(b6, port_v, PORT_OFF_LEN)
+	var (b8, p_bcap) = coro_emit_load_new(b7, port_v, PORT_OFF_BUF_CAP)
+	var (b9, check_bounded_blk) = builder_add_block(b8)
+	var (b10, check_grow_blk) = builder_add_block(b9)
+	var (b11, do_grow_blk) = builder_add_block(b10)
+	var (b12, do_push_blk) = builder_add_block(b11)
+	var (b13, is_bounded) = builder_new_vreg(b12)
+	b13 = builder_add_instr(b13, mir_instr_new(MirOp.CmpGt, mir_opnd_vreg(is_bounded), mir_opnd_vreg(p_cap), mir_opnd_imm(0)))
+	b13 = emit_jump_if(b13, mir_opnd_vreg(is_bounded), check_bounded_blk, check_grow_blk)
+
+	# Bounded full -> cooperative suspend (VIR-SPC-0028 §2.5)
+	b13 = builder_set_current_block(b13, check_bounded_blk)
+	var (b14, is_full) = builder_new_vreg(b13)
+	b14 = builder_add_instr(b14, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(is_full), mir_opnd_vreg(p_len), mir_opnd_vreg(p_cap)))
+	var (b15, full_blk) = builder_add_block(b14)
+	b15 = emit_jump_if(b15, mir_opnd_vreg(is_full), full_blk, do_push_blk)
+
+	b15 = builder_set_current_block(b15, full_blk)
+	if g_coro_active == 1 do
+		b15 = coro_emit_port_add_send_waiter(b15, port_v, g_coro_frame_vreg)
+		b15 = coro_emit_port_unlock(b15, port_v)
+		b15 = coro_spill_all_locals(b15)
+		b15 = coro_emit_store(b15, g_coro_frame_vreg, CORO_OFF_STATE, mir_opnd_imm(state_id))
+		b15 = builder_add_instr(b15, mir_instr_new(MirOp.Return, mir_opnd_none(), mir_opnd_imm(POLL_PENDING), mir_opnd_none()))
+	else
+		b15 = coro_emit_port_unlock(b15, port_v)
+		b15 = emit_jump(b15, done_blk)
+	end
+
+	# Unbounded: grow buffer dynamically past 64/1024
+	b15 = builder_set_current_block(b15, check_grow_blk)
+	var (b16, need_grow) = builder_new_vreg(b15)
+	b16 = builder_add_instr(b16, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(need_grow), mir_opnd_vreg(p_len), mir_opnd_vreg(p_bcap)))
+	b16 = emit_jump_if(b16, mir_opnd_vreg(need_grow), do_grow_blk, do_push_blk)
+
+	b16 = builder_set_current_block(b16, do_grow_blk)
+	b16 = coro_emit_port_grow_locked(b16, port_v)
+	b16 = emit_jump(b16, do_push_blk)
+
+	# Commit enqueue into ring buffer
+	b16 = builder_set_current_block(b16, do_push_blk)
+	var (b17, buf_v) = coro_emit_load_new(b16, port_v, PORT_OFF_BUF)
+	var (b18, bcap_v) = coro_emit_load_new(b17, port_v, PORT_OFF_BUF_CAP)
+	var (b19, tail_v) = coro_emit_load_new(b18, port_v, PORT_OFF_TAIL)
+	var (b20, len_v) = coro_emit_load_new(b19, port_v, PORT_OFF_LEN)
+	var (b21, toff) = builder_new_vreg(b20)
+	b21 = builder_add_instr(b21, mir_instr_new(MirOp.Mul, mir_opnd_vreg(toff), mir_opnd_vreg(tail_v), mir_opnd_imm(8)))
+	var (b22, taddr) = builder_new_vreg(b21)
+	b22 = builder_add_instr(b22, mir_instr_new(MirOp.Add, mir_opnd_vreg(taddr), mir_opnd_vreg(buf_v), mir_opnd_vreg(toff)))
+	b22 = emit_store(b22, mir_opnd_vreg(taddr), mir_opnd_vreg(msg_v))
+	var (b23, tail1) = builder_new_vreg(b22)
+	b23 = builder_add_instr(b23, mir_instr_new(MirOp.Add, mir_opnd_vreg(tail1), mir_opnd_vreg(tail_v), mir_opnd_imm(1)))
+	var (b24, tail2) = builder_new_vreg(b23)
+	b24 = builder_add_instr(b24, mir_instr_new(MirOp.Mod, mir_opnd_vreg(tail2), mir_opnd_vreg(tail1), mir_opnd_vreg(bcap_v)))
+	var (b25, len2) = builder_new_vreg(b24)
+	b25 = builder_add_instr(b25, mir_instr_new(MirOp.Add, mir_opnd_vreg(len2), mir_opnd_vreg(len_v), mir_opnd_imm(1)))
+	b25 = coro_emit_store(b25, port_v, PORT_OFF_TAIL, mir_opnd_vreg(tail2))
+	b25 = coro_emit_store(b25, port_v, PORT_OFF_LEN, mir_opnd_vreg(len2))
+	var (b26, rw_v) = coro_emit_load_new(b25, port_v, PORT_OFF_RECV_WAITER)
+	b26 = coro_emit_store(b26, port_v, PORT_OFF_RECV_WAITER, mir_opnd_imm(0))
+	b26 = coro_emit_port_unlock(b26, port_v)
+	b26 = coro_emit_wake_frame(b26, rw_v)
+	b26 = emit_jump(b26, done_blk)
+
+	b26 = builder_set_current_block(b26, done_blk)
+	out b26
+end.
+
+func coro_emit_port_recv(b: &MirBuilder, port_opnd: &MirOperand, has_timeout: i64, timeout_ns_opnd: &MirOperand):
+	var (b0, port_v) = builder_new_vreg(b)
+	b0 = emit_move(b0, port_v, port_opnd)
+	let p_slot_off = coro_alloc_temp_slot()
+	b0 = coro_emit_store(b0, g_coro_frame_vreg, p_slot_off, mir_opnd_vreg(port_v))
+	if has_timeout == 1 do
+		var (bt1, now_v) = coro_emit_now_ns(b0)
+		var (bt2, dl_v) = builder_new_vreg(bt1)
+		bt2 = builder_add_instr(bt2, mir_instr_new(MirOp.Add, mir_opnd_vreg(dl_v), mir_opnd_vreg(now_v), timeout_ns_opnd))
+		b0 = coro_emit_store(bt2, g_coro_frame_vreg, CORO_OFF_DEADLINE, mir_opnd_vreg(dl_v))
+	end
+	b0 = coro_spill_all_locals(b0)
+	var (b1, state_id, resume_blk) = coro_register_resume_block(b0)
+	b1 = emit_jump(b1, resume_blk)
+
+	b1 = builder_set_current_block(b1, resume_blk)
+	b1 = coro_reload_all_locals(b1)
+	b1 = coro_emit_cancel_check(b1)
+	b1 = coro_emit_load(b1, port_v, g_coro_frame_vreg, p_slot_off)
+	var pre_now_v: i64 = 0 - 1
+	if has_timeout == 1 do
+		var (bnow, nv) = coro_emit_now_ns(b1)
+		pre_now_v = nv
+		b1 = bnow
+	end
+
+	b1 = coro_emit_port_lock(b1, port_v)
+	var (b2, p_len) = coro_emit_load_new(b1, port_v, PORT_OFF_LEN)
+	var (b3, has_msg) = builder_new_vreg(b2)
+	b3 = builder_add_instr(b3, mir_instr_new(MirOp.CmpGt, mir_opnd_vreg(has_msg), mir_opnd_vreg(p_len), mir_opnd_imm(0)))
+	var (b4, pop_blk) = builder_add_block(b3)
+	var (b5, empty_blk) = builder_add_block(b4)
+	var (b6, done_blk) = builder_add_block(b5)
+	b6 = emit_jump_if(b6, mir_opnd_vreg(has_msg), pop_blk, empty_blk)
+
+	# Pop FIFO item and wake one waiting bounded sender
+	b6 = builder_set_current_block(b6, pop_blk)
+	var (b7, buf_v) = coro_emit_load_new(b6, port_v, PORT_OFF_BUF)
+	var (b8, bcap_v) = coro_emit_load_new(b7, port_v, PORT_OFF_BUF_CAP)
+	var (b9, head_v) = coro_emit_load_new(b8, port_v, PORT_OFF_HEAD)
+	var (b10, hoff) = builder_new_vreg(b9)
+	b10 = builder_add_instr(b10, mir_instr_new(MirOp.Mul, mir_opnd_vreg(hoff), mir_opnd_vreg(head_v), mir_opnd_imm(8)))
+	var (b11, haddr) = builder_new_vreg(b10)
+	b11 = builder_add_instr(b11, mir_instr_new(MirOp.Add, mir_opnd_vreg(haddr), mir_opnd_vreg(buf_v), mir_opnd_vreg(hoff)))
+	var (b12, item_v) = builder_new_vreg(b11)
+	b12 = emit_load(b12, item_v, mir_opnd_vreg(haddr))
+	var (b13, head1) = builder_new_vreg(b12)
+	b13 = builder_add_instr(b13, mir_instr_new(MirOp.Add, mir_opnd_vreg(head1), mir_opnd_vreg(head_v), mir_opnd_imm(1)))
+	var (b14, head2) = builder_new_vreg(b13)
+	b14 = builder_add_instr(b14, mir_instr_new(MirOp.Mod, mir_opnd_vreg(head2), mir_opnd_vreg(head1), mir_opnd_vreg(bcap_v)))
+	var (b15, len2) = builder_new_vreg(b14)
+	b15 = builder_add_instr(b15, mir_instr_new(MirOp.Sub, mir_opnd_vreg(len2), mir_opnd_vreg(p_len), mir_opnd_imm(1)))
+	b15 = coro_emit_store(b15, port_v, PORT_OFF_HEAD, mir_opnd_vreg(head2))
+	b15 = coro_emit_store(b15, port_v, PORT_OFF_LEN, mir_opnd_vreg(len2))
+	var (b16, sw_w) = coro_emit_port_pop_send_waiter(b15, port_v)
+	b16 = coro_emit_port_unlock(b16, port_v)
+	if has_timeout == 1 do
+		b16 = coro_emit_store(b16, g_coro_frame_vreg, CORO_OFF_DEADLINE, mir_opnd_imm(0))
+	end
+	b16 = coro_emit_wake_frame(b16, sw_w)
+	b16 = emit_jump(b16, done_blk)
+
+	# Empty: check closed, then optional timeout, then register receiver waiter & suspend
+	b16 = builder_set_current_block(b16, empty_blk)
+	var (b17, is_closed) = coro_emit_load_new(b16, port_v, PORT_OFF_CLOSED)
+	var (b18, closed_blk) = builder_add_block(b17)
+	var (b19, open_empty_blk) = builder_add_block(b18)
+	b19 = emit_jump_if(b19, mir_opnd_vreg(is_closed), closed_blk, open_empty_blk)
+
+	b19 = builder_set_current_block(b19, closed_blk)
+	b19 = coro_emit_port_unlock(b19, port_v)
+	if has_timeout == 1 do
+		b19 = coro_emit_store(b19, g_coro_frame_vreg, CORO_OFF_DEADLINE, mir_opnd_imm(0))
+	end
+	if g_try_err_vreg >= 0 do b19 = emit_move(b19, g_try_err_vreg, mir_opnd_imm(100)) end
+	if g_try_revert_block >= 0 do
+		b19 = emit_jump(b19, g_try_revert_block)
+	else
+		b19 = emit_jump(b19, g_coro_cancel_block)
+	end
+
+	b19 = builder_set_current_block(b19, open_empty_blk)
+	if has_timeout == 1 do
+		var (bt4, dl2) = coro_emit_load_new(b19, g_coro_frame_vreg, CORO_OFF_DEADLINE)
+		var (bt5, expired) = builder_new_vreg(bt4)
+		bt5 = builder_add_instr(bt5, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(expired), mir_opnd_vreg(pre_now_v), mir_opnd_vreg(dl2)))
+		var (bt6, timeout_blk) = builder_add_block(bt5)
+		var (bt7, suspend_blk) = builder_add_block(bt6)
+		bt7 = emit_jump_if(bt7, mir_opnd_vreg(expired), timeout_blk, suspend_blk)
+
+		bt7 = builder_set_current_block(bt7, timeout_blk)
+		bt7 = coro_emit_port_unlock(bt7, port_v)
+		bt7 = coro_emit_store(bt7, g_coro_frame_vreg, CORO_OFF_DEADLINE, mir_opnd_imm(0))
+		if g_try_err_vreg >= 0 do bt7 = emit_move(bt7, g_try_err_vreg, mir_opnd_imm(2)) end
+		if g_try_revert_block >= 0 do
+			bt7 = emit_jump(bt7, g_try_revert_block)
+		else
+			bt7 = emit_jump(bt7, g_coro_cancel_block)
+		end
+
+		b19 = builder_set_current_block(bt7, suspend_blk)
+	end
+	b19 = coro_emit_store(b19, port_v, PORT_OFF_RECV_WAITER, mir_opnd_vreg(g_coro_frame_vreg))
+	b19 = coro_emit_port_unlock(b19, port_v)
+	b19 = coro_spill_all_locals(b19)
+	b19 = coro_emit_store(b19, g_coro_frame_vreg, CORO_OFF_STATE, mir_opnd_imm(state_id))
+	b19 = builder_add_instr(b19, mir_instr_new(MirOp.Return, mir_opnd_none(), mir_opnd_imm(POLL_PENDING), mir_opnd_none()))
+
+	b19 = builder_set_current_block(b19, done_blk)
+	out (b19, item_v)
+end.
+
+export CORO_ABI_MAGIC, CORO_HEADER_SIZE, CORO_OFF_MAGIC, CORO_OFF_POLL_FN, CORO_OFF_STATE, CORO_OFF_STATUS, CORO_OFF_FLAGS, CORO_OFF_RESULT, CORO_OFF_ERROR, CORO_OFF_EXECUTOR, CORO_OFF_EXEC_ID, CORO_OFF_GEN, CORO_OFF_CHILD, CORO_OFF_WAITER, CORO_OFF_WAIT_CTX, CORO_OFF_DEADLINE, CORO_OFF_SLOTS, CORO_OFF_OWNER_PIN, CORO_STATUS_READY, CORO_STATUS_RUNNING, CORO_STATUS_SUSPENDED, CORO_STATUS_COMPLETED, CORO_STATUS_FAILED, CORO_STATUS_CANCELLED, CORO_FLAG_CANCEL, CORO_FLAG_IS_QUIET, CORO_FLAG_CLEANUP_DONE, CORO_FLAG_RESULT_TAKEN, CORO_FLAG_REPOLL, CORO_FLAG_DETACHED, CORO_FLAG_SPAWNED, POLL_PENDING, POLL_READY, POLL_FAILED, POLL_CANCELLED, EXEC_OFF_MAGIC, EXEC_OFF_ID, EXEC_OFF_CAPS, EXEC_OFF_SPAWN, EXEC_OFF_WAKE, EXEC_OFF_WAIT, EXEC_OFF_CANCEL, EXEC_OFF_STEP, EXEC_OFF_NOW_NS, EXEC_OFF_SHUTDOWN, EXEC_OFF_QUIET_ERR, PORT_ABI_MAGIC, PORT_HEADER_SIZE, g_coro_active, g_coro_frame_vreg, g_coro_waker_vreg, g_coro_cancel_block, g_coro_slot_names, g_coro_resume_blocks, coro_reset_state, coro_collect_slots, coro_alloc_temp_slot, coro_emit_load, coro_emit_load_new, coro_emit_store, coro_emit_atomic_load, coro_emit_atomic_store, coro_emit_atomic_cas, coro_emit_indirect_call_1, coro_emit_indirect_call_2, coro_emit_indirect_call_3, coro_spill_all_locals, coro_reload_all_locals, coro_register_resume_block, coro_emit_wake_frame, coro_emit_now_ns, coro_emit_cancel_check, coro_lower_ctor, coro_emit_dispatch_chain, coro_emit_await_pass, coro_emit_await_frame, coro_emit_task_spawn, coro_emit_wait_sync, coro_emit_cancel_handle, coro_emit_alloc_port, coro_emit_port_send, coro_emit_port_recv

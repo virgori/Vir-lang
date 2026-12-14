@@ -1,0 +1,539 @@
+##
+ * stdlib/vir/resona/parallel.vri — VIR-SPC-0028 Parallel Resona Analysis APIs
+ * =============================================================================
+ * Opt-in multi-threaded STFT, Mel, Chroma, and FFT-YIN pitch tracking bound
+ * explicitly to a caller-owned `AudioExecutor`. Uses shared read-only FftPlan
+ * and sparse Mel band bounds for maximum single- and multi-core throughput.
+ ##
+module vir.resona.parallel
+
+include audio.math
+include audio.model
+include audio.window
+include audio.fourier
+include audio.parallel
+include resona.transform
+include resona.filter
+include resona.feature
+include resona.chroma
+include resona.pitch
+
+entity StftParallelCtx:
+    samples: ptr,
+    sampleCount: int,
+    win: ptr,
+    realOut: ptr,
+    imagOut: ptr,
+    planAddr: int,
+    usePlanInt: int,
+    nFft: int,
+    bins: int,
+    hop: int,
+    padOffset: int,
+    padMode: PadMode
+end.
+
+func stftParallelWorker:
+    in  startFrame: int
+        endFrame: int
+        workerId: int
+        rawCtx: int
+    let ctx = rawCtx as StftParallelCtx
+    let nFft = ctx.nFft
+    let bins = ctx.bins
+    let hop = ctx.hop
+    let padOffset = ctx.padOffset
+    let win = ctx.win
+    let samples = ctx.samples
+    let sampleCount = ctx.sampleCount
+    let realOut = ctx.realOut
+    let imagOut = ctx.imagOut
+    let usePlan = ctx.usePlanInt != 0
+    let plan = ctx.planAddr as FftPlan
+
+    arena:
+        let realBuf = allocFloatArray(nFft)
+        let imagBuf = allocFloatArray(nFft)
+        var f = startFrame
+        when f < endFrame loop
+            let startIdx = (f * hop) - padOffset
+            if startIdx >= 0 & (startIdx + nFft) <= sampleCount do
+                var n = 0
+                when n < nFft loop
+                    let s: float = samples[startIdx + n]
+                    let w: float = win[n]
+                    realBuf[n] = s * w
+                    imagBuf[n] = 0.0
+                    n = n + 1
+                end
+            else
+                var n = 0
+                when n < nFft loop
+                    let s = sampleWithPadding(samples, sampleCount, startIdx + n, ctx.padMode)
+                    let w: float = win[n]
+                    realBuf[n] = s * w
+                    imagBuf[n] = 0.0
+                    n = n + 1
+                end
+            end
+            if usePlan do
+                fftExecutePlan(plan, realBuf, imagBuf, false)
+            else
+                fftComplexInPlace(realBuf, imagBuf, nFft, false)
+            end
+            let rowBase = f * bins
+            var k = 0
+            when k < bins loop
+                realOut[rowBase + k] = realBuf[k]
+                imagOut[rowBase + k] = imagBuf[k]
+                k = k + 1
+            end
+            f = f + 1
+        end
+    end
+    out 0
+end.
+
+func stftParallel:
+    ref exec: AudioExecutor
+    in  buf: &AudioBuffer
+        cfg: &StftConfig
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || !stftConfigIsValid(cfg) || buf.frameCount <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Complex)
+    end
+    let nFft = cfg.fftSize
+    let hop = cfg.hopLength
+    let frames = stftFrameCount(buf.frameCount, nFft, hop, cfg.center)
+    if !audioExecutorIsParallel(exec) || frames < 16 do
+        out stft(buf, cfg)
+    end
+    let bins = (nFft / 2) + 1
+    let spec = spectrogramCreate(frames, bins, nFft, hop, buf.sampleRate, cfg.center, SpectrogramKind.Complex)
+    if frames <= 0 do out spec end
+
+    arena:
+        let paddedWin = allocFloatArray(nFft)
+        let rawWin = makeWindow(cfg.winLength, cfg.windowKind, true, cfg.kaiserBeta)
+        let leftPad = (nFft - cfg.winLength) / 2
+        var wi = 0
+        when wi < cfg.winLength loop
+            paddedWin[leftPad + wi] = rawWin[wi]
+            wi = wi + 1
+        end
+        var padOffset = 0
+        if cfg.center do padOffset = nFft / 2 end
+        var usePlanInt = 0
+        if isPowerOfTwo(nFft) do usePlanInt = 1 end
+        let plan = fftPlanCreate(nFft)
+        let ctx = StftParallelCtx(
+            samples: buf.samples,
+            sampleCount: buf.frameCount,
+            win: paddedWin,
+            realOut: spec.realData,
+            imagOut: spec.imagData,
+            planAddr: plan as int,
+            usePlanInt: usePlanInt,
+            nFft: nFft,
+            bins: bins,
+            hop: hop,
+            padOffset: padOffset,
+            padMode: cfg.padMode
+        )
+        audioParallelFor(exec, frames, stftParallelWorker as int, ctx as int)
+    end
+    out spec
+end.
+
+entity MelParallelCtx:
+    specRe: ptr,
+    specIm: ptr,
+    weights: ptr,
+    bandStart: ptr,
+    bandEnd: ptr,
+    outRe: ptr,
+    nBins: int,
+    nMels: int,
+    isComplexInt: int,
+    isPowerKindInt: int,
+    powerExp: float
+end.
+
+func melParallelWorker:
+    in  startFrame: int
+        endFrame: int
+        workerId: int
+        rawCtx: int
+    let ctx = rawCtx as MelParallelCtx
+    let nBins = ctx.nBins
+    let nMels = ctx.nMels
+    let specRe = ctx.specRe
+    let specIm = ctx.specIm
+    let bankW = ctx.weights
+    let bandStart = ctx.bandStart
+    let bandEnd = ctx.bandEnd
+    let outRe = ctx.outRe
+    let isComplex = ctx.isComplexInt != 0
+    let isPowerKind = ctx.isPowerKindInt != 0
+    let isPower2 = mathAbs(ctx.powerExp - 2.0) < 1.0e-12
+    let isPower1 = mathAbs(ctx.powerExp - 1.0) < 1.0e-12
+
+    arena:
+        let rowEnergy = allocFloatArray(nBins)
+        var f = startFrame
+        when f < endFrame loop
+            let srcRow = f * nBins
+            if isComplex & isPower2 do
+                var k = 0
+                when k < nBins loop
+                    let r: float = specRe[srcRow + k]
+                    let im: float = specIm[srcRow + k]
+                    rowEnergy[k] = r * r + im * im
+                    k = k + 1
+                end
+            eif isPowerKind do
+                var k = 0
+                when k < nBins loop
+                    let r: float = specRe[srcRow + k]
+                    rowEnergy[k] = mathAbs(r)
+                    k = k + 1
+                end
+            else
+                var k = 0
+                when k < nBins loop
+                    let r: float = specRe[srcRow + k]
+                    var m = mathAbs(r)
+                    if isComplex do
+                        let im: float = specIm[srcRow + k]
+                        m = mathSqrt(r * r + im * im)
+                    end
+                    var e = 0.0
+                    if isPower2 do e = m * m
+                    eif isPower1 do e = m
+                    else e = mathPow(m, ctx.powerExp) end
+                    rowEnergy[k] = e
+                    k = k + 1
+                end
+            end
+            let dstRow = f * nMels
+            var mb = 0
+            when mb < nMels loop
+                let lo: int = bandStart[mb]
+                let hi: int = bandEnd[mb]
+                var acc = 0.0
+                if lo <= hi do
+                    let wBase = mb * nBins
+                    var k2 = lo
+                    when k2 <= hi loop
+                        let w: float = bankW[wBase + k2]
+                        let re: float = rowEnergy[k2]
+                        acc = acc + w * re
+                        k2 = k2 + 1
+                    end
+                end
+                outRe[dstRow + mb] = acc
+                mb = mb + 1
+            end
+            f = f + 1
+        end
+    end
+    out 0
+end.
+
+func melSpectrogramParallel:
+    ref exec: AudioExecutor
+    in  spec: &Spectrogram
+        bank: &MelFilterBank
+        powerExp: float
+    if spec.frameCount <= 0 || spec.binCount <= 0 || bank.melCount <= 0 || bank.binCount != spec.binCount do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Power)
+    end
+    if !audioExecutorIsParallel(exec) || spec.frameCount < 32 do
+        out melSpectrogram(spec, bank, powerExp)
+    end
+    let melSpec = spectrogramCreate(
+        spec.frameCount,
+        bank.melCount,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Power
+    )
+    arena:
+        let nBins = spec.binCount
+        let nMels = bank.melCount
+        let bankW = bank.weights
+        let bandStart = allocIntArray(nMels)
+        let bandEnd = allocIntArray(nMels)
+        var mb0 = 0
+        when mb0 < nMels loop
+            let wBase0 = mb0 * nBins
+            var lo = nBins
+            var hi = -1
+            var kb = 0
+            when kb < nBins loop
+                let w0: float = bankW[wBase0 + kb]
+                if w0 != 0.0 do
+                    if kb < lo do lo = kb end
+                    hi = kb
+                end
+                kb = kb + 1
+            end
+            bandStart[mb0] = lo
+            bandEnd[mb0] = hi
+            mb0 = mb0 + 1
+        end
+        var isC = 0
+        if spec.kind == SpectrogramKind.Complex do isC = 1 end
+        var isP = 0
+        if spec.kind == SpectrogramKind.Power do isP = 1 end
+        let ctx = MelParallelCtx(
+            specRe: spec.realData,
+            specIm: spec.imagData,
+            weights: bankW,
+            bandStart: bandStart,
+            bandEnd: bandEnd,
+            outRe: melSpec.realData,
+            nBins: nBins,
+            nMels: nMels,
+            isComplexInt: isC,
+            isPowerKindInt: isP,
+            powerExp: powerExp
+        )
+        audioParallelFor(exec, spec.frameCount, melParallelWorker as int, ctx as int)
+    end
+    out melSpec
+end.
+
+entity ChromaParallelCtx:
+    specRe: ptr,
+    specIm: ptr,
+    weights: ptr,
+    outRe: ptr,
+    nBins: int,
+    nChroma: int,
+    isComplexInt: int,
+    isPowerKindInt: int,
+    normPower: float
+end.
+
+func chromaParallelWorker:
+    in  startFrame: int
+        endFrame: int
+        workerId: int
+        rawCtx: int
+    let ctx = rawCtx as ChromaParallelCtx
+    let bins = ctx.nBins
+    let nChroma = ctx.nChroma
+    let specRe = ctx.specRe
+    let specIm = ctx.specIm
+    let weights = ctx.weights
+    let outRe = ctx.outRe
+    let isComplex = ctx.isComplexInt != 0
+    let isPowerKind = ctx.isPowerKindInt != 0
+    let normPower = ctx.normPower
+
+    arena:
+        let rowEnergy = allocFloatArray(bins)
+        var f = startFrame
+        when f < endFrame loop
+            let srcRow = f * bins
+            rowEnergy[0] = 0.0
+            if isComplex do
+                var kE = 1
+                when kE < bins loop
+                    let r: float = specRe[srcRow + kE]
+                    let im: float = specIm[srcRow + kE]
+                    rowEnergy[kE] = r * r + im * im
+                    kE = kE + 1
+                end
+            eif isPowerKind do
+                var kE = 1
+                when kE < bins loop
+                    let r: float = specRe[srcRow + kE]
+                    rowEnergy[kE] = mathAbs(r)
+                    kE = kE + 1
+                end
+            else
+                var kE = 1
+                when kE < bins loop
+                    let r: float = specRe[srcRow + kE]
+                    rowEnergy[kE] = r * r
+                    kE = kE + 1
+                end
+            end
+
+            let dstRow = f * nChroma
+            var maxVal = 0.0
+            var l2Sum = 0.0
+            var c = 0
+            when c < nChroma loop
+                let wBase = c * bins
+                var acc = 0.0
+                var k = 0
+                when k < bins loop
+                    let w: float = weights[wBase + k]
+                    let e: float = rowEnergy[k]
+                    acc = acc + w * e
+                    k = k + 1
+                end
+                outRe[dstRow + c] = acc
+                if acc > maxVal do maxVal = acc end
+                l2Sum = l2Sum + acc * acc
+                c = c + 1
+            end
+
+            if normPower > 0.0 do
+                var denom = maxVal
+                if mathAbs(normPower - 2.0) < 1.0e-9 do
+                    denom = mathSqrt(l2Sum)
+                end
+                if denom > 1.0e-12 do
+                    let invDen = 1.0 / denom
+                    var c2 = 0
+                    when c2 < nChroma loop
+                        let cv: float = outRe[dstRow + c2]
+                        outRe[dstRow + c2] = cv * invDen
+                        c2 = c2 + 1
+                    end
+                end
+            end
+            f = f + 1
+        end
+    end
+    out 0
+end.
+
+func chromaStftParallel:
+    ref exec: AudioExecutor
+    in  spec: &Spectrogram
+        tuningOffset: float
+        nChroma: int
+        normPower: float
+    if spec.frameCount <= 0 || spec.binCount <= 0 || spec.fftSize <= 0 || nChroma <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Magnitude)
+    end
+    if !audioExecutorIsParallel(exec) || spec.frameCount < 32 do
+        out chromaStft(spec, tuningOffset, nChroma, normPower)
+    end
+    let chroma = spectrogramCreate(
+        spec.frameCount,
+        nChroma,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Magnitude
+    )
+    arena:
+        let weights = chromaWeightMatrix(spec.sampleRate, spec.fftSize, nChroma, tuningOffset)
+        var isC = 0
+        if spec.kind == SpectrogramKind.Complex do isC = 1 end
+        var isP = 0
+        if spec.kind == SpectrogramKind.Power do isP = 1 end
+        let ctx = ChromaParallelCtx(
+            specRe: spec.realData,
+            specIm: spec.imagData,
+            weights: weights,
+            outRe: chroma.realData,
+            nBins: spec.binCount,
+            nChroma: nChroma,
+            isComplexInt: isC,
+            isPowerKindInt: isP,
+            normPower: normPower
+        )
+        audioParallelFor(exec, spec.frameCount, chromaParallelWorker as int, ctx as int)
+    end
+    out chroma
+end.
+
+entity YinParallelCtx:
+    samples: ptr,
+    sampleCount: int,
+    outValues: ptr,
+    planAddr: int,
+    frameLength: int,
+    hopLength: int,
+    sampleRate: int,
+    fMin: float,
+    fMax: float,
+    threshold: float
+end.
+
+func yinParallelWorker:
+    in  startFrame: int
+        endFrame: int
+        workerId: int
+        rawCtx: int
+    let ctx = rawCtx as YinParallelCtx
+    let frameLength = ctx.frameLength
+    let hopLength = ctx.hopLength
+    let pad = frameLength / 2
+    let outValues = ctx.outValues
+    let plan = ctx.planAddr as FftPlan
+    let srcSamples = ctx.samples
+    let srcCount = ctx.sampleCount
+
+    arena:
+        let frameBuf = allocFloatArray(frameLength)
+        var f = startFrame
+        when f < endFrame loop
+            let startIdx = (f * hopLength) - pad
+            if startIdx >= 0 & (startIdx + frameLength) <= srcCount do
+                var n = 0
+                when n < frameLength loop
+                    frameBuf[n] = srcSamples[startIdx + n]
+                    n = n + 1
+                end
+            else
+                var n = 0
+                when n < frameLength loop
+                    frameBuf[n] = sampleWithPadding(srcSamples, srcCount, startIdx + n, PadMode.Constant)
+                    n = n + 1
+                end
+            end
+            let f0 = yinPitchFrameWithPlan(frameBuf, frameLength, ctx.sampleRate, ctx.fMin, ctx.fMax, ctx.threshold, plan)
+            outValues[f] = f0
+            f = f + 1
+        end
+    end
+    out 0
+end.
+
+func yinPitchTrackParallel:
+    ref exec: AudioExecutor
+    in  buf: &AudioBuffer
+        frameLength: int
+        hopLength: int
+        fMin: float
+        fMax: float
+        threshold: float
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 || frameLength < 16 || hopLength <= 0 || fMin <= 0.0 || fMax <= fMin do
+        out featureSeriesCreate(0, 0, 0)
+    end
+    let frames = stftFrameCount(buf.frameCount, frameLength, hopLength, true)
+    if !audioExecutorIsParallel(exec) || frames < 16 do
+        out yinPitchTrack(buf, frameLength, hopLength, fMin, fMax, threshold)
+    end
+    let series = featureSeriesCreate(frames, hopLength, buf.sampleRate)
+    arena:
+        let fftSize = nextPowerOfTwo(frameLength * 2)
+        let plan = fftPlanCreate(fftSize)
+        let ctx = YinParallelCtx(
+            samples: buf.samples,
+            sampleCount: buf.frameCount,
+            outValues: series.values,
+            planAddr: plan as int,
+            frameLength: frameLength,
+            hopLength: hopLength,
+            sampleRate: buf.sampleRate,
+            fMin: fMin,
+            fMax: fMax,
+            threshold: threshold
+        )
+        audioParallelFor(exec, frames, yinParallelWorker as int, ctx as int)
+    end
+    out series
+end.
+
+export stftParallel, melSpectrogramParallel, chromaStftParallel, yinPitchTrackParallel

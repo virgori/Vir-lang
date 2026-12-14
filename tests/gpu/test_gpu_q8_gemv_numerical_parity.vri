@@ -1,0 +1,157 @@
+##
+ * tests/gpu/test_gpu_q8_gemv_numerical_parity.vri — Q8_0 GPU GEMV Parity Test
+ * =========================================================================
+ * Validates numerical parity of the verified Metal Q8_0 GEMV kernel against
+ * CPU reference execution across signed values, positive/negative scales,
+ * and multi-block row layouts.
+ *
+ * Verifies Acceptance Criterion 3 of VIRC-ISS-0092 under VIRC-PLN-0069.
+ ##
+
+include types
+import gpu_init, gpu_alloc, gpu_free, gpu_q8_gemv, GpuBuffer from gpu
+
+func scale_to_f64_bits(scale_id: int) -> int:
+    if scale_id == 0 do out 0x3FE0000000000000 end # 0.5
+    if scale_id == 1 do out 0x3FD0000000000000 end # 0.25
+    if scale_id == 2 do out 0x3FC0000000000000 end # 0.125
+    out 0x3FF0000000000000 # 1.0
+end.
+
+func scale_to_f32(scale_id: int) -> float:
+    if scale_id == 0 do out 0.5 end
+    if scale_id == 1 do out 0.25 end
+    if scale_id == 2 do out 0.125 end
+    out 1.0
+end.
+
+func main:
+    print("=== Q8_0 GEMV Metal GPU Numerical Parity Gate ===")
+    let ok = gpu_init()
+    if not ok do
+        print("FAIL: gpu_init failed")
+        out 1
+    end
+
+    let rows = 64
+    let cols = 128 # 4 blocks of 32
+    let blocks_per_row = cols / 32
+    let row_stride = blocks_per_row * 40 # 160 bytes
+    let total_matrix_bytes = rows * row_stride
+
+    var matrix_buf = gpu_alloc(total_matrix_bytes)
+    var act_buf = gpu_alloc(cols * 4)
+    var out_buf = gpu_alloc(rows * 4)
+    var cpu_ref_buf = gpu_alloc(rows * 8)
+
+    let ptr_matrix = matrix_buf.device_ptr
+    let ptr_act = act_buf.device_ptr
+    let ptr_out = out_buf.device_ptr
+    let cpu_ref = cpu_ref_buf.device_ptr
+
+    # Setup activations: act[i] = 1.0f (0x3F800000)
+    var ci = 0
+    when ci < cols loop
+        native_write_u8(ptr_act, ci * 4 + 0, 0x00)
+        native_write_u8(ptr_act, ci * 4 + 1, 0x00)
+        native_write_u8(ptr_act, ci * 4 + 2, 0x80)
+        native_write_u8(ptr_act, ci * 4 + 3, 0x3F)
+        ci = ci + 1
+    end
+
+    # Setup matrix and compute CPU reference
+    var r = 0
+    when r < rows loop
+        var cpu_total: float = 0.0
+        var b = 0
+        when b < blocks_per_row loop
+            let blk_addr = ptr_matrix + r * row_stride + b * 40
+            let scale_id = (r + b) mod 3
+            let scale_bits = scale_to_f64_bits(scale_id)
+            native_write_i64(blk_addr, 0, scale_bits)
+            let scale_val = scale_to_f32(scale_id)
+
+            var bsum: float = 0.0
+            var e = 0
+            when e < 32 loop
+                let q_val = ((r + b + e) mod 31) - 15
+                var q_u8 = q_val
+                if q_val < 0 do q_u8 = 256 + q_val end
+                native_write_u8(blk_addr, 8 + e, q_u8)
+                bsum = bsum + (q_val as float) * 1.0
+                e = e + 1
+            end
+            cpu_total = cpu_total + bsum * scale_val
+            b = b + 1
+        end
+        native_write_i64(cpu_ref, r * 8, (cpu_total * 1000.0) as int)
+        r = r + 1
+    end
+
+    # Dispatch GPU kernel via high-level stdlib API
+    let dispatch_ok = gpu_q8_gemv(&matrix_buf, &act_buf, &out_buf, rows, cols, row_stride)
+    if dispatch_ok == 0 do
+        print("FAIL: gpu_q8_gemv dispatch failed")
+        out 1
+    end
+
+    # Verify parity
+    var match_count = 0
+    var mismatch_count = 0
+
+    r = 0
+    when r < rows loop
+        let b0 = native_read_u8(ptr_out, r * 4 + 0)
+        let b1 = native_read_u8(ptr_out, r * 4 + 1)
+        let b2 = native_read_u8(ptr_out, r * 4 + 2)
+        let b3 = native_read_u8(ptr_out, r * 4 + 3)
+        let u32_bits = b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+
+        let sign = (u32_bits shr 31) and 1
+        let exp = ((u32_bits shr 23) and 0xFF) - 127
+        let frac = u32_bits and 0x7FFFFF
+        var gpu_val_x1000 = 0
+        if exp >= -20 & exp <= 20 do
+            let mant = 0x800000 or frac
+            if exp >= 0 do
+                gpu_val_x1000 = ((mant * 1000) shl exp) shr 23
+            else
+                let shift = 0 - exp
+                gpu_val_x1000 = ((mant * 1000) shr shift) shr 23
+            end
+            if sign == 1 do gpu_val_x1000 = 0 - gpu_val_x1000 end
+        end
+
+        let cpu_val_x1000 = native_read_i64(cpu_ref, r * 8)
+        let diff = gpu_val_x1000 - cpu_val_x1000
+        var abs_diff = diff
+        if abs_diff < 0 do abs_diff = 0 - abs_diff end
+
+        if abs_diff <= 2 do
+            match_count = match_count + 1
+        else
+            mismatch_count = mismatch_count + 1
+        end
+        r = r + 1
+    end
+
+    print("Rows verified: ")
+    print(rows)
+    print("Match count: ")
+    print(match_count)
+    print("Mismatch count: ")
+    print(mismatch_count)
+
+    gpu_free(&matrix_buf)
+    gpu_free(&act_buf)
+    gpu_free(&out_buf)
+    gpu_free(&cpu_ref_buf)
+
+    if match_count == rows & mismatch_count == 0 do
+        print("ALL 64 ROWS PASS NUMERICAL PARITY (exit 0)")
+        out 0
+    else
+        print("FAIL: Numerical parity check failed")
+        out 1
+    end
+end.

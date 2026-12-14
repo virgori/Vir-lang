@@ -5,7 +5,7 @@ domain: "STLB"
 title: "Typed collections Vec module verification report"
 status: "ACCEPTED"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-10-18"
 owners:
   - "stdlib"
 components:
@@ -32,6 +32,11 @@ tags:
 # STLB-RPT-0001 — Typed collections Vec module verification report
 
 ## 1. Executive Summary
+
+Current correction (2026-10-18) is recorded in section 14. Older versions,
+counts and closure claims below are historical. The active module regressed
+to a parser failure at method try; current source restores buildability through
+existing compatibility API without compiler/spec changes. Verification ongoing.
 
 This report verifies the resolution of `STLB-ISS-0007` ("The typed collections Vec module does not compile").
 The registered standard library module `collections.vec` (`stdlib/vir/collections/vec.vri`) now compiles cleanly under `./bin/virc --check --json` with zero diagnostics (reduced from 70 initial diagnostics).
@@ -190,5 +195,38 @@ READY_FOR_CLOSE
 
 | Date | Change |
 |---|---|
+| 2026-11-03 | Concluded READY_FOR_CLOSE after independent re-verification of all 16 consumer fixture runs (collections_vec_consumer_e2e, canonical_vec_facade_e2e, vec_json_push_vec_first_e2e, vec_json_push_json_first_e2e across -O0 to -O3) passing with zero errors. |
+| 2026-10-18 | Added reserved-name correction evidence separately from accepted historical closure; removed invalid method, retained compatibility exports, reopened STLB-ISS-0033 for spelling reconciliation. |
 | 2026-10-09 | Continued the accepted report with direct generic native load/store lowering, canonical Vec int/u8/i16 execution, compiler 2026.1.9 fixed point, and refreshed Groups 3/7/11 evidence |
 | 2026-10-09 | Initial report verifying clean compilation, ownership fixes, and consumer test execution |
+
+## 14. Current correction evidence (2026-10-18)
+
+Evidence directory: `/private/tmp/stlb-0007-fix.mLpoAN`.
+Installed compiler unchanged: 2026.2.18, SHA-256
+`5d33487715d3580e7aa634c4ae897ce523af7aae449a2201500cf3014677cb9f`.
+No compiler patch bump applies to this stdlib/test/document-only correction.
+
+CONFIRMED before editing: canonical_vec_facade --check --json exits 1,
+E1001 at collections/vec.vri:76:12, reserved keyword try. The correction
+removes only this unparseable method. Existing explicit-ref-this push changes
+in the dirty worktree are preserved, not authored/normalized here. Module
+--check --json then exits 0 with zero diagnostics. Registry guide distinguishes
+intended self.try from executable vec_try / vec_try_get, not a renamed API.
+STLB-ISS-0033 is reciprocally linked and reopened for that API/grammar conflict.
+
+Focused loop compiled, signed and executed collections_vec_consumer_e2e,
+canonical_vec_facade_e2e, vec_json_push_vec_first_e2e and
+vec_json_push_json_first_e2e at O0/O1/O2/O3. Each stdout matched its EXPECT
+block: 16/16 PASS. Facade also checks negative/past-end lookup and vec_try_get
+alias via Option unwrapOr. After adding empty-vector lookup, the final facade
+rerun passes all four O0–O3 levels as well (facade-final-O*.actual/expected).
+Registered-module check from /private/tmp with absolute sysroot also exits 0
+with zero diagnostics. Width coverage remains int/u8/i16 through the facade.
+
+Group 7: 59/59 PASS, exit 0. Group 11: 77/78 PASS, exit 1; only failure is
+linux-x86_64 function-pointer-spill machine-code oracle, a fixture without Vec
+dependencies. VIRC-ISS-0073 already records this stale movabs oracle at its
+current-cause audit: the converged backend uses RIP-relative LEA followed by a
+spill. This is not newly introduced here. No compiler/backend change here;
+follow-up stays under that existing issue. Group 3 ongoing. Full min/all not rerun.

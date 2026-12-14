@@ -11,7 +11,7 @@ source:
     path: vir/http/etag.vri
   - name: realtime.sse
     path: vir/http/sse.vri
-status: stable
+status: draft
 ---
 
 # Http

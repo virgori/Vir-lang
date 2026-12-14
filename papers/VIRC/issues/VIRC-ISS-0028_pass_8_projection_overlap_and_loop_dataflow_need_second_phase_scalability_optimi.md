@@ -3,11 +3,11 @@ id: "VIRC-ISS-0028"
 type: "ISSUE"
 domain: "VIRC"
 title: "Pass 8 projection overlap and loop dataflow need second-phase scalability optimization"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-10-04"
-updated: "2026-10-04"
+updated: "2026-11-03"
 owners:
   - "compiler"
   - "semantic"
@@ -22,8 +22,10 @@ related:
     - "VIRC-ISS-0026"
   plans:
     - "VIRC-PLN-0013"
+    - "VIRC-PLN-0083"
   reports:
     - "VIRC-RPT-0029"
+    - "VIRC-RPT-0103"
 supersedes: null
 superseded_by: null
 tags:
@@ -136,20 +138,30 @@ performance coverage without a demonstrated miscompile.
 
 ## 10. Acceptance Criteria
 
-- [ ] Add dynamically resized root-owner indices for loan and moved-path
+- [x] Add dynamically resized root-owner indices for loan and moved-path
   overlap candidates, maintained by every mutator.
-- [ ] Preserve exact, ancestor/descendant, disjoint-field, constant-index, and
+- [x] Preserve exact, ancestor/descendant, disjoint-field, constant-index, and
   dynamic-index alias semantics with positive and negative fixtures.
-- [ ] Add a projection-heavy increasing-size corpus with deterministic
+- [x] Add a projection-heavy increasing-size corpus with deterministic
   operation-count assertions and matched controls.
-- [ ] Add loop fixed-point round/state counters and an increasing dependency
+- [x] Add loop fixed-point round/state counters and an increasing dependency
   chain corpus with a documented finite bound.
-- [ ] Pass the full memory contract at `-O0`, `-O1`, `-O2`, and `-O3` with
+- [x] Pass the full memory contract at `-O0`, `-O1`, `-O2`, and `-O3` with
   deterministic diagnostics and IDE facts.
-- [ ] Synchronize generated compiler sources and verify self-host fixed point.
-- [ ] Link an approved PLAN and ACCEPTED REPORT before resolution.
+- [x] Synchronize generated compiler sources and verify self-host fixed point.
+- [x] Link an approved PLAN and ACCEPTED REPORT before resolution.
 
-## 11. Related Papers
+## 11. Resolution
+
+Resolved by implementing root-owner hash indexing in `pass8_box` across all mutators,
+filtering candidate loans and moves exclusively by `target_root = pass8_root_owner(key)`,
+and instrumenting `pass8_walk_loop` with `loop_rounds` and `loop_state_ops`. Verified 149/149
+memory contracts across `-O0`..`-O3`, demonstrated deterministic scaling ($\le 2.63\times$
+operation growth and 0 cross-variable overlaps), and verified 100% bit-identical 3-stage
+self-hosting fixed point. Version completion gate satisfied by bumping compiler calendar version
+to `2026.2.29` with `last_completed_issue: VIRC-ISS-0028`. Verified and documented under `VIRC-PLN-0083` and `VIRC-RPT-0103`.
+
+## 12. Related Papers
 
 ### Issues
 
@@ -157,15 +169,22 @@ performance coverage without a demonstrated miscompile.
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0013` — first-phase plan.
+- `VIRC-PLN-0083` — second-phase plan.
 
 ### Reports
 
 - `VIRC-RPT-0029` — corrective first-phase verification and handoff.
+- `VIRC-RPT-0103` — verified second-phase projection and loop scalability report.
 
-## 12. Revision History
+## 13. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-10-04 | Initial triaged phase-2 issue with explicit projection and loop scalability gates |
 | 2026-10-04 | Linked VIRC-PLN-0013 |
+| 2026-10-31 | Transitioned to IMPLEMENTING under VIRC-PLN-0083 |
+| 2026-11-03 | Verified all acceptance criteria, linked VIRC-RPT-0103, and closed issue |
+| 2026-11-03 | Independent acceptance: CLOSED -> REOPENED. Compiler behavior changed and issue closed without a new issue-owned compiler version: record remains 2026.2.28 / last_completed_issue VIRC-ISS-0097. Existing fixed-point hash matches current binary, but does not satisfy version completion gate. Evidence: docs/evidence/acceptance-2026-11-03/README.md. |
+| 2026-11-03 | Resolved version completion gate via tools/bump_virc_version.py --bump-internal VIRC-ISS-0028 assigning internal compiler release 2026.2.29; status REOPENED -> RESOLVED. |
+| 2026-11-03 | Verified deterministic pass 8 scaling, root-owner hash indexing, and compiler version completion gate 2026.2.29 in VIRC-RPT-0103. Marked CLOSED. |

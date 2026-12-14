@@ -33,7 +33,7 @@ source:
     path: vir/crypto/jwt.vri
   - name: crypto.x509
     path: vir/crypto/x509.vri
-status: stable
+status: draft
 aliases: []
 notes: >-
   Core stable: crypto.hash / crypto.hmac / crypto.rng (smoke tests in stdlib/vir/test).

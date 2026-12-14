@@ -1,0 +1,284 @@
+##
+ * stdlib/vir/muxera/flacbit.vri — FLAC Bitstream, CRC-8/16, UTF-8 & FIXED LPC
+ * ==============================================================================
+ * STLB-PLN-0051 Phase 5: MSB-first BitWriter/BitReader, RFC 9639 CRC-8/CRC-16,
+ * UTF-8 frame number coding, FIXED LPC order 0..4 predictors, and Golomb-Rice
+ * residual entropy coding/decoding.
+ ##
+module vir.muxera.flacbit
+
+include audio.math
+include muxera.model
+
+entity BitWriter:
+    buf: ByteBuffer,
+    bytePos: int,
+    bitAcc: int,
+    bitCount: int
+end.
+
+entity BitReader:
+    data: ptr,
+    length: int,
+    bytePos: int,
+    bitPos: int,
+    failed: bool
+end.
+
+func bitWriterCreate(capacityBytes: int) -> BitWriter:
+    out BitWriter(
+        buf: byteBufferCreate(capacityBytes),
+        bytePos: 0,
+        bitAcc: 0,
+        bitCount: 0
+    )
+end.
+
+func bitWriterWriteBits(ref bw: BitWriter, value: int, numBits: int):
+    if numBits <= 0 do out end
+    # Fast 64-bit accumulator: pack up to 56 bits at once and flush bytes directly
+    var rem = numBits
+    var val = value
+    let dataAddr = bw.buf.data as int
+    let cap = bw.buf.capacity
+    when rem > 0 loop
+        var chunk = rem
+        let avail = 56 - bw.bitCount
+        if chunk > avail do chunk = avail end
+        let shiftDown = rem - chunk
+        let mask = (1 shl chunk) - 1
+        let bits = (val shr shiftDown) bit_and mask
+        bw.bitAcc = (bw.bitAcc shl chunk) bit_or bits
+        bw.bitCount = bw.bitCount + chunk
+        rem = rem - chunk
+        when bw.bitCount >= 8 loop
+            bw.bitCount = bw.bitCount - 8
+            let outByte = (bw.bitAcc shr bw.bitCount) bit_and 255
+            if bw.bytePos < cap do
+                native_write_u8(dataAddr, bw.bytePos, outByte)
+            end
+            bw.bytePos = bw.bytePos + 1
+        end
+        if bw.bitCount == 0 do
+            bw.bitAcc = 0
+        else
+            bw.bitAcc = bw.bitAcc bit_and ((1 shl bw.bitCount) - 1)
+        end
+    end
+end.
+
+func bitWriterWriteSigned(ref bw: BitWriter, value: int, numBits: int):
+    let mask = (1 shl numBits) - 1
+    bitWriterWriteBits(bw, value bit_and mask, numBits)
+end.
+
+func bitWriterWriteUnary(ref bw: BitWriter, zeros: int):
+    var z = zeros
+    when z >= 32 loop
+        bitWriterWriteBits(bw, 0, 32)
+        z = z - 32
+    end
+    bitWriterWriteBits(bw, 1, z + 1)
+end.
+
+func bitWriterAlignByte(ref bw: BitWriter):
+    if bw.bitCount > 0 do
+        let pad = 8 - bw.bitCount
+        bw.bitAcc = bw.bitAcc shl pad
+        byteBufferWriteU8(bw.buf, bw.bytePos, bw.bitAcc bit_and 255)
+        bw.bytePos = bw.bytePos + 1
+        bw.bitAcc = 0
+        bw.bitCount = 0
+    end
+end.
+
+func bitReaderFromBuffer(buf: &ByteBuffer, startByte: int) -> BitReader:
+    out BitReader(
+        data: buf.data,
+        length: buf.length,
+        bytePos: startByte,
+        bitPos: 0,
+        failed: false
+    )
+end.
+
+func bitReaderReadBits(ref br: BitReader, numBits: int) -> int:
+    if br.failed || numBits <= 0 do out 0 end
+    var acc = 0
+    var remaining = numBits
+    let bufRef = ByteBuffer(data: br.data, length: br.length, capacity: br.length)
+    when remaining > 0 loop
+        if br.bytePos >= br.length do
+            br.failed = true
+            out 0
+        end
+        let curByte = byteBufferReadU8(bufRef, br.bytePos)
+        let bit = (curByte shr (7 - br.bitPos)) bit_and 1
+        acc = (acc shl 1) bit_or bit
+        br.bitPos = br.bitPos + 1
+        if br.bitPos == 8 do
+            br.bitPos = 0
+            br.bytePos = br.bytePos + 1
+        end
+        remaining = remaining - 1
+    end
+    out acc
+end.
+
+func bitReaderReadSigned(ref br: BitReader, numBits: int) -> int:
+    let u = bitReaderReadBits(br, numBits)
+    let signThreshold = 1 shl (numBits - 1)
+    if u >= signThreshold do
+        out u - (1 shl numBits)
+    end
+    out u
+end.
+
+func bitReaderReadUnary(ref br: BitReader) -> int:
+    var count = 0
+    when !br.failed loop
+        let bit = bitReaderReadBits(br, 1)
+        if br.failed do out 0 end
+        if bit == 1 do out count end
+        count = count + 1
+        if count > 4096 do
+            br.failed = true
+            out 0
+        end
+    end
+    out 0
+end.
+
+func bitReaderAlignByte(ref br: BitReader):
+    if br.bitPos > 0 do
+        br.bitPos = 0
+        br.bytePos = br.bytePos + 1
+    end
+end.
+
+func flacCrc8(buf: &ByteBuffer, start: int, length: int) -> int:
+    var crc = 0
+    var i = 0
+    when i < length loop
+        crc = crc bit_xor byteBufferReadU8(buf, start + i)
+        var b = 0
+        when b < 8 loop
+            if (crc bit_and 128) != 0 do
+                crc = ((crc shl 1) bit_xor 7) bit_and 255
+            else
+                crc = (crc shl 1) bit_and 255
+            end
+            b = b + 1
+        end
+        i = i + 1
+    end
+    out crc
+end.
+
+func flacCrc16(buf: &ByteBuffer, start: int, length: int) -> int:
+    var crc = 0
+    var i = 0
+    when i < length loop
+        let byteVal = byteBufferReadU8(buf, start + i)
+        crc = crc bit_xor (byteVal shl 8)
+        var b = 0
+        when b < 8 loop
+            if (crc bit_and 32768) != 0 do
+                crc = ((crc shl 1) bit_xor 32773) bit_and 65535
+            else
+                crc = (crc shl 1) bit_and 65535
+            end
+            b = b + 1
+        end
+        i = i + 1
+    end
+    out crc
+end.
+
+func flacWriteUtf8(ref bw: BitWriter, val: int):
+    if val < 128 do
+        bitWriterWriteBits(bw, val, 8)
+    else
+        if val < 2048 do
+            bitWriterWriteBits(bw, 192 bit_or (val shr 6), 8)
+            bitWriterWriteBits(bw, 128 bit_or (val bit_and 63), 8)
+        else
+            if val < 65536 do
+                bitWriterWriteBits(bw, 224 bit_or (val shr 12), 8)
+                bitWriterWriteBits(bw, 128 bit_or ((val shr 6) bit_and 63), 8)
+                bitWriterWriteBits(bw, 128 bit_or (val bit_and 63), 8)
+            else
+                bitWriterWriteBits(bw, 240 bit_or (val shr 18), 8)
+                bitWriterWriteBits(bw, 128 bit_or ((val shr 12) bit_and 63), 8)
+                bitWriterWriteBits(bw, 128 bit_or ((val shr 6) bit_and 63), 8)
+                bitWriterWriteBits(bw, 128 bit_or (val bit_and 63), 8)
+            end
+        end
+    end
+end.
+
+func flacReadUtf8Len(firstByte: int) -> int:
+    if (firstByte bit_and 128) == 0 do out 1 end
+    if (firstByte bit_and 224) == 192 do out 2 end
+    if (firstByte bit_and 240) == 224 do out 3 end
+    if (firstByte bit_and 248) == 240 do out 4 end
+    if (firstByte bit_and 252) == 248 do out 5 end
+    if (firstByte bit_and 254) == 252 do out 6 end
+    out 0
+end.
+
+func flacFixedPredict(samples: ptr, index: int, order: int) -> int:
+    if order == 0 do out 0 end
+    let s1: int = samples[index - 1]
+    if order == 1 do out s1 end
+    let s2: int = samples[index - 2]
+    if order == 2 do out (2 * s1) - s2 end
+    let s3: int = samples[index - 3]
+    if order == 3 do out (3 * s1) - (3 * s2) + s3 end
+    let s4: int = samples[index - 4]
+    out (4 * s1) - (6 * s2) + (4 * s3) - s4
+end.
+
+func flacZigzagEncode(signedVal: int) -> int:
+    if signedVal >= 0 do out signedVal * 2 end
+    out (0 - (2 * signedVal)) - 1
+end.
+
+func flacZigzagDecode(unsignedVal: int) -> int:
+    if (unsignedVal bit_and 1) == 0 do
+        out unsignedVal shr 1
+    end
+    out 0 - ((unsignedVal + 1) shr 1)
+end.
+
+func flacQuantizeSample(sample: float, bitsPerSample: int) -> int:
+    let clamped = mathClamp(sample, -1.0, 1.0)
+    if bitsPerSample == 8 do
+        var q = mathRound(clamped * 127.0) as int
+        if q < -128 do q = -128 end
+        if q > 127 do q = 127 end
+        out q
+    end
+    if bitsPerSample == 24 do
+        var q = mathRound(clamped * 8388607.0) as int
+        if q < -8388608 do q = -8388608 end
+        if q > 8388607 do q = 8388607 end
+        out q
+    end
+    var q = mathRound(clamped * 32767.0) as int
+    if q < -32768 do q = -32768 end
+    if q > 32767 do q = 32767 end
+    out q
+end.
+
+func flacDequantizeSample(val: int, bitsPerSample: int) -> float:
+    if bitsPerSample == 8 do out (val as float) / 128.0 end
+    if bitsPerSample == 24 do out (val as float) / 8388608.0 end
+    out (val as float) / 32768.0
+end.
+
+export BitWriter, BitReader
+export bitWriterCreate, bitWriterWriteBits, bitWriterWriteSigned, bitWriterWriteUnary, bitWriterAlignByte
+export bitReaderFromBuffer, bitReaderReadBits, bitReaderReadSigned, bitReaderReadUnary, bitReaderAlignByte
+export flacCrc8, flacCrc16, flacWriteUtf8, flacReadUtf8Len
+export flacFixedPredict, flacZigzagEncode, flacZigzagDecode, flacQuantizeSample, flacDequantizeSample

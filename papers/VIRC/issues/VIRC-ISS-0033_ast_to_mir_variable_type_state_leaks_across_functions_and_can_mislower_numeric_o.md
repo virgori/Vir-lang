@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-04"
-updated: "2026-10-04"
+updated: "2026-11-27"
 owners:
   - "compiler"
   - "lowering"
@@ -16,7 +16,8 @@ components:
   - "type-lowering"
   - "bootstrap"
 related:
-  issues: []
+  issues:
+    - "VIRC-ISS-0121"
   plans:
     - "VIRC-PLN-0018"
   reports:
@@ -143,3 +144,4 @@ bảo vệ source người dùng nói chung, vì vậy issue được xếp S1/P
 | 2026-10-04 | Linked VIRC-PLN-0018 |
 | 2026-10-04 | Đóng issue sau khi VIRC-RPT-0034 được ACCEPTED với READY_FOR_CLOSE |
 | 2026-10-04 | Linked VIRC-RPT-0034 |
+| 2026-11-27 | Linked VIRC-ISS-0121 |

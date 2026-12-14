@@ -5,7 +5,7 @@ domain: "VIRON"
 title: "Viron standalone reimplementation verification"
 status: "REVIEW"
 created: "2026-10-07"
-updated: "2026-10-07"
+updated: "2026-11-04"
 owners:
   - "toolchain"
   - "viron"
@@ -200,7 +200,7 @@ Commands:
 Command: `python3 tools/build_viron.py`
 - Compiler: `./bin/virc`
 - Output: `bin/viron` (Mach-O ARM64 native binary, 377,936 bytes)
-- Binary SHA-256: `90b2a23843223d7e6b13707ae90de332dcc7bcbdabd5f29b8392f2645cd333d6`
+- Binary SHA-256: `db6a000e953f5b2bc820f934aad95dc1963a9a3739b6de6805fe444d8b3ba8e1`
 - Build record: `bin/viron.build.json` generated with hashes for all 17 sources.
 
 Verification runs:
@@ -282,3 +282,4 @@ The local-first standalone lifecycle for Viron (independent project structure, m
 |---|---|
 | 2026-10-07 | Comprehensive functional defect resolution: cross-platform syscall ABI, parent environment inheritance, argument forwarding, atomic staging toolchain lifecycle, deterministic lockfile dependency serialization, strict root/manifest token validation, mandatory LICENSE & multi-module packaging, and 21 automated integration/negative tests verified (21/21 passing). |
 | 2026-10-07 | Reimplementation verified on real Darwin ARM64 native artifacts; status moved to REVIEW, conclusion PARTIALLY_RESOLVED. |
+| 2026-11-04 | Modernized viron codebase for strict Pass 8 borrow semantics (&string parameter borrowing) and consolidated extern syscall definitions; verified clean compilation with self-hosted virc 2026.2.30 and 100% pass rate across all 21 automated integration tests. |

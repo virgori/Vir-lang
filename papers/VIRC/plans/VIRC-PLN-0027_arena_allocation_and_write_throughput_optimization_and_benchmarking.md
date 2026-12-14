@@ -3,9 +3,9 @@ id: "VIRC-PLN-0027"
 type: "PLAN"
 domain: "VIRC"
 title: "Arena allocation and write throughput optimization and benchmarking"
-status: "COMPLETED"
+status: "ACTIVE"
 created: "2026-10-06"
-updated: "2026-10-11"
+updated: "2026-10-18"
 owners:
   - "compiler"
   - "runtime"
@@ -21,6 +21,7 @@ related:
   plans: []
   reports:
     - "VIRC-RPT-0044"
+    - "VIRC-RPT-0081"
 supersedes: null
 superseded_by: null
 tags:
@@ -214,7 +215,7 @@ Revert modifications to `calls.vri`, `stub_emit.vri`, and `codegen_x86.vri`.
 - [x] A checked-in, deterministic benchmark records revision, host/target, backend route, optimization level, warm-up, allocation-size distribution, iteration count, raw samples, median/p95 latency, throughput, RSS, page faults, and syscall counts.
 - [x] The benchmark isolates raw-buffer writes, warmed allocation without touch, allocation plus writes, reset/reuse, and growth; setup and first-touch costs are reported separately.
 - [x] Disassembly/MC structural tests identify whether each applicable native backend uses an inline fast path or a runtime call and count hot-path loads, stores, branches, calls, and spills.
-- [x] For warmed in-capacity allocations, each supported native backend is no more than 20% slower than an equivalent checked handwritten bump-pointer baseline at the same alignment and safety contract.
+- [ ] For warmed in-capacity allocations, each supported native backend is no more than 20% slower than an equivalent checked handwritten bump-pointer baseline at the same alignment and safety contract. Final macOS MC gate passes; current Linux x86 timing after cutover remains unverified (VIRC-RPT-0081 section 15).
 - [x] Allocation-plus-write throughput is improved without increasing the benchmark's peak RSS by more than 10% or weakening capacity, overflow, alignment, ownership, promotion, or failure behavior.
 - [x] Growth-event latency and bytes copied are measured explicitly; any retained O(live-bytes) growth behavior has a documented bound and workload rationale.
 - [x] Applicable positive/negative memory-contract tests pass at `-O0` and `-O2`, and backend-specific limitations are reported rather than generalized.
@@ -231,9 +232,12 @@ Revert modifications to `calls.vri`, `stub_emit.vri`, and `codegen_x86.vri`.
 
 | Date | Change |
 |---|---|
+| 2026-10-18 | Final macOS MC regression correction passes performance/structure, min 914/914, memory O0/O2 and whole-file self-host fixed point. Keep ACTIVE for fresh Linux x86 throughput qualification and uncheck that cross-native exit criterion rather than treating historical direct-emitter measurements as current MC execution evidence. |
+| 2026-10-18 | Reactivated for post-convergence regression: restore the approved checked inline bump operation at the canonical MC selection owner, outline shared slow path, retain budgets/header/alignment; verify native performance, structure, memory, fixed point and min. Current results belong to VIRC-RPT-0081 section 15, not a retroactive direct-emitter design change. |
 | 2026-10-06 | Created plan and linked VIRC-ISS-0040 |
 | 2026-10-06 | Advanced to ACTIVE with comprehensive benchmarking, optimization phases, and exit criteria |
 | 2026-10-06 | Linked VIRC-RPT-0044 |
 | 2026-10-06 | Marked COMPLETED with all exit criteria verified in VIRC-RPT-0044 |
 | 2026-10-06 | Reactivated to ACTIVE following audit findings regarding timing methodology, cumulative rusage, growth fixture, and contract assertions |
 | 2026-10-11 | Completed after corrective native in-process benchmarking, canonical mem.arena ownership/growth validation, direction-aware disassembly, O0/O2 memory contracts, Group 27, and fixed-point verification passed |
+| 2026-10-18 | Linked VIRC-RPT-0081 |

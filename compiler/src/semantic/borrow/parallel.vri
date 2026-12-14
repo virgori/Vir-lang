@@ -1,0 +1,284 @@
+##
+ * compiler/src/semantic/borrow/parallel.vri — Parallel Pass 8 Borrow Checking
+ * ===========================================================================
+ * VIRC-ISS-0154 / VIRC-PLN-0132: POSIX COW sys_fork + MAP_SHARED parallel
+ * per-function borrow checking with strict deterministic diagnostic replay.
+ ##
+
+include borrow_context
+include borrow_walk_func
+import sys_platform, Platform, sys_fork, sys_wait4, sys_getpid, sys_mmap, sys_munmap, sys_exit from rt_syscall
+import vir_alloc, alloc from rt_alloc
+
+const PASS8_PAR_CHUNK_CAP: int = 262144
+const PASS8_PAR_MAX_CHUNKS: int = 64
+
+var g_pass8_parallel_jobs: int = 0
+
+func pass8_set_jobs(jobs: int):
+    g_pass8_parallel_jobs = jobs
+end.
+
+func pass8ParPlatformSupported() -> int:
+    let plat = sys_platform()
+    if plat == Platform.MacOS_ARM64 || plat == Platform.Linux_ARM64 ||
+       plat == Platform.Linux_x86_64 || plat == Platform.Linux_RISCV64 do
+        out 1
+    end
+    out 0
+end.
+
+func pass8ParShmFlags() -> int:
+    if sys_platform() == Platform.MacOS_ARM64 do
+        out 0x1001
+    end
+    out 0x21
+end.
+
+func pass8ParWorkerCount(fn_count: int) -> int:
+    if pass8ParPlatformSupported() == 0 do out 1 end
+    if g_pass8_parallel_jobs == 1 do out 1 end
+    if fn_count < 128 do out 1 end
+    var jobs = g_pass8_parallel_jobs
+    if jobs <= 0 do jobs = 4 end
+    if jobs > 16 do jobs = 16 end
+    let max_by_fn = fn_count / 32
+    if jobs > max_by_fn do jobs = max_by_fn end
+    if jobs < 1 do jobs = 1 end
+    out jobs
+end.
+
+func pass8ParChunkCount(fn_count: int, workers: int) -> int:
+    var c = workers * 8
+    if c < 16 do c = 16 end
+    if c > PASS8_PAR_MAX_CHUNKS do c = PASS8_PAR_MAX_CHUNKS end
+    let max_by_fn = fn_count / 16
+    if c > max_by_fn do c = max_by_fn end
+    if c < workers do c = workers end
+    out c
+end.
+
+func pass8ParWriteStr(shm: int, cur: int, cap: int, s: &string) -> int:
+    var slen = 0
+    if (s as i64) != 0 do slen = fat_str_len(s) end
+    let aligned = (slen + 7) bit_and (0 - 8)
+    if cur + 8 + aligned > cap do out 0 - 1 end
+    native_write_i64(shm, cur, slen)
+    var next_c = cur + 8
+    if slen > 0 do
+        var bi = 0
+        when bi < slen loop
+            native_write_u8(shm + next_c, bi, fat_str_byte_at(s, bi))
+            bi = bi + 1
+        end
+    end
+    out next_c + aligned
+end.
+
+func pass8ParReadStr(shm: int, cur: int) -> (string, int):
+    let slen = native_read_i64(shm, cur)
+    let next_c = cur + 8
+    if slen <= 0 do
+        out (fat_str_new(""), next_c)
+    end
+    let buf = vir_alloc(slen + 1)
+    rt_memcpy(buf, shm + next_c, slen)
+    native_write_u8(buf, slen, 0)
+    let aligned = (slen + 7) bit_and (0 - 8)
+    out (str_from_cstr(buf) as string, next_c + aligned)
+end.
+
+func pass8ParSerializeDiags(shm: int, cap: int, w_diag: &DiagnosticEngine) -> int:
+    let n = vec_len_rt(w_diag.diagnostics)
+    var cur = 16
+    var i = 0
+    when i < n loop
+        if cur + 72 > cap do
+            native_write_i64(shm, 0, 0 - 1)
+            out 0 - 1
+        end
+        let d = vec_get_rt(w_diag.diagnostics, i) as Diagnostic
+        native_write_i64(shm, cur, d.level as i64)
+        native_write_i64(shm, cur + 8, d.message)
+        native_write_i64(shm, cur + 16, d.line)
+        native_write_i64(shm, cur + 24, d.col)
+        native_write_i64(shm, cur + 32, d.secondary_line)
+        native_write_i64(shm, cur + 40, d.secondary_col)
+        native_write_i64(shm, cur + 48, d.file_id)
+        native_write_i64(shm, cur + 56, d.span_id)
+        native_write_i64(shm, cur + 64, d.secondary_file_id)
+        cur = cur + 72
+        cur = pass8ParWriteStr(shm, cur, cap, d.extra)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        cur = pass8ParWriteStr(shm, cur, cap, d.secondary_note)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        cur = pass8ParWriteStr(shm, cur, cap, d.func_context)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        cur = pass8ParWriteStr(shm, cur, cap, d.expected_type)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        cur = pass8ParWriteStr(shm, cur, cap, d.actual_type)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        i = i + 1
+    end
+    native_write_i64(shm, 8, n)
+    native_write_i64(shm, 0, 1)
+    out 1
+end.
+
+func pass8ParMergeChunk(diag: &DiagnosticEngine, shm: int) -> int:
+    let st = native_read_i64(shm, 0)
+    if st != 1 do out 0 end
+    let n = native_read_i64(shm, 8)
+    if n <= 0 do out 1 end
+    var eng = (diag as i64) as DiagnosticEngine
+    var cur = 16
+    var i = 0
+    when i < n loop
+        let level = native_read_i64(shm, cur) as DiagnosticLevel
+        let msg = native_read_i64(shm, cur + 8)
+        let line = native_read_i64(shm, cur + 16)
+        let col = native_read_i64(shm, cur + 24)
+        let sec_line = native_read_i64(shm, cur + 32)
+        let sec_col = native_read_i64(shm, cur + 40)
+        let file_id = native_read_i64(shm, cur + 48)
+        let span_id = native_read_i64(shm, cur + 56)
+        let sec_fid = native_read_i64(shm, cur + 64)
+        cur = cur + 72
+        let (extra, c1) = pass8ParReadStr(shm, cur)
+        let (sec_note, c2) = pass8ParReadStr(shm, c1)
+        let (f_ctx, c3) = pass8ParReadStr(shm, c2)
+        let (e_typ, c4) = pass8ParReadStr(shm, c3)
+        let (a_typ, c5) = pass8ParReadStr(shm, c4)
+        cur = c5
+        var cur_file = 0
+        var sec_file = 0
+        if g_active_source_manager != 0 do
+            cur_file = sm_get_file_path(g_active_source_manager, file_id)
+            if cur_file == 0 do cur_file = sm_get_file_path(g_active_source_manager, 0) end
+            if sec_line > 0 do
+                sec_file = sm_get_file_path(g_active_source_manager, sec_fid)
+            end
+            if sec_file == 0 do sec_file = cur_file end
+        end
+        let d = diagnostic_new_tlsf(
+            level, msg, line, col, extra,
+            sec_line, sec_col, sec_note,
+            file_id, span_id, cur_file,
+            sec_fid, sec_file, f_ctx, e_typ, a_typ
+        )
+        eng.diagnostics = vec_push_rt(eng.diagnostics, d)
+        if level == DiagnosticLevel.Error do
+            eng.error_count = eng.error_count + 1
+        end
+        i = i + 1
+    end
+    out 1
+end.
+
+func pass8ParRunWorker(ref symbols: SymbolTable, ref scopes: ScopeTree,
+                       fn_list: i64, chunk_starts: i64, chunk_ends: i64,
+                       chunk_count: int, ctrl_shm: i64, pool_shm: i64):
+    when 1 == 1 loop
+        let cid = atomic_add64(ctrl_shm, 1) as int
+        if cid >= chunk_count do break end
+        let c_start = vec_get_rt(chunk_starts, cid)
+        let c_end = vec_get_rt(chunk_ends, cid)
+        let c_shm = pool_shm + (cid * PASS8_PAR_CHUNK_CAP)
+        var w_diag = diagnostic_engine_new()
+        var idx = c_start
+        when idx < c_end loop
+            let fn_node = vec_get_rt(fn_list, idx) as AstNode
+            pass8_walk_func_def(symbols, scopes, w_diag, fn_node)
+            idx = idx + 1
+        end
+        if pass8ParSerializeDiags(c_shm, PASS8_PAR_CHUNK_CAP, w_diag) != 1 do
+            sys_exit(2)
+        end
+    end
+    sys_exit(0)
+end.
+
+func pass8RunFuncsParallel(ref symbols: SymbolTable, ref scopes: ScopeTree,
+                           diag: &DiagnosticEngine, fn_list: i64) -> int:
+    let fn_count = vec_len_rt(fn_list)
+    let workers = pass8ParWorkerCount(fn_count)
+    if workers <= 1 do out 0 end
+
+    let chunk_count = pass8ParChunkCount(fn_count, workers)
+    let shm_flags = pass8ParShmFlags()
+    let pool_bytes = chunk_count * PASS8_PAR_CHUNK_CAP
+    let ctrl_shm = sys_mmap(0, 4096, 3, shm_flags, 0 - 1, 0)
+    if ctrl_shm <= 0 do out 0 end
+    native_write_i64(ctrl_shm, 0, 0)
+
+    let pool_shm = sys_mmap(0, pool_bytes, 3, shm_flags, 0 - 1, 0)
+    if pool_shm <= 0 do
+        sys_munmap(ctrl_shm, 4096)
+        out 0
+    end
+
+    var all_ok = 1
+    arena:
+        var chunk_starts = avec_new_cap_rt(chunk_count)
+        var chunk_ends = avec_new_cap_rt(chunk_count)
+        var ci = 0
+        when ci < chunk_count loop
+            let s_idx = (ci * fn_count) / chunk_count
+            let e_idx = ((ci + 1) * fn_count) / chunk_count
+            chunk_starts = vec_push_rt(chunk_starts, s_idx)
+            chunk_ends = vec_push_rt(chunk_ends, e_idx)
+            native_write_i64(pool_shm + (ci * PASS8_PAR_CHUNK_CAP), 0, 0)
+            ci = ci + 1
+        end
+
+        var pids = avec_new_zeroed_rt(workers)
+        let parent_pid = sys_getpid()
+        var fork_err = 0
+        var w = 0
+        when w < workers & fork_err == 0 loop
+            let child_pid = sys_fork()
+            if sys_getpid() != parent_pid do
+                pass8ParRunWorker(symbols, scopes, fn_list, chunk_starts, chunk_ends,
+                                  chunk_count, ctrl_shm, pool_shm)
+            end
+            if child_pid <= 0 do
+                fork_err = 1
+            else
+                vec_set_rt(pids, w, child_pid)
+            end
+            w = w + 1
+        end
+
+        let status_buf = alloc(8)
+        if fork_err != 0 do all_ok = 0 end
+        w = 0
+        when w < workers loop
+            let pid_w = vec_get_rt(pids, w)
+            if pid_w > 0 do
+                native_write_i64(status_buf, 0, 0)
+                let _wr = sys_wait4(pid_w, status_buf, 0)
+                let raw_st = native_read_i64(status_buf, 0) bit_and 0xFFFF
+                if raw_st != 0 do all_ok = 0 end
+            end
+            w = w + 1
+        end
+    end
+
+    sys_munmap(ctrl_shm, 4096)
+
+    if all_ok == 1 do
+        var mi = 0
+        when mi < chunk_count loop
+            let c_shm = pool_shm + (mi * PASS8_PAR_CHUNK_CAP)
+            if pass8ParMergeChunk(diag, c_shm) == 0 do
+                all_ok = 0
+            end
+            mi = mi + 1
+        end
+    end
+
+    sys_munmap(pool_shm, pool_bytes)
+    out all_ok
+end.
+
+export pass8_set_jobs, pass8ParWorkerCount, pass8RunFuncsParallel

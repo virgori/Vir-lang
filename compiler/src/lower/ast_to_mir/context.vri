@@ -9,9 +9,14 @@ include rt_string_rt
 include parser
 include ffi_imports
 include type_table
+include binding_identity
+include sem_facts
+include sem_types_intern
+include hir_build
 include mir
+include ast_to_mir_lookup_index
 import print_str, print_ln, g_disable_specialization, g_has_custom_entry, g_entry_function_name from compiler.context
-import is_module_namespace, module_alias_resolve from names_context
+import is_module_namespace, module_alias_resolve, is_isolated_module, normalize_module_scope, selective_import_resolve, include_module_visible_count, include_module_visible_in_prefix, include_module_visible_consumer, include_module_consumer_bucket, include_module_bucket_count, include_module_visible_target from names_context
 
 var g_ast_lower_verbose: int = 0
 var g_lower_expr_result_opnd: i64 = 0
@@ -42,49 +47,41 @@ func bind_no_opt_contains(name: string) -> bool:
 	out false
 end.
 var g_ast_to_mir_cur_module: string = ""
+# VIRC-ISS-0148: memo for scan_func_body_has_arena_alloc, keyed by
+# (function node, depth, current module). Parallel row vectors; the bucket table
+# holds row indices in insertion order. Reset by set_global_prog_ast.
+const ARENA_SCAN_MEMO_BUCKETS: int = 4096
+var g_arena_scan_memo: i64 = 0
+var g_arena_scan_memo_nodes: i64 = 0
+var g_arena_scan_memo_depths: i64 = 0
+var g_arena_scan_memo_mods: i64 = 0
+var g_arena_scan_memo_results: i64 = 0
 
-func quant_meta_from_type(type_name: string) -> i64:
-    if is_quantized_type_str(type_name as int) == false do out 0 end
-    let shape = parse_quantized_shape(type_name as int)
-    var
-        rank = parse_quantized_rank(type_name as int)
-        dim0 = 0 - 1
-        dim1 = 0 - 1
-        stride_bytes = parse_quantized_stride_bytes(type_name as int)
-        align_bytes = parse_quantized_alignment(type_name as int)
-    if rank == 0 and parse_quantized_codec(type_name as int) == Q_CODEC_Q8_0 do rank = 2 end
-    if parse_quantized_codec(type_name as int) == Q_CODEC_Q8_0 do
-        if quantized_field_exists(type_name as int, "stride") do
-            stride_bytes = parse_quantized_field_int(type_name as int, "stride")
-        end
-        if quantized_field_exists(type_name as int, "align") do
-            align_bytes = parse_quantized_field_int(type_name as int, "align")
-        end
-    end
-    if vec_len_rt(shape) > 0 do dim0 = vec_get_rt(shape, 0) as int end
-    if vec_len_rt(shape) > 1 do dim1 = vec_get_rt(shape, 1) as int end
+func mir_quant_meta_from_tid(tid: i64) -> i64:
+    let qdesc = sem_type_quant_meta(tid)
+    if qdesc == 0 do out 0 end
     out mir_quant_meta_new(
-        parse_quantized_codec(type_name as int),
-        parse_quantized_bits(type_name as int),
-        parse_quantized_elem_type(type_name as int) as int,
-        rank,
-        dim0,
-        dim1,
-        parse_quantized_block_bytes(type_name as int),
-        stride_bytes,
-        align_bytes,
-        parse_quantized_byte_length(type_name as int),
-        parse_quantized_byte_offset(type_name as int),
-        parse_quantized_view_length(type_name as int),
-        parse_quantized_read_only_state(type_name as int),
-        parse_quantized_ownership_kind(type_name as int),
-        parse_quantized_lifetime_state(type_name as int),
-        parse_quantized_generation(type_name as int)
+        vec_get_rt(qdesc, 0) as int,
+        vec_get_rt(qdesc, 1) as int,
+        vec_get_rt(qdesc, 2) as int,
+        vec_get_rt(qdesc, 3) as int,
+        vec_get_rt(qdesc, 4) as int,
+        vec_get_rt(qdesc, 5) as int,
+        vec_get_rt(qdesc, 6) as int,
+        vec_get_rt(qdesc, 7) as int,
+        vec_get_rt(qdesc, 8) as int,
+        vec_get_rt(qdesc, 9) as int,
+        vec_get_rt(qdesc, 10) as int,
+        vec_get_rt(qdesc, 11) as int,
+        vec_get_rt(qdesc, 12) as int,
+        vec_get_rt(qdesc, 13) as int,
+        vec_get_rt(qdesc, 14) as int,
+        vec_get_rt(qdesc, 15) as int
     )
 end.
 
-func set_quantized_instr_metadata(ins: MirInstr, type_name: string):
-    let meta = quant_meta_from_type(type_name)
+func set_quantized_instr_metadata_tid(ins: MirInstr, tid: i64):
+    let meta = mir_quant_meta_from_tid(tid)
     if meta == 0 do out ins end
     var legacy_align = mir_quant_meta_align_bytes(meta)
     if legacy_align <= 0 do legacy_align = 8 end
@@ -94,22 +91,6 @@ func set_quantized_instr_metadata(ins: MirInstr, type_name: string):
     mir_instr_set_align(ins, legacy_align)
     mir_instr_set_quant_meta(ins, meta)
     out ins
-end.
-
-func is_user_module(name: string) -> int:
-    let s = name as int
-    if s == 0 do out 0 end
-    let slen = native_read_i64(s, 8) as int
-    if slen == 0 do out 0 end
-    let cstr_ptr = native_read_i64(s, 0) as int
-    if cstr_ptr == 0 do out 0 end
-    if slen == 4 and native_read_u8(cstr_ptr, 0) == 114 and native_read_u8(cstr_ptr, 1) == 111 and native_read_u8(cstr_ptr, 2) == 111 and native_read_u8(cstr_ptr, 3) == 116 do
-        out 0
-    end
-    if slen >= 4 and native_read_u8(cstr_ptr, 0) == 118 and native_read_u8(cstr_ptr, 1) == 105 and native_read_u8(cstr_ptr, 2) == 114 and native_read_u8(cstr_ptr, 3) == 46 do
-        out 0
-    end
-    out 1
 end.
 
 func expr_result(b: MirBuilder, opnd: &MirOperand):
@@ -157,49 +138,50 @@ entity VarMap:
 end.
 
 func var_map_new(name: string, vreg: i64):
-    p = alloc(16)
-    native_write_i64(p, 0, name as i64)
-    native_write_i64(p, 8, vreg)
-    out p as VarMap
+    out VarMap(
+        name: name,
+        vreg: vreg
+    ) as i64
 end.
 
 # Typed accessors — bare vec_get_rt results have no record type.
-func var_map_name(vm: VarMap):
+func var_map_name(vm: &VarMap):
 	out vm.name
 end.
-func var_map_vreg(vm: VarMap):
+func var_map_vreg(vm: &VarMap):
 	out vm.vreg
 end.
 
 
 entity LoopTarget:
 	break_block: i64,
-	continue_block: i64
+	continue_block: i64,
+	arena_depth: i64
 end.
 
 func loop_target_new(break_block: i64, continue_block: i64):
-    p = alloc(24)
-    native_write_i64(p, 0, break_block)
-    native_write_i64(p, 8, continue_block)
     var cur_depth = 0
     if g_arena_mark_stack != 0 do
         cur_depth = vec_len_rt(g_arena_mark_stack)
     end
-    native_write_i64(p, 16, cur_depth)
-    out p
+    out LoopTarget(
+        break_block: break_block,
+        continue_block: continue_block,
+        arena_depth: cur_depth
+    ) as i64
 end.
 
-func loop_target_break_block(lt: LoopTarget):
-    out native_read_i64(lt as i64, 0)
+func loop_target_break_block(lt: &LoopTarget):
+    out lt.break_block
 end.
 
-func loop_target_continue_block(lt: LoopTarget):
-    out native_read_i64(lt as i64, 8)
+func loop_target_continue_block(lt: &LoopTarget):
+    out lt.continue_block
 end.
 
-func loop_target_arena_depth(lt: LoopTarget):
+func loop_target_arena_depth(lt: &LoopTarget):
     if (lt as i64) == 0 do out 0 end
-    out native_read_i64(lt as i64, 16)
+    out lt.arena_depth
 end.
 
 entity MirBuilder:
@@ -263,14 +245,14 @@ var g_ad_grad_value: i64 = 0
 var g_ad_has_dynamic_control: i64 = 0
 
 func ad_graph_reset():
-	g_ad_node_out = vec_new_rt()
-	g_ad_node_left = vec_new_rt()
-	g_ad_node_right = vec_new_rt()
-	g_ad_node_aux = vec_new_rt()
-	g_ad_alias_from = vec_new_rt()
-	g_ad_alias_to = vec_new_rt()
-	g_ad_grad_primal = vec_new_rt()
-	g_ad_grad_value = vec_new_rt()
+	if g_ad_node_out == 0 do g_ad_node_out = vec_new_rt() else vec_clear_rt(g_ad_node_out) end
+	if g_ad_node_left == 0 do g_ad_node_left = vec_new_rt() else vec_clear_rt(g_ad_node_left) end
+	if g_ad_node_right == 0 do g_ad_node_right = vec_new_rt() else vec_clear_rt(g_ad_node_right) end
+	if g_ad_node_aux == 0 do g_ad_node_aux = vec_new_rt() else vec_clear_rt(g_ad_node_aux) end
+	if g_ad_alias_from == 0 do g_ad_alias_from = vec_new_rt() else vec_clear_rt(g_ad_alias_from) end
+	if g_ad_alias_to == 0 do g_ad_alias_to = vec_new_rt() else vec_clear_rt(g_ad_alias_to) end
+	if g_ad_grad_primal == 0 do g_ad_grad_primal = vec_new_rt() else vec_clear_rt(g_ad_grad_primal) end
+	if g_ad_grad_value == 0 do g_ad_grad_value = vec_new_rt() else vec_clear_rt(g_ad_grad_value) end
 	g_ad_has_dynamic_control = 0
 end.
 
@@ -305,18 +287,43 @@ func ad_record_alias(dst_vreg: i64, src_vreg: i64):
 	out 0
 end.
 
-func ad_record_matmul(out_vreg: i64, left_vreg: i64, right_vreg: i64, aux: i64):
+func ad_pack_elemwise_aux(tdesc: int, op_kind: i64) -> i64:
+	let numel = tdesc_numel(tdesc)
+	var is_16bit: i64 = 0
+	var is_32bit: i64 = 0
+	var is_float: i64 = 0
+	let elem_sz = tdesc_elem_size(tdesc)
+	if elem_sz == 4 do
+		is_32bit = 1
+	eif elem_sz == 2 do
+		is_16bit = 1
+	end
+	if tdesc_is_float(tdesc) do
+		is_float = 1
+	end
+	out ((op_kind and 15) shl 55) + (is_16bit shl 51) + (is_32bit shl 49) + (is_float shl 48) + (1 shl 32) + (1 shl 16) + (numel and 65535)
+end.
+
+func ad_record_op(op_kind: i64, out_vreg: i64, left_vreg: i64, right_vreg: i64, aux: i64):
 	if g_lower_ai_mode != 2 do out 0 end
 	g_ad_node_out = vec_push_rt(g_ad_node_out, out_vreg)
 	g_ad_node_left = vec_push_rt(g_ad_node_left, ad_canonical_vreg(left_vreg))
-	g_ad_node_right = vec_push_rt(g_ad_node_right, ad_canonical_vreg(right_vreg))
-	g_ad_node_aux = vec_push_rt(g_ad_node_aux, aux)
+	if right_vreg >= 0 do
+		g_ad_node_right = vec_push_rt(g_ad_node_right, ad_canonical_vreg(right_vreg))
+	else
+		g_ad_node_right = vec_push_rt(g_ad_node_right, 0 - 1)
+	end
+	g_ad_node_aux = vec_push_rt(g_ad_node_aux, aux or ((op_kind and 15) shl 55))
 	out 0
 end.
 
+func ad_record_matmul(out_vreg: i64, left_vreg: i64, right_vreg: i64, aux: i64):
+	out ad_record_op(0, out_vreg, left_vreg, right_vreg, aux)
+end.
+
 func ad_grad_reset():
-	g_ad_grad_primal = vec_new_rt()
-	g_ad_grad_value = vec_new_rt()
+	if g_ad_grad_primal == 0 do g_ad_grad_primal = vec_new_rt() else vec_clear_rt(g_ad_grad_primal) end
+	if g_ad_grad_value == 0 do g_ad_grad_value = vec_new_rt() else vec_clear_rt(g_ad_grad_value) end
 end.
 
 func ad_grad_get(primal_vreg: i64):
@@ -344,6 +351,11 @@ var g_regfield_hash: i64 = 0
 var g_const_names: i64 = 0
 var g_const_values: i64 = 0
 var g_const_hash: i64 = 0
+var g_fn_const_names: i64 = 0
+var g_fn_const_values: i64 = 0
+var g_fn_const_hash: i64 = 0
+# Defaults use the declaration's environment, never caller-local value maps.
+var g_lower_default_depth: i64 = 0
 # Canonical enum layout registry.  Every tagged enum is represented by an
 # 8-byte discriminant slot followed by 8-byte payload slots.  The logical tag
 # is u32; bytes 4..7 are ABI padding, keeping payload offset/alignment at 8.
@@ -380,6 +392,7 @@ var g_current_func_buckets: i64 = 0
 
 var g_func_ast_names: i64 = 0
 var g_func_ast_nodes: i64 = 0
+var g_func_ast_mods: i64 = 0
 var g_func_ast_hash: i64 = 0
 
 
@@ -397,101 +410,18 @@ var g_scoped_field_sizes: i64 = 0
 var g_scoped_field_signed: i64 = 0
 var g_scoped_field_is_nested: i64 = 0
 
-var g_var_type_hash: i64 = 0
-var g_var_type_names: i64 = 0
-var g_var_type_values: i64 = 0
-var g_var_tdesc_values: i64 = 0
-var g_program_var_type_hash: i64 = 0
-var g_program_var_type_names: i64 = 0
-var g_program_var_type_values: i64 = 0
 var g_dict_var_hash: i64 = 0
 var g_dict_var_names: i64 = 0
 
 var g_current_entity_name: i64 = 0
 
 func reset_var_type_scope():
-    g_var_type_names = vec_new_rt()
-    g_var_type_values = vec_new_rt()
-    g_var_tdesc_values = vec_new_rt()
-    g_var_type_hash = hash_table_new()
-    g_dict_var_names = vec_new_rt()
-    g_dict_var_hash = hash_table_new()
-    if g_program_var_type_names != 0 do
-        var i = 0
-        when i < vec_len_rt(g_program_var_type_names) loop
-            set_var_type(
-                vec_get_rt(g_program_var_type_names, i) as string,
-                vec_get_rt(g_program_var_type_values, i) as string
-            )
-            i = i + 1
-        end
-    end
-end.
-
-# Record a variable's type name together with its structured tensor descriptor
-# (0 when the type is not a tensor).  Consumers of tensor shape/element data read
-# the descriptor through get_var_tdesc; the name is kept for non-tensor logic.
-func set_var_type_desc(var_name: &string, type_name: &string, tdesc: int):
-    if g_var_type_hash != 0 and var_name != 0 and type_name != 0 do
-        idx = hash_table_lookup(g_var_type_hash, g_var_type_names, var_name)
-        if idx >= 0 do
-            vec_set_rt(g_var_type_values, idx, type_name as i64)
-            vec_set_rt(g_var_tdesc_values, idx, tdesc as i64)
-        else
-            idx = vec_len_rt(g_var_type_names)
-            g_var_type_names = vec_push_rt(g_var_type_names, var_name as i64)
-            g_var_type_values = vec_push_rt(g_var_type_values, type_name as i64)
-            g_var_tdesc_values = vec_push_rt(g_var_tdesc_values, tdesc as i64)
-            hash_table_insert(g_var_type_hash, g_var_type_names, var_name, idx)
-        end
-    end
-end.
-
-# Record a variable's type name. For non-tensor or unannotated variables,
-# descriptor defaults to 0.
-func set_var_type(var_name: &string, type_name: &string):
-    if type_name != 0 do
-        set_var_type_desc(var_name, type_name, 0)
-    end
-end.
-
-func get_var_tdesc(var_name: &string) -> int:
-    if g_var_type_hash != 0 and var_name != 0 do
-        idx = hash_table_lookup(g_var_type_hash, g_var_type_names, var_name)
-        if idx >= 0 do
-            out vec_get_rt(g_var_tdesc_values, idx) as int
-        end
-    end
-    out 0
-end.
-
-func set_program_var_type(var_name: &string, type_name: &string):
-    if g_program_var_type_hash != 0 and var_name != 0 and type_name != 0 do
-        idx = hash_table_lookup(g_program_var_type_hash, g_program_var_type_names, var_name)
-        if idx >= 0 do
-            vec_set_rt(g_program_var_type_values, idx, type_name as i64)
-        else
-            idx = vec_len_rt(g_program_var_type_names)
-            g_program_var_type_names = vec_push_rt(g_program_var_type_names, var_name as i64)
-            g_program_var_type_values = vec_push_rt(g_program_var_type_values, type_name as i64)
-            hash_table_insert(g_program_var_type_hash, g_program_var_type_names, var_name, idx)
-        end
-        set_var_type(var_name, type_name)
-    end
-end.
-
-func get_var_type(var_name: &string):
-    if g_var_type_hash != 0 and var_name != 0 do
-        idx = hash_table_lookup(g_var_type_hash, g_var_type_names, var_name)
-        if idx >= 0 do
-            out vec_get_rt(g_var_type_values, idx) as string
-        end
-    end
-    out 0
+    if g_dict_var_hash == 0 do g_dict_var_hash = hash_table_new() eif g_dict_var_names != 0 & vec_len_rt(g_dict_var_names) > 0 do hash_table_clear(g_dict_var_hash) end
+    if g_dict_var_names == 0 do g_dict_var_names = vec_new_rt() else vec_clear_rt(g_dict_var_names) end
 end.
 
 func mark_dict_var(var_name: &string):
-    if g_dict_var_hash != 0 and var_name != 0 do
+    if g_dict_var_hash != 0 & var_name != 0 do
         if hash_table_lookup(g_dict_var_hash, g_dict_var_names, var_name) < 0 do
             idx = vec_len_rt(g_dict_var_names)
             g_dict_var_names = vec_push_rt(g_dict_var_names, var_name as i64)
@@ -501,7 +431,7 @@ func mark_dict_var(var_name: &string):
 end.
 
 func is_known_dict_var(var_name: &string):
-    if g_dict_var_hash != 0 and var_name != 0 do
+    if g_dict_var_hash != 0 & var_name != 0 do
         if hash_table_lookup(g_dict_var_hash, g_dict_var_names, var_name) >= 0 do out 1 end
     end
     out 0
@@ -509,38 +439,41 @@ end.
 
 
 func name_hash_256(name: &string):
-    n = fat_str_len(name as int) as i64
-    h = n * 17
-    var i = 0
-    when i < n loop
-        h = h * 131 + (fat_str_byte_at(name as int, i) as i64)
-        i = i + 1
-    end
-    if h < 0 do h = 0 - h end
-    out h mod 256
+    out ast_hash_name(name)
 end.
 
 func hash_table_new():
-    tab = vec_new_rt()
+    out vec_new_zeroed_rt(AST_HASH_BUCKETS)
+end.
+
+func hash_table_clear(hash_tab: i64):
+    if hash_tab == 0 do out 0 end
+    let n = vec_len_rt(hash_tab)
     var i = 0
-    when i < 256 loop
-        tab = vec_push_rt(tab, 0)
+    when i < n loop
+        let bucket = vec_get_rt(hash_tab, i)
+        if bucket != 0 do
+            vec_clear_rt(bucket)
+        end
         i = i + 1
     end
-    out tab
+    out 0
 end.
 
 func hash_table_lookup(hash_tab: i64, names: i64, name: &string):
-    if hash_tab == 0 or names == 0 do out 0 - 1 end
+    if hash_tab == 0 || names == 0 do out 0 - 1 end
     bid = name_hash_256(name)
     bucket = vec_get_rt(hash_tab, bid)
     if bucket == 0 do out 0 - 1 end
+    let names_len = vec_len_rt(names)
     n = vec_len_rt(bucket)
     var i = 0
     when i < n loop
         idx = vec_get_rt(bucket, i)
-        if fat_str_eq(vec_get_rt(names, idx) as string, name as string) == 1 do
-            out idx
+        if idx >= 0 & idx < names_len do
+            if fat_str_eq(vec_get_rt(names, idx) as string, name as string) == 1 do
+                out idx
+            end
         end
         i = i + 1
     end
@@ -556,24 +489,36 @@ func hash_table_insert(hash_tab: i64, names: i64, name: &string, idx: i64):
     end
     bucket = vec_push_rt(bucket, idx)
     vec_set_rt(hash_tab, bid, bucket)
+    if hash_tab == g_const_hash & g_const_suffix_hash != 0 do
+        suffix_hash_insert(g_const_suffix_hash, name, idx)
+    eif hash_tab == g_lower_global_hash & g_lower_global_suffix_hash != 0 do
+        suffix_hash_insert(g_lower_global_suffix_hash, name, idx)
+    eif hash_tab == g_func_ast_hash do
+        if g_func_ast_suffix_hash != 0 do
+            suffix_hash_insert(g_func_ast_suffix_hash, name, idx)
+        end
+        if g_func_ast_node_hash != 0 & g_func_ast_nodes != 0 & idx >= 0 & idx < vec_len_rt(g_func_ast_nodes) do
+            ast_node_hash_insert(g_func_ast_node_hash, vec_get_rt(g_func_ast_nodes, idx), idx)
+        end
+    end
     out 0
 end.
 
 func lookup_cached_name(names: i64, name: &string):
     if names == 0 do out 0 - 1 end
-    if names == g_field_names and g_field_hash != 0 do
+    if names == g_field_names & g_field_hash != 0 do
         out hash_table_lookup(g_field_hash, names, name)
     end
-    if names == g_scoped_field_names and g_scoped_field_hash != 0 do
+    if names == g_scoped_field_names & g_scoped_field_hash != 0 do
         out hash_table_lookup(g_scoped_field_hash, names, name)
     end
-    if names == g_entity_names and g_entity_hash != 0 do
+    if names == g_entity_names & g_entity_hash != 0 do
         out hash_table_lookup(g_entity_hash, names, name)
     end
-    if names == g_import_aliases and g_import_hash != 0 do
+    if names == g_import_aliases & g_import_hash != 0 do
         out hash_table_lookup(g_import_hash, names, name)
     end
-    if names == g_register_field_names and g_regfield_hash != 0 do
+    if names == g_register_field_names & g_regfield_hash != 0 do
         out hash_table_lookup(g_regfield_hash, names, name)
     end
     n = vec_len_rt(names)
@@ -587,9 +532,9 @@ end.
 
 
 func is_packed_entity(type_name: &string):
-    if g_entity_hash != 0 and type_name != 0 and fat_str_len(type_name as string) > 0 do
+    if g_entity_hash != 0 & type_name != 0 & fat_str_len(type_name as string) > 0 do
         var idx = hash_table_lookup(g_entity_hash, g_entity_names, type_name)
-        if idx >= 0 and idx < vec_len_rt(g_entity_is_packed) do
+        if idx >= 0 & idx < vec_len_rt(g_entity_is_packed) do
             out vec_get_rt(g_entity_is_packed, idx) == 1
         end
     end
@@ -597,13 +542,13 @@ func is_packed_entity(type_name: &string):
 end.
 
 func get_mold_or_register_backing_type(type_name: string):
-    if g_entity_hash != 0 and type_name != 0 and fat_str_len(type_name) > 0 do
+    if g_entity_hash != 0 & type_name != 0 & fat_str_len(type_name) > 0 do
         var idx = hash_table_lookup(g_entity_hash, g_entity_names, type_name)
-        if idx >= 0 and idx < vec_len_rt(g_entity_nodes) do
+        if idx >= 0 & idx < vec_len_rt(g_entity_nodes) do
             var node = vec_get_rt(g_entity_nodes, idx) as AstNode
-            if node != 0 and ast_node_type_of(node) == AstType.RegisterDef do
+            if node != 0 & ast_node_type_of(node) == AstType.RegisterDef do
                 var btype = ast_node_name2(node)
-                if btype != 0 and fat_str_len(btype) > 0 do
+                if btype != 0 & fat_str_len(btype) > 0 do
                     out btype
                 end
             end
@@ -613,30 +558,30 @@ func get_mold_or_register_backing_type(type_name: string):
 end.
 
 func is_signed_type(t: string):
-    if t == 0 or fat_str_len(t) == 0 do out 0 end
-    if fat_cstr_eq(t, "i8") == 1 or fat_cstr_eq(t, "i16") == 1 or fat_cstr_eq(t, "i32") == 1 or fat_cstr_eq(t, "i64") == 1 do
+    if t == 0 || fat_str_len(t) == 0 do out 0 end
+    if fat_cstr_eq(t, "i8") == 1 || fat_cstr_eq(t, "i16") == 1 || fat_cstr_eq(t, "i32") == 1 || fat_cstr_eq(t, "i64") == 1 do
         out 1
     end
     out 0
 end.
 
 func get_type_byte_size(type_name: string):
-    if type_name == 0 or fat_str_len(type_name) == 0 do out 8 end
-    if fat_cstr_eq(type_name, "u8") == 1 or fat_cstr_eq(type_name, "i8") == 1 or fat_cstr_eq(type_name, "bool") == 1 do
+    if type_name == 0 || fat_str_len(type_name) == 0 do out 8 end
+    if fat_cstr_eq(type_name, "u8") == 1 || fat_cstr_eq(type_name, "i8") == 1 || fat_cstr_eq(type_name, "bool") == 1 do
         out 1
     end
-    if fat_cstr_eq(type_name, "u16") == 1 or fat_cstr_eq(type_name, "i16") == 1 do
+    if fat_cstr_eq(type_name, "u16") == 1 || fat_cstr_eq(type_name, "i16") == 1 do
         out 2
     end
-    if fat_cstr_eq(type_name, "u32") == 1 or fat_cstr_eq(type_name, "i32") == 1 do
+    if fat_cstr_eq(type_name, "u32") == 1 || fat_cstr_eq(type_name, "i32") == 1 do
         out 4
     end
-    if fat_cstr_eq(type_name, "u64") == 1 or fat_cstr_eq(type_name, "i64") == 1 or fat_cstr_eq(type_name, "int") == 1 or fat_cstr_eq(type_name, "float") == 1 or fat_cstr_eq(type_name, "ptr") == 1 or fat_cstr_eq(type_name, "usize") == 1 or fat_cstr_eq(type_name, "isize") == 1 do
+    if fat_cstr_eq(type_name, "u64") == 1 || fat_cstr_eq(type_name, "i64") == 1 || fat_cstr_eq(type_name, "int") == 1 || fat_cstr_eq(type_name, "float") == 1 || fat_cstr_eq(type_name, "ptr") == 1 || fat_cstr_eq(type_name, "usize") == 1 || fat_cstr_eq(type_name, "isize") == 1 do
         out 8
     end
     if g_entity_hash != 0 do
         var idx = hash_table_lookup(g_entity_hash, g_entity_names, type_name)
-        if idx >= 0 and idx < vec_len_rt(g_entity_sizes) do
+        if idx >= 0 & idx < vec_len_rt(g_entity_sizes) do
             var sz = vec_get_rt(g_entity_sizes, idx)
             if sz > 0 do out sz end
         end
@@ -661,7 +606,7 @@ func eval_const_expr(node: &AstNode):
         # Float constants travel through the integer MIR immediate lane as their
         # IEEE-754 payload. `int_val` is a distinct AST field and is zero for a
         # float token, so using it silently rewrites every float const to 0.0.
-        out native_read_i64(node as i64, 48)
+        out node.float_val
     end
     if nt == AstType.UnaryMinus do
         if ast_node_child_count(node) > 0 do
@@ -680,7 +625,7 @@ func eval_const_expr(node: &AstNode):
         if fat_cstr_eq(cname, "null") == 1 do out 0 end
         if fat_cstr_eq(cname, "void") == 1 do out 0 end
         if g_const_hash > 0 do
-            c_idx = hash_table_lookup(g_const_hash, g_const_names, cname)
+            c_idx = const_lookup_index(cname)
             if c_idx >= 0 do
                 out vec_get_rt(g_const_values, c_idx)
             end
@@ -689,11 +634,10 @@ func eval_const_expr(node: &AstNode):
     end
     if nt == AstType.FieldAccess do
         if ast_node_child_count(node) > 0 do
-            base = ast_node_child(node, 0)
+            let base = ast_node_child(node, 0)
             if ast_node_type_of(base) == AstType.Identifier do
-                key = fat_str_concat(fat_str_concat(ast_node_name(base), fat_str_new(".")), ast_node_name(node))
                 if g_const_hash > 0 do
-                    c_idx = hash_table_lookup(g_const_hash, g_const_names, key)
+                    let c_idx = hash_table_lookup_qualified(g_const_hash, g_const_names, ast_node_name(base), ast_node_name(node))
                     if c_idx >= 0 do
                         out vec_get_rt(g_const_values, c_idx)
                     end
@@ -703,16 +647,15 @@ func eval_const_expr(node: &AstNode):
         out 0
     end
     if nt == AstType.EnumAccess do
-        key = fat_str_concat(fat_str_concat(ast_node_name(node), fat_str_new(".")), ast_node_name2(node))
         if g_const_hash > 0 do
-            c_idx = hash_table_lookup(g_const_hash, g_const_names, key)
+            let c_idx = hash_table_lookup_qualified(g_const_hash, g_const_names, ast_node_name(node), ast_node_name2(node))
             if c_idx >= 0 do
                 out vec_get_rt(g_const_values, c_idx)
             end
         end
         out 0
     end
-    if nt == AstType.BinOp or nt == AstType.Compare do
+    if nt == AstType.BinOp || nt == AstType.Compare do
         if ast_node_child_count(node) >= 2 do
             lval = eval_const_expr(ast_node_child(node, 0))
             rval = eval_const_expr(ast_node_child(node, 1))
@@ -728,8 +671,8 @@ func eval_const_expr(node: &AstNode):
                 if rval != 0 do out lval mod rval end
                 out 0
             end
-            if op == OpType.OrOp or op == OpType.Lor do out lval or rval end
-            if op == OpType.AndOp or op == OpType.Land do out lval and rval end
+            if op == OpType.OrOp || op == OpType.Lor do out lval or rval end
+            if op == OpType.AndOp || op == OpType.Land do out lval and rval end
             if op == OpType.XorOp do out lval xor rval end
             if op == OpType.ShlOp do out lval shl rval end
             if op == OpType.ShrOp do out lval shr rval end
@@ -741,6 +684,11 @@ end.
 
 
 func set_global_prog_ast(ast: &AstNode):
+    g_arena_scan_memo = 0
+    g_arena_scan_memo_nodes = 0
+    g_arena_scan_memo_depths = 0
+    g_arena_scan_memo_mods = 0
+    g_arena_scan_memo_results = 0
     g_entity_names = vec_new_rt()
     g_import_aliases = vec_new_rt()
     g_import_targets = vec_new_rt()
@@ -764,6 +712,7 @@ func set_global_prog_ast(ast: &AstNode):
     g_const_names = vec_new_rt()
     g_const_values = vec_new_rt()
     g_const_hash = hash_table_new()
+    g_const_suffix_hash = hash_table_new()
 
     g_enum_names = vec_new_rt()
     g_enum_nodes = vec_new_rt()
@@ -792,15 +741,15 @@ func set_global_prog_ast(ast: &AstNode):
 
     g_func_ast_names = vec_new_rt()
     g_func_ast_nodes = vec_new_rt()
+    g_func_ast_mods = vec_new_rt()
     g_func_ast_hash = hash_table_new()
+    g_func_ast_suffix_hash = hash_table_new()
+    g_func_ast_node_hash = vec_new_zeroed_rt(AST_NODE_HASH_BUCKETS)
 
     g_entity_is_packed = vec_new_rt()
     g_entity_sizes = vec_new_rt()
     g_entity_nodes = vec_new_rt()
 
-    g_program_var_type_names = vec_new_rt()
-    g_program_var_type_values = vec_new_rt()
-    g_program_var_type_hash = hash_table_new()
     reset_var_type_scope()
 
     g_current_entity_name = 0
@@ -810,6 +759,7 @@ func set_global_prog_ast(ast: &AstNode):
     g_lower_global_names = vec_new_rt()
     g_lower_global_values = vec_new_rt()
     g_lower_global_hash = hash_table_new()
+    g_lower_global_suffix_hash = hash_table_new()
     g_lower_global_init_nodes = vec_new_rt()
 
     var cur_module = fat_str_new("")
@@ -826,19 +776,21 @@ func set_global_prog_ast(ast: &AstNode):
         if child_type == AstType.FuncDef do
             fn_name = ast_node_name(child)
             var canonical_name = fn_name
-            if is_user_module(cur_module) == 1 and fat_cstr_eq(fn_name, "main") == 0 do
+            if is_isolated_module(cur_module) == 1 & fat_cstr_eq(fn_name, "main") == 0 do
                 canonical_name = fat_str_concat(fat_str_concat(cur_module, fat_str_new(".")), fn_name)
             end
             if hash_table_lookup(g_func_ast_hash, g_func_ast_names, canonical_name) < 0 do
                 fn_idx = vec_len_rt(g_func_ast_names)
                 g_func_ast_names = vec_push_rt(g_func_ast_names, canonical_name as i64)
                 g_func_ast_nodes = vec_push_rt(g_func_ast_nodes, child as i64)
+                g_func_ast_mods = vec_push_rt(g_func_ast_mods, cur_module as i64)
                 hash_table_insert(g_func_ast_hash, g_func_ast_names, canonical_name, fn_idx)
             end
-            if is_user_module(cur_module) == 0 and hash_table_lookup(g_func_ast_hash, g_func_ast_names, fn_name) < 0 do
+            if is_isolated_module(cur_module) == 0 & hash_table_lookup(g_func_ast_hash, g_func_ast_names, fn_name) < 0 do
                 fn_idx = vec_len_rt(g_func_ast_names)
                 g_func_ast_names = vec_push_rt(g_func_ast_names, fn_name as i64)
                 g_func_ast_nodes = vec_push_rt(g_func_ast_nodes, child as i64)
+                g_func_ast_mods = vec_push_rt(g_func_ast_mods, cur_module as i64)
                 hash_table_insert(g_func_ast_hash, g_func_ast_names, fn_name, fn_idx)
             end
         end
@@ -910,7 +862,7 @@ func set_global_prog_ast(ast: &AstNode):
                     g_const_values = vec_push_rt(g_const_values, vval)
                     hash_table_insert(g_const_hash, g_const_names, key, idx)
                 end
-                if is_user_module(cur_module) == 1 do
+                if is_isolated_module(cur_module) == 1 do
                     let qual_vkey = fat_str_concat(fat_str_concat(cur_module, dot_str), key)
                     if hash_table_lookup(g_const_hash, g_const_names, qual_vkey) < 0 do
                         let qidx2 = vec_len_rt(g_const_names)
@@ -925,21 +877,25 @@ func set_global_prog_ast(ast: &AstNode):
         if child_type == AstType.ConstDecl do
             const_name = ast_node_name(child)
             if ast_node_child_count(child) > 0 do
+                let prev_const_mod = g_ast_to_mir_cur_module
+                g_ast_to_mir_cur_module = cur_module
                 init_expr = ast_node_child(child, 0)
                 val = eval_const_expr(init_expr)
-                if hash_table_lookup(g_const_hash, g_const_names, const_name) < 0 do
-                    idx = vec_len_rt(g_const_names)
-                    g_const_names = vec_push_rt(g_const_names, const_name as i64)
-                    g_const_values = vec_push_rt(g_const_values, val)
-                    hash_table_insert(g_const_hash, g_const_names, const_name, idx)
-                end
-                if is_user_module(cur_module) == 1 do
+                g_ast_to_mir_cur_module = prev_const_mod
+                if is_isolated_module(cur_module) == 1 do
                     let qual_const = fat_str_concat(fat_str_concat(cur_module, fat_str_new(".")), const_name)
                     if hash_table_lookup(g_const_hash, g_const_names, qual_const) < 0 do
                         let qidx = vec_len_rt(g_const_names)
                         g_const_names = vec_push_rt(g_const_names, qual_const as i64)
                         g_const_values = vec_push_rt(g_const_values, val)
                         hash_table_insert(g_const_hash, g_const_names, qual_const, qidx)
+                    end
+                else
+                    if hash_table_lookup(g_const_hash, g_const_names, const_name) < 0 do
+                        idx = vec_len_rt(g_const_names)
+                        g_const_names = vec_push_rt(g_const_names, const_name as i64)
+                        g_const_values = vec_push_rt(g_const_values, val)
+                        hash_table_insert(g_const_hash, g_const_names, const_name, idx)
                     end
                 end
             end
@@ -951,15 +907,19 @@ func set_global_prog_ast(ast: &AstNode):
                 if ast_node_child_count(child) > 0 do
                     val = eval_const_expr(ast_node_child(child, 0))
                 end
-                if hash_table_lookup(g_const_hash, g_const_names, const_name) < 0 do
+                var bconst_name = const_name
+                if is_isolated_module(cur_module) == 1 do
+                    bconst_name = fat_str_concat(fat_str_concat(cur_module, fat_str_new(".")), const_name)
+                end
+                if hash_table_lookup(g_const_hash, g_const_names, bconst_name) < 0 do
                     idx = vec_len_rt(g_const_names)
-                    g_const_names = vec_push_rt(g_const_names, const_name as i64)
+                    g_const_names = vec_push_rt(g_const_names, bconst_name as i64)
                     g_const_values = vec_push_rt(g_const_values, val)
-                    hash_table_insert(g_const_hash, g_const_names, const_name, idx)
+                    hash_table_insert(g_const_hash, g_const_names, bconst_name, idx)
                 end
             end
         end
-        if child_type == AstType.EntityDef or child_type == AstType.PackedDef or child_type == AstType.RegisterDef do
+        if child_type == AstType.EntityDef || child_type == AstType.PackedDef || child_type == AstType.RegisterDef do
             entity_name = ast_node_name(child)
             var is_packed = 0
             if child_type == AstType.PackedDef do is_packed = 1 end
@@ -978,7 +938,7 @@ func set_global_prog_ast(ast: &AstNode):
                 g_entity_nodes = vec_push_rt(g_entity_nodes, child as i64)
                 hash_table_insert(g_entity_hash, g_entity_names, entity_name, idx)
             end
-            if is_user_module(cur_module) == 1 do
+            if is_isolated_module(cur_module) == 1 do
                 let qual_ent = fat_str_concat(fat_str_concat(cur_module, fat_str_new(".")), entity_name)
                 if hash_table_lookup(g_entity_hash, g_entity_names, qual_ent) < 0 do
                     let qe_idx = vec_len_rt(g_entity_names)
@@ -1015,6 +975,7 @@ func set_global_prog_ast(ast: &AstNode):
                         fn_idx = vec_len_rt(g_func_ast_names)
                         g_func_ast_names = vec_push_rt(g_func_ast_names, method_key as i64)
                         g_func_ast_nodes = vec_push_rt(g_func_ast_nodes, field as i64)
+                        g_func_ast_mods = vec_push_rt(g_func_ast_mods, cur_module as i64)
                         hash_table_insert(g_func_ast_hash, g_func_ast_names, method_key, fn_idx)
                     end
                 else
@@ -1034,10 +995,8 @@ func set_global_prog_ast(ast: &AstNode):
                         g_scoped_field_is_nested = vec_push_rt(g_scoped_field_is_nested, 0)
                         hash_table_insert(g_scoped_field_hash, g_scoped_field_names, scoped_key, idx_s)
                     end
-                    field_t = ast_node_name2(field)
-                    if field_t != 0 and fat_str_len(field_t) > 0 do
-                        set_program_var_type(field_name, field_t)
-                    end
+                    # Entity field types stay scoped in g_scoped_field_types ("Entity.field")
+                    # and must never leak into g_program_var_type_names (VIRC-ISS-0119).
                     if hash_table_lookup(g_field_hash, g_field_names, field_name) < 0 do
                         idx = vec_len_rt(g_field_names)
                         g_field_names = vec_push_rt(g_field_names, field_name as i64)
@@ -1081,19 +1040,34 @@ func set_global_prog_ast(ast: &AstNode):
     end
 
     global_n = ast_node_child_count(ast)
+    var g_cur_mod = fat_str_new("")
     var global_i = 0
     when global_i < global_n loop
         global_node = ast_node_child(ast, global_i)
         g_node_type = ast_node_type_of(global_node)
-        if g_node_type == AstType.VarDecl or g_node_type == AstType.ReactiveDecl or g_node_type == AstType.MorphDecl do
-            global_name = ast_node_name(global_node)
+        if g_node_type == AstType.ModuleStmt do
+            if fat_str_len(ast_node_name(global_node)) > 0 do
+                g_cur_mod = ast_node_name(global_node)
+            end
+        end
+        if g_node_type == AstType.VarDecl || g_node_type == AstType.ReactiveDecl || g_node_type == AstType.MorphDecl || g_node_type == AstType.PortDecl do
+            var global_name = ast_node_name(global_node)
+            if is_isolated_module(g_cur_mod) == 1 do
+                global_name = fat_str_concat(fat_str_concat(g_cur_mod, fat_str_new(".")), global_name)
+            end
             if hash_table_lookup(g_lower_global_hash, g_lower_global_names, global_name) < 0 do
                 global_slot = vec_len_rt(g_lower_global_names)
                 global_value = 0
                 init_node = 0
-                if ast_node_child_count(global_node) > 0 do
+                if g_node_type == AstType.PortDecl do
+                    init_node = global_node as i64
+                    global_value = ast_node_int_val(global_node)
+                eif ast_node_child_count(global_node) > 0 do
                     init_node = ast_node_child(global_node, 0) as i64
+                    let prev_g_mod = g_ast_to_mir_cur_module
+                    g_ast_to_mir_cur_module = g_cur_mod
                     global_value = eval_const_expr(ast_node_child(global_node, 0))
+                    g_ast_to_mir_cur_module = prev_g_mod
                 end
                 g_lower_global_names = vec_push_rt(g_lower_global_names, global_name as i64)
                 g_lower_global_values = vec_push_rt(g_lower_global_values, global_value)
@@ -1106,66 +1080,200 @@ func set_global_prog_ast(ast: &AstNode):
     g_prog_ast = ast
 end.
 
-func global_slot_lookup(name: string):
+func lookup_sel_barrel_index(hash_tbl: i64, names_vec: i64, sel_t: &string) -> int:
+    if hash_tbl == 0 || fat_str_len(sel_t) == 0 do out -1 end
+    let direct = hash_table_lookup(hash_tbl, names_vec, sel_t)
+    if direct >= 0 do out direct end
+    let sel_len = fat_str_len(sel_t)
+    var sel_dot = -1
+    var sdi = 0
+    when sdi < sel_len loop
+        if fat_str_byte_at(sel_t as int, sdi) == 46 do sel_dot = sdi end
+        sdi = sdi + 1
+    end
+    if sel_dot > 0 & sel_dot + 1 < sel_len do
+        var found_sub = 0 - 1
+        arena:
+            let sel_mod = fat_str_slice_arena(sel_t as i64, 0, sel_dot)
+            let sel_sym = fat_str_slice_arena(sel_t as i64, sel_dot + 1, sel_len - (sel_dot + 1))
+            var sii = 0
+            let sii_bk = include_module_consumer_bucket(sel_mod)
+            let sii_bn = include_module_bucket_count(sii_bk)
+            when sii < sii_bn loop
+                let sii_ix = vec_get_rt(sii_bk, sii) as int
+                if fat_str_eq(include_module_visible_consumer(sii_ix), sel_mod) == 1 do
+                    let sub_i = hash_table_lookup_qualified(hash_tbl, names_vec, include_module_visible_target(sii_ix), sel_sym)
+                    if sub_i >= 0 do
+                        found_sub = sub_i
+                        break
+                    end
+                end
+                sii = sii + 1
+            end
+        end
+        if found_sub >= 0 do out found_sub end
+    end
+    out -1
+end.
+
+func const_lookup_index(name: string) -> int:
+    if g_const_hash == 0 || fat_str_len(name) == 0 do out -1 end
+    let sel_t = selective_import_resolve(g_ast_to_mir_cur_module, name)
+    if fat_str_len(sel_t) > 0 do
+        let si = lookup_sel_barrel_index(g_const_hash, g_const_names, sel_t)
+        if si >= 0 do out si end
+    end
+    if is_isolated_module(g_ast_to_mir_cur_module) == 1 do
+        let mi = hash_table_lookup_qualified(g_const_hash, g_const_names, g_ast_to_mir_cur_module, name)
+        if mi >= 0 do out mi end
+    end
+    let ri = hash_table_lookup(g_const_hash, g_const_names, name)
+    if ri >= 0 do out ri end
+    if include_module_visible_count() > 0 do
+        let cur_scope = normalize_module_scope(g_ast_to_mir_cur_module)
+        let ci = suffix_hash_find_visible(g_const_suffix_hash, g_const_names, cur_scope, name, 0)
+        if ci >= 0 do out ci end
+    end
+    out -1
+end.
+
+func global_slot_lookup_exact(name: string):
+    if g_lower_global_hash == 0 || fat_str_len(name) == 0 do out -1 end
     out hash_table_lookup(g_lower_global_hash, g_lower_global_names, name)
 end.
 
+func global_slot_lookup(name: string):
+    if g_lower_global_hash == 0 || fat_str_len(name) == 0 do out -1 end
+    let sel_t = selective_import_resolve(g_ast_to_mir_cur_module, name)
+    if fat_str_len(sel_t) > 0 do
+        let si = lookup_sel_barrel_index(g_lower_global_hash, g_lower_global_names, sel_t)
+        if si >= 0 do out si end
+    end
+    if is_isolated_module(g_ast_to_mir_cur_module) == 1 do
+        let mi = hash_table_lookup_qualified(g_lower_global_hash, g_lower_global_names, g_ast_to_mir_cur_module, name)
+        if mi >= 0 do out mi end
+    end
+    let ri = hash_table_lookup(g_lower_global_hash, g_lower_global_names, name)
+    if ri >= 0 do out ri end
+    if include_module_visible_count() > 0 do
+        let cur_scope = normalize_module_scope(g_ast_to_mir_cur_module)
+        let gi = suffix_hash_find_visible(g_lower_global_suffix_hash, g_lower_global_names, cur_scope, name, 0)
+        if gi >= 0 do out gi end
+    end
+    out -1
+end.
+
+func find_func_ast_mod_by_node(fn_node: &AstNode) -> string:
+    if (fn_node as i64) == 0 || g_func_ast_nodes == 0 || g_func_ast_mods == 0 do out fat_str_new("") end
+    if g_func_ast_node_hash != 0 do
+        let hit = ast_node_hash_lookup(g_func_ast_node_hash, g_func_ast_nodes, fn_node as i64)
+        if hit >= 0 do
+            out vec_get_rt(g_func_ast_mods, hit) as string
+        end
+    end
+    let n = vec_len_rt(g_func_ast_nodes)
+    var i = 0
+    when i < n loop
+        if vec_get_rt(g_func_ast_nodes, i) == (fn_node as i64) do
+            out vec_get_rt(g_func_ast_mods, i) as string
+        end
+        i = i + 1
+    end
+    out fat_str_new("")
+end.
+
+func find_func_ast_mod(fn_name: &string) -> string:
+    if g_func_ast_hash != 0 & g_func_ast_mods != 0 & fn_name != 0 do
+        let sel_t = selective_import_resolve(g_ast_to_mir_cur_module, fn_name as string)
+        if fat_str_len(sel_t) > 0 do
+            let idx_sel = lookup_sel_barrel_index(g_func_ast_hash, g_func_ast_names, sel_t)
+            if idx_sel >= 0 do
+                out vec_get_rt(g_func_ast_mods, idx_sel) as string
+            end
+        end
+        if is_isolated_module(g_ast_to_mir_cur_module) == 1 do
+            let idx_mod = hash_table_lookup_qualified(g_func_ast_hash, g_func_ast_names, g_ast_to_mir_cur_module, fn_name)
+            if idx_mod >= 0 do
+                out vec_get_rt(g_func_ast_mods, idx_mod) as string
+            end
+        end
+        let idx = hash_table_lookup(g_func_ast_hash, g_func_ast_names, fn_name)
+        if idx >= 0 do
+            out vec_get_rt(g_func_ast_mods, idx) as string
+        end
+        let alias_idx = lookup_cached_name(g_import_aliases, fn_name as string)
+        if alias_idx >= 0 do
+            let alias_target = vec_get_rt(g_import_targets, alias_idx) as string
+            let idx_alias = hash_table_lookup(g_func_ast_hash, g_func_ast_names, alias_target)
+            if idx_alias >= 0 do
+                out vec_get_rt(g_func_ast_mods, idx_alias) as string
+            end
+        end
+        if include_module_visible_count() > 0 do
+            let cur_scope = normalize_module_scope(g_ast_to_mir_cur_module)
+            let cidx = suffix_hash_find_visible(g_func_ast_suffix_hash, g_func_ast_names, cur_scope, fn_name, 0)
+            if cidx >= 0 do
+                out vec_get_rt(g_func_ast_mods, cidx) as string
+            end
+        end
+    end
+    out fat_str_new("")
+end.
+
 func find_func_ast(fn_name: &string):
-    if g_func_ast_hash != 0 and fn_name != 0 do
+    if g_func_ast_hash != 0 & fn_name != 0 do
+        let sel_t = selective_import_resolve(g_ast_to_mir_cur_module, fn_name as string)
+        if fat_str_len(sel_t) > 0 do
+            let idx_sel = lookup_sel_barrel_index(g_func_ast_hash, g_func_ast_names, sel_t)
+            if idx_sel >= 0 do
+                out vec_get_rt(g_func_ast_nodes, idx_sel) as AstNode
+            end
+            if ffi_import_find(sel_t) >= 0 do
+                out 0 as AstNode
+            end
+        end
+        if is_isolated_module(g_ast_to_mir_cur_module) == 1 do
+            let idx_mod = hash_table_lookup_qualified(g_func_ast_hash, g_func_ast_names, g_ast_to_mir_cur_module, fn_name)
+            if idx_mod >= 0 do
+                out vec_get_rt(g_func_ast_nodes, idx_mod) as AstNode
+            end
+            if ffi_import_count() > 0 do
+                var is_mod_ffi = 0
+                arena:
+                    let mod_fn = fat_str_concat_arena(fat_str_concat_arena(g_ast_to_mir_cur_module as i64, fat_str_new_arena(".") as i64), fn_name as i64)
+                    if ffi_import_find(mod_fn as string) >= 0 do
+                        is_mod_ffi = 1
+                    end
+                end
+                if is_mod_ffi == 1 do
+                    out 0 as AstNode
+                end
+            end
+        end
         let idx = hash_table_lookup(g_func_ast_hash, g_func_ast_names, fn_name)
         if idx >= 0 do
             out vec_get_rt(g_func_ast_nodes, idx) as AstNode
         end
-        if is_user_module(g_ast_to_mir_cur_module) == 1 do
-            let mod_fn = fat_str_concat(fat_str_concat(g_ast_to_mir_cur_module, fat_str_new(".")), fn_name as string)
-            let idx_mod = hash_table_lookup(g_func_ast_hash, g_func_ast_names, mod_fn)
-            if idx_mod >= 0 do
-                out vec_get_rt(g_func_ast_nodes, idx_mod) as AstNode
+        let alias_idx = lookup_cached_name(g_import_aliases, fn_name as string)
+        if alias_idx >= 0 do
+            let alias_target = vec_get_rt(g_import_targets, alias_idx) as string
+            let idx_alias = hash_table_lookup(g_func_ast_hash, g_func_ast_names, alias_target)
+            if idx_alias >= 0 do
+                out vec_get_rt(g_func_ast_nodes, idx_alias) as AstNode
             end
         end
-        let s_ptr = fn_name as int
-        if s_ptr != 0 and g_func_ast_names != 0 do
-            let c_len = native_read_i64(s_ptr, 8) as int
-            let c_cstr = native_read_i64(s_ptr, 0) as int
-            if c_len > 0 and c_cstr != 0 do
-                let n_fn = vec_len_rt(g_func_ast_names)
-                var k_fn = 0
-                var match_count = 0
-                var found_node = 0 as AstNode
-                when k_fn < n_fn loop
-                    let cand_ptr = vec_get_rt(g_func_ast_names, k_fn) as int
-                    if cand_ptr != 0 do
-                        let cand_len = native_read_i64(cand_ptr, 8) as int
-                        let cand_cstr = native_read_i64(cand_ptr, 0) as int
-                        if cand_len > c_len + 1 and cand_cstr != 0 do
-                            if native_read_u8(cand_cstr, cand_len - c_len - 1) == 46 do
-                                var match = 1
-                                var ci = 0
-                                when ci < c_len loop
-                                    if native_read_u8(cand_cstr, cand_len - c_len + ci) != native_read_u8(c_cstr, ci) do
-                                        match = 0
-                                    end
-                                    ci = ci + 1
-                                end
-                                if match == 1 do
-                                    let pmod = fat_str_slice(cand_ptr as string, 0, cand_len - c_len - 1)
-                                    if is_module_namespace(pmod) == 0 do
-                                        match_count = match_count + 1
-                                        found_node = vec_get_rt(g_func_ast_nodes, k_fn) as AstNode
-                                    end
-                                end
-                            end
-                        end
-                    end
-                    k_fn = k_fn + 1
-                end
-                if match_count == 1 do
-                    out found_node
-                end
+        if ffi_import_find(fn_name as string) >= 0 do
+            out 0 as AstNode
+        end
+        if include_module_visible_count() > 0 do
+            let cur_scope = normalize_module_scope(g_ast_to_mir_cur_module)
+            let cidx = suffix_hash_find_visible(g_func_ast_suffix_hash, g_func_ast_names, cur_scope, fn_name, 1)
+            if cidx >= 0 do
+                out vec_get_rt(g_func_ast_nodes, cidx) as AstNode
             end
         end
     end
-    if g_scoped_method_hash != 0 and fn_name != 0 do
+    if g_scoped_method_hash != 0 & fn_name != 0 do
         let idx_m = hash_table_lookup(g_scoped_method_hash, g_scoped_method_names, fn_name)
         if idx_m >= 0 do
             out vec_get_rt(g_scoped_method_nodes, idx_m) as AstNode
@@ -1204,11 +1312,11 @@ func find_func_return_tuple_elem_type(callee: string, elem_idx: int):
     var bi = 0
     when bi < body_children loop
         let bch = ast_node_child(body, bi)
-        if ast_node_type_of(bch) == AstType.ReturnStmt and ast_node_child_count(bch) > 0 do
+        if ast_node_type_of(bch) == AstType.ReturnStmt & ast_node_child_count(bch) > 0 do
             let ret_expr = ast_node_child(bch, 0)
-            if ast_node_type_of(ret_expr) == AstType.TupleExpr and elem_idx < ast_node_child_count(ret_expr) do
+            if ast_node_type_of(ret_expr) == AstType.TupleExpr & elem_idx < ast_node_child_count(ret_expr) do
                 let elem_node = ast_node_child(ret_expr, elem_idx)
-                out infer_expr_type_name(elem_node)
+                out hir_expr_type_name(elem_node)
             end
         end
         bi = bi + 1
@@ -1224,11 +1332,11 @@ func get_func_param_mode(fn_ast: &AstNode, p_idx: i64):
     when ci < n_ch loop
         let ch = ast_node_child(fn_ast, ci)
         let cnt = ast_node_type_of(ch)
-        if cnt == AstType.Identifier or cnt == AstType.RefParam or cnt == AstType.ParamDef or cnt == AstType.OutParam do
+        if cnt == AstType.Identifier || cnt == AstType.RefParam || cnt == AstType.ParamDef || cnt == AstType.OutParam do
             if cur_p == p_idx do
-                if cnt == AstType.RefParam or (cnt == AstType.ParamDef and ast_node_int_val(ch) == 1) do
+                if cnt == AstType.RefParam || (cnt == AstType.ParamDef & ast_node_int_val(ch) == 1) do
                     out 1
-                eif cnt == AstType.OutParam or (cnt == AstType.ParamDef and ast_node_int_val(ch) == 2) do
+                eif cnt == AstType.OutParam || (cnt == AstType.ParamDef & ast_node_int_val(ch) == 2) do
                     out 2
                 else
                     out 0
@@ -1239,4 +1347,39 @@ func get_func_param_mode(fn_ast: &AstNode, p_idx: i64):
         ci = ci + 1
     end
     out 0
+end.
+
+func get_func_param_node(fn_ast: &AstNode, p_idx: i64) -> AstNode:
+    if (fn_ast as i64) == 0 do out 0 as AstNode end
+    var cur_p = 0
+    let n_ch = ast_node_child_count(fn_ast)
+    var ci = 0
+    when ci < n_ch loop
+        let ch = ast_node_child(fn_ast, ci)
+        let cnt = ast_node_type_of(ch)
+        if cnt == AstType.Identifier || cnt == AstType.RefParam || cnt == AstType.ParamDef || cnt == AstType.OutParam do
+            if cur_p == p_idx do
+                out ch
+            end
+            cur_p = cur_p + 1
+        end
+        ci = ci + 1
+    end
+    out 0 as AstNode
+end.
+
+func get_func_param_total(fn_ast: &AstNode) -> int:
+    if (fn_ast as i64) == 0 do out 0 end
+    var cur_p = 0
+    let n_ch = ast_node_child_count(fn_ast)
+    var ci = 0
+    when ci < n_ch loop
+        let ch = ast_node_child(fn_ast, ci)
+        let cnt = ast_node_type_of(ch)
+        if cnt == AstType.Identifier || cnt == AstType.RefParam || cnt == AstType.ParamDef || cnt == AstType.OutParam do
+            cur_p = cur_p + 1
+        end
+        ci = ci + 1
+    end
+    out cur_p
 end.

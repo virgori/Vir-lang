@@ -1,0 +1,284 @@
+# Explicit initial schema profile: ordinary UTF-8 rowid tables, INTEGER/REAL/
+# TEXT/BLOB columns, NOT NULL and INTEGER PRIMARY KEY. Other schema features
+# fail before rebuild; in particular an index is never silently discarded.
+include types
+import Buffer, buffer_new, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import alloc, free from alloc
+import str_from_bytes, str_free, str_byte_len from string.legacy
+import Result from result
+import sql
+import SqlValue, SqlError, sqlCopy, sqlPayload, sqlReleaseParameters from sql.core
+import SqlAst, sqlLex, sqlTokenSlot, sqlSpanEqual from sql.syntax
+import sqlParseWithDepth from sql.parser
+import SqContext, sqFail, sqReadBE, sqEncodeRecord, sqDecodeRecord, sqZeros from sqlite.codec
+import SqRecord, sqRecordNew, sqRecordsFree, sqView, sqTableReadShared from sqlite.btree
+import sqImageNew, sqAllocatePage, sqBuildTable, sqHeader from sqlite.writer
+
+entity SqTable:
+    name: string
+    definition: string
+    rootPage: int
+    columns: Buffer
+    rows: Buffer
+    primaryColumn: int
+    qualifiers: Buffer
+end.
+
+entity SqModel:
+    tables: Buffer
+    pageSize: int
+    change: int
+    cookie: int
+    userVersion: int
+    applicationId: int
+end.
+
+func sqModelNew(pageSize: int) -> SqModel:
+    out SqModel(tables: buffer_new(64), pageSize: pageSize, change: 0, cookie: 0, userVersion: 0, applicationId: 0)
+end.
+
+func sqTableFree(address: int):
+    var table = address as SqTable
+    str_free(((table.name as ptr) as int) as string); str_free(((table.definition as ptr) as int) as string)
+    var position = 0
+    when position < table.columns.len loop
+        str_free(native_read_i64(table.columns.data, position) as string)
+        position = position + 24
+    end
+    position = 0
+    when position < table.qualifiers.len loop str_free(native_read_i64(table.qualifiers.data, position) as string); position = position + 8 end
+    buffer_free(table.qualifiers); buffer_free(table.columns); sqRecordsFree(table.rows); free(address as ptr)
+end.
+
+func sqModelFree(ref model: SqModel):
+    var position = 0
+    when position < model.tables.len loop sqTableFree(native_read_i64(model.tables.data, position)); position = position + 8 end
+    buffer_free(model.tables)
+end.
+
+func sqTextEqual(first: string, second: string) -> bool:
+    let address = (first as ptr) as int
+    out sqlSpanEqual(address, 0, str_byte_len(address as string), second, true)
+end.
+
+func sqTokenIs(ref tree: SqlAst, token: int, text: string) -> bool:
+    if token < 0 || token >= tree.tokenCount() do out false end
+    out sqlSpanEqual((tree.source as ptr) as int, sqlTokenSlot(tree, token, 1), sqlTokenSlot(tree, token, 2), text, true)
+end.
+
+func sqTokenName(ref tree: SqlAst, token: int) -> string:
+    let start = tree.tokenStart(token); size = tree.tokenEnd(token) - start
+        source = (tree.source as ptr) as int
+    if (tree.tokenKind(token) as int) != 2 do out str_from_bytes((source + start) as ptr, size) end
+    var bytes = buffer_new(size); index = 1
+    when index < size - 1 loop
+        let byte = native_read_u8(source, start + index)
+        buffer_write_bytes(bytes, (source + start + index) as ptr, 1)
+        if byte == 34 do index = index + 1 end
+        index = index + 1
+    end
+    let result = (str_from_bytes(bytes.data, bytes.len) as ptr) as int
+    buffer_free(bytes)
+    out result as string
+end.
+
+func sqParseWithDepth(ref context: SqContext, text: string, maximumDepth: int) -> SqlAst:
+    case sqlParseWithDepth(text, maximumDepth)
+        Result.Success(value): out value as SqlAst
+        Result.Failure(problem):
+            let failure = problem as SqlError
+            sqFail(context, 1, failure.offset, failure.message)
+    end
+    out sqlLex("")
+end.
+
+func sqParse(ref context: SqContext, text: string) -> SqlAst:
+    out sqParseWithDepth(context, text, 128)
+end.
+
+func sqFindTable(ref model: SqModel, name: string) -> int:
+    let borrowedName = (name as ptr) as int
+    var position = 0
+    when position < model.tables.len loop
+        let address = native_read_i64(model.tables.data, position); table = address as SqTable
+        if sqTextEqual(((table.name as ptr) as int) as string, borrowedName as string) do out address end
+        position = position + 8
+    end
+    out 0
+end.
+
+func sqFindColumn(ref table: SqTable, name: string) -> int:
+    let borrowedName = (name as ptr) as int
+    var position = 0
+    when position < table.columns.len loop
+        if sqTextEqual(native_read_i64(table.columns.data, position) as string, borrowedName as string) do out position / 24 end
+        position = position + 24
+    end
+    out -1
+end.
+
+# A query scope carries one qualifier per column. Persistent tables instead
+# use their own name and keep this buffer empty. Negative results distinguish
+# an unknown name (-1) from an ambiguous unqualified name (-2).
+func sqResolveColumn(ref tree: SqlAst, address: int, node: int) -> int:
+    if address == 0 do out -1 end
+    let table = address as SqTable; token = tree.nodeToken(node)
+    var nameToken = token; qualifier = 0; database = 0
+    if sqTokenIs(tree, token + 1, ".") do
+        qualifier = (sqTokenName(tree, token) as ptr) as int; nameToken = token + 2
+        if sqTokenIs(tree, token + 3, ".") do
+            database = qualifier; qualifier = (sqTokenName(tree, token + 2) as ptr) as int; nameToken = token + 4
+        end
+    end
+    let name = (sqTokenName(tree, nameToken) as ptr) as int
+    var found = -1; position = 0; databaseValid = true
+    if database != 0 do databaseValid = sqTextEqual(database as string, "main") end
+    when position < table.columns.len & databaseValid loop
+        let index = position / 24
+        var qualified = true
+        if qualifier != 0 do
+            var owner = (table.name as ptr) as int
+            if table.qualifiers.len > 0 do owner = native_read_i64(table.qualifiers.data, index * 8) end
+            qualified = sqTextEqual(owner as string, qualifier as string)
+        end
+        if qualified & sqTextEqual(native_read_i64(table.columns.data, position) as string, name as string) do
+            if found >= 0 do found = -2; break end
+            found = index
+        end
+        position = position + 24
+    end
+    str_free(name as string)
+    if qualifier != 0 do str_free(qualifier as string) end
+    if database != 0 do str_free(database as string) end
+    out found
+end.
+
+func sqSchemaTable(ref context: SqContext, text: string) -> int:
+    let borrowedText = (text as ptr) as int
+    var tree = sqParse(context, borrowedText as string)
+    let address = (alloc(104) as ptr) as int
+    if address == 0 do panic("sqlite: table allocation failed") end
+    var table = address as SqTable
+    table.name = sqlCopy(""); table.definition = sqlCopy(borrowedText as string); table.rootPage = 0
+    table.columns = buffer_new(128); table.rows = buffer_new(64); table.primaryColumn = -1
+    table.qualifiers = buffer_new(8)
+    if context.code == 0 do
+        if (tree.nodeKind(tree.root()) as int) != 5 || !sqTokenIs(tree, 1, "TABLE") || tree.nodeToken(tree.nodeLeft(tree.nodeLeft(tree.root()))) != 2 || !sqTokenIs(tree, 3, "(") do
+            sqFail(context, 1000, 0, "schema profile requires CREATE TABLE without modifiers")
+        else
+            str_free(table.name); table.name = sqTokenName(tree, 2)
+            let borrowedName = (table.name as ptr) as int
+            if str_byte_len(borrowedName as string) >= 7 & sqlSpanEqual(borrowedName, 0, 7, "sqlite_", true) do sqFail(context, 1, 0, "SQLite reserves table names beginning sqlite_") end
+            if sqTextEqual(((table.name as ptr) as int) as string, "sqlite_schema") || sqTextEqual(((table.name as ptr) as int) as string, "sqlite_master") do sqFail(context, 1, 0, "reserved SQLite schema name") end
+            var clause = tree.nodeNext(tree.nodeLeft(tree.root())); column = 0
+            when clause >= 0 & context.code == 0 loop
+                let nameNode = tree.nodeLeft(clause); token = tree.nodeToken(nameNode)
+                let name = (sqTokenName(tree, token) as ptr) as int
+                if sqFindColumn(table, name as string) >= 0 do sqFail(context, 1, tree.nodeStart(nameNode), "duplicate SQLite column name") end
+                var affinity = 0; required = 0; position = token + 2
+                if sqTokenIs(tree, token + 1, "INTEGER") || sqTokenIs(tree, token + 1, "INT") || sqTokenIs(tree, token + 1, "BIGINT") do affinity = 1
+                eif sqTokenIs(tree, token + 1, "REAL") do affinity = 2
+                eif sqTokenIs(tree, token + 1, "TEXT") do affinity = 3
+                eif sqTokenIs(tree, token + 1, "BLOB") do affinity = 4
+                else sqFail(context, 1000, tree.tokenStart(token + 1), "unsupported SQLite column affinity") end
+                when position < tree.tokenCount() & !sqTokenIs(tree, position, ",") & !sqTokenIs(tree, position, ")") & context.code == 0 loop
+                    if sqTokenIs(tree, position, "NOT") & sqTokenIs(tree, position + 1, "NULL") do required = 1; position = position + 2
+                    eif sqTokenIs(tree, position, "NULL") do position = position + 1
+                    eif sqTokenIs(tree, position, "PRIMARY") & sqTokenIs(tree, position + 1, "KEY") & sqTokenIs(tree, token + 1, "INTEGER") & table.primaryColumn == -1 do
+                        table.primaryColumn = column; position = position + 2
+                    else sqFail(context, 1000, tree.tokenStart(position), "unsupported SQLite constraint or type modifier") end
+                end
+                buffer_push_u64(table.columns, name); buffer_push_u64(table.columns, affinity); buffer_push_u64(table.columns, required)
+                column = column + 1; clause = tree.nodeNext(clause)
+            end
+        end
+    end
+    tree.free()
+    out address
+end.
+
+func sqModelRead(ref context: SqContext, ref image: Buffer) -> SqModel:
+    var model = sqModelNew(4096)
+    if image.len == 0 do out model end
+    # SQLite fileformat §1.4 reserves the page containing byte 1073741824.
+    # The first rebuild/journal profile does not manage that special page yet.
+    if image.len > 1073741824 do sqFail(context, 1000, 1073741824, "SQLite lock-byte-page databases are outside this rebuild profile"); out model end
+    var file = sqView(context, image)
+    if context.code != 0 do out model end
+    if file.reserved != 0 || sqReadBE(context, file.source, file.size, 52, 4) != 0 do sqFail(context, 1000, 20, "reserved bytes and auto-vacuum are outside the rebuild profile"); out model end
+    model.pageSize = file.pageSize
+    model.change = sqReadBE(context, file.source, file.size, 24, 4)
+    model.cookie = sqReadBE(context, file.source, file.size, 40, 4)
+    model.userVersion = sqReadBE(context, file.source, file.size, 60, 4)
+    model.applicationId = sqReadBE(context, file.source, file.size, 68, 4)
+    var visited = buffer_new(file.pages)
+    sqZeros(visited, file.pages)
+    var schema = sqTableReadShared(context, file, visited, 1); position = 0
+    when position < schema.len & context.code == 0 loop
+        let entry = native_read_i64(schema.data, position) as SqRecord
+        var fields = sqDecodeRecord(context, entry.payload.data as int, entry.payload.len)
+        if context.code == 0 & fields.len != 40 do sqFail(context, 11, 0, "invalid sqlite_schema record") end
+        if context.code == 0 do
+            let kind = sqlPayload(native_read_i64(fields.data, 0))
+                name = sqlPayload(native_read_i64(fields.data, 8))
+                owner = sqlPayload(native_read_i64(fields.data, 16))
+                root = sqlPayload(native_read_i64(fields.data, 24))
+                definition = sqlPayload(native_read_i64(fields.data, 32))
+            if kind.tag != 3 || name.tag != 3 || owner.tag != 3 || root.tag != 1 || definition.tag != 3 do sqFail(context, 1000, 0, "unsupported SQLite schema entry")
+            eif !sqTextEqual(((kind.content as ptr) as int) as string, "table") do sqFail(context, 1000, 0, "indexes views and triggers are outside the rebuild profile")
+            else
+                let address = sqSchemaTable(context, ((definition.content as ptr) as int) as string)
+                var table = address as SqTable
+                if !sqTextEqual(((table.name as ptr) as int) as string, ((name.content as ptr) as int) as string) || !sqTextEqual(((name.content as ptr) as int) as string, ((owner.content as ptr) as int) as string) || root.integral < 2 do sqFail(context, 11, 0, "inconsistent SQLite schema table identity") end
+                if sqFindTable(model, ((table.name as ptr) as int) as string) != 0 do sqFail(context, 11, 0, "duplicate SQLite table") end
+                table.rootPage = root.integral
+                if context.code == 0 do
+                    buffer_free(table.rows); table.rows = sqTableReadShared(context, file, visited, table.rootPage)
+                    var row = 0
+                    when row < table.rows.len & context.code == 0 loop
+                        let stored = native_read_i64(table.rows.data, row) as SqRecord
+                        var decoded = sqDecodeRecord(context, stored.payload.data as int, stored.payload.len)
+                        if context.code == 0 & decoded.len / 8 != table.columns.len / 24 do sqFail(context, 1000, 0, "historical/missing SQLite record columns are outside the profile") end
+                        sqlReleaseParameters(decoded); row = row + 8
+                    end
+                end
+                buffer_push_u64(model.tables, address)
+            end
+        end
+        sqlReleaseParameters(fields); position = position + 8
+    end
+    sqRecordsFree(schema); buffer_free(visited)
+    out model
+end.
+
+func sqModelWrite(ref context: SqContext, ref model: SqModel) -> Buffer:
+    var image = sqImageNew(model.pageSize); schema = buffer_new(64); position = 0
+    when position < model.tables.len & context.code == 0 loop
+        var table = native_read_i64(model.tables.data, position) as SqTable
+        table.rootPage = sqAllocatePage(image, model.pageSize)
+        position = position + 8
+    end
+    position = 0
+    when position < model.tables.len & context.code == 0 loop
+        var table = native_read_i64(model.tables.data, position) as SqTable
+        sqBuildTable(context, image, table.rows, model.pageSize, table.rootPage)
+        var fields = buffer_new(40)
+        let kind = sql.text("table"); name = sql.text(((table.name as ptr) as int) as string)
+            owner = sql.text(((table.name as ptr) as int) as string); root = sql.integer(table.rootPage)
+            definition = sql.text(((table.definition as ptr) as int) as string)
+        buffer_push_u64(fields, kind.storage); buffer_push_u64(fields, name.storage)
+        buffer_push_u64(fields, owner.storage); buffer_push_u64(fields, root.storage); buffer_push_u64(fields, definition.storage)
+        var payload = sqEncodeRecord(context, fields)
+        buffer_push_u64(schema, sqRecordNew(position / 8 + 1, payload))
+        sqlReleaseParameters(fields); position = position + 8
+    end
+    sqBuildTable(context, image, schema, model.pageSize, 1)
+    sqRecordsFree(schema)
+    if image.len > 1073741824 do sqFail(context, 1000, 1073741824, "SQLite lock-byte-page databases are outside this rebuild profile") end
+    sqHeader(image, model.pageSize, model.change + 1, model.cookie, model.userVersion, model.applicationId)
+    out image
+end.
+
+export SqTable, SqModel, sqModelNew, sqModelFree, sqTableFree, sqFindTable, sqFindColumn
+export sqTextEqual, sqTokenIs, sqTokenName, sqParse, sqParseWithDepth, sqSchemaTable, sqModelRead, sqModelWrite
+export sqResolveColumn

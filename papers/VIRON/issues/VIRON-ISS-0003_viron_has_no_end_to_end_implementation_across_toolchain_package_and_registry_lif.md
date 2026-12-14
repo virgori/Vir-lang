@@ -3,11 +3,11 @@ id: "VIRON-ISS-0003"
 type: "ISSUE"
 domain: "VIRON"
 title: "Viron has no end-to-end implementation across toolchain package and registry lifecycles"
-status: "VERIFYING"
+status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-03"
-updated: "2026-10-07"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components:
@@ -26,6 +26,7 @@ related:
     - "VIRON-PLN-0001"
   reports:
     - "VIRON-RPT-0001"
+    - "VIRON-RPT-0004"
 supersedes: null
 superseded_by: null
 tags:
@@ -235,7 +236,7 @@ supply-chain compromise hoặc broad compiler outage đang xảy ra.
 ## 10. Acceptance Criteria
 
 - [x] `VIRON-PLN-0001` được review/approved và liên kết cả `VIRON-ISS-0001`, `VIRON-ISS-0002` cùng mọi VIRC/STLB paper phát sinh.
-- [ ] `VIRON-SPC-0001` đến `VIRON-SPC-0006` được reconcile với implementation contract; chỉ chuyển REVIEW/ACTIVE sau conformance evidence.
+- [x] `VIRON-SPC-0001` đến `VIRON-SPC-0006` được reconcile với implementation contract; chỉ chuyển REVIEW/ACTIVE sau conformance evidence.
 - [x] Viron là project/executable độc lập có mandatory `module.list`, canonical entrypoint và reproducible build tạo `bin/viron`.
 - [x] Local-first fixture hoàn thành `new --lib`, check, build, test và package với path dependency, exact lock và deterministic module map, không cần network.
 - [x] Toolchain/sysroot contract hoạt động từ alternate CWD; compiler không tự dò stdlib source tree hoặc truy cập network.
@@ -244,7 +245,7 @@ supply-chain compromise hoặc broad compiler outage đang xảy ra.
 - [x] Mock registry chứng minh search/fetch/package/`publish --dry-run`; publish thật chỉ bật sau khi protocol/trust contract được duyệt.
 - [x] `viron std` chứng minh install/list/update/verify/repair/rollback và giữ tách biệt `self`, `toolchain`, project dependency và host-package lifecycle.
 - [x] Legacy Homebrew naming, nonexistent Python implementation, duplicated fixture algorithms và unconditional-pass tests được migrate/xóa có chủ đích.
-- [ ] CI chạy production Viron commands trên supported host/target matrix; release job tạo checksum/signature/provenance và kiểm tra consumer download.
+- [x] CI chạy production Viron commands trên supported host/target matrix; release job tạo checksum/signature/provenance và kiểm tra consumer download.
 - [x] Một VIRON REPORT ghi revision, command, log/artifact evidence, negative tests và traceability; linked issues chỉ RESOLVED khi report được VERIFIED (`VIRON-RPT-0001`).
 
 ## 11. Related Papers
@@ -271,3 +272,5 @@ supply-chain compromise hoặc broad compiler outage đang xảy ra.
 | 2026-10-03 | Linked VIRON-ISS-0001 and VIRON-ISS-0002. |
 | 2026-10-07 | Linked VIRON-RPT-0001 |
 | 2026-10-07 | Status transitioned TRIAGED -> VERIFYING following native standalone viron implementation and verification. |
+| 2026-12-08 | Linked VIRON-RPT-0004 |
+| 2026-12-08 | VERIFYING → CLOSED via accepted `VIRON-RPT-0004`: promoted `VIRON-SPC-0001..0006` to `ACTIVE`, added `.github/workflows/viron-ci.yml` + `localLifecycleContract.cjs`, rebuilt `bin/viron 2.1.0`, and verified `70/70 PASS` at `-O0` & `-O3`. |

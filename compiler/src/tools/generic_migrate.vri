@@ -1,0 +1,318 @@
+# Native token-aware audit, migration, and rollback tool for Vir generic `of (...)` syntax.
+# Rewrites unambiguous legacy `<...>` generic lists to canonical `of (...)`, classifies
+# retained comparisons/shifts/controls in `--audit`, preserves comments/strings, and
+# fails closed without writing output on malformed or unbalanced inputs.
+module vir.compiler.genericMigration
+
+include rt_io
+include vec_prelude
+include lexer
+
+func appendSourceBytes:
+    in builder: StringBuilder
+       source: int
+       first: int
+       last: int
+    var result = builder
+        index = first
+    when index < last loop
+        result = sb_append_char(result, native_read_u8(source, index))
+        index = index + 1
+    end
+    out result
+end.
+
+func isDeclContext:
+    in index: int
+    if index < 2 do out false end
+    let prev = lexer_token_get(index - 1) as Token
+        before = lexer_token_get(index - 2) as Token
+    if prev.tok_type != TokType.Ident do out false end
+    out before.tok_type == TokType.Entity || before.tok_type == TokType.Enum || before.tok_type == TokType.Func
+end.
+
+func tokenByteSpanAt:
+    in source: int
+       length: int
+       tokIndex: int
+    let tok = lexer_token_get(tokIndex) as Token
+    if tok.len > 0 do out (tok.start, tok.len) end
+    var pos = 0
+    if tokIndex > 0 do
+        let prev = lexer_token_get(tokIndex - 1) as Token
+        if prev.len > 0 do
+            pos = prev.start + prev.len
+        end
+    end
+    if tok.tok_type == TokType.Cast do
+        when pos + 1 < length loop
+            if native_read_u8(source, pos) == 62 & native_read_u8(source, pos + 1) == 62 do
+                out (pos, 2)
+            end
+            pos = pos + 1
+        end
+    end
+    out (pos, 1)
+end.
+
+func isTypeTokenKind:
+    in kind: TokType
+    out kind == TokType.Ident || kind == TokType.Comma || kind == TokType.LParen ||
+        kind == TokType.RParen || kind == TokType.LBracket || kind == TokType.RBracket ||
+        kind == TokType.BitAnd || kind == TokType.Star || kind == TokType.Arrow ||
+        kind == TokType.Dot || kind == TokType.Int || kind == TokType.Lt ||
+        kind == TokType.Gt || kind == TokType.Cast || kind == TokType.Func
+end.
+
+func isGenericFollowToken:
+    in kind: TokType
+    out kind == TokType.Colon || kind == TokType.LParen || kind == TokType.LBrace ||
+        kind == TokType.Comma || kind == TokType.RParen || kind == TokType.RBracket ||
+        kind == TokType.Arrow || kind == TokType.Assign || kind == TokType.Semicolon ||
+        kind == TokType.Newline || kind == TokType.Eof || kind == TokType.Do ||
+        kind == TokType.Gt || kind == TokType.Cast
+end.
+
+func isAngleCloseToken:
+    in source: int
+       token: &Token
+    if token.tok_type == TokType.Gt do out 1 end
+    if token.tok_type == TokType.Cast do out 2 end
+    out 0
+end.
+
+# Returns:
+#   >= 0 : index of matching closing `>` (or `>>`) token for a valid legacy generic list
+#   -1   : not a generic angle list (retained comparison / expression)
+#   -2   : malformed / unbalanced legacy generic list (requires manual review / fail-closed)
+func matchLegacyGeneric:
+    in source: int
+       count: int
+       openIndex: int
+    if openIndex < 1 || openIndex >= count do out -1 end
+    let prev = lexer_token_get(openIndex - 1) as Token
+        openTok = lexer_token_get(openIndex) as Token
+    if prev.tok_type != TokType.Ident do out -1 end
+    let declCtx = isDeclContext(openIndex)
+    let (prevStart, prevLen) = tokenByteSpanAt(source, rt_strlen(source), openIndex - 1)
+    let (openStart, openLen) = tokenByteSpanAt(source, rt_strlen(source), openIndex)
+    let adjacent = (prevStart + prevLen) == openStart
+    if !declCtx & !adjacent do out -1 end
+    var depth = 1
+        index = openIndex + 1
+        sawIdent = false
+        sawCommaOrNested = false
+    when index < count & depth > 0 loop
+        let tok = lexer_token_get(index) as Token
+        if tok.tok_type == TokType.Newline || tok.tok_type == TokType.Eof do
+            if declCtx do out -2 end
+            if adjacent & sawIdent & sawCommaOrNested do out -2 end
+            out -1
+        end
+        let closeSpan = isAngleCloseToken(source, tok)
+        if tok.tok_type == TokType.Lt do
+            depth = depth + 1
+            sawCommaOrNested = true
+        eif closeSpan > 0 do
+            if depth - closeSpan <= 0 do
+                if !sawIdent do out -1 end
+                if depth == closeSpan & index + 1 < count do
+                    let after = lexer_token_get(index + 1) as Token
+                    if !isGenericFollowToken(after.tok_type) do out -1 end
+                end
+                out index
+            end
+            depth = depth - closeSpan
+        eif !isTypeTokenKind(tok.tok_type) do
+            if declCtx do out -2 end
+            out -1
+        else
+            if tok.tok_type == TokType.Ident do sawIdent = true end
+            if tok.tok_type == TokType.Comma do sawCommaOrNested = true end
+        end
+        index = index + 1
+    end
+    if declCtx do out -2 end
+    out -1
+end.
+
+func rewriteRange:
+    in builder: StringBuilder
+       source: int
+       count: int
+       firstToken: int
+       endToken: int
+       cursorStart: int
+       byteLimit: int
+    var result = builder
+        cursor = cursorStart
+        index = firstToken
+    when index < endToken loop
+        let tok = lexer_token_get(index) as Token
+        if tok.tok_type == TokType.Lt do
+            let matchEnd = matchLegacyGeneric(source, count, index)
+            if matchEnd == -2 do
+                eprint_ln("malformed or unbalanced legacy generic angle list")
+                exit_prog(1)
+            end
+            if matchEnd > index & matchEnd <= endToken do
+                let srcLen = rt_strlen(source)
+                let (openStart, openLen) = tokenByteSpanAt(source, srcLen, index)
+                let (closeStart, closeLen) = tokenByteSpanAt(source, srcLen, matchEnd)
+                result = appendSourceBytes(result, source, cursor, openStart)
+                result = sb_append(result, " of (")
+                result = rewriteRange(result, source, count, index + 1, matchEnd, openStart + openLen, closeStart)
+                result = sb_append(result, ")")
+                if matchEnd == endToken do
+                    cursor = byteLimit
+                    index = endToken
+                else
+                    cursor = closeStart + closeLen
+                    index = matchEnd + 1
+                end
+            else
+                index = index + 1
+            end
+        else
+            index = index + 1
+        end
+    end
+    result = appendSourceBytes(result, source, cursor, byteLimit)
+    out result
+end.
+
+func loadValidatedSource:
+    in path: int
+    let file = file_open_read(path)
+    if !file.is_open do
+        eprint_ln("cannot open migration input")
+        exit_prog(1)
+    end
+    let length = file_size(file)
+    file_close(file)
+    let source = read_file_str(path)
+    if source == 0 do
+        eprint_ln("cannot read migration input")
+        exit_prog(1)
+    end
+    if length < 0 || rt_strlen(source) != length do
+        eprint_ln("migration input changed or contains a NUL byte")
+        exit_prog(1)
+    end
+    out (source, length)
+end.
+
+func printTagLine:
+    in tag: string
+       lineNo: int
+    var lineSb = sb_new()
+    lineSb = sb_append(lineSb, tag)
+    lineSb = sb_append(lineSb, " line=")
+    lineSb = sb_append_int(lineSb, lineNo)
+    print_ln(sb_to_string(lineSb))
+    sb_free(lineSb)
+end.
+
+func runAudit:
+    in inputPath: int
+    let (source, length) = loadValidatedSource(inputPath)
+    lexer_lex(source)
+    if lexer_error_message() != 0 do
+        eprint_ln("migration input has a lexical error")
+        exit_prog(1)
+    end
+    let count = lexer_token_count()
+    var index = 0
+        candidates = 0
+        retainedComparisons = 0
+        retainedShifts = 0
+        retainedControls = 0
+        manualReview = 0
+    when index < count loop
+        let tok = lexer_token_get(index) as Token
+        if tok.tok_type == TokType.Lt do
+            let m = matchLegacyGeneric(source, count, index)
+            if m >= 0 do
+                candidates = candidates + 1
+                printTagLine("CANDIDATE_LEGACY_GENERIC", tok.line)
+            eif m == -2 do
+                manualReview = manualReview + 1
+                printTagLine("MANUAL_REVIEW", tok.line)
+            else
+                retainedComparisons = retainedComparisons + 1
+                printTagLine("RETAINED_COMPARISON", tok.line)
+            end
+        eif tok.tok_type == TokType.BitShl || tok.tok_type == TokType.BitShr do
+            retainedShifts = retainedShifts + 1
+            printTagLine("RETAINED_SHIFT", tok.line)
+        eif tok.tok_type == TokType.SendArrow do
+            retainedControls = retainedControls + 1
+            printTagLine("RETAINED_PORT_SEND", tok.line)
+        eif tok.tok_type == TokType.Fma do
+            retainedControls = retainedControls + 1
+            printTagLine("RETAINED_FMA", tok.line)
+        end
+        index = index + 1
+    end
+    var sumSb = sb_new()
+    sumSb = sb_append(sumSb, "SUMMARY candidates=")
+    sumSb = sb_append_int(sumSb, candidates)
+    sumSb = sb_append(sumSb, " retained_comparisons=")
+    sumSb = sb_append_int(sumSb, retainedComparisons)
+    sumSb = sb_append(sumSb, " retained_shifts=")
+    sumSb = sb_append_int(sumSb, retainedShifts)
+    sumSb = sb_append(sumSb, " retained_controls=")
+    sumSb = sb_append_int(sumSb, retainedControls)
+    sumSb = sb_append(sumSb, " manual_review=")
+    sumSb = sb_append_int(sumSb, manualReview)
+    print_ln(sb_to_string(sumSb))
+    sb_free(sumSb)
+end.
+
+func runApply:
+    in inputPath: int
+       outputPath: int
+    let (source, length) = loadValidatedSource(inputPath)
+    lexer_lex(source)
+    if lexer_error_message() != 0 do
+        eprint_ln("migration input has a lexical error")
+        exit_prog(1)
+    end
+    let count = lexer_token_count()
+    var builder = sb_new()
+    builder = rewriteRange(builder, source, count, 0, count, 0, length)
+    let result = sb_to_string(builder)
+    if !write_file_str(outputPath, result) do
+        eprint_ln("cannot write migration output")
+        exit_prog(1)
+    end
+    sb_free(builder)
+end.
+
+func runRollback:
+    in backupPath: int
+       targetPath: int
+    let (source, length) = loadValidatedSource(backupPath)
+    if !write_file_str(targetPath, source) do
+        eprint_ln("cannot restore rollback target")
+        exit_prog(1)
+    end
+end.
+
+func main:
+    let argc = arg_count()
+    if argc == 3 & rt_streq(get_arg(1) as int, "--audit" as int) == 1 do
+        runAudit(get_arg(2) as int)
+        out
+    end
+    if argc == 4 & rt_streq(get_arg(1) as int, "--apply" as int) == 1 do
+        runApply(get_arg(2) as int, get_arg(3) as int)
+        out
+    end
+    if argc == 4 & rt_streq(get_arg(1) as int, "--rollback" as int) == 1 do
+        runRollback(get_arg(2) as int, get_arg(3) as int)
+        out
+    end
+    eprint_ln("usage: vir-generic-migrate (--audit INPUT | --apply INPUT OUTPUT | --rollback BACKUP TARGET)")
+    exit_prog(2)
+end.

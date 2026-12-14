@@ -10,6 +10,7 @@ include mir
 include ast_to_mir_context
 include ast_to_mir_layout
 include ast_to_mir_builder
+include ast_to_mir_coro
 include ast_to_mir_calls
 include ast_to_mir_expr_ops
 include ast_to_mir_expr
@@ -18,15 +19,17 @@ func lower_stmt_cancel(b: &MirBuilder, stmt: &AstNode):
 	if ast_node_child_count(stmt) > 0 do
 		var b2 = lower_expr(b, ast_node_child(stmt, 0))
 		var v = g_lower_expr_result_opnd as MirOperand
-		out emit_intrinsic(b2, MIR_INTR_CANCEL, mir_opnd_none(), v)
+		out coro_emit_cancel_handle(b2, v)
 	end
-	out emit_intrinsic(b, MIR_INTR_CANCEL, mir_opnd_none(), mir_opnd_none())
+	out b
 end.
 
 func lower_stmt_quiet(b: &MirBuilder, stmt: &AstNode):
 	if ast_node_child_count(stmt) > 0 do
 		var b2 = lower_expr(b, ast_node_child(stmt, 0))
-		out emit_intrinsic(b2, MIR_INTR_QUIET, mir_opnd_none(), mir_opnd_none())
+		var v = g_lower_expr_result_opnd as MirOperand
+		var (b3, _) = coro_emit_task_spawn(b2, v, 1)
+		out b3
 	end
 	out b
 end.
@@ -51,7 +54,7 @@ func lower_stmt_arena(b: &MirBuilder, stmt: &AstNode):
 	if g_arena_escaped_stack == 0 do
 		g_arena_escaped_stack = vec_new_rt()
 	end
-	var esc_names = vec_new_rt()
+	var esc_names = 0
 	if n_ch > 0 do
 		body_idx = n_ch - 1
 		esc_names = scan_arena_escaped_vars(ast_node_child(stmt, body_idx))
@@ -62,10 +65,10 @@ func lower_stmt_arena(b: &MirBuilder, stmt: &AstNode):
 		b1 = lower_stmt(b1, ast_node_child(stmt, body_idx))
 	end
 	# Pop the mark stack
-	if g_arena_mark_stack != 0 and vec_len_rt(g_arena_mark_stack) > 0 do
+	if g_arena_mark_stack != 0 & vec_len_rt(g_arena_mark_stack) > 0 do
 		vec_pop_rt(g_arena_mark_stack)
 	end
-	if g_arena_escaped_stack != 0 and vec_len_rt(g_arena_escaped_stack) > 0 do
+	if g_arena_escaped_stack != 0 & vec_len_rt(g_arena_escaped_stack) > 0 do
 		vec_pop_rt(g_arena_escaped_stack)
 	end
 	# Only emit arena restore if the body did not already terminate (e.g. break, continue)
@@ -87,16 +90,18 @@ func lower_stmt_arena(b: &MirBuilder, stmt: &AstNode):
 			b_fail = builder_set_current_block(b_fail, ok_block)
 			b1 = b_fail
 		end
-		let esc_cnt = vec_len_rt(esc_names)
-		var esc_i = 0
-		when esc_i < esc_cnt loop
-			let esc_n = vec_get_rt(esc_names, esc_i) as string
-			let esc_vr = get_var_vreg(b1, esc_n)
-			if esc_vr >= 0 do
-				b1 = emit_intrinsic(b1, MIR_MEM_PROMOTE, mir_opnd_vreg(esc_vr), mir_opnd_vreg(esc_vr))
-				b1 = set_var_vreg(b1, esc_n, esc_vr)
+		if esc_names != 0 do
+			let esc_cnt = vec_len_rt(esc_names)
+			var esc_i = 0
+			when esc_i < esc_cnt loop
+				let esc_n = vec_get_rt(esc_names, esc_i) as string
+				let esc_vr = get_var_vreg(b1, esc_n)
+				if esc_vr >= 0 do
+					b1 = emit_intrinsic(b1, MIR_MEM_PROMOTE, mir_opnd_vreg(esc_vr), mir_opnd_vreg(esc_vr))
+					b1 = set_var_vreg(b1, esc_n, esc_vr)
+				end
+				esc_i = esc_i + 1
 			end
-			esc_i = esc_i + 1
 		end
 		b1 = emit_intrinsic(b1, MIR_MEM_RESET, mir_opnd_none(), mir_opnd_vreg(mark_vreg))
 	end
@@ -113,11 +118,197 @@ func lower_stmt_emit(b: &MirBuilder, stmt: &AstNode):
 end.
 
 func lower_stmt_select(b: &MirBuilder, stmt: &AstNode):
-	b = emit_intrinsic(b, MIR_INTR_SELECT, mir_opnd_none(), mir_opnd_none())
-	if ast_node_child_count(stmt) > 0 do
-		out lower_stmt(b, ast_node_child(stmt, 0))
+	if g_coro_active == 0 do
+		b = emit_intrinsic(b, MIR_INTR_SELECT, mir_opnd_none(), mir_opnd_none())
+		if ast_node_child_count(stmt) > 0 do
+			out lower_stmt(b, ast_node_child(stmt, 0))
+		end
+		out b
 	end
-	out b
+	let nch = ast_node_child_count(stmt)
+	var cur_b = b
+	var has_timeout: i64 = 0
+	var timeout_arm_node = 0 as AstNode
+	var arm_nodes = avec_new_rt()
+	var arm_slots = avec_new_rt()
+	var ci = 0
+	when ci < nch loop
+		let ch = ast_node_child(stmt, ci)
+		let ct = ast_node_type_of(ch)
+		if ct == AstType.TimeoutClause & ast_node_child_count(ch) > 0 do
+			has_timeout = 1
+			var bt = lower_expr(cur_b, ast_node_child(ch, 0))
+			var raw_to = g_lower_expr_result_opnd as MirOperand
+			var (bt2, ns_v) = builder_new_vreg(bt)
+			bt2 = builder_add_instr(bt2, mir_instr_new(MirOp.Mul, mir_opnd_vreg(ns_v), raw_to, mir_opnd_imm(1000000)))
+			var (bt3, now_v) = coro_emit_now_ns(bt2)
+			var (bt4, dl_v) = builder_new_vreg(bt3)
+			bt4 = builder_add_instr(bt4, mir_instr_new(MirOp.Add, mir_opnd_vreg(dl_v), mir_opnd_vreg(now_v), mir_opnd_vreg(ns_v)))
+			cur_b = coro_emit_store(bt4, g_coro_frame_vreg, CORO_OFF_DEADLINE, mir_opnd_vreg(dl_v))
+		eif ct == AstType.SelectArm do
+			if ast_node_int_val(ch) == 1 do
+				timeout_arm_node = ch
+			eif ast_node_child_count(ch) >= 2 do
+				var bh = lower_expr(cur_b, ast_node_child(ch, 0))
+				var h_op = g_lower_expr_result_opnd as MirOperand
+				let slot_off = coro_alloc_temp_slot()
+				cur_b = coro_emit_store(bh, g_coro_frame_vreg, slot_off, h_op)
+				arm_nodes = vec_push_rt(arm_nodes, ch as i64)
+				arm_slots = vec_push_rt(arm_slots, slot_off)
+			end
+		end
+		ci = ci + 1
+	end
+
+	let n_arms = vec_len_rt(arm_nodes)
+	var (b_end, end_blk) = builder_add_block(cur_b)
+	cur_b = coro_spill_all_locals(b_end)
+	var (b_res, state_id, poll_blk) = coro_register_resume_block(cur_b)
+	cur_b = emit_jump(b_res, poll_blk)
+
+	cur_b = builder_set_current_block(cur_b, poll_blk)
+	cur_b = coro_reload_all_locals(cur_b)
+	cur_b = coro_emit_cancel_check(cur_b)
+
+	# Create body blocks for each arm and optional timeout arm
+	var arm_body_blks = avec_new_rt()
+	var ai = 0
+	when ai < n_arms loop
+		var (ba, ablk) = builder_add_block(cur_b)
+		cur_b = ba
+		arm_body_blks = vec_push_rt(arm_body_blks, ablk)
+		ai = ai + 1
+	end
+	var to_body_blk: i64 = 0 - 1
+	if (timeout_arm_node as i64) != 0 do
+		var (btb, tblk) = builder_add_block(cur_b)
+		cur_b = btb
+		to_body_blk = tblk
+	end
+
+	# Poll each arm in order; first terminal handle wins!
+	ai = 0
+	when ai < n_arms loop
+		let slot_off = vec_get_rt(arm_slots, ai)
+		var (bl1, h_v) = coro_emit_load_new(cur_b, g_coro_frame_vreg, slot_off)
+		var (bl2, st_v) = coro_emit_atomic_load(bl1, h_v, CORO_OFF_STATUS)
+		var (bl3, is_done) = builder_new_vreg(bl2)
+		bl3 = builder_add_instr(bl3, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(is_done), mir_opnd_vreg(st_v), mir_opnd_imm(CORO_STATUS_COMPLETED)))
+		var (bl4, next_arm_blk) = builder_add_block(bl3)
+		let win_blk = vec_get_rt(arm_body_blks, ai)
+		bl4 = emit_jump_if(bl4, mir_opnd_vreg(is_done), win_blk, next_arm_blk)
+		cur_b = builder_set_current_block(bl4, next_arm_blk)
+		ai = ai + 1
+	end
+
+	# No arm ready yet: check timeout if configured
+	if has_timeout == 1 & to_body_blk >= 0 do
+		var (bt5, now2) = coro_emit_now_ns(cur_b)
+		var (bt6, dl2) = coro_emit_load_new(bt5, g_coro_frame_vreg, CORO_OFF_DEADLINE)
+		var (bt7, is_exp) = builder_new_vreg(bt6)
+		bt7 = builder_add_instr(bt7, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(is_exp), mir_opnd_vreg(now2), mir_opnd_vreg(dl2)))
+		var (bt8, reg_blk) = builder_add_block(bt7)
+		bt8 = emit_jump_if(bt8, mir_opnd_vreg(is_exp), to_body_blk, reg_blk)
+		cur_b = builder_set_current_block(bt8, reg_blk)
+	end
+
+	# Register waiter on every arm handle + lost-wakeup recheck before suspending
+	ai = 0
+	when ai < n_arms loop
+		let slot_off = vec_get_rt(arm_slots, ai)
+		var (br1, h_v) = coro_emit_load_new(cur_b, g_coro_frame_vreg, slot_off)
+		br1 = coro_emit_atomic_store(br1, h_v, CORO_OFF_WAITER, mir_opnd_vreg(g_coro_frame_vreg))
+		var (br2, st2) = coro_emit_atomic_load(br1, h_v, CORO_OFF_STATUS)
+		var (br3, now_done) = builder_new_vreg(br2)
+		br3 = builder_add_instr(br3, mir_instr_new(MirOp.CmpGe, mir_opnd_vreg(now_done), mir_opnd_vreg(st2), mir_opnd_imm(CORO_STATUS_COMPLETED)))
+		var (br4, next_reg_blk) = builder_add_block(br3)
+		let win_blk = vec_get_rt(arm_body_blks, ai)
+		br4 = emit_jump_if(br4, mir_opnd_vreg(now_done), win_blk, next_reg_blk)
+		cur_b = builder_set_current_block(br4, next_reg_blk)
+		ai = ai + 1
+	end
+
+	# Suspend waiting for any arm or timeout
+	cur_b = coro_spill_all_locals(cur_b)
+	cur_b = coro_emit_store(cur_b, g_coro_frame_vreg, CORO_OFF_STATE, mir_opnd_imm(state_id))
+	cur_b = builder_add_instr(cur_b, mir_instr_new(MirOp.Return, mir_opnd_none(), mir_opnd_imm(POLL_PENDING), mir_opnd_none()))
+
+	# Helper closure pattern: emit winning arm bodies (deregister losers WITHOUT cancelling them!)
+	ai = 0
+	when ai < n_arms loop
+		let arm_node = vec_get_rt(arm_nodes, ai) as AstNode
+		let win_slot = vec_get_rt(arm_slots, ai)
+		let win_blk = vec_get_rt(arm_body_blks, ai)
+		cur_b = builder_set_current_block(cur_b, win_blk)
+		if has_timeout == 1 do
+			cur_b = coro_emit_store(cur_b, g_coro_frame_vreg, CORO_OFF_DEADLINE, mir_opnd_imm(0))
+		end
+		# Deregister waiter from all losing arms (never cancel losers!)
+		var li = 0
+		when li < n_arms loop
+			if li != ai do
+				let lose_slot = vec_get_rt(arm_slots, li)
+				var (bd1, lh_v) = coro_emit_load_new(cur_b, g_coro_frame_vreg, lose_slot)
+				var (bd2, lw_v) = coro_emit_atomic_load(bd1, lh_v, CORO_OFF_WAITER)
+				var (bd3, is_me) = builder_new_vreg(bd2)
+				bd3 = builder_add_instr(bd3, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(is_me), mir_opnd_vreg(lw_v), mir_opnd_vreg(g_coro_frame_vreg)))
+				var (bd4, clr_blk) = builder_add_block(bd3)
+				var (bd5, skip_blk) = builder_add_block(bd4)
+				bd5 = emit_jump_if(bd5, mir_opnd_vreg(is_me), clr_blk, skip_blk)
+				bd5 = builder_set_current_block(bd5, clr_blk)
+				bd5 = coro_emit_atomic_store(bd5, lh_v, CORO_OFF_WAITER, mir_opnd_imm(0))
+				bd5 = emit_jump(bd5, skip_blk)
+				cur_b = builder_set_current_block(bd5, skip_blk)
+			end
+			li = li + 1
+		end
+		# Bind arm result variable
+		var (bw1, wh_v) = coro_emit_load_new(cur_b, g_coro_frame_vreg, win_slot)
+		var (bw2, wres_v) = coro_emit_load_new(bw1, wh_v, CORO_OFF_RESULT)
+		let bind_name = ast_node_name(arm_node)
+		if (bind_name as i64) != 0 & fat_str_len(bind_name) > 0 do
+			let existing_bv = get_var_vreg(bw2, bind_name)
+			if existing_bv >= 0 do
+				bw2 = emit_move(bw2, existing_bv, mir_opnd_vreg(wres_v))
+			else
+				bw2 = set_var_vreg(bw2, bind_name, wres_v)
+			end
+		end
+		cur_b = lower_stmt(bw2, ast_node_child(arm_node, ast_node_child_count(arm_node) - 1))
+		if not builder_current_block_terminated(cur_b) do
+			cur_b = emit_jump(cur_b, end_blk)
+		end
+		ai = ai + 1
+	end
+
+	# Emit timeout arm body (deregister all waiters; do NOT auto-cancel arms)
+	if to_body_blk >= 0 & (timeout_arm_node as i64) != 0 do
+		cur_b = builder_set_current_block(cur_b, to_body_blk)
+		cur_b = coro_emit_store(cur_b, g_coro_frame_vreg, CORO_OFF_DEADLINE, mir_opnd_imm(0))
+		var li = 0
+		when li < n_arms loop
+			let lose_slot = vec_get_rt(arm_slots, li)
+			var (bd1, lh_v) = coro_emit_load_new(cur_b, g_coro_frame_vreg, lose_slot)
+			var (bd2, lw_v) = coro_emit_atomic_load(bd1, lh_v, CORO_OFF_WAITER)
+			var (bd3, is_me) = builder_new_vreg(bd2)
+			bd3 = builder_add_instr(bd3, mir_instr_new(MirOp.CmpEq, mir_opnd_vreg(is_me), mir_opnd_vreg(lw_v), mir_opnd_vreg(g_coro_frame_vreg)))
+			var (bd4, clr_blk) = builder_add_block(bd3)
+			var (bd5, skip_blk) = builder_add_block(bd4)
+			bd5 = emit_jump_if(bd5, mir_opnd_vreg(is_me), clr_blk, skip_blk)
+			bd5 = builder_set_current_block(bd5, clr_blk)
+			bd5 = coro_emit_atomic_store(bd5, lh_v, CORO_OFF_WAITER, mir_opnd_imm(0))
+			bd5 = emit_jump(bd5, skip_blk)
+			cur_b = builder_set_current_block(bd5, skip_blk)
+			li = li + 1
+		end
+		cur_b = lower_stmt(cur_b, ast_node_child(timeout_arm_node, ast_node_child_count(timeout_arm_node) - 1))
+		if not builder_current_block_terminated(cur_b) do
+			cur_b = emit_jump(cur_b, end_blk)
+		end
+	end
+
+	cur_b = builder_set_current_block(cur_b, end_blk)
+	out cur_b
 end.
 
 func lower_stmt_try(b: &MirBuilder, stmt: &AstNode):
@@ -126,10 +317,10 @@ func lower_stmt_try(b: &MirBuilder, stmt: &AstNode):
 	var ci = 0
 	var try_body = 0 - 1
 	var revert_body = 0 - 1
-	var isolate_names = vec_new_rt()
-	var isolate_targets = vec_new_rt()
-	var isolate_working = vec_new_rt()
-	var isolate_revert_values = vec_new_rt()
+	var isolate_names = avec_new_rt()
+	var isolate_targets = avec_new_rt()
+	var isolate_working = avec_new_rt()
+	var isolate_revert_values = avec_new_rt()
 	var timeout_immediate = false
 	when ci < nch loop
 		ch = ast_node_child(stmt, ci)
@@ -137,7 +328,7 @@ func lower_stmt_try(b: &MirBuilder, stmt: &AstNode):
 		if ct == AstType.TimeoutClause do
 			if ast_node_child_count(ch) > 0 do
 				timeout_expr = ast_node_child(ch, 0)
-				if ast_node_type_of(timeout_expr) == AstType.LiteralInt and ast_node_int_val(timeout_expr) <= 0 do
+				if ast_node_type_of(timeout_expr) == AstType.LiteralInt & ast_node_int_val(timeout_expr) <= 0 do
 					timeout_immediate = true
 				end
 				var bt2 = lower_expr(b, timeout_expr)
@@ -310,18 +501,18 @@ end.
 
 func lower_stmt_resume(b: &MirBuilder, stmt: &AstNode):
 	let rname = ast_node_name(stmt)
-	if fat_cstr_eq(rname, "retry") == 1 or fat_cstr_eq(rname, "ResumeRetry") == 1 do
+	if fat_cstr_eq(rname, "retry") == 1 || fat_cstr_eq(rname, "ResumeRetry") == 1 do
 		if g_try_retry_block >= 0 do
 			b = emit_jump(b, g_try_retry_block)
 			var (bd, dead_id) = builder_add_block(b)
 			out builder_set_current_block(bd, dead_id)
 		end
-	eif fat_cstr_eq(rname, "revert") == 1 or fat_cstr_eq(rname, "ResumeRevert") == 1 do
+	eif fat_cstr_eq(rname, "revert") == 1 || fat_cstr_eq(rname, "ResumeRevert") == 1 do
 		if g_try_revert_block >= 0 do
-			if g_try_parent_err_vreg >= 0 and g_try_err_vreg >= 0 do
+			if g_try_parent_err_vreg >= 0 & g_try_err_vreg >= 0 do
 				b = emit_move(b, g_try_parent_err_vreg, mir_opnd_vreg(g_try_err_vreg))
 			end
-			if g_arena_escaped_stack != 0 and vec_len_rt(g_arena_escaped_stack) > 0 do
+			if g_arena_escaped_stack != 0 & vec_len_rt(g_arena_escaped_stack) > 0 do
 				var aes_len = vec_len_rt(g_arena_escaped_stack)
 				var aes_i = aes_len - 1
 				when aes_i >= g_try_arena_depth loop
@@ -342,13 +533,12 @@ func lower_stmt_resume(b: &MirBuilder, stmt: &AstNode):
 					aes_i = aes_i - 1
 				end
 			end
-			if g_arena_mark_stack != 0 and vec_len_rt(g_arena_mark_stack) > 0 do
-				var ams_len = vec_len_rt(g_arena_mark_stack)
-				var ams_i = ams_len - 1
-				when ams_i >= g_try_arena_depth loop
-					var mk_vreg = vec_get_rt(g_arena_mark_stack, ams_i) as i64
+			if g_arena_mark_stack != 0 & vec_len_rt(g_arena_mark_stack) > g_try_arena_depth do
+				var m_idx_rv = vec_len_rt(g_arena_mark_stack) - 1
+				when m_idx_rv >= g_try_arena_depth loop
+					var mk_vreg = vec_get_rt(g_arena_mark_stack, m_idx_rv) as i64
 					b = emit_intrinsic(b, MIR_MEM_RESET, mir_opnd_none(), mir_opnd_vreg(mk_vreg))
-					ams_i = ams_i - 1
+					m_idx_rv = m_idx_rv - 1
 				end
 			end
 			b = emit_jump(b, g_try_revert_block)

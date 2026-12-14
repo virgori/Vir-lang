@@ -1,0 +1,330 @@
+##
+ * stdlib/vir/resona/rhythm.vri — Resona Onset Detection, Tempo & HPSS
+ * =====================================================================
+ * STLB-PLN-0052 Phase 5: Log-power spectral flux onset envelope, adaptive
+ * peak picking, autocorrelation tempo estimation, and median-filter HPSS
+ * (Harmonic-Percussive Source Separation with Wiener soft masking).
+ ##
+module vir.resona.rhythm
+
+include audio.math
+include audio.model
+include resona.transform
+include resona.feature
+
+entity IntSeries:
+    values: ptr,
+    length: int
+end.
+
+entity HpssResult:
+    harmonic: Spectrogram,
+    percussive: Spectrogram
+end.
+
+func intSeriesCreate(length: int) -> IntSeries:
+    if length <= 0 do
+        out IntSeries(values: null, length: 0)
+    end
+    out IntSeries(values: allocIntArray(length), length: length)
+end.
+
+func intSeriesGet(series: &IntSeries, index: int) -> int:
+    if series.values == null || index < 0 || index >= series.length do out 0 end
+    let arr = series.values
+    out arr[index]
+end.
+
+func intSeriesSet(series: &IntSeries, index: int, value: int):
+    if series.values != null & index >= 0 & index < series.length do
+        let arr = series.values
+        arr[index] = value
+    end
+end.
+
+func onsetStrength(spec: &Spectrogram, lag: int) -> FeatureSeries:
+    let series = featureSeriesCreate(spec.frameCount, spec.hopLength, spec.sampleRate)
+    if spec.frameCount <= 0 || spec.binCount <= 0 do out series end
+    var step = lag
+    if step <= 0 do step = 1 end
+
+    arena:
+        let pwr = spectrogramPower(spec, 2.0)
+        let db = powerToDb(pwr, 1.0, 1.0e-10, 80.0)
+        let invBins = 1.0 / (spec.binCount as float)
+
+        var f = step
+        when f < spec.frameCount loop
+            var acc = 0.0
+            var k = 0
+            when k < spec.binCount loop
+                let diff = spectrogramGetReal(db, f, k) - spectrogramGetReal(db, f - step, k)
+                if diff > 0.0 do
+                    acc = acc + diff
+                end
+                k = k + 1
+            end
+            featureSeriesSet(series, f, acc * invBins)
+            f = f + 1
+        end
+    end
+    out series
+end.
+
+func onsetDetect:
+    in  envelope: &FeatureSeries
+        delta: float
+        waitFrames: int
+        preMax: int
+        postMax: int
+    if envelope.frameCount <= 0 do
+        out intSeriesCreate(0)
+    end
+    var waitGap = waitFrames
+    if waitGap < 1 do waitGap = 1 end
+    var preM = preMax
+    if preM < 1 do preM = 1 end
+    var postM = postMax
+    if postM < 1 do postM = 1 end
+
+    var result = intSeriesCreate(envelope.frameCount)
+    var count = 0
+    var lastPeak = 0 - waitGap - 1
+
+    var f = 1
+    when f < envelope.frameCount loop
+        let cur = featureSeriesGet(envelope, f)
+        var isLocalMax = cur > delta
+        var j = f - preM
+        if j < 0 do j = 0 end
+        var jEnd = f + postM
+        if jEnd >= envelope.frameCount do jEnd = envelope.frameCount - 1 end
+        when j <= jEnd & isLocalMax loop
+            if j != f & featureSeriesGet(envelope, j) > cur do
+                isLocalMax = false
+            end
+            j = j + 1
+        end
+
+        if isLocalMax do
+            # Adaptive local mean over neighborhood
+            var mStart = f - 6
+            if mStart < 0 do mStart = 0 end
+            var mEnd = f + 6
+            if mEnd >= envelope.frameCount do mEnd = envelope.frameCount - 1 end
+            var sumVal = 0.0
+            var mCount = 0
+            var m = mStart
+            when m <= mEnd loop
+                sumVal = sumVal + featureSeriesGet(envelope, m)
+                mCount = mCount + 1
+                m = m + 1
+            end
+            let localMean = sumVal / (mCount as float)
+            if cur >= localMean + delta & (f - lastPeak) >= waitGap do
+                intSeriesSet(result, count, f)
+                count = count + 1
+                lastPeak = f
+            end
+        end
+        f = f + 1
+    end
+
+    result.length = count
+    out result
+end.
+
+func estimateTempo(envelope: &FeatureSeries, minBpm: float, maxBpm: float) -> float:
+    if envelope.frameCount <= 4 || envelope.hopLength <= 0 || envelope.sampleRate <= 0 do
+        out 0.0
+    end
+    var loBpm = minBpm
+    var hiBpm = maxBpm
+    if loBpm <= 0.0 do loBpm = 40.0 end
+    if hiBpm <= loBpm do hiBpm = 240.0 end
+
+    let fps = (envelope.sampleRate as float) / (envelope.hopLength as float)
+    var minLag = mathFloor((60.0 * fps) / hiBpm) as int
+    var maxLag = mathCeil((60.0 * fps) / loBpm) as int
+    if minLag < 1 do minLag = 1 end
+    if maxLag >= envelope.frameCount do maxLag = envelope.frameCount - 1 end
+    if minLag > maxLag do out 0.0 end
+
+    var bestLag = minLag
+    arena:
+        # Remove DC mean from envelope
+        var meanVal = 0.0
+        var i0 = 0
+        when i0 < envelope.frameCount loop
+            meanVal = meanVal + featureSeriesGet(envelope, i0)
+            i0 = i0 + 1
+        end
+        meanVal = meanVal / (envelope.frameCount as float)
+
+        let centered = allocFloatArray(envelope.frameCount)
+        var i1 = 0
+        when i1 < envelope.frameCount loop
+            let v = featureSeriesGet(envelope, i1) - meanVal
+            writeSample(centered, i1, v)
+            i1 = i1 + 1
+        end
+
+        var bestScore = -1.0e30
+        var lag = minLag
+        when lag <= maxLag loop
+            var corr = 0.0
+            let pairs = envelope.frameCount - lag
+            var n = 0
+            when n < pairs loop
+                corr = corr + readSample(centered, n) * readSample(centered, n + lag)
+                n = n + 1
+            end
+            if pairs > 0 do
+                corr = corr / (pairs as float)
+            end
+            # Gentle log-normal prior around 120 BPM to discourage octave errors
+            let bpm = (60.0 * fps) / (lag as float)
+            let logRatio = mathLog2(bpm / 120.0)
+            let prior = mathExp(-0.5 * logRatio * logRatio)
+            let score = corr * prior
+            if score > bestScore do
+                bestScore = score
+                bestLag = lag
+            end
+            lag = lag + 1
+        end
+    end
+    if bestLag <= 0 do out 0.0 end
+    out (60.0 * fps) / (bestLag as float)
+end.
+
+func medianOfScratch(buf: ptr, count: int) -> float:
+    if count <= 0 do out 0.0 end
+    # Insertion sort on small kernel window (e.g. 5..31 elements)
+    var i = 1
+    when i < count loop
+        let key = readSample(buf, i)
+        var j = i - 1
+        var cont = true
+        when j >= 0 & cont loop
+            let cur = readSample(buf, j)
+            if cur > key do
+                writeSample(buf, j + 1, cur)
+                j = j - 1
+            else
+                cont = false
+            end
+        end
+        writeSample(buf, j + 1, key)
+        i = i + 1
+    end
+    out readSample(buf, count / 2)
+end.
+
+func hpssSeparate:
+    in  spec: &Spectrogram
+        kernelSize: int
+        maskPower: float
+    if spec.frameCount <= 0 || spec.binCount <= 0 do
+        out HpssResult(
+            harmonic: spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Magnitude),
+            percussive: spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Magnitude)
+        )
+    end
+    var kSize = kernelSize
+    if kSize < 3 do kSize = 3 end
+    if (kSize mod 2) == 0 do kSize = kSize + 1 end
+    let half = kSize / 2
+    var pwr = maskPower
+    if pwr <= 0.0 do pwr = 2.0 end
+
+    # Wiener soft masking onto original spectrogram (preserves Complex or Magnitude kind)
+    let harmOut = spectrogramCreate(spec.frameCount, spec.binCount, spec.fftSize, spec.hopLength, spec.sampleRate, spec.centered, spec.kind)
+    let percOut = spectrogramCreate(spec.frameCount, spec.binCount, spec.fftSize, spec.hopLength, spec.sampleRate, spec.centered, spec.kind)
+
+    arena:
+        let mag = spectrogramMagnitude(spec)
+        let harmMed = spectrogramCreate(spec.frameCount, spec.binCount, spec.fftSize, spec.hopLength, spec.sampleRate, spec.centered, SpectrogramKind.Magnitude)
+        let percMed = spectrogramCreate(spec.frameCount, spec.binCount, spec.fftSize, spec.hopLength, spec.sampleRate, spec.centered, SpectrogramKind.Magnitude)
+        let scratch = allocFloatArray(kSize)
+
+        # Horizontal (time-axis) median filter -> harmonic estimate
+        var f = 0
+        when f < spec.frameCount loop
+            var b = 0
+            when b < spec.binCount loop
+                var idx = 0
+                var d = 0 - half
+                when d <= half loop
+                    var tf = f + d
+                    if tf < 0 do tf = 0 end
+                    if tf >= spec.frameCount do tf = spec.frameCount - 1 end
+                    writeSample(scratch, idx, spectrogramGetReal(mag, tf, b))
+                    idx = idx + 1
+                    d = d + 1
+                end
+                spectrogramSetValue(harmMed, f, b, medianOfScratch(scratch, idx))
+                b = b + 1
+            end
+            f = f + 1
+        end
+
+        # Vertical (frequency-axis) median filter -> percussive estimate
+        var f2 = 0
+        when f2 < spec.frameCount loop
+            var b2 = 0
+            when b2 < spec.binCount loop
+                var idx2 = 0
+                var d2 = 0 - half
+                when d2 <= half loop
+                    var tb = b2 + d2
+                    if tb < 0 do tb = 0 end
+                    if tb >= spec.binCount do tb = spec.binCount - 1 end
+                    writeSample(scratch, idx2, spectrogramGetReal(mag, f2, tb))
+                    idx2 = idx2 + 1
+                    d2 = d2 + 1
+                end
+                spectrogramSetValue(percMed, f2, b2, medianOfScratch(scratch, idx2))
+                b2 = b2 + 1
+            end
+            f2 = f2 + 1
+        end
+
+        var f3 = 0
+        when f3 < spec.frameCount loop
+            var b3 = 0
+            when b3 < spec.binCount loop
+                let h = spectrogramGetReal(harmMed, f3, b3)
+                let p = spectrogramGetReal(percMed, f3, b3)
+                var hp = h * h
+                var pp = p * p
+                if mathAbs(pwr - 2.0) > 1.0e-9 do
+                    hp = mathPow(h, pwr)
+                    pp = mathPow(p, pwr)
+                end
+                let denom = hp + pp
+                var mH = 0.5
+                var mP = 0.5
+                if denom > 1.0e-18 do
+                    mH = hp / denom
+                    mP = pp / denom
+                end
+                let r = spectrogramGetReal(spec, f3, b3)
+                if spec.kind == SpectrogramKind.Complex do
+                    let im = spectrogramGetImag(spec, f3, b3)
+                    spectrogramSetComplex(harmOut, f3, b3, r * mH, im * mH)
+                    spectrogramSetComplex(percOut, f3, b3, r * mP, im * mP)
+                else
+                    spectrogramSetValue(harmOut, f3, b3, r * mH)
+                    spectrogramSetValue(percOut, f3, b3, r * mP)
+                end
+                b3 = b3 + 1
+            end
+            f3 = f3 + 1
+        end
+    end
+    out HpssResult(harmonic: harmOut, percussive: percOut)
+end.
+
+export IntSeries, HpssResult, intSeriesCreate, intSeriesGet, intSeriesSet
+export onsetStrength, onsetDetect, estimateTempo, hpssSeparate

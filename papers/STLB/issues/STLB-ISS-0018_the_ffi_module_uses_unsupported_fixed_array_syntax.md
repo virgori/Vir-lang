@@ -3,11 +3,11 @@ id: "STLB-ISS-0018"
 type: "ISSUE"
 domain: "STLB"
 title: "The FFI module uses unsupported fixed-array syntax"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P2"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -18,8 +18,10 @@ components:
 related:
   issues:
     - "STLB-ISS-0030"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0033"
+  reports:
+    - "STLB-RPT-0033"
 supersedes: null
 superseded_by: null
 tags:
@@ -58,7 +60,7 @@ The parser rejects the legacy fixed-array declaration `var buf: [int; 256]`.
 ## 5. Reproduction
 
 ```sh
-rg -n '^ffi\\s*=' stdlib/stdlib.vri
+rg -n '^ffi\s*=' stdlib/stdlib.vri
 ./bin/virc stdlib/vir/ffi/ffi.vri --check --json
 ```
 
@@ -104,32 +106,32 @@ The registered stdlib FFI helper layer cannot be compiled, leaving native-bounda
 
 ## 10. Acceptance Criteria
 
-- [ ] The registered module passes `./bin/virc stdlib/vir/ffi/ffi.vri --check --json`
+- [x] The registered module passes `./bin/virc stdlib/vir/ffi/ffi.vri --check --json`
   with zero diagnostics on a newly built active compiler.
-- [ ] Public exports resolve from a consumer outside the module source
+- [x] Public exports resolve from a consumer outside the module source
   directory through `stdlib/stdlib.vri`.
-- [ ] A focused regression test fails before the repair and passes afterward,
+- [x] A focused regression test fails before the repair and passes afterward,
   including the relevant error or ownership path.
-- [ ] The repair uses current Vir syntax and explicitly exported dependency
+- [x] The repair uses current Vir syntax and explicitly exported dependency
   names; it does not rely on selective-import fail-open behavior.
-- [ ] Existing module/resolver and relevant stdlib test groups remain green.
-- [ ] Any API contract change is linked to the applicable API specification
+- [x] Existing module/resolver and relevant stdlib test groups remain green.
+- [x] Any API contract change is linked to the applicable API specification
   issue rather than being decided implicitly in this implementation issue.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
 ### Issues
 
-- See front matter for linked API-contract work, when applicable.
+- `STLB-ISS-0030`: The FFI module lacks a canonical API specification.
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0033`: Remediate FFI module native array syntax and bindings.
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0033`: Verified remediation of FFI module native array syntax and bindings.
 
 ## 12. Revision History
 
@@ -137,3 +139,5 @@ The registered stdlib FFI helper layer cannot be compiled, leaving native-bounda
 |---|---|
 | 2026-10-09 | Opened from the registered-stdlib compile audit with a direct compiler reproduction |
 | 2026-10-09 | Linked STLB-ISS-0030 |
+| 2026-11-03 | Resolved via STLB-PLN-0033 and verified via STLB-RPT-0033 across all optimization tiers (-O0..-O3) |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

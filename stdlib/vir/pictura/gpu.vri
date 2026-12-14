@@ -1,0 +1,618 @@
+##
+ * stdlib/vir/pictura/gpu.vri — Opt-In Metal GPU 2D FX & Compositing Accelerator
+ * ==============================================================================
+ * STLB-PLN-0059 Phase 3: Strictly opt-in per VIR-SPC-0007. Accelerates
+ * separable Gaussian blur, UnsharpMask, Lanczos-3 resampling, and multi-mode
+ * compositing (SourceOver, Additive, Screen, Multiply) on Apple Silicon UMA
+ * with <= 1/255 parity against the CPU reference in vir.pictura.
+ ##
+module vir.pictura.gpu
+
+include types
+include audio.math
+include pictura.model
+include pictura.filter
+include pictura.draw
+import MetalDevice, MetalBuffer, MetalPipeline, MetalSize,
+       metal_is_available, metal_init, metal_alloc_buffer,
+       metal_free_buffer, metal_compile_library, metal_create_pipeline from gpu.metal
+
+extern from "/usr/lib/libobjc.A.dylib" func sel_registerName(name: ptr) -> ptr
+extern from "/usr/lib/libobjc.A.dylib" func objc_msgSend(obj: ptr, sel: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr) -> ptr
+extern from "/usr/lib/libSystem.B.dylib" func memcpy(dst: ptr, src: ptr, n: int) -> ptr
+
+entity PicturaGpuContext:
+    device: MetalDevice,
+    libraryPtr: ptr,
+    pipeGaussH: MetalPipeline,
+    pipeGaussV: MetalPipeline,
+    pipeUnsharp: MetalPipeline,
+    pipeLanczosH: MetalPipeline,
+    pipeLanczosV: MetalPipeline,
+    pipeComposite: MetalPipeline,
+    active: bool
+end.
+
+var gPicturaSelReady: bool = false
+var gPicturaSelCmdBuf: ptr = 0 as ptr
+var gPicturaSelEncoder: ptr = 0 as ptr
+var gPicturaSelSetPipe: ptr = 0 as ptr
+var gPicturaSelSetBuf: ptr = 0 as ptr
+var gPicturaSelSetBytes: ptr = 0 as ptr
+var gPicturaSelDispatch: ptr = 0 as ptr
+var gPicturaSelEndEnc: ptr = 0 as ptr
+var gPicturaSelCommit: ptr = 0 as ptr
+var gPicturaSelWait: ptr = 0 as ptr
+var gPicturaSelRelease: ptr = 0 as ptr
+
+func initPicturaGpuSelectors:
+    if gPicturaSelReady do out 0 end
+    gPicturaSelCmdBuf = sel_registerName("commandBuffer\0" as ptr)
+    gPicturaSelEncoder = sel_registerName("computeCommandEncoder\0" as ptr)
+    gPicturaSelSetPipe = sel_registerName("setComputePipelineState:\0" as ptr)
+    gPicturaSelSetBuf = sel_registerName("setBuffer:offset:atIndex:\0" as ptr)
+    gPicturaSelSetBytes = sel_registerName("setBytes:length:atIndex:\0" as ptr)
+    gPicturaSelDispatch = sel_registerName("dispatchThreads:threadsPerThreadgroup:\0" as ptr)
+    gPicturaSelEndEnc = sel_registerName("endEncoding\0" as ptr)
+    gPicturaSelCommit = sel_registerName("commit\0" as ptr)
+    gPicturaSelWait = sel_registerName("waitUntilCompleted\0" as ptr)
+    gPicturaSelRelease = sel_registerName("release\0" as ptr)
+    gPicturaSelReady = true
+    out 0
+end.
+
+func picturaGpuMslSource() -> ptr:
+    out "
+#include <metal_stdlib>
+using namespace metal;
+
+constant float PI_F = 3.14159265358979323846f;
+
+inline uchar round_byte(float v) {
+    if (v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return uchar(v + 0.5f);
+}
+
+inline float sinc_f(float x) {
+    float ax = fabs(x);
+    if (ax < 1.0e-6f) return 1.0f;
+    float px = PI_F * x;
+    return sin(px) / px;
+}
+
+inline float lanczos3_f(float x) {
+    if (fabs(x) >= 3.0f) return 0.0f;
+    return sinc_f(x) * sinc_f(x / 3.0f);
+}
+
+struct BlurParams {
+    int width;
+    int height;
+    int radius;
+    float sigma;
+};
+
+kernel void pictura_gaussian_h(
+    device const uchar* src [[buffer(0)]],
+    device float* tmp [[buffer(1)]],
+    constant BlurParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int x = int(gid.x);
+    int y = int(gid.y);
+    if (x >= p.width || y >= p.height) return;
+    float inv2s2 = 1.0f / (2.0f * p.sigma * p.sigma);
+    float wsum = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int k = -p.radius; k <= p.radius; ++k) {
+        int sx = clamp(x + k, 0, p.width - 1);
+        float w = exp(-float(k * k) * inv2s2);
+        int off = (y * p.width + sx) * 4;
+        acc += float4(src[off], src[off + 1], src[off + 2], src[off + 3]) * w;
+        wsum += w;
+    }
+    if (wsum > 0.0f) acc /= wsum;
+    int outOff = (y * p.width + x) * 4;
+    tmp[outOff] = acc.x;
+    tmp[outOff + 1] = acc.y;
+    tmp[outOff + 2] = acc.z;
+    tmp[outOff + 3] = acc.w;
+}
+
+kernel void pictura_gaussian_v(
+    device const float* tmp [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant BlurParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int x = int(gid.x);
+    int y = int(gid.y);
+    if (x >= p.width || y >= p.height) return;
+    float inv2s2 = 1.0f / (2.0f * p.sigma * p.sigma);
+    float wsum = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int k = -p.radius; k <= p.radius; ++k) {
+        int sy = clamp(y + k, 0, p.height - 1);
+        float w = exp(-float(k * k) * inv2s2);
+        int off = (sy * p.width + x) * 4;
+        acc += float4(tmp[off], tmp[off + 1], tmp[off + 2], tmp[off + 3]) * w;
+        wsum += w;
+    }
+    if (wsum > 0.0f) acc /= wsum;
+    int outOff = (y * p.width + x) * 4;
+    dst[outOff] = round_byte(acc.x);
+    dst[outOff + 1] = round_byte(acc.y);
+    dst[outOff + 2] = round_byte(acc.z);
+    dst[outOff + 3] = round_byte(acc.w);
+}
+
+struct UnsharpParams {
+    int pixelCount;
+    int percent;
+    int threshold;
+    int pad;
+};
+
+kernel void pictura_unsharp_combine(
+    device const uchar* orig [[buffer(0)]],
+    device const uchar* blurred [[buffer(1)]],
+    device uchar* dst [[buffer(2)]],
+    constant UnsharpParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int idx = int(gid);
+    if (idx >= p.pixelCount) return;
+    int off = idx * 4;
+    for (int c = 0; c < 3; ++c) {
+        int o = int(orig[off + c]);
+        int b = int(blurred[off + c]);
+        int d = o - b;
+        if (abs(d) >= p.threshold) {
+            int v = o + (d * p.percent) / 100;
+            dst[off + c] = uchar(clamp(v, 0, 255));
+        } else {
+            dst[off + c] = uchar(o);
+        }
+    }
+    dst[off + 3] = orig[off + 3];
+}
+
+struct ResizeParams {
+    int srcW;
+    int srcH;
+    int dstW;
+    int dstH;
+};
+
+kernel void pictura_resize_lanczos_h(
+    device const uchar* src [[buffer(0)]],
+    device float* tmp [[buffer(1)]],
+    constant ResizeParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int x = int(gid.x);
+    int y = int(gid.y);
+    if (x >= p.dstW || y >= p.srcH) return;
+    float scaleX = float(p.srcW) / float(p.dstW);
+    float fScale = scaleX > 1.0f ? scaleX : 1.0f;
+    float radius = 3.0f * fScale;
+    float center = (float(x) + 0.5f) * scaleX - 0.5f;
+    int left = clamp(int(floor(center - radius)), 0, p.srcW - 1);
+    int right = clamp(int(ceil(center + radius)), 0, p.srcW - 1);
+    float4 acc = float4(0.0f);
+    float wsum = 0.0f;
+    for (int sx = left; sx <= right; ++sx) {
+        float w = lanczos3_f((float(sx) - center) / fScale);
+        int off = (y * p.srcW + sx) * 4;
+        acc += float4(src[off], src[off + 1], src[off + 2], src[off + 3]) * w;
+        wsum += w;
+    }
+    if (fabs(wsum) > 1.0e-7f) acc /= wsum;
+    int outOff = (y * p.dstW + x) * 4;
+    tmp[outOff] = acc.x;
+    tmp[outOff + 1] = acc.y;
+    tmp[outOff + 2] = acc.z;
+    tmp[outOff + 3] = acc.w;
+}
+
+kernel void pictura_resize_lanczos_v(
+    device const float* tmp [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant ResizeParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int x = int(gid.x);
+    int y = int(gid.y);
+    if (x >= p.dstW || y >= p.dstH) return;
+    float scaleY = float(p.srcH) / float(p.dstH);
+    float fScale = scaleY > 1.0f ? scaleY : 1.0f;
+    float radius = 3.0f * fScale;
+    float center = (float(y) + 0.5f) * scaleY - 0.5f;
+    int top = clamp(int(floor(center - radius)), 0, p.srcH - 1);
+    int bot = clamp(int(ceil(center + radius)), 0, p.srcH - 1);
+    float4 acc = float4(0.0f);
+    float wsum = 0.0f;
+    for (int sy = top; sy <= bot; ++sy) {
+        float w = lanczos3_f((float(sy) - center) / fScale);
+        int off = (sy * p.dstW + x) * 4;
+        acc += float4(tmp[off], tmp[off + 1], tmp[off + 2], tmp[off + 3]) * w;
+        wsum += w;
+    }
+    if (fabs(wsum) > 1.0e-7f) acc /= wsum;
+    int outOff = (y * p.dstW + x) * 4;
+    dst[outOff] = round_byte(acc.x);
+    dst[outOff + 1] = round_byte(acc.y);
+    dst[outOff + 2] = round_byte(acc.z);
+    dst[outOff + 3] = round_byte(acc.w);
+}
+
+struct CompositeParams {
+    int dstW;
+    int dstH;
+    int srcW;
+    int srcH;
+    int offX;
+    int offY;
+    int mode;
+    float opacity;
+};
+
+kernel void pictura_composite_blend(
+    device uchar* dst [[buffer(0)]],
+    device const uchar* src [[buffer(1)]],
+    constant CompositeParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int sx = int(gid.x);
+    int sy = int(gid.y);
+    if (sx >= p.srcW || sy >= p.srcH) return;
+    int dx = p.offX + sx;
+    int dy = p.offY + sy;
+    if (dx < 0 || dy < 0 || dx >= p.dstW || dy >= p.dstH) return;
+    int sOff = (sy * p.srcW + sx) * 4;
+    float sa = (float(src[sOff + 3]) / 255.0f) * p.opacity;
+    if (sa <= 0.0f) return;
+    if (sa > 1.0f) sa = 1.0f;
+
+    int dOff = (dy * p.dstW + dx) * 4;
+    float3 sc = float3(src[sOff], src[sOff + 1], src[sOff + 2]) / 255.0f;
+    float3 dc = float3(dst[dOff], dst[dOff + 1], dst[dOff + 2]) / 255.0f;
+    float da = float(dst[dOff + 3]) / 255.0f;
+    float3 oc = dc;
+    float oa = da;
+
+    if (p.mode == 1) {
+        oc = clamp(dc + sc * sa, 0.0f, 1.0f);
+        oa = clamp(da + sa * (1.0f - da), 0.0f, 1.0f);
+    } else if (p.mode == 0) {
+        oa = sa + da * (1.0f - sa);
+        if (oa > 1.0e-6f) {
+            oc = (sc * sa + dc * da * (1.0f - sa)) / oa;
+        }
+    } else {
+        float3 bc = (p.mode == 2) ? (1.0f - (1.0f - dc) * (1.0f - sc)) : (dc * sc);
+        oa = sa + da * (1.0f - sa);
+        oc = dc * (1.0f - sa) + bc * sa;
+    }
+    dst[dOff] = round_byte(oc.x * 255.0f);
+    dst[dOff + 1] = round_byte(oc.y * 255.0f);
+    dst[dOff + 2] = round_byte(oc.z * 255.0f);
+    dst[dOff + 3] = round_byte(oa * 255.0f);
+}
+\0" as ptr
+end.
+
+func picturaGpuIsAvailable() -> bool:
+    out metal_is_available()
+end.
+
+func picturaGpuInit() -> PicturaGpuContext:
+    let emptyDev = MetalDevice(device_ptr: 0 as ptr, queue_ptr: 0 as ptr, name: "")
+    let emptyPipe = MetalPipeline(pipeline_ptr: 0 as ptr, name: "")
+    if !metal_is_available() do
+        out PicturaGpuContext(
+            device: emptyDev, libraryPtr: 0 as ptr,
+            pipeGaussH: emptyPipe, pipeGaussV: emptyPipe,
+            pipeUnsharp: emptyPipe, pipeLanczosH: emptyPipe,
+            pipeLanczosV: emptyPipe, pipeComposite: emptyPipe,
+            active: false
+        )
+    end
+    initPicturaGpuSelectors()
+    let devPtr = metal_init()
+    let dev = MetalDevice(device_ptr: devPtr.device_ptr, queue_ptr: devPtr.queue_ptr, name: devPtr.name)
+    if dev.device_ptr == (0 as ptr) || dev.queue_ptr == (0 as ptr) do
+        out PicturaGpuContext(
+            device: emptyDev, libraryPtr: 0 as ptr,
+            pipeGaussH: emptyPipe, pipeGaussV: emptyPipe,
+            pipeUnsharp: emptyPipe, pipeLanczosH: emptyPipe,
+            pipeLanczosV: emptyPipe, pipeComposite: emptyPipe,
+            active: false
+        )
+    end
+    let libPtr = metal_compile_library(dev, picturaGpuMslSource())
+    if libPtr == (0 as ptr) do
+        out PicturaGpuContext(
+            device: dev, libraryPtr: 0 as ptr,
+            pipeGaussH: emptyPipe, pipeGaussV: emptyPipe,
+            pipeUnsharp: emptyPipe, pipeLanczosH: emptyPipe,
+            pipeLanczosV: emptyPipe, pipeComposite: emptyPipe,
+            active: false
+        )
+    end
+    let pGh = metal_create_pipeline(dev, libPtr, "pictura_gaussian_h\0" as ptr)
+    let pGv = metal_create_pipeline(dev, libPtr, "pictura_gaussian_v\0" as ptr)
+    let pUs = metal_create_pipeline(dev, libPtr, "pictura_unsharp_combine\0" as ptr)
+    let pLh = metal_create_pipeline(dev, libPtr, "pictura_resize_lanczos_h\0" as ptr)
+    let pLv = metal_create_pipeline(dev, libPtr, "pictura_resize_lanczos_v\0" as ptr)
+    let pCp = metal_create_pipeline(dev, libPtr, "pictura_composite_blend\0" as ptr)
+    let ok = pGh.pipeline_ptr != (0 as ptr) & pGv.pipeline_ptr != (0 as ptr) &
+             pUs.pipeline_ptr != (0 as ptr) & pLh.pipeline_ptr != (0 as ptr) &
+             pLv.pipeline_ptr != (0 as ptr) & pCp.pipeline_ptr != (0 as ptr)
+    out PicturaGpuContext(
+        device: dev, libraryPtr: libPtr,
+        pipeGaussH: pGh, pipeGaussV: pGv,
+        pipeUnsharp: pUs, pipeLanczosH: pLh,
+        pipeLanczosV: pLv, pipeComposite: pCp,
+        active: ok
+    )
+end.
+
+func picturaGpuShutdown(ref context: PicturaGpuContext):
+    if !context.active do out end
+    if context.pipeGaussH.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeGaussH.pipeline_ptr, gPicturaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pipeGaussV.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeGaussV.pipeline_ptr, gPicturaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pipeUnsharp.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeUnsharp.pipeline_ptr, gPicturaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pipeLanczosH.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeLanczosH.pipeline_ptr, gPicturaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pipeLanczosV.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeLanczosV.pipeline_ptr, gPicturaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pipeComposite.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeComposite.pipeline_ptr, gPicturaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.libraryPtr != (0 as ptr) do objc_msgSend(context.libraryPtr, gPicturaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    context.active = false
+end.
+
+func writeU32LeRaw(base: int, byteOffset: int, val: int):
+    native_write_u8(base, byteOffset, val bit_and 255)
+    native_write_u8(base, byteOffset + 1, (val shr 8) bit_and 255)
+    native_write_u8(base, byteOffset + 2, (val shr 16) bit_and 255)
+    native_write_u8(base, byteOffset + 3, (val shr 24) bit_and 255)
+end.
+
+func floatToF32BitsRaw(value: float) -> int:
+    # Pack IEEE-754 float64 -> float32 bits for Metal constant struct
+    if value == 0.0 do out 0 end
+    var sign = 0
+    var v = value
+    if v < 0.0 do
+        sign = 1
+        v = 0.0 - v
+    end
+    var expVal = 127
+    when v >= 2.0 loop
+        v = v * 0.5
+        expVal = expVal + 1
+    end
+    when v < 1.0 & expVal > 0 loop
+        v = v * 2.0
+        expVal = expVal - 1
+    end
+    let frac = ((v - 1.0) * 8388608.0 + 0.5) as int
+    var fClamped = frac
+    if fClamped >= 8388608 do
+        fClamped = 0
+        expVal = expVal + 1
+    end
+    out (sign shl 31) bit_or ((expVal bit_and 255) shl 23) bit_or (fClamped bit_and 8388607)
+end.
+
+func picturaGpuGaussianBlur(context: &PicturaGpuContext, surface: &Surface, radius: float) -> Surface:
+    if !surfaceIsOk(surface) do out surfaceError(PicturaError.InvalidArgument) end
+    if radius <= 0.05 do out surfaceClone(surface) end
+    if !context.active do out gaussianBlur(surface, radius) end
+
+    let w = surface.width
+    let h = surface.height
+    var tapRadius = mathCeil(radius * 3.0) as int
+    if tapRadius < 1 do tapRadius = 1 end
+    if tapRadius > 64 do tapRadius = 64 end
+
+    let srcBuf = metal_alloc_buffer(context.device, surface.byteCount)
+    let tmpBuf = metal_alloc_buffer(context.device, w * h * 4 * 4)
+    let dstBuf = metal_alloc_buffer(context.device, surface.byteCount)
+    memcpy(srcBuf.data_ptr, surface.pixels, surface.byteCount)
+
+    let paramBuf = alloc(16)
+    let pBase = paramBuf as int
+    writeU32LeRaw(pBase, 0, w)
+    writeU32LeRaw(pBase, 4, h)
+    writeU32LeRaw(pBase, 8, tapRadius)
+    writeU32LeRaw(pBase, 12, floatToF32BitsRaw(radius))
+
+    let cmdBuf = objc_msgSend(context.device.queue_ptr, gPicturaSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let enc = objc_msgSend(cmdBuf, gPicturaSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let grid = MetalSize(width: w, height: h, depth: 1)
+    let group = MetalSize(width: 16, height: 16, depth: 1)
+
+    objc_msgSend(enc, gPicturaSelSetPipe, context.pipeGaussH.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, srcBuf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, tmpBuf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBytes, paramBuf as ptr, 16 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelDispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(enc, gPicturaSelSetPipe, context.pipeGaussV.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, tmpBuf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, dstBuf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBytes, paramBuf as ptr, 16 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelDispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(enc, gPicturaSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gPicturaSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gPicturaSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    let result = surfaceCreate(w, h)
+    if surfaceIsOk(result) do
+        memcpy(result.pixels, dstBuf.data_ptr, surface.byteCount)
+    end
+    metal_free_buffer(srcBuf.buf_ptr)
+    metal_free_buffer(tmpBuf.buf_ptr)
+    metal_free_buffer(dstBuf.buf_ptr)
+    out result
+end.
+
+func picturaGpuUnsharpMask(context: &PicturaGpuContext, surface: &Surface, radius: float, percent: int, threshold: int) -> Surface:
+    if !surfaceIsOk(surface) do out surfaceError(PicturaError.InvalidArgument) end
+    if percent <= 0 || radius <= 0.05 do out surfaceClone(surface) end
+    if !context.active do out unsharpMask(surface, radius, percent, threshold) end
+
+    let blurred = picturaGpuGaussianBlur(context, surface, radius)
+    if !surfaceIsOk(blurred) do out blurred end
+
+    let pixelCount = surface.width * surface.height
+    let origBuf = metal_alloc_buffer(context.device, surface.byteCount)
+    let blurBuf = metal_alloc_buffer(context.device, surface.byteCount)
+    let dstBuf = metal_alloc_buffer(context.device, surface.byteCount)
+    memcpy(origBuf.data_ptr, surface.pixels, surface.byteCount)
+    memcpy(blurBuf.data_ptr, blurred.pixels, surface.byteCount)
+
+    let paramBuf = alloc(16)
+    let pBase = paramBuf as int
+    writeU32LeRaw(pBase, 0, pixelCount)
+    writeU32LeRaw(pBase, 4, percent)
+    writeU32LeRaw(pBase, 8, threshold)
+    writeU32LeRaw(pBase, 12, 0)
+
+    let cmdBuf = objc_msgSend(context.device.queue_ptr, gPicturaSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let enc = objc_msgSend(cmdBuf, gPicturaSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let grid = MetalSize(width: pixelCount, height: 1, depth: 1)
+    let group = MetalSize(width: 256, height: 1, depth: 1)
+
+    objc_msgSend(enc, gPicturaSelSetPipe, context.pipeUnsharp.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, origBuf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, blurBuf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, dstBuf.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBytes, paramBuf as ptr, 16 as ptr, 3 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelDispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(enc, gPicturaSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gPicturaSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gPicturaSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    let result = surfaceCreate(surface.width, surface.height)
+    if surfaceIsOk(result) do
+        memcpy(result.pixels, dstBuf.data_ptr, surface.byteCount)
+    end
+    metal_free_buffer(origBuf.buf_ptr)
+    metal_free_buffer(blurBuf.buf_ptr)
+    metal_free_buffer(dstBuf.buf_ptr)
+    out result
+end.
+
+func picturaGpuResizeLanczos(context: &PicturaGpuContext, surface: &Surface, newWidth: int, newHeight: int) -> Surface:
+    if !surfaceIsOk(surface) || newWidth <= 0 || newHeight <= 0 do
+        out surfaceError(PicturaError.InvalidArgument)
+    end
+    if !context.active do out resizeLanczos(surface, newWidth, newHeight) end
+
+    let srcBuf = metal_alloc_buffer(context.device, surface.byteCount)
+    let tmpBuf = metal_alloc_buffer(context.device, newWidth * surface.height * 4 * 4)
+    let dstBytes = newWidth * newHeight * 4
+    let dstBuf = metal_alloc_buffer(context.device, dstBytes)
+    memcpy(srcBuf.data_ptr, surface.pixels, surface.byteCount)
+
+    let paramBuf = alloc(16)
+    let pBase = paramBuf as int
+    writeU32LeRaw(pBase, 0, surface.width)
+    writeU32LeRaw(pBase, 4, surface.height)
+    writeU32LeRaw(pBase, 8, newWidth)
+    writeU32LeRaw(pBase, 12, newHeight)
+
+    let cmdBuf = objc_msgSend(context.device.queue_ptr, gPicturaSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let enc = objc_msgSend(cmdBuf, gPicturaSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let group = MetalSize(width: 16, height: 16, depth: 1)
+
+    let gridH = MetalSize(width: newWidth, height: surface.height, depth: 1)
+    objc_msgSend(enc, gPicturaSelSetPipe, context.pipeLanczosH.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, srcBuf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, tmpBuf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBytes, paramBuf as ptr, 16 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelDispatch, (&gridH) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+
+    let gridV = MetalSize(width: newWidth, height: newHeight, depth: 1)
+    objc_msgSend(enc, gPicturaSelSetPipe, context.pipeLanczosV.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, tmpBuf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, dstBuf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBytes, paramBuf as ptr, 16 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelDispatch, (&gridV) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(enc, gPicturaSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gPicturaSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gPicturaSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    let result = surfaceCreate(newWidth, newHeight)
+    if surfaceIsOk(result) do
+        memcpy(result.pixels, dstBuf.data_ptr, dstBytes)
+    end
+    metal_free_buffer(srcBuf.buf_ptr)
+    metal_free_buffer(tmpBuf.buf_ptr)
+    metal_free_buffer(dstBuf.buf_ptr)
+    out result
+end.
+
+func picturaGpuComposite:
+    in  context: &PicturaGpuContext
+        target: &Surface
+        source: &Surface
+        offsetX: int
+        offsetY: int
+        mode: BlendMode
+        opacity: float
+    if !surfaceIsOk(target) || !surfaceIsOk(source) || opacity <= 0.0 do out end
+    if !context.active do
+        compositeSurface(target, source, offsetX, offsetY, mode, opacity)
+        out
+    end
+
+    let dstBuf = metal_alloc_buffer(context.device, target.byteCount)
+    let srcBuf = metal_alloc_buffer(context.device, source.byteCount)
+    memcpy(dstBuf.data_ptr, target.pixels, target.byteCount)
+    memcpy(srcBuf.data_ptr, source.pixels, source.byteCount)
+
+    var modeInt = 0
+    if mode == BlendMode.Additive do modeInt = 1 end
+    if mode == BlendMode.Screen do modeInt = 2 end
+    if mode == BlendMode.Multiply do modeInt = 3 end
+
+    let paramBuf = alloc(32)
+    let pBase = paramBuf as int
+    writeU32LeRaw(pBase, 0, target.width)
+    writeU32LeRaw(pBase, 4, target.height)
+    writeU32LeRaw(pBase, 8, source.width)
+    writeU32LeRaw(pBase, 12, source.height)
+    writeU32LeRaw(pBase, 16, offsetX)
+    writeU32LeRaw(pBase, 20, offsetY)
+    writeU32LeRaw(pBase, 24, modeInt)
+    writeU32LeRaw(pBase, 28, floatToF32BitsRaw(opacity))
+
+    let cmdBuf = objc_msgSend(context.device.queue_ptr, gPicturaSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let enc = objc_msgSend(cmdBuf, gPicturaSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let grid = MetalSize(width: source.width, height: source.height, depth: 1)
+    let group = MetalSize(width: 16, height: 16, depth: 1)
+
+    objc_msgSend(enc, gPicturaSelSetPipe, context.pipeComposite.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, dstBuf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBuf, srcBuf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelSetBytes, paramBuf as ptr, 32 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gPicturaSelDispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(enc, gPicturaSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gPicturaSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gPicturaSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    memcpy(target.pixels, dstBuf.data_ptr, target.byteCount)
+    metal_free_buffer(dstBuf.buf_ptr)
+    metal_free_buffer(srcBuf.buf_ptr)
+end.
+
+export PicturaGpuContext
+export picturaGpuIsAvailable, picturaGpuInit, picturaGpuShutdown
+export picturaGpuGaussianBlur, picturaGpuUnsharpMask, picturaGpuResizeLanczos, picturaGpuComposite

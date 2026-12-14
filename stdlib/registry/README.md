@@ -57,6 +57,12 @@ experimental; not production-ready; first harden `hash` → `hmac` → `rng`.
 
 **Remaining-library audits:** [`report/AUDIT.md`](report/AUDIT.md) (collections,
 core, string, fs, format, data, net, concurrency, misc + compile smoke).
+**SQL processing:** [`sql.md`](sql.md) — parameterized builders and structural
+parsing, PostgreSQL/SQLite dialects, and a MySQL output profile. Execution drivers
+must bind typed values separately; old `db.query` is a legacy compatibility path.
+**Pure SQLite engine:** [`sqlite.md`](sqlite.md) — experimental typed CRUD,
+rowid-table files, snapshot transactions and DELETE rollback journals; Darwin
+persistence and a restricted SQL/schema profile. Existing adapters remain separate.
 **Core Collections (4/4 design closed):** `vec` · `map` · `set` · `deque`.
 Closed = documentation design, not implementation certification.
 
@@ -76,7 +82,7 @@ ordered_map · concurrent_map · persistent
 | ID | Decision |
 |---|---|
 | A | Void success → bare `Result` |
-| B1 | Unicode pin `pre-UCD` — no conformance claim without UCD import+tests |
+| B1 | Unicode pin `17.0.0` — official generated data and native conformance tests; see STLB-ISS-0041 |
 | C | Non-finite lowercase `nan` / `inf` / `-inf` only; F1 = shortest + fixed |
 | D1–D5 | See [`json.md`](json.md) |
 
@@ -93,8 +99,10 @@ ordered_map · concurrent_map · persistent
 | Q7 | Finish `json.md` → then **csv** wave; TOML/YAML/XML later |
 | Q8 | No bulk `closed` upgrades — audit each draft; close only when surface/ownership/error/lifecycle/semantics suffice |
 
-**Unicode data version:** **`pre-UCD`**. Shared by Unicode modules. One UCD pin
-when a generator lands.
+**Unicode data version:** **`17.0.0`**. Shared generated data for Unicode,
+string case/trim, NFC/NFD, grapheme segmentation, and default non-ignorable UCA.
+See [`unicode.md`](unicode.md) and the pinned input provenance. Legacy `char`
+heuristics and compiler string storage are not certified by this data pin.
 
 **Float gate:** F1–F6 locked — stay **planned**; never auto-`stable`.
 
@@ -177,7 +185,7 @@ Binary model: **`Buffer` + `Slice` + `string`** — no public `bytes` type.
 | [`option.md`](option.md) / [`result.md`](result.md) / [`error.md`](error.md) | **Closed** — O1–O4 / R1–R3; HOF planned |
 | [`panic.md`](panic.md) | **Closed** — `panic.*` non-returning |
 | [`string.md`](string.md) / [`builder.md`](builder.md) | **Closed** · `writeInt*` planned |
-| Unicode pack (`char`…`collation`) | **Closed** · version pin `pre-UCD` |
+| Unicode pack (`char`…`collation`) | Design closed; implementations draft · generated text data pin `17.0.0`; legacy char excluded |
 | [`format.md`](format.md) / [`parse.md`](parse.md) | **Closed** int · float gate **locked** (API still planned) |
 | [`fmt.md`](fmt.md) | **Closed** — runtime `$` templates; `Result` |
 | [`map.md`](map.md) / [`set.md`](set.md) | **Closed** — copy-limited get; explicit hash/eq; free/isEmpty |

@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S1"
 priority: "P0"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -20,7 +20,10 @@ components:
 related:
   issues:
     - "STLB-ISS-0032"
+    - "STLB-ISS-0033"
+    - "VIRC-ISS-0007"
     - "VIRC-ISS-0066"
+    - "VIRC-ISS-0073"
   plans:
     - "STLB-PLN-0001"
   reports:
@@ -38,6 +41,29 @@ tags:
 # STLB-ISS-0007 — The typed collections Vec module does not compile
 
 ## 1. Summary
+
+Implementation continuation: removed the unparseable method-try facade rather
+than weakening parser rules or changing the language specification. Existing
+vec_try and vec_try_get exports retain safe lookup; linked STLB-ISS-0033 is
+reopened for the canonical spelling decision. Module and four consumers now
+compile, and all four execute correctly at O0–O3. Current owner group is still
+running; historical closure criteria below are being reverified.
+
+Current correction (2026-10-18): REOPENED and triaged. Four consumers now fail
+E1001 at `stdlib/vir/collections/vec.vri:76`, `method try(idx: int)`.
+`expect_name_tok` in parser/state.vri rejects TokType.Try as reserved while
+the Vec API guide specifies `self.try`. This is a buildability/API-parser
+contract conflict, not the former generic UFCS or JSON include-order defect.
+No spec change or rename is authorized by this audit; resolve the intended
+public spelling against the active grammar before implementation.
+Affected fixtures: collections_vec_consumer_e2e, canonical_vec_facade_e2e,
+vec_json_push_vec_first_e2e, vec_json_push_json_first_e2e under tests/strict_v2.
+All four reproduce on both baseline and installed compiler; their shared first
+parse failure does not prove whether later semantic errors remain. Evidence:
+`/private/tmp/vir-0073-printer.z2s6Lo/baseline-collections_vec_consumer_e2e.json`
+and the other baseline-* JSON files, plus min-final.log.
+Old closure assertions below are historical pending renewed module and
+consumer compilation/execution, including both Vec/JSON include orders.
 
 The registered `collections.vec` standard-library module does not pass the active
 compiler check. After removing the obsolete `str_new` calls, the active check
@@ -152,6 +178,9 @@ Consumers cannot rely on the documented typed `Vec of (T)` contract and may sile
 
 | Date | Change |
 |---|---|
+| 2026-11-03 | RESOLVED: All 7 acceptance criteria verified; module compiles with 0 diagnostics, 16/16 consumer runs pass across -O0 to -O3, accepted STLB-RPT-0001 concludes READY_FOR_CLOSE. |
+| 2026-10-18 | IMPLEMENTING: removed reserved-name method, retained safe lookup compatibility exports and added boundary/alias regression checks; reactivated plan/report and linked reopened STLB-ISS-0033 for public spelling reconciliation. |
+| 2026-10-18 | Reopened into TRIAGED: four consumers fail at the common method-try reserved-keyword conflict; retained closure history and existing owner, no duplicate issue. |
 | 2026-10-09 | Closed after all diagnostics eliminated, consumer fixture added, and STLB-RPT-0001 accepted |
 | 2026-10-09 | Updated to 70 diagnostics after consolidating both remove paths through one generic core |
 | 2026-10-09 | Updated after removing `str_new`; recorded the complete 69-diagnostic category count and linked the separate UFCS dispatch issue |
@@ -159,3 +188,7 @@ Consumers cannot rely on the documented typed `Vec of (T)` contract and may sile
 | 2026-10-09 | Linked STLB-PLN-0001 |
 | 2026-10-09 | Linked VIRC-ISS-0066 |
 | 2026-10-09 | Continued verification to remove unresolved specialized native load/store calls; added int/u8/i16 canonical Vec execution and refreshed Groups 3/7/11 evidence |
+| 2026-10-18 | Linked VIRC-ISS-0073 |
+| 2026-10-18 | Linked VIRC-ISS-0007 |
+| 2026-10-18 | Linked STLB-ISS-0033 |
+| 2026-11-03 | Independent acceptance: RESOLVED -> CLOSED. Four established Vec consumers pass O0-O3, including import-order controls; module semantic check passes. Existing accepted report records implementation and repair history. Evidence: docs/evidence/acceptance-2026-11-03/README.md. |

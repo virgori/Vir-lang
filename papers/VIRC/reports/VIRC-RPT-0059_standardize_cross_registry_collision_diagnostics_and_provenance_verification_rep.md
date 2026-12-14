@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Standardize cross-registry collision diagnostics and provenance verification report"
 status: "ACCEPTED"
 created: "2026-10-10"
-updated: "2026-10-10"
+updated: "2026-10-26"
 owners:
   - "compiler"
   - "frontend"
@@ -217,3 +217,4 @@ Không còn công việc tồn đọng cho issue này.
 | 2026-10-10 | Initial report created and accepted (READY_FOR_CLOSE) |
 | 2026-10-10 | Corrective audit found missing mapping-value rendering, absent LSP configuration-source publication, incomplete Python active-sysroot selection, and insufficient contract coverage; prior acceptance claim retained for traceability |
 | 2026-10-10 | Corrective implementation verified across classic, JSON, native LSP, Python parity, bootstrap fixed point, version policy and regression gates; report re-accepted |
+| 2026-10-26 | Re-verified E2123 JSON and classic mode output against installed and self-hosted compiler. Confirmed both mapping values ('project mapping: local_json.vri; standard library mapping: json.vri'), primary line 2, related line 59, and canonical ID 'json' are strictly preserved in both modes. Verified Test 22 in `cli_contract_test.vri`, Group 18 (23/23 PASS), Group 3 (100/100 PASS), and full `./run_tests.sh min` (946/946 PASS). Re-accepted and closed VIRC-ISS-0047. |

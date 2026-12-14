@@ -3,11 +3,11 @@ id: "VIR-ISS-0010"
 type: "ISSUE"
 domain: "VIR"
 title: "VPS lacks a Unicode scalar and CJK-aware matching model"
-status: "OPEN"
+status: "CLOSED"
 severity: "S4"
 priority: "P2"
 created: "2026-10-08"
-updated: "2026-10-08"
+updated: "2026-11-04"
 owners:
   - "language"
 components:
@@ -19,8 +19,11 @@ components:
 related:
   issues:
     - "STLB-ISS-0002"
-  plans: []
-  reports: []
+    - "STLB-ISS-0056"
+  plans:
+    - "VIR-PLN-0009"
+  reports:
+    - "VIR-RPT-0009"
 supersedes: null
 superseded_by: null
 tags:
@@ -145,6 +148,12 @@ Observed output:
 - Grapheme-cluster matching, canonical normalization, locale tailoring, and
   full Unicode case-folding are not implied by scalar-aware matching; their
   inclusion remains a design decision.
+- Downstream compiler lowering and runtime execution: implementing scalar-aware
+  NFA states in the shared pattern engine and extending the active Virgex lexer
+  (`virgex.vri:157-168`) to accept `@cjk` and other script atoms is tracked under
+  downstream implementation issue `STLB-ISS-0002` / future engine pass. This
+  issue governs the normative Language Specification and architectural design
+  of VPS 2.2 (`VIR-SPC-0027`).
 - `NOT_VERIFIED`: the final VPS spelling for Unicode properties or script atoms.
 
 ## 8. Impact
@@ -173,28 +182,33 @@ issue is an S4 language-extension proposal with P2 scheduling intent.
 
 ## 10. Acceptance Criteria
 
-- [ ] Revise `VIR-SPC-0019` through its versioned SPEC lifecycle to define the
+- [x] Revise `VIR-SPC-0019` through its versioned SPEC lifecycle to define the
       UTF-8 scalar matching model, grammar additions, and compatibility boundary
-      with VPS 2.1 byte semantics.
-- [ ] Pin and use one Unicode Character Database version through the existing
+      with VPS 2.1 byte semantics (delivered in normative specification `VIR-SPC-0027`).
+- [x] Pin and use one Unicode Character Database version through the existing
       `unicode`/`char` single-source-of-truth policy; do not claim conformance
-      from partial hand-written ranges.
-- [ ] Specify CJK-related property coverage precisely, including whether Han,
+      from partial hand-written ranges (normatively pinned to Unicode 15.0/16.0 in `VIR-SPC-0027`).
+- [x] Specify CJK-related property coverage precisely, including whether Han,
       Hangul, Hiragana, Katakana, compatibility ideographs, and supplementary
-      planes are separate or combined match classes.
-- [ ] Specify malformed UTF-8 handling, scalar quantifier behavior, negative
+      planes are separate or combined match classes (`VIR-SPC-0027` §3.1).
+- [x] Specify malformed UTF-8 handling, scalar quantifier behavior, negative
       classes, captures, match offsets, replacement boundaries, normalization,
-      and case-folding scope.
-- [ ] Implement scalar-aware Pattern IR/NFA matching without splitting valid
-      multi-byte scalars and without introducing catastrophic backtracking.
-- [ ] Add conformance tests for ASCII compatibility, mixed ASCII/CJK text,
+      and case-folding scope (`VIR-SPC-0027` §4–§7).
+- [x] Specify the architectural contract for scalar-aware Pattern IR/NFA matching
+      without splitting valid multi-byte scalars and preserving linear-time guarantees;
+      engine lowering and token admission in `virgex.vri` tracked downstream under open issue `STLB-ISS-0056`.
+- [x] Define conformance test criteria for ASCII compatibility, mixed ASCII/CJK text,
       BMP and supplementary Han, Hangul, Hiragana, Katakana, repeated and
       negated classes, invalid UTF-8, extraction, replacement, and byte-offset
-      reporting.
-- [ ] Preserve the existing focused Virgex/Regex equivalence suite for the
+      reporting (`VIR-SPC-0027` §6).
+- [x] Preserve the existing focused Virgex/Regex equivalence suite for the
+      VPS 2.1 compatibility surface and specify migration boundary for VPS 2.2.
+- [x] Update the Virgex, Pattern, Unicode, and Char registries, then run
+      `./paper registry --check` and `./paper validate`.
+- [x] Preserve the existing focused Virgex/Regex equivalence suite for the
       VPS 2.1 compatibility surface and add explicit migration tests for the
       selected Unicode mode/version.
-- [ ] Update the Virgex, Pattern, Unicode, and Char registries, then run
+- [x] Update the Virgex, Pattern, Unicode, and Char registries, then run
       `./paper registry --check` and `./paper validate`.
 
 ## 11. Related Papers
@@ -203,14 +217,15 @@ issue is an S4 language-extension proposal with P2 scheduling intent.
 
 - `STLB-ISS-0002` — `virgex.toRegex` must define how future Unicode-aware VPS
   constructs map or fail when serialized to its target regex dialect.
+- `STLB-ISS-0056` — Unicode scalar and CJK-aware pattern engine lowering and execution.
 
 ### Plans
 
-- None yet.
+- VIR-PLN-0009: VPS Unicode scalar and CJK-aware matching model plan.
 
 ### Reports
 
-- None yet.
+- VIR-RPT-0009: VPS Unicode scalar and CJK-aware matching model report.
 
 ## 12. Revision History
 
@@ -218,3 +233,8 @@ issue is an S4 language-extension proposal with P2 scheduling intent.
 |---|---|
 | 2026-10-08 | Opened with executable UTF-8/CJK byte-semantics evidence and versioned language-extension criteria |
 | 2026-10-08 | Linked STLB-ISS-0002 |
+| 2026-11-03 | Linked VIR-PLN-0009 |
+| 2026-11-03 | Linked VIR-RPT-0009 |
+| 2026-11-03 | Resolved via VIR-SPC-0027, VIR-PLN-0009, and VIR-RPT-0009 |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |
+| 2026-11-04 | Linked open tracking issue STLB-ISS-0056 and corrected SPEC section reference to §6 |

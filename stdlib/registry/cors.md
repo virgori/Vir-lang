@@ -5,7 +5,7 @@ summary: CORS policy builder and preflight helpers — flat namespace cors.*
 source:
   - name: cors
     path: vir/cors/cors.vri
-status: stable
+status: draft
 previous: web.cors
 ---
 

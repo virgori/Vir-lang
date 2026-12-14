@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-06"
-updated: "2026-10-13"
+updated: "2026-12-11"
 owners:
   - "compiler"
 components:
@@ -21,10 +21,15 @@ related:
   issues:
     - "VIRC-ISS-0002"
     - "VIRC-ISS-0040"
+    - "VIRC-ISS-0091"
+    - "VIRC-ISS-0138"
   plans:
     - "VIRC-PLN-0052"
+    - "VIRC-PLN-0118"
   reports:
     - "VIRC-RPT-0069"
+    - "VIRC-RPT-0143"
+    - "VIRC-RPT-0144"
 supersedes: null
 superseded_by: null
 tags:
@@ -274,6 +279,18 @@ The following records the preliminary analysis at issue opening.
   at 876/876, `pre-loop-test` at 21/21, and every `perf-scaling-test` contract.
   No VIRC-ISS-0041 closure work remains; VIRC-ISS-0002 remains independent.
 
+### Current verification, 2026-12-11
+
+**CLOSED → REOPENED → TRIAGED.** On the current macOS ARM64 working tree, `virc 2026.2.58 -O2` against Go `1.26.1` measured 337.92 ms vs 285.80 ms composite across three alternating pairs. All six checksums matched. The 0.846x Go/Vir throughput is below the historical 0.90x threshold. Memory loop, bounds workload and branch loop individually measured 0.853x, 0.678x and 0.534x Go throughput. This is a focused working-tree reproduction using the maintained B06 workloads. A clean-tree rerun still belongs to closure qualification.
+
+`b06_bench all` produced zero rows with exit 0 on the current Vir binary. The paired replay ran both binaries without arguments, which selects the same six workloads, and required six timed rows per run. Evidence and exact commands are under `docs/evidence/acceptance-2026-12-11/compiler-performance/`. The historical accepted report retains its original baseline.
+
+The branch benchmark limits inner work to 100 steps per input. Vir runtime medians at 125,000, 250,000 and 500,000 inputs were 30.89, 58.28 and 112.12 ms. ARM64 assembly for this kernel contains `sdiv` by 2 and materializes boolean conditions before branching. The relative contribution of these instructions remains unmeasured.
+
+The verified candidate uses shared MIR range proofs and a common MIR/LIR integer Select. The initial independent replay moved `branch_loop` from 114.40 to 58.54 ms against Go at 61.17 ms. The candidate preserves the conditional call on the effectful fixture. VIRC-RPT-0143 records the implementation and initial measurements.
+
+Three clean-tree runs of the maintained B06 runner passed all six per-workload thresholds and exact checksums. Composite throughput was 1.11, 1.09 and 1.12 times Go. The five-pair replay against the original compiler reported a maximum paired regression of 1.15%, within the 5% gate. The registered native and IRC tests passed, and the original entity-constructor regression printed 52 at O0 and O2. VIRC-RPT-0144 records acceptance using the original version allocation `2026.2.6`.
+
 ## 12. Related Papers
 
 ### Issues
@@ -289,6 +306,8 @@ The following records the preliminary analysis at issue opening.
 ### Reports
 
 - VIRC-RPT-0069 — B06 scalar CPU throughput benchmarking and codegen optimization report.
+- VIRC-RPT-0143 — Current serial compile-scaling and B06 verification.
+- VIRC-RPT-0144 — Accepted clean-tree B06 requalification.
 
 ## 13. Revision History
 
@@ -303,3 +322,12 @@ The following records the preliminary analysis at issue opening.
 | 2026-10-13 | Verified bit-identical Stage 3 == Stage 4 fixed point at -O2, passed B06 gate at 1.19x composite, passed min test suite at 876/876 PASS; issue CLOSED |
 | 2026-10-13 | Reopened after independent audit found untracked closure evidence and missing environment/noise controls; hardened the runner, replaced Python aggregation with POSIX AWK, and reran B06 at 1.17x, leaving atomic repository capture as the remaining closure gate |
 | 2026-10-13 | Captured the verified repository state in `71935911`, stabilized paired arena baseline sampling in `10df1807` without relaxing its threshold, passed clean-tree B06 at 1.16x and the full minimum suite at 876/876, advanced through RESOLVED, and CLOSED the issue |
+| 2026-10-24 | Linked VIRC-ISS-0091 |
+| 2026-12-11 | CLOSED → REOPENED → TRIAGED after a paired current-compiler replay missed B06 runtime thresholds with matching checksums. Preserved historical closure evidence. |
+| 2026-12-11 | Linked VIRC-ISS-0138 |
+| 2026-12-11 | Linked VIRC-PLN-0118 |
+| 2026-12-11 | Linked VIRC-RPT-0143 |
+| 2026-12-11 | Advanced to IMPLEMENTING after the user approved shared MIR guard facts and target-owned lowering of common MIR/LIR Select. |
+| 2026-12-11 | Advanced to VERIFYING after the maintained B06 runner and independent paired replay passed all six native ARM64 workloads. |
+| 2026-12-11 | VERIFYING → RESOLVED → CLOSED after three clean-tree B06 runs, five paired scalar comparisons, and accepted VIRC-RPT-0144. Retained the original version allocation. |
+| 2026-12-11 | Linked VIRC-RPT-0144 |

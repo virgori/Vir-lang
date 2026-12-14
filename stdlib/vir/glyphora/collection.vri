@@ -1,0 +1,291 @@
+##
+ * stdlib/vir/glyphora/collection.vri — Glyphora TrueType & TTC Font Loader
+ * ===========================================================================
+ * STLB-PLN-0059 Phase 4: Arena-native TrueType (.ttf) and TrueType Collection
+ * (.ttc 'ttcf' header + indexed face) loader with 'kern' format-0 kerning table
+ * parsing (both Microsoft v0 and Apple v1.0 headers) and clean integration with
+ * vir.font glyph lookup & 4x4 supersampled Bezier rasterization.
+ ##
+module vir.glyphora.collection
+
+include pictura.model
+import Font, GlyphMetrics, glyphIndex, glyphMetrics,
+       fontReadU8, fontReadU16, fontReadI16, fontReadU32 from font
+
+enum GlyphoraError:
+    None = 0,
+    IoError = 1,
+    InvalidFormat = 2,
+    FaceIndexOutOfRange = 3,
+    MissingTables = 4
+end.
+
+entity GlyphoraFont:
+    font: Font,
+    faceIndex: int,
+    faceCount: int,
+    kernPairsOffset: int,
+    kernPairCount: int,
+    errorKind: GlyphoraError
+end.
+
+func glyphoraEmptyFont(kind: GlyphoraError) -> GlyphoraFont:
+    let empty = Font(
+        data: null, byteLen: 0, unitsPerEm: 1000, numGlyphs: 0,
+        ascender: 0, descender: 0, lineGap: 0, locaFormat: 0,
+        numberOfHMetrics: 0, cmapOffset: 0, cmapFormat: 0, cmapSubtableOffset: 0,
+        headOffset: 0, hheaOffset: 0, hmtxOffset: 0, maxpOffset: 0,
+        locaOffset: 0, glyfOffset: 0
+    )
+    out GlyphoraFont(
+        font: empty,
+        faceIndex: 0,
+        faceCount: 0,
+        kernPairsOffset: 0,
+        kernPairCount: 0,
+        errorKind: kind
+    )
+end.
+
+func glyphoraFontIsOk(face: &GlyphoraFont) -> bool:
+    out face.errorKind == GlyphoraError.None & (face.font.data as int) != 0 & face.font.unitsPerEm > 0
+end.
+
+func fontCollectionFaceCount(data: ptr, byteCount: int) -> int:
+    if (data as int) == 0 || byteCount < 12 do out 0 end
+    let tag = fontReadU32(data, byteCount, 0)
+    # 'ttcf' = 0x74746366
+    if tag == 0x74746366 do
+        let count = fontReadU32(data, byteCount, 8)
+        if count <= 0 || 12 + count * 4 > byteCount do out 0 end
+        out count
+    end
+    if tag == 0x00010000 || tag == 0x74727565 || tag == 0x4F54544F do
+        out 1
+    end
+    out 0
+end.
+
+# Parse 'kern' table (Microsoft v0 format-0 or Apple v1.0 format-0)
+func parseKernTable(data: ptr, byteLen: int, kernOff: int, kernLen: int, ref pairsOff: int, ref pairCount: int):
+    pairsOff = 0
+    pairCount = 0
+    if kernOff <= 0 || kernLen < 14 || kernOff + kernLen > byteLen do out end
+
+    let versionU16 = fontReadU16(data, byteLen, kernOff)
+    if versionU16 == 0 do
+        # Microsoft / OpenType 'kern' v0: uint16 version(0), uint16 nTables
+        let nTables = fontReadU16(data, byteLen, kernOff + 2)
+        var pos = kernOff + 4
+        var t = 0
+        when t < nTables & pos + 6 <= kernOff + kernLen loop
+            let subLen = fontReadU16(data, byteLen, pos + 2)
+            let coverage = fontReadU16(data, byteLen, pos + 4)
+            let fmt = coverage shr 8
+            let isHorizontal = (coverage bit_and 1) != 0
+            if fmt == 0 & isHorizontal & pos + 14 <= kernOff + kernLen do
+                let nPairs = fontReadU16(data, byteLen, pos + 6)
+                if pos + 14 + nPairs * 6 <= byteLen do
+                    pairsOff = pos + 14
+                    pairCount = nPairs
+                    out
+                end
+            end
+            if subLen <= 0 do out end
+            pos = pos + subLen
+            t = t + 1
+        end
+    eif versionU16 == 1 do
+        # Apple AAT 'kern' v1.0: Fixed version(0x00010000), uint32 nTables
+        let nTables = fontReadU32(data, byteLen, kernOff + 4)
+        var pos = kernOff + 8
+        var t = 0
+        when t < nTables & pos + 8 <= kernOff + kernLen loop
+            let subLen = fontReadU32(data, byteLen, pos)
+            let coverage = fontReadU16(data, byteLen, pos + 4)
+            let fmt = coverage bit_and 0xFF
+            let isVertical = (coverage bit_and 0x8000) != 0
+            if fmt == 0 & !isVertical & pos + 16 <= kernOff + kernLen do
+                let nPairs = fontReadU16(data, byteLen, pos + 8)
+                if pos + 16 + nPairs * 6 <= byteLen do
+                    pairsOff = pos + 16
+                    pairCount = nPairs
+                    out
+                end
+            end
+            if subLen <= 0 do out end
+            pos = pos + subLen
+            t = t + 1
+        end
+    end
+end.
+
+func parseFontCollection(data: ptr, byteCount: int, faceIndex: int) -> GlyphoraFont:
+    if (data as int) == 0 || byteCount < 12 || faceIndex < 0 do
+        out glyphoraEmptyFont(GlyphoraError.InvalidFormat)
+    end
+    let topTag = fontReadU32(data, byteCount, 0)
+    var sfntOffset = 0
+    var totalFaces = 1
+    if topTag == 0x74746366 do
+        totalFaces = fontReadU32(data, byteCount, 8)
+        if totalFaces <= 0 || 12 + totalFaces * 4 > byteCount do
+            out glyphoraEmptyFont(GlyphoraError.InvalidFormat)
+        end
+        if faceIndex >= totalFaces do
+            out glyphoraEmptyFont(GlyphoraError.FaceIndexOutOfRange)
+        end
+        sfntOffset = fontReadU32(data, byteCount, 12 + faceIndex * 4)
+    else
+        if faceIndex != 0 do
+            out glyphoraEmptyFont(GlyphoraError.FaceIndexOutOfRange)
+        end
+    end
+
+    if sfntOffset < 0 || sfntOffset + 12 > byteCount do
+        out glyphoraEmptyFont(GlyphoraError.InvalidFormat)
+    end
+    let sfntVersion = fontReadU32(data, byteCount, sfntOffset)
+    if sfntVersion != 0x00010000 & sfntVersion != 0x74727565 & sfntVersion != 0x4F54544F do
+        out glyphoraEmptyFont(GlyphoraError.InvalidFormat)
+    end
+    let numTables = fontReadU16(data, byteCount, sfntOffset + 4)
+    if numTables <= 0 || sfntOffset + 12 + numTables * 16 > byteCount do
+        out glyphoraEmptyFont(GlyphoraError.InvalidFormat)
+    end
+
+    var cmapOff = 0; var headOff = 0; var hheaOff = 0
+    var hmtxOff = 0; var maxpOff = 0; var locaOff = 0
+    var glyfOff = 0; var kernOff = 0; var kernLen = 0
+
+    var i = 0
+    when i < numTables loop
+        let entry = sfntOffset + 12 + i * 16
+        let tag = fontReadU32(data, byteCount, entry)
+        let off = fontReadU32(data, byteCount, entry + 8)
+        let tLen = fontReadU32(data, byteCount, entry + 12)
+        if off + tLen <= byteCount do
+            if tag == 0x636D6170 do cmapOff = off end
+            if tag == 0x68656164 do headOff = off end
+            if tag == 0x68686561 do hheaOff = off end
+            if tag == 0x686D7478 do hmtxOff = off end
+            if tag == 0x6D617870 do maxpOff = off end
+            if tag == 0x6C6F6361 do locaOff = off end
+            if tag == 0x676C7966 do glyfOff = off end
+            if tag == 0x6B65726E do kernOff = off; kernLen = tLen end
+        end
+        i = i + 1
+    end
+
+    if cmapOff == 0 || headOff == 0 || hheaOff == 0 || hmtxOff == 0 || maxpOff == 0 do
+        out glyphoraEmptyFont(GlyphoraError.MissingTables)
+    end
+
+    let unitsPerEm = fontReadU16(data, byteCount, headOff + 18)
+    let locaFormat = fontReadI16(data, byteCount, headOff + 50)
+    let numGlyphs = fontReadU16(data, byteCount, maxpOff + 4)
+    let ascender = fontReadI16(data, byteCount, hheaOff + 4)
+    let descender = fontReadI16(data, byteCount, hheaOff + 6)
+    let lineGap = fontReadI16(data, byteCount, hheaOff + 8)
+    let numHMetrics = fontReadU16(data, byteCount, hheaOff + 34)
+    if unitsPerEm <= 0 || numGlyphs <= 0 do
+        out glyphoraEmptyFont(GlyphoraError.InvalidFormat)
+    end
+
+    let cmapNumTables = fontReadU16(data, byteCount, cmapOff + 2)
+    var selectedSubOff = 0
+    var selectedFormat = 0
+    var ci = 0
+    when ci < cmapNumTables loop
+        let recOff = cmapOff + 4 + ci * 8
+        let platformId = fontReadU16(data, byteCount, recOff)
+        let encodingId = fontReadU16(data, byteCount, recOff + 2)
+        let subOff = fontReadU32(data, byteCount, recOff + 4)
+        let actualSub = cmapOff + subOff
+        let subFmt = fontReadU16(data, byteCount, actualSub)
+        if subFmt == 12 do
+            selectedSubOff = actualSub
+            selectedFormat = 12
+        eif subFmt == 4 & selectedFormat != 12 do
+            if platformId == 0 || (platformId == 3 & (encodingId == 1 || encodingId == 10)) do
+                selectedSubOff = actualSub
+                selectedFormat = 4
+            end
+        end
+        ci = ci + 1
+    end
+    if selectedSubOff == 0 do
+        out glyphoraEmptyFont(GlyphoraError.MissingTables)
+    end
+
+    var kPairsOff = 0
+    var kPairCount = 0
+    parseKernTable(data, byteCount, kernOff, kernLen, kPairsOff, kPairCount)
+
+    let innerFont = Font(
+        data: data,
+        byteLen: byteCount,
+        unitsPerEm: unitsPerEm,
+        numGlyphs: numGlyphs,
+        ascender: ascender,
+        descender: descender,
+        lineGap: lineGap,
+        locaFormat: locaFormat,
+        numberOfHMetrics: numHMetrics,
+        cmapOffset: cmapOff,
+        cmapFormat: selectedFormat,
+        cmapSubtableOffset: selectedSubOff,
+        headOffset: headOff,
+        hheaOffset: hheaOff,
+        hmtxOffset: hmtxOff,
+        maxpOffset: maxpOff,
+        locaOffset: locaOff,
+        glyfOffset: glyfOff
+    )
+    out GlyphoraFont(
+        font: innerFont,
+        faceIndex: faceIndex,
+        faceCount: totalFaces,
+        kernPairsOffset: kPairsOff,
+        kernPairCount: kPairCount,
+        errorKind: GlyphoraError.None
+    )
+end.
+
+func loadFontFace(path: &string, faceIndex: int) -> GlyphoraFont:
+    let raw = readBinaryFile(path)
+    if raw.data == null || raw.length < 12 do
+        out glyphoraEmptyFont(GlyphoraError.IoError)
+    end
+    out parseFontCollection(raw.data, raw.length, faceIndex)
+end.
+
+func loadFontFile(path: &string) -> GlyphoraFont:
+    out loadFontFace(path, 0)
+end.
+
+# Binary search kerning pair (leftGlyph, rightGlyph) -> FUnits delta
+func glyphKerning(face: &GlyphoraFont, leftGlyph: int, rightGlyph: int) -> int:
+    if face.kernPairCount <= 0 || face.kernPairsOffset <= 0 do out 0 end
+    let targetKey = ((leftGlyph bit_and 0xFFFF) shl 16) bit_or (rightGlyph bit_and 0xFFFF)
+    var low = 0
+    var high = face.kernPairCount - 1
+    when low <= high loop
+        let mid = (low + high) / 2
+        let entryOff = face.kernPairsOffset + mid * 6
+        let key = fontReadU32(face.font.data, face.font.byteLen, entryOff)
+        if key == targetKey do
+            out fontReadI16(face.font.data, face.font.byteLen, entryOff + 4)
+        eif key < targetKey do
+            low = mid + 1
+        else
+            high = mid - 1
+        end
+    end
+    out 0
+end.
+
+export GlyphoraError, GlyphoraFont
+export glyphoraEmptyFont, glyphoraFontIsOk
+export fontCollectionFaceCount, parseFontCollection, loadFontFace, loadFontFile
+export glyphKerning

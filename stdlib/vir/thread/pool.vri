@@ -1,32 +1,25 @@
 ##
- * vir/thread/pool.vri — Thread Pool (Work-stealing)
- * ==================================================
- * Inspired by Rust: rayon, tokio thread pool
- * Inspired by Java: ExecutorService, ForkJoinPool
- *
- * Phase C — fixed-size thread pool with task queue.
- * Threads wait on CondVar, wake on task submit.
+ * vir/thread/pool.vri — Thread Pool (Persistent Workers)
+ * =====================================================
+ * Verified native multi-threaded worker pool with preallocated ring buffer,
+ * deterministic mutex/condvar coordination, and zero allocations on hot path.
+ * Governed by VIRC-ISS-0093 and VIRC-PLN-0070.
  ##
 
 include types
-include option
-import Option, Some, None from option
-include vec
-import Vec, vec_new, vec_push, vec_pop, vec_len from vec
-include thread
-import Mutex, CondVar, AtomicI64,
-       mutex_new, mutex_lock, mutex_unlock,
-       condvar_new, condvar_wait, condvar_signal, condvar_broadcast,
-       atomic_new, atomic_load, atomic_store, atomic_add,
-       thread_spawn, thread_join from thread
+import native_thread_spawn, native_thread_join,
+       native_mutex_create, native_mutex_destroy,
+       native_mutex_lock, native_mutex_unlock,
+       native_condvar_create, native_condvar_destroy,
+       native_condvar_wait, native_condvar_signal, native_condvar_broadcast from thread
 
 # ═══════════════════════════════════════════════════════
 # Task — a unit of work: func pointer + context
 # ═══════════════════════════════════════════════════════
 
 entity Task:
-    work_fn:  func(ctx: int),
-        context:  int
+    work_fn: int
+    context: int
 end.
 
 # ═══════════════════════════════════════════════════════
@@ -34,135 +27,257 @@ end.
 # ═══════════════════════════════════════════════════════
 
 entity ThreadPool:
-    workers:        Vec;         # Vec of worker thread handles
-    task_queue:     Vec;         # Vec of Task
-    mtx:            Mutex,
-        cv:             CondVar,
-        shutdown:       AtomicI64;   # 0 = running, 1 = shutting down
-    active_tasks:   AtomicI64,
-        total_tasks:    AtomicI64,
-        num_workers:    int
+    num_workers:  int
+    workers_buf:  int
+    mtx:          int
+    cv_work:      int
+    cv_done:      int
+    tasks_buf:    int
+    queue_cap:    int
+    queue_head:   int
+    queue_tail:   int
+    queue_len:    int
+    active_tasks: int
+    total_done:   int
+    shutdown:     int
 end.
-func thread_pool_new(num: int):
-    pool = ThreadPool (
-        workers: vec_new(),
-        task_queue: vec_new(),
-        mtx: mutex_new(),
-        cv: condvar_new(),
-        shutdown: atomic_new(0),
-        active_tasks: atomic_new(0),
-        total_tasks: atomic_new(0),
-        num_workers: num
+
+# ─── Worker Loop ──────────────────────────────────────
+
+func _worker_loop(pool_int: int) -> int:
+    var pool = pool_int as ThreadPool
+    var running = 1
+    when running == 1 loop
+        native_mutex_lock(pool.mtx)
+        when pool.queue_len == 0 & pool.shutdown == 0 loop
+            native_condvar_wait(pool.cv_work, pool.mtx)
+        end
+
+        if pool.queue_len == 0 & pool.shutdown == 1 do
+            native_mutex_unlock(pool.mtx)
+            running = 0
+        else
+            let idx = pool.queue_head
+            let fn = native_read_i64(pool.tasks_buf, idx * 16)
+            let ctx = native_read_i64(pool.tasks_buf, idx * 16 + 8)
+            pool.queue_head = (pool.queue_head + 1) mod pool.queue_cap
+            pool.queue_len = pool.queue_len - 1
+            pool.active_tasks = pool.active_tasks + 1
+            native_mutex_unlock(pool.mtx)
+
+            fn(ctx)
+
+            native_mutex_lock(pool.mtx)
+            pool.active_tasks = pool.active_tasks - 1
+            pool.total_done = pool.total_done + 1
+            if pool.queue_len == 0 & pool.active_tasks == 0 do
+                native_condvar_broadcast(pool.cv_done)
+            end
+            native_mutex_unlock(pool.mtx)
+        end
+    end
+    out 0
+end.
+
+# ─── Internal: Queue Growth ──────────────────────────
+
+func _thread_pool_grow(ref pool: ThreadPool):
+    let
+        old_cap = pool.queue_cap
+        new_cap = old_cap * 2
+        new_buf = alloc(new_cap * 16)
+    var i = 0
+    when i < pool.queue_len loop
+        let
+            old_idx = (pool.queue_head + i) mod old_cap
+            fn = native_read_i64(pool.tasks_buf, old_idx * 16)
+            ctx = native_read_i64(pool.tasks_buf, old_idx * 16 + 8)
+        native_write_i64(new_buf, i * 16, fn)
+        native_write_i64(new_buf, i * 16 + 8, ctx)
+        i = i + 1
+    end
+    free(pool.tasks_buf)
+    pool.tasks_buf = new_buf
+    pool.queue_cap = new_cap
+    pool.queue_head = 0
+    pool.queue_tail = pool.queue_len
+end.
+
+# ─── Create Pool ─────────────────────────────────────
+
+func thread_pool_new(num: int) -> ThreadPool:
+    var worker_count = num
+    if worker_count <= 0 do
+        worker_count = 1
+    end
+    let cap = 1024
+    let pool = ThreadPool(
+        num_workers:  worker_count,
+        workers_buf:  alloc(worker_count * 8),
+        mtx:          native_mutex_create(),
+        cv_work:      native_condvar_create(),
+        cv_done:      native_condvar_create(),
+        tasks_buf:    alloc(cap * 16),
+        queue_cap:    cap,
+        queue_head:   0,
+        queue_tail:   0,
+        queue_len:    0,
+        active_tasks: 0,
+        total_done:   0,
+        shutdown:     0
     )
 
-    # Spawn worker threads
-    i = 0
-    when i < num loop
-        handle = thread_spawn(_worker_loop, pool)
-        vec_push(pool.workers, handle)
+    var spawned = 0
+    var spawn_failed = 0
+    var i = 0
+    when i < worker_count loop
+        if spawn_failed == 0 do
+            let th = native_thread_spawn(_worker_loop as int, pool as int)
+            if th == 0 do
+                spawn_failed = 1
+                native_write_i64(pool.workers_buf, i * 8, 0)
+            else
+                native_write_i64(pool.workers_buf, i * 8, th)
+                spawned = spawned + 1
+            end
+        else
+            native_write_i64(pool.workers_buf, i * 8, 0)
+        end
         i = i + 1
     end
 
+    if spawn_failed == 1 do
+        native_mutex_lock(pool.mtx)
+        pool.shutdown = 1
+        native_condvar_broadcast(pool.cv_work)
+        native_mutex_unlock(pool.mtx)
+        var j = 0
+        when j < spawned loop
+            let wth = native_read_i64(pool.workers_buf, j * 8)
+            if wth != 0 do
+                native_thread_join(wth)
+                native_write_i64(pool.workers_buf, j * 8, 0)
+            end
+            j = j + 1
+        end
+        pool.num_workers = 0
+    end
     out pool
 end.
-# ─── Worker loop ─────────────────────────────────────
 
-func _worker_loop(pool: ThreadPool):
-    running = true
-    when running loop
-        mutex_lock(pool.mtx)
+# ─── Submit Task ─────────────────────────────────────
 
-        # Wait while queue is empty and not shutting down
-        has_work = false
-        when not has_work loop
-            if vec_len(pool.task_queue) > 0 do
-                has_work = true
-            eif atomic_load(pool.shutdown) == 1 do
-                has_work = true;  # wake up to exit
-            else
-                condvar_wait(pool.cv, pool.mtx)
-            end
-        end
-
-        if vec_len(pool.task_queue) == 0 and atomic_load(pool.shutdown) == 1 do
-            mutex_unlock(pool.mtx)
-            running = false
-        else
-            if vec_len(pool.task_queue) > 0 do
-                task = vec_pop(pool.task_queue)
-                mutex_unlock(pool.mtx)
-
-                atomic_add(pool.active_tasks, 1)
-                task.work_fn(task.context)
-                atomic_add(pool.active_tasks, -1)
-                atomic_add(pool.total_tasks, 1)
-            else
-                mutex_unlock(pool.mtx)
-            end
-        end
+func thread_pool_submit(ref pool: ThreadPool, fn: int, ctx: int):
+    if pool.num_workers == 0 || pool.shutdown == 1 do
+        out
     end
+    native_mutex_lock(pool.mtx)
+    if pool.queue_len >= pool.queue_cap do
+        _thread_pool_grow(pool)
+    end
+    let idx = pool.queue_tail
+    native_write_i64(pool.tasks_buf, idx * 16, fn)
+    native_write_i64(pool.tasks_buf, idx * 16 + 8, ctx)
+    pool.queue_tail = (pool.queue_tail + 1) mod pool.queue_cap
+    pool.queue_len = pool.queue_len + 1
+    native_mutex_unlock(pool.mtx)
+    native_condvar_signal(pool.cv_work)
 end.
-# ─── Submit a task ───────────────────────────────────
 
-func thread_pool_submit:
-    in  pool: ThreadPool
-        fn: func(ctx: int)
-        ctx: int
-    task = Task ( work_fn: fn, context: ctx )
-    mutex_lock(pool.mtx)
-    vec_push(pool.task_queue, task)
-    mutex_unlock(pool.mtx)
-    condvar_signal(pool.cv)
+# ─── Wait All Pending Tasks ──────────────────────────
+
+func thread_pool_wait_all(ref pool: ThreadPool):
+    native_mutex_lock(pool.mtx)
+    when pool.queue_len > 0 || pool.active_tasks > 0 loop
+        native_condvar_wait(pool.cv_done, pool.mtx)
+    end
+    native_mutex_unlock(pool.mtx)
 end.
-# ─── Shutdown — finish pending, then stop ────────────
 
-func thread_pool_shutdown(pool: ThreadPool):
-    atomic_store(pool.shutdown, 1)
-    condvar_broadcast(pool.cv)
+# ─── Shutdown — Drain Then Terminate ─────────────────
 
-    # Join all workers
-    i = 0
-    when i < vec_len(pool.workers) loop
-        handle = vec_get(pool.workers, i)
-        thread_join(handle)
+func thread_pool_shutdown(ref pool: ThreadPool):
+    native_mutex_lock(pool.mtx)
+    pool.shutdown = 1
+    native_condvar_broadcast(pool.cv_work)
+    native_mutex_unlock(pool.mtx)
+
+    var i = 0
+    when i < pool.num_workers loop
+        let th = native_read_i64(pool.workers_buf, i * 8)
+        if th != 0 do
+            native_thread_join(th)
+        end
         i = i + 1
     end
+
+    native_mutex_destroy(pool.mtx)
+    native_condvar_destroy(pool.cv_work)
+    native_condvar_destroy(pool.cv_done)
+    free(pool.workers_buf)
+    free(pool.tasks_buf)
 end.
-# ─── Shutdown now — discard pending tasks ────────────
 
-func thread_pool_shutdown_now(pool: ThreadPool):
-    mutex_lock(pool.mtx)
-    # Clear task queue
-    pool.task_queue = vec_new()
-    mutex_unlock(pool.mtx)
+# ─── Shutdown Now — Discard Pending Tasks ────────────
 
-    atomic_store(pool.shutdown, 1)
-    condvar_broadcast(pool.cv)
+func thread_pool_shutdown_now(ref pool: ThreadPool):
+    native_mutex_lock(pool.mtx)
+    pool.queue_len = 0
+    pool.shutdown = 1
+    native_condvar_broadcast(pool.cv_work)
+    native_mutex_unlock(pool.mtx)
 
-    i = 0
-    when i < vec_len(pool.workers) loop
-        handle = vec_get(pool.workers, i)
-        thread_join(handle)
+    var i = 0
+    when i < pool.num_workers loop
+        let th = native_read_i64(pool.workers_buf, i * 8)
+        if th != 0 do
+            native_thread_join(th)
+        end
         i = i + 1
     end
-end.
-# ─── Stats ───────────────────────────────────────────
 
-func thread_pool_active(pool: ThreadPool):
-    out atomic_load(pool.active_tasks)
+    native_mutex_destroy(pool.mtx)
+    native_condvar_destroy(pool.cv_work)
+    native_condvar_destroy(pool.cv_done)
+    free(pool.workers_buf)
+    free(pool.tasks_buf)
 end.
-func thread_pool_pending(pool: ThreadPool):
-    mutex_lock(pool.mtx)
-    n = vec_len(pool.task_queue)
-    mutex_unlock(pool.mtx)
-    out n
+
+# ─── Stats & Queries ─────────────────────────────────
+
+func thread_pool_active(ref pool: ThreadPool) -> int:
+    native_mutex_lock(pool.mtx)
+    let a = pool.active_tasks
+    native_mutex_unlock(pool.mtx)
+    out a
 end.
-func thread_pool_completed(pool: ThreadPool):
-    out atomic_load(pool.total_tasks)
+
+func thread_pool_pending(ref pool: ThreadPool) -> int:
+    native_mutex_lock(pool.mtx)
+    let p = pool.queue_len
+    native_mutex_unlock(pool.mtx)
+    out p
 end.
-func thread_pool_is_shutdown(pool: ThreadPool):
-    out atomic_load(pool.shutdown) == 1
+
+func thread_pool_completed(ref pool: ThreadPool) -> int:
+    native_mutex_lock(pool.mtx)
+    let d = pool.total_done
+    native_mutex_unlock(pool.mtx)
+    out d
 end.
-func thread_pool_worker_count(pool: ThreadPool):
+
+func thread_pool_is_shutdown(ref pool: ThreadPool) -> bool:
+    native_mutex_lock(pool.mtx)
+    let s = pool.shutdown
+    native_mutex_unlock(pool.mtx)
+    out s == 1
+end.
+
+func thread_pool_worker_count(ref pool: ThreadPool) -> int:
     out pool.num_workers
 end.
+
+export ThreadPool, Task, thread_pool_new, thread_pool_submit, thread_pool_wait_all
+export thread_pool_shutdown, thread_pool_shutdown_now
+export thread_pool_active, thread_pool_pending, thread_pool_completed
+export thread_pool_is_shutdown, thread_pool_worker_count

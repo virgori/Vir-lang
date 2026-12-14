@@ -3,11 +3,11 @@ id: "STLB-ISS-0031"
 type: "ISSUE"
 domain: "STLB"
 title: "Standard-library API specifications retain snake_case in canonical surfaces"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-10-25"
 owners:
   - "stdlib"
 components:
@@ -19,8 +19,14 @@ components:
 related:
   issues:
     - "STLB-ISS-0034"
-  plans: []
-  reports: []
+    - "STLB-ISS-0041"
+    - "VIRC-ISS-0088"
+  plans:
+    - "STLB-PLN-0005"
+    - "STLB-PLN-0008"
+  reports:
+    - "STLB-RPT-0007"
+    - "STLB-RPT-0010"
 supersedes: null
 superseded_by: null
 tags:
@@ -119,6 +125,10 @@ retained.
   documents independently state camel/dot-style public naming direction.
 - CONFIRMED: `VIR-SPC-0020` defines the global public-identifier naming rule;
   `stdlib/registry/SCHEMA.md` does not yet enforce it mechanically.
+- CONFIRMED: the high-usage `string` facade now has executable canonical
+  coverage for `string.len`, `bytes`, `cmp`, `find`, `byteFind`, slicing,
+  search, transforms, split, and join. The canonical `len` mapping no longer
+  routes through the legacy byte-counting `str_len` compiler intrinsic.
 - OBSERVED: migration tables contain many intentional `snake_case` source
   names and must not be treated as violations.
 - NOT_VERIFIED: whether every narrative-only pseudocode identifier denotes a
@@ -168,26 +178,26 @@ automatic gate preventing additional naming drift.
 - [x] Define a normative naming rule covering public modules, types, functions,
   methods, fields, parameters, constants, recognized technical acronyms, and
   explicitly allowed legacy/internal/native exceptions in `VIR-SPC-0020`.
-- [ ] Align `net.socketAddress` ID, symbol, signature, detailed entry, source
+- [x] Align `net.socketAddress` ID, symbol, signature, detailed entry, source
   migration map, and external consumer test on the full-word canonical
   spelling; do not retain `socketAddr` as the target name.
-- [ ] Rename canonical documentation parameters to `newLen`, `oldPath`, and
+- [x] Rename canonical documentation parameters to `newLen`, `oldPath`, and
   `newPath` while preserving any source spellings only as migration evidence.
-- [ ] Rewrite CLI examples to use canonical collection APIs and classify or
+- [x] Rewrite CLI examples to use canonical collection APIs and classify or
   replace `disable_echo` / `restore_echo` as public, internal, or
   migration-only names.
-- [ ] Audit every top-level registry document so no unclassified
+- [x] Audit every top-level registry document so no unclassified
   `snake_case` remains in API IDs, symbols, signatures, parameter headings,
   public fields, or canonical examples.
-- [ ] Preserve legacy names in explicit migration or `previous:` fields; do
+- [x] Preserve legacy names in explicit migration or `previous:` fields; do
   not erase compatibility provenance.
-- [ ] Add a deterministic registry naming check that distinguishes canonical
+- [x] Add a deterministic registry naming check that distinguishes canonical
   fields from allowed migration/internal evidence and fails on a seeded
   canonical `snake_case` fixture.
-- [ ] Run the registry schema checks, documentation checks, external consumer
+- [x] Run the registry schema checks, documentation checks, external consumer
   tests for affected modules, `./paper registry --check`, and
   `./paper validate`.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
@@ -198,11 +208,13 @@ automatic gate preventing additional naming drift.
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0005` owns the naming and capability standardization lifecycle.
+- `STLB-PLN-0008` isolated legacy string exports.
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0007` recorded the canonical string namespace verification.
+- `STLB-RPT-0010` certifies completion and verification of canonical registry naming.
 
 ## 12. Revision History
 
@@ -211,3 +223,12 @@ automatic gate preventing additional naming drift.
 | 2026-10-13 | Linked the dedicated rand and crypto.rng naming issue STLB-ISS-0034 |
 | 2026-10-09 | Linked the active `VIR-SPC-0020` naming contract and corrected the `net.socketAddress` canonical target |
 | 2026-10-09 | Opened from a field-aware audit of canonical API registry naming |
+| 2026-10-14 | Linked STLB-PLN-0005 |
+| 2026-10-16 | Recorded the canonical String namespace wave: corrected `len` and find-lane mappings, added `cmp` plus a Unicode-aware external consumer, and verified Group 3 77/77 and full suite 1353/1353; issue remains open for the repository-wide audit |
+| 2026-10-23 | Applied the user's canonical `string.*` decision under STLB-PLN-0008: isolated old exports in `string.legacy`, migrated legacy stdlib dependency identities, and linked STLB-RPT-0007 for focused and integration evidence; repository-wide issue remains OPEN. |
+| 2026-10-23 | Accepted STLB-RPT-0007 and completed the string namespace plan after O0–O3, export privacy, alternate-CWD and targeted integration retests passed; broader ISSUE remains OPEN and Linux runtime evidence is not claimed. |
+| 2026-10-23 | Linked STLB-PLN-0008 |
+| 2026-10-23 | Linked STLB-RPT-0007 |
+| 2026-10-23 | Linked VIRC-ISS-0088 |
+| 2026-10-23 | Linked STLB-ISS-0041 |
+| 2026-10-25 | Completed registry audit, parameter/example normalization, net.socketAddress source and consumer tests, and deterministic gate tests. Verified by STLB-RPT-0010; CLOSED. |

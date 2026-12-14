@@ -11,7 +11,7 @@ source:
     path: vir/io/file.vri
   - name: io
     path: vir/rt/io.vri
-status: closed
+status: draft
 previous: [file]
 notes: >-
   Design closed (F1–F4). All path params Path. Dedup fs/fs.fs before source
@@ -317,14 +317,14 @@ documents **canonical** API only.
 | `fs.writeAtomic` | `fs.writeAtomic` | `fs.writeAtomic(path: Path, data: Slice) -> Result` | proposed |
 | `fs.writeTextAtomic` | `fs.writeTextAtomic` | `fs.writeTextAtomic(path: Path, text: string) -> Result` | planned |
 | `fs.remove` | `fs.remove` | `fs.remove(path: Path) -> Result` | proposed |
-| `fs.rename` | `fs.rename` | `fs.rename(old_path: Path, new_path: Path) -> Result` | proposed |
+| `fs.rename` | `fs.rename` | `fs.rename(oldPath: Path, newPath: Path) -> Result` | proposed |
 | `fs.copy` | `fs.copy` | `fs.copy(src: Path, dst: Path) -> Result` | proposed |
 | `fs.size` | `fs.size` | `fs.size(path: Path) -> Result of (int)` | proposed |
 | `fs.open` | `fs.open` | `fs.open(path: Path, mode: FileMode) -> Result of (File)` | proposed |
 | `fs.create` | `fs.create` | `fs.create(path: Path) -> Result of (File)` | proposed |
-| `fs.File.read` | `File.read` | `(f: File).read(buf: Slice) -> Result of (int)` | proposed |
-| `fs.File.exact` | `File.exact` | `(f: File).exact(buf: Slice) -> Result of (int)` | planned |
-| `fs.File.atLeast` | `File.atLeast` | `(f: File).atLeast(buf: Slice, min: int) -> Result of (int)` | planned |
+| `fs.File.read` | `File.read` | `(f: File).read(buffer: Slice) -> Result of (int)` | proposed |
+| `fs.File.exact` | `File.exact` | `(f: File).exact(buffer: Slice) -> Result of (int)` | planned |
+| `fs.File.atLeast` | `File.atLeast` | `(f: File).atLeast(buffer: Slice, min: int) -> Result of (int)` | planned |
 | `fs.File.all` | `File.all` | `(f: File).all() -> Result of (Buffer)` | proposed |
 | `fs.File.write` | `File.write` | `(f: File).write(data: Slice) -> Result` | proposed |
 | `fs.File.writeAll` | `File.writeAll` | `(f: File).writeAll(data: Slice) -> Result` | proposed |
@@ -1057,18 +1057,18 @@ previous: rename
 -->
 
 ```vir
-fs.rename(old_path: Path, new_path: Path) -> Result
+fs.rename(oldPath: Path, newPath: Path) -> Result
 ```
 
-Renames or moves `old_path` to `new_path` (host `rename` rules).
+Renames or moves `oldPath` to `newPath` (host `rename` rules).
 
 ### Parameters
 
-#### `old_path: Path`
+#### `oldPath: Path`
 
 Existing path.
 
-#### `new_path: Path`
+#### `newPath: Path`
 
 Destination path.
 
@@ -1320,15 +1320,15 @@ previous: file_read
 -->
 
 ```vir
-(f: File).read(buf: Slice) -> Result of (int)
+(f: File).read(buffer: Slice) -> Result of (int)
 ```
 
-Reads up to `buf` capacity into `buf` from the current file position.
+Reads up to `buffer` capacity into `buffer` from the current file position.
 Matches `Reader.read` vocabulary.
 
 ### Parameters
 
-#### `buf: Slice`
+#### `buffer: Slice`
 
 Destination buffer; capacity is the maximum byte count for this call.
 
@@ -1352,7 +1352,7 @@ Ordinary failures use `Result` / `IoError`. Do not `throw` for recoverable FS I/
 
 ```vir
 let f = fs.open("data.bin", FileMode.Read)
-# let n = f.read(buf)
+# let n = f.read(buffer)
 ```
 
 ### Status
@@ -1381,14 +1381,14 @@ api: File.exact
 -->
 
 ```vir
-(f: File).exact(buf: Slice) -> Result of (int)
+(f: File).exact(buffer: Slice) -> Result of (int)
 ```
 
-Reads exactly `buf` capacity bytes into `buf`. Matches `Reader.exact`.
+Reads exactly `buffer` capacity bytes into `buffer`. Matches `Reader.exact`.
 
 ### Parameters
 
-#### `buf: Slice`
+#### `buffer: Slice`
 
 Destination; must be filled completely on success.
 
@@ -1436,20 +1436,20 @@ previous: File.atleast
 -->
 
 ```vir
-(f: File).atLeast(buf: Slice, min: int) -> Result of (int)
+(f: File).atLeast(buffer: Slice, min: int) -> Result of (int)
 ```
 
-Reads at least `min` bytes into `buf` (up to capacity). Matches `Reader.atLeast` / io contract spelling.
+Reads at least `min` bytes into `buffer` (up to capacity). Matches `Reader.atLeast` / io contract spelling.
 
 ### Parameters
 
-#### `buf: Slice`
+#### `buffer: Slice`
 
 Destination buffer.
 
 #### `min: int`
 
-Minimum acceptable byte count (`0 ≤ min ≤ buf` capacity).
+Minimum acceptable byte count (`0 ≤ min ≤ buffer` capacity).
 
 ### Returns
 

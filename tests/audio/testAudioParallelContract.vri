@@ -1,0 +1,233 @@
+##
+ * tests/audio/testAudioParallelContract.vri
+ * =========================================
+ * Verifies VIR-SPC-0028 opt-in multithreading contract across audio.parallel,
+ * resona.parallel, muxera.parallel, and flexion.parallel:
+ *   - Explicit AudioExecutor binding (Serial, 2W, 4W, 8W)
+ *   - Bit-exact deterministic parity (maxAbsDiff == 0.0) against serial APIs
+ *   - Multi-stem concurrent FlexionBatch execution
+ *   - Explicit OS thread pool teardown via audioExecutorShutdown
+ ##
+include audio
+include audio.parallel
+include resona
+include resona.parallel
+include muxera
+include muxera.parallel
+include flexion
+include flexion.parallel
+
+func makeTestStereo(sr: int, frames: int) -> AudioBuffer:
+    let buf = audioBufferCreate(2, frames, sr)
+    let srF = sr as float
+    var i = 0
+    when i < frames loop
+        let t = (i as float) / srF
+        let sL = 0.40 * mathSin(mathTwoPi * 220.0 * t) +
+                 0.25 * mathSin(mathTwoPi * 440.0 * t + 0.3) +
+                 0.12 * mathSin(mathTwoPi * 1760.0 * t)
+        let sR = 0.35 * mathSin(mathTwoPi * 220.0 * t + 0.15) +
+                 0.28 * mathSin(mathTwoPi * 660.0 * t) +
+                 0.10 * mathSin(mathTwoPi * 2640.0 * t)
+        audioBufferSet(buf, 0, i, sL)
+        audioBufferSet(buf, 1, i, sR)
+        i = i + 1
+    end
+    out buf
+end.
+
+func maxBufferDiff(a: &AudioBuffer, b: &AudioBuffer) -> float:
+    if a.channels != b.channels || a.frameCount != b.frameCount do out 999.0 end
+    var maxD = 0.0
+    var ch = 0
+    when ch < a.channels loop
+        var i = 0
+        when i < a.frameCount loop
+            let d = mathAbs(audioBufferGet(a, ch, i) - audioBufferGet(b, ch, i))
+            if d > maxD do maxD = d end
+            i = i + 1
+        end
+        ch = ch + 1
+    end
+    out maxD
+end.
+
+func maxSpecDiff(a: &Spectrogram, b: &Spectrogram) -> float:
+    if a.frameCount != b.frameCount || a.binCount != b.binCount do out 999.0 end
+    var maxD = 0.0
+    var f = 0
+    when f < a.frameCount loop
+        var k = 0
+        when k < a.binCount loop
+            let dr = mathAbs(spectrogramGetReal(a, f, k) - spectrogramGetReal(b, f, k))
+            let di = mathAbs(spectrogramGetImag(a, f, k) - spectrogramGetImag(b, f, k))
+            if dr > maxD do maxD = dr end
+            if di > maxD do maxD = di end
+            k = k + 1
+        end
+        f = f + 1
+    end
+    out maxD
+end.
+
+func maxSeriesDiff(a: &FeatureSeries, b: &FeatureSeries) -> float:
+    if a.frameCount != b.frameCount do out 999.0 end
+    var maxD = 0.0
+    var i = 0
+    when i < a.frameCount loop
+        let d = mathAbs(featureSeriesGet(a, i) - featureSeriesGet(b, i))
+        if d > maxD do maxD = d end
+        i = i + 1
+    end
+    out maxD
+end.
+
+func main:
+    var failures = 0
+    let sr = 24000
+    let stereo = makeTestStereo(sr, 24000)
+    let mono = audioBufferToMono(stereo)
+
+    var execSerial = audioExecutorSerial()
+    var exec4 = audioExecutorCreate(4)
+    var exec8 = audioExecutorCreate(8)
+
+    if audioExecutorWorkerCount(execSerial) != 1 || audioExecutorIsParallel(execSerial) do
+        print("FAIL serial executor metadata")
+        failures = failures + 1
+    end
+    if audioExecutorWorkerCount(exec4) != 4 || !audioExecutorIsParallel(exec4) do
+        print("FAIL 4-worker executor metadata")
+        failures = failures + 1
+    end
+
+    # 1. Polyphase Kaiser Resampling bit-exact parity
+    let rsRef = polyphaseResampleBuffer(stereo, 18000, 18000, 12, 8.0, 0.94)
+    let rsSer = polyphaseResampleParallel(execSerial, stereo, 18000, 18000, 12, 8.0, 0.94)
+    let rsP4 = polyphaseResampleParallel(exec4, stereo, 18000, 18000, 12, 8.0, 0.94)
+    let rsP8 = polyphaseResampleParallel(exec8, stereo, 18000, 18000, 12, 8.0, 0.94)
+    if maxBufferDiff(rsRef, rsSer) > 0.0 || maxBufferDiff(rsRef, rsP4) > 0.0 || maxBufferDiff(rsRef, rsP8) > 0.0 do
+        print("FAIL polyphaseResampleParallel bit-exact parity")
+        failures = failures + 1
+    end
+
+    # 2. STFT, Mel, Chroma bit-exact parity
+    let scfg = stftDefaultConfig(1024, 256)
+    let stftRef = stft(mono, scfg)
+    let stftP4 = stftParallel(exec4, mono, scfg)
+    let stftP8 = stftParallel(exec8, mono, scfg)
+    if maxSpecDiff(stftRef, stftP4) > 0.0 || maxSpecDiff(stftRef, stftP8) > 0.0 do
+        print("FAIL stftParallel bit-exact parity")
+        failures = failures + 1
+    end
+
+    let mBank = melFilterBankCreate(sr, 1024, 64, 0.0, 12000.0, MelScale.Slaney, MelNorm.Slaney)
+    let melRef = melSpectrogram(stftRef, mBank, 2.0)
+    let melP4 = melSpectrogramParallel(exec4, stftRef, mBank, 2.0)
+    if maxSpecDiff(melRef, melP4) > 0.0 do
+        print("FAIL melSpectrogramParallel bit-exact parity")
+        failures = failures + 1
+    end
+
+    let chrRef = chromaStft(stftRef, 0.0, 12, 2.0)
+    let chrP4 = chromaStftParallel(exec4, stftRef, 0.0, 12, 2.0)
+    if maxSpecDiff(chrRef, chrP4) > 0.0 do
+        print("FAIL chromaStftParallel bit-exact parity")
+        failures = failures + 1
+    end
+
+    # 2b. Parallel FLAC encode bit-exact parity
+    let flacRef = flacEncode(stereo, 24)
+    let flacP4 = flacEncodeParallel(exec4, stereo, 24)
+    if flacRef.length <= 0 || flacRef.length != flacP4.length do
+        print("FAIL flacEncodeParallel length parity")
+        failures = failures + 1
+    else
+        let flacDec = flacDecode(flacP4)
+        if flacDec.errorKind != MediaErrorKind.None || maxBufferDiff(stereo, flacDec.audio) > 1.0e-5 do
+            print("FAIL flacEncodeParallel decode roundtrip")
+            failures = failures + 1
+        end
+    end
+
+    # 3. YIN pitch track bit-exact parity
+    let yinRef = yinPitchTrack(mono, 1024, 256, 80.0, 800.0, 0.15)
+    let yinP4 = yinPitchTrackParallel(exec4, mono, 1024, 256, 80.0, 800.0, 0.15)
+    if maxSeriesDiff(yinRef, yinP4) > 0.0 do
+        print("FAIL yinPitchTrackParallel bit-exact parity")
+        failures = failures + 1
+    end
+
+    # 4. Zero-phase Biquad EQ bit-exact parity
+    let eq = biquadDesign(BiquadKind.PeakEq, sr, 1000.0, 1.0, 3.0)
+    let eqRef = applyBiquadZeroPhase(stereo, eq)
+    let eqP4 = applyBiquadZeroPhaseParallel(exec4, stereo, eq)
+    if maxBufferDiff(eqRef, eqP4) > 0.0 do
+        print("FAIL applyBiquadZeroPhaseParallel bit-exact parity")
+        failures = failures + 1
+    end
+
+    # 5. Flexion R3 stretch & linked PhaseLocked/MidSide bit-exact parity
+    var cfg = flexionDefaultConfig(sr, 2, 1.12, 1.059463)
+    cfg.shortFftSize = 512
+    cfg.standardFftSize = 1024
+    cfg.longFftSize = 2048
+
+    let flRef = flexionStretch(stereo, cfg)
+    let flP4 = flexionStretchParallel(exec4, stereo, cfg)
+    if !flexionResultIsOk(flP4) || maxBufferDiff(flRef.audio, flP4.audio) > 0.0 do
+        print("FAIL flexionStretchParallel bit-exact parity")
+        failures = failures + 1
+    end
+
+    let plRef = flexionStretchLinked(stereo, cfg, ChannelLinkMode.PhaseLocked)
+    let plP4 = flexionStretchLinkedParallel(exec4, stereo, cfg, ChannelLinkMode.PhaseLocked)
+    if !flexionResultIsOk(plP4) || maxBufferDiff(plRef.audio, plP4.audio) > 0.0 do
+        print("FAIL flexionStretchLinkedParallel PhaseLocked parity")
+        failures = failures + 1
+    end
+
+    let msRef = flexionStretchLinked(stereo, cfg, ChannelLinkMode.MidSide)
+    let msP4 = flexionStretchLinkedParallel(exec4, stereo, cfg, ChannelLinkMode.MidSide)
+    if !flexionResultIsOk(msP4) || maxBufferDiff(msRef.audio, msP4.audio) > 0.0 do
+        print("FAIL flexionStretchLinkedParallel MidSide parity")
+        failures = failures + 1
+    end
+
+    # 6. Multi-stem concurrent FlexionBatch parity
+    var cfg2 = flexionDefaultConfig(sr, 2, 0.95, 1.0)
+    cfg2.shortFftSize = 512
+    cfg2.standardFftSize = 1024
+    cfg2.longFftSize = 2048
+    let plRef2 = flexionStretchLinked(stereo, cfg2, ChannelLinkMode.PhaseLocked)
+
+    var batch = flexionBatchCreate(4)
+    let i0 = flexionBatchAdd(batch, stereo, cfg, ChannelLinkMode.PhaseLocked)
+    let i1 = flexionBatchAdd(batch, stereo, cfg2, ChannelLinkMode.PhaseLocked)
+    flexionBatchRun(exec8, batch)
+    let bRes0 = flexionBatchResult(batch, i0)
+    let bRes1 = flexionBatchResult(batch, i1)
+    if !flexionResultIsOk(bRes0) || !flexionResultIsOk(bRes1) ||
+       maxBufferDiff(plRef.audio, bRes0.audio) > 0.0 ||
+       maxBufferDiff(plRef2.audio, bRes1.audio) > 0.0 do
+        print("FAIL flexionBatchRun bit-exact parity")
+        failures = failures + 1
+    end
+
+    # 7. Explicit OS pool teardown lifecycle
+    audioExecutorShutdown(execSerial)
+    audioExecutorShutdown(exec4)
+    audioExecutorShutdown(exec8)
+    if audioExecutorWorkerCount(exec4) != 0 || audioExecutorIsParallel(exec4) do
+        print("FAIL audioExecutorShutdown state")
+        failures = failures + 1
+    end
+
+    if failures == 0 do
+        print("PASS: testAudioParallelContract")
+        out 0
+    else
+        print("FAIL: testAudioParallelContract")
+        out 1
+    end
+end.

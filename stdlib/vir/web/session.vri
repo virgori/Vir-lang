@@ -1,61 +1,193 @@
 ##
- * vir/web/session.vri — Cookie & Session Management
- * ====================================================
- * Inspired by: express-session, Flask sessions
+ * vir/web/session.vri — Fail-Closed Cookie & Session Management
+ * ==============================================================
+ * Security tier: sensitive / experimental (CSPRNG-backed session IDs).
  *
- * Server-side session store, secure cookie generation,
- * session lifecycle (create/read/update/delete).
+ * Security guarantees:
+ *   - Session identifiers draw 128 bits (16 bytes -> 32 lowercase hex chars,
+ *     prefixed with `sid_`, total 36 chars) directly from `crypto.rng.fillBytes`.
+ *   - RNG failures propagate explicitly as `Result.Failure` (never falls back
+ *     to deterministic counters/seeds or empty session IDs).
+ *   - Secret scratch bytes are zeroized via `crypto.subtle.zeroizeBytes`.
+ *   - Session rotation (`store_rotate`) issues a fresh CSPRNG ID and destroys
+ *     the previous ID to prevent session fixation.
+ *   - Cookie formatting rejects CRLF, `;`, `=`, NUL, control characters,
+ *     invalid `SameSite` attributes, and `SameSite=None` without `Secure`.
+ *   - Cookie header parsing rejects malformed / control-character headers.
  ##
 
 include types
-include option
+import alloc, free from alloc
 import Option, Some, None from option
-include vec
-import Vec, vec_new, vec_push, vec_len, vec_get from vec
-include map
-import Map, map_new, map_insert, map_get, map_contains, map_remove from map
-include string_builder
-import StringBuilder, sb_new, sb_append, sb_build from string_builder
+import Result, Success, Failure, isFailure from result
+import StringBuilder, sb_new, sb_append, sb_append_byte, sb_append_i64, sb_build, sb_free from builder
+import fillBytes from crypto.rng
+import zeroizeBytes from crypto.subtle
+
+const sessionIdEntropyBytes: int = 16
+const sessionIdLength: int = 36
+
+func _sessCstrLen(addr: int) -> int:
+    if addr == 0 do out 0 end
+    var n = 0
+    when native_read_u8(addr, n) != 0 loop
+        n = n + 1
+    end
+    out n
+end.
+
+func _sessCstrEq(a: int, b: int) -> bool:
+    let
+        la = _sessCstrLen(a)
+        lb = _sessCstrLen(b)
+    if la != lb do out false end
+    var i = 0
+    when i < la loop
+        if native_read_u8(a, i) != native_read_u8(b, i) do
+            out false
+        end
+        i = i + 1
+    end
+    out true
+end.
+
+func _sessCloneSlice(addr: int, start: int, endPos: int) -> string:
+    var sb = sb_new()
+    var i = start
+    when i < endPos loop
+        sb_append_byte(sb, native_read_u8(addr, i))
+        i = i + 1
+    end
+    let outStr = sb_build(sb)
+    sb_free(sb)
+    out outStr
+end.
+
+func _sessCloneAddr(addr: int) -> string:
+    out _sessCloneSlice(addr, 0, _sessCstrLen(addr))
+end.
+
+func _sessAppendAddr(ref sb: StringBuilder, addr: int):
+    let n = _sessCstrLen(addr)
+    var i = 0
+    when i < n loop
+        sb_append_byte(sb, native_read_u8(addr, i))
+        i = i + 1
+    end
+end.
+
+func _sessIsTokenSafeAddr(addr: int, allowSpace: bool) -> bool:
+    let n = _sessCstrLen(addr)
+    var i = 0
+    when i < n loop
+        let ch = native_read_u8(addr, i)
+        if ch < 0x20 || ch == 0x7F || ch == 59 || ch == 13 || ch == 10 do
+            out false
+        end
+        if !allowSpace & (ch == 0x20 || ch == 61 || ch == 44) do
+            out false
+        end
+        i = i + 1
+    end
+    out true
+end.
+
+func _sessIsValidCookieNameAddr(addr: int) -> bool:
+    if _sessCstrLen(addr) == 0 do out false end
+    out _sessIsTokenSafeAddr(addr, false)
+end.
+
+func _sessIsValidCookieValueAddr(addr: int) -> bool:
+    let n = _sessCstrLen(addr)
+    var i = 0
+    when i < n loop
+        let ch = native_read_u8(addr, i)
+        if ch <= 0x20 || ch >= 0x7F || ch == 59 || ch == 34 || ch == 44 || ch == 92 do
+            out false
+        end
+        i = i + 1
+    end
+    out true
+end.
+
+func _sessIsValidSameSiteAddr(addr: int) -> bool:
+    if _sessCstrLen(addr) == 0 do out true end
+    if _sessCstrEq(addr, ("Strict" as ptr) as int) do out true end
+    if _sessCstrEq(addr, ("Lax" as ptr) as int) do out true end
+    if _sessCstrEq(addr, ("None" as ptr) as int) do out true end
+    out false
+end.
 
 # ═══════════════════════════════════════════════════════
 # Cookie
 # ═══════════════════════════════════════════════════════
 
 entity Cookie:
-    name:      string,
-        value:     string,
-        path:      string,
-        domain:    string,
-        max_age:   int;       # seconds, -1 = session cookie
-    secure:    bool,
-        http_only: bool,
-        same_site: string;    # "Strict", "Lax", "None"
+    name: string,
+    value: string,
+    path: string,
+    domain: string,
+    max_age: int,
+    secure: bool,
+    http_only: bool,
+    same_site: string
 end.
-func cookie_new(name: string, value: string):
-    out Cookie (
-        name: name, value: value,
-        path: "/", domain: "",
-        max_age: -1, secure: true,
-        http_only: true, same_site: "Lax"
+
+func cookie_new(name: string, value: string) -> Cookie:
+    out Cookie(
+        name: name,
+        value: value,
+        path: "/",
+        domain: "",
+        max_age: -1,
+        secure: true,
+        http_only: true,
+        same_site: "Lax"
     )
 end.
-func cookie_to_header(c: Cookie):
-    sb = sb_new()
-    sb_append(sb, c.name)
-    sb_append(sb, "=")
-    sb_append(sb, c.value)
 
-    if str_len(c.path) > 0 do
-        sb_append(sb, "; Path=")
-        sb_append(sb, c.path)
+func cookie_to_header_checked(c: &Cookie) -> Result of (string, string):
+    let
+        nameAddr = (c.name as ptr) as int
+        valueAddr = (c.value as ptr) as int
+        pathAddr = (c.path as ptr) as int
+        domainAddr = (c.domain as ptr) as int
+        sameSiteAddr = (c.same_site as ptr) as int
+    if !_sessIsValidCookieNameAddr(nameAddr) do
+        out Failure("web.session: invalid cookie name")
     end
-    if str_len(c.domain) > 0 do
+    if !_sessIsValidCookieValueAddr(valueAddr) do
+        out Failure("web.session: invalid cookie value")
+    end
+    if !_sessIsTokenSafeAddr(pathAddr, false) do
+        out Failure("web.session: invalid cookie path")
+    end
+    if !_sessIsTokenSafeAddr(domainAddr, false) do
+        out Failure("web.session: invalid cookie domain")
+    end
+    if !_sessIsValidSameSiteAddr(sameSiteAddr) do
+        out Failure("web.session: invalid SameSite attribute")
+    end
+    if _sessCstrEq(sameSiteAddr, ("None" as ptr) as int) & !c.secure do
+        out Failure("web.session: SameSite=None requires Secure attribute")
+    end
+
+    var sb = sb_new()
+    _sessAppendAddr(sb, nameAddr)
+    sb_append(sb, "=")
+    _sessAppendAddr(sb, valueAddr)
+
+    if _sessCstrLen(pathAddr) > 0 do
+        sb_append(sb, "; Path=")
+        _sessAppendAddr(sb, pathAddr)
+    end
+    if _sessCstrLen(domainAddr) > 0 do
         sb_append(sb, "; Domain=")
-        sb_append(sb, c.domain)
+        _sessAppendAddr(sb, domainAddr)
     end
     if c.max_age >= 0 do
         sb_append(sb, "; Max-Age=")
-        sb_append(sb, int_to_str(c.max_age))
+        sb_append_i64(sb, c.max_age)
     end
     if c.secure do
         sb_append(sb, "; Secure")
@@ -63,181 +195,456 @@ func cookie_to_header(c: Cookie):
     if c.http_only do
         sb_append(sb, "; HttpOnly")
     end
-    if str_len(c.same_site) > 0 do
+    if _sessCstrLen(sameSiteAddr) > 0 do
         sb_append(sb, "; SameSite=")
-        sb_append(sb, c.same_site)
+        _sessAppendAddr(sb, sameSiteAddr)
     end
 
-    out sb_build(sb)
+    let header = sb_build(sb)
+    sb_free(sb)
+    out Success(header)
 end.
+
+func cookie_to_header(c: &Cookie) -> string:
+    var outStr = ""
+    case cookie_to_header_checked(c)
+        Success(h): outStr = h
+        Failure(_): outStr = ""
+    end
+    out outStr
+end.
+
 # ═══════════════════════════════════════════════════════
-# Parse Cookie header
+# Cookie Header Parser (Fail-Closed on Control/Injection)
 # ═══════════════════════════════════════════════════════
 
-func parse_cookies(header: string):
-    cookies = map_new()
-    pairs = str_split(header, ";")
-    i = 0
-    when i < vec_len(pairs) loop
-        pair = str_trim(vec_get(pairs, i))
-        eq_pos = str_find(pair, "=", 0)
-        if eq_pos > 0 do
-            name = str_trim(str_substr(pair, 0, eq_pos))
-            value = str_trim(str_substr(pair, eq_pos + 1, str_len(pair)))
-            map_insert(cookies, name, value)
+entity CookiePairList:
+    keys: ptr,
+    vals: ptr,
+    count: int,
+    capacity: int
+end.
+
+func _pairListNew() -> CookiePairList:
+    let cap = 16
+    out CookiePairList(
+        keys: alloc(cap * 8),
+        vals: alloc(cap * 8),
+        count: 0,
+        capacity: cap
+    )
+end.
+
+func _pairListFree(ref list: CookiePairList):
+    if list.keys != null do free(list.keys) end
+    if list.vals != null do free(list.vals) end
+    list.keys = null
+    list.vals = null
+    list.count = 0
+    list.capacity = 0
+end.
+
+func _pairListSet(ref list: CookiePairList, keyAddr: int, valAddr: int):
+    var i = 0
+    when i < list.count loop
+        let existing = native_read_i64(list.keys as int, i * 8)
+        if _sessCstrEq(existing, keyAddr) do
+            native_write_i64(list.vals as int, i * 8, valAddr)
+            out
         end
         i = i + 1
     end
-    out cookies
+    if list.count >= list.capacity do
+        let
+            newCap = list.capacity * 2
+            newKeys = alloc(newCap * 8)
+            newVals = alloc(newCap * 8)
+        var j = 0
+        when j < list.count loop
+            native_write_i64(newKeys as int, j * 8, native_read_i64(list.keys as int, j * 8))
+            native_write_i64(newVals as int, j * 8, native_read_i64(list.vals as int, j * 8))
+            j = j + 1
+        end
+        free(list.keys)
+        free(list.vals)
+        list.keys = newKeys
+        list.vals = newVals
+        list.capacity = newCap
+    end
+    native_write_i64(list.keys as int, list.count * 8, keyAddr)
+    native_write_i64(list.vals as int, list.count * 8, valAddr)
+    list.count = list.count + 1
 end.
+
+func cookie_list_get(list: &CookiePairList, name: string) -> Option of (string):
+    let target = (name as ptr) as int
+    var i = 0
+    when i < list.count loop
+        let k = native_read_i64(list.keys as int, i * 8)
+        if _sessCstrEq(k, target) do
+            let vAddr = native_read_i64(list.vals as int, i * 8)
+            out Some(_sessCloneAddr(vAddr))
+        end
+        i = i + 1
+    end
+    out None
+end.
+
+func cookie_list_free(ref list: CookiePairList):
+    _pairListFree(list)
+end.
+
+func parse_cookies_checked(header: string) -> Result of (CookiePairList, string):
+    let
+        addr = (header as ptr) as int
+        n = _sessCstrLen(addr)
+    var i = 0
+    when i < n loop
+        let ch = native_read_u8(addr, i)
+        if ch < 0x20 || ch == 0x7F do
+            out Failure("web.session: control character in Cookie header")
+        end
+        i = i + 1
+    end
+
+    var list = _pairListNew()
+    var pos = 0
+    when pos < n loop
+        var segEnd = pos
+        when segEnd < n & native_read_u8(addr, segEnd) != 59 loop
+            segEnd = segEnd + 1
+        end
+        var sStart = pos
+        when sStart < segEnd & native_read_u8(addr, sStart) == 0x20 loop
+            sStart = sStart + 1
+        end
+        var sEnd = segEnd
+        when sEnd > sStart & native_read_u8(addr, sEnd - 1) == 0x20 loop
+            sEnd = sEnd - 1
+        end
+        if sEnd > sStart do
+            var eq = -1
+            var k = sStart
+            when k < sEnd loop
+                if native_read_u8(addr, k) == 61 do
+                    eq = k
+                    k = sEnd
+                else
+                    k = k + 1
+                end
+            end
+            if eq <= sStart do
+                _pairListFree(list)
+                out Failure("web.session: malformed cookie pair")
+            end
+            var nameEnd = eq
+            when nameEnd > sStart & native_read_u8(addr, nameEnd - 1) == 0x20 loop
+                nameEnd = nameEnd - 1
+            end
+            var valStart = eq + 1
+            when valStart < sEnd & native_read_u8(addr, valStart) == 0x20 loop
+                valStart = valStart + 1
+            end
+            let
+                kStr = _sessCloneSlice(addr, sStart, nameEnd)
+                vStr = _sessCloneSlice(addr, valStart, sEnd)
+                kAddr = (kStr as ptr) as int
+                vAddr = (vStr as ptr) as int
+            if !_sessIsValidCookieNameAddr(kAddr) || !_sessIsValidCookieValueAddr(vAddr) do
+                _pairListFree(list)
+                out Failure("web.session: invalid cookie token in header")
+            end
+            _pairListSet(list, kAddr, vAddr)
+        end
+        pos = segEnd + 1
+    end
+    out Success(list)
+end.
+
 # ═══════════════════════════════════════════════════════
-# Session data
+# CSPRNG Session ID Generator (128-bit entropy, fail-closed)
+# ═══════════════════════════════════════════════════════
+
+func generate_session_id() -> Result of (string, string):
+    let raw = alloc(sessionIdEntropyBytes)
+    if raw == null do
+        out Failure("web.session: failed to allocate CSPRNG buffer")
+    end
+    let res = fillBytes(raw, sessionIdEntropyBytes)
+    if isFailure(res) do
+        zeroizeBytes(raw, sessionIdEntropyBytes)
+        free(raw)
+        out Failure("web.session: CSPRNG entropy failure")
+    end
+
+    let hexChars = ("0123456789abcdef" as ptr) as int
+    var sb = sb_new()
+    sb_append(sb, "sid_")
+    var i = 0
+    when i < sessionIdEntropyBytes loop
+        let b = native_read_u8(raw as int, i) bit_and 255
+        sb_append_byte(sb, native_read_u8(hexChars, (b shr 4) bit_and 0x0F))
+        sb_append_byte(sb, native_read_u8(hexChars, b bit_and 0x0F))
+        i = i + 1
+    end
+    zeroizeBytes(raw, sessionIdEntropyBytes)
+    free(raw)
+    let id = sb_build(sb)
+    sb_free(sb)
+    out Success(id)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Session & In-Memory Session Store (with Rotation)
 # ═══════════════════════════════════════════════════════
 
 entity Session:
-    id:         string,
-        data:       Map;       # key → value
-    created_at: int;       # timestamp
-    expires_at: int;       # timestamp
-    modified:   bool
+    id: string,
+    payload: string,
+    created_at: int,
+    expires_at: int,
+    modified: bool
 end.
-func session_new:
-    in  id: string
-        ttl: int
-        now: int
-    out Session (
-        id: id, data: map_new(),
-        created_at: now, expires_at: now + ttl,
+
+func session_new(id: string, ttl: int, now: int) -> Session:
+    out Session(
+        id: id,
+        payload: "",
+        created_at: now,
+        expires_at: now + ttl,
         modified: false
     )
 end.
-func session_get(s: Session, key: string):
-    if map_contains(s.data, key) do
-        out Some(map_get(s.data, key))
-    end
-    out None
-end.
-func session_set:
-    in  s: Session
-        key: string
-        value: string
-    map_insert(s.data, key, value)
-    s.modified = true
-end.
-func session_remove(s: Session, key: string):
-    map_remove(s.data, key)
-    s.modified = true
-end.
-func session_is_expired(s: Session, now: int):
+
+func session_is_expired(s: &Session, now: int) -> bool:
     out now >= s.expires_at
 end.
-func session_touch:
-    in  s: Session
-        ttl: int
-        now: int
+
+func session_touch(ref s: Session, ttl: int, now: int):
     s.expires_at = now + ttl
     s.modified = true
 end.
-# ═══════════════════════════════════════════════════════
-# Session Store (in-memory)
-# ═══════════════════════════════════════════════════════
 
 entity SessionStore:
-    sessions:     Map;        # session_id → Session
-    cookie_name:  string,
-        ttl:          int;        # default TTL in seconds
+    ids: ptr,
+    payloads: ptr,
+    created_ats: ptr,
+    expires_ats: ptr,
+    count: int,
+    capacity: int,
+    cookie_name: string,
+    ttl: int
 end.
-func store_new(cookie_name: string, ttl: int):
-    out SessionStore (
-        sessions: map_new(),
-        cookie_name: cookie_name,
+
+func store_new(cookieName: string, ttl: int) -> SessionStore:
+    let cap = 16
+    out SessionStore(
+        ids: alloc(cap * 8),
+        payloads: alloc(cap * 8),
+        created_ats: alloc(cap * 8),
+        expires_ats: alloc(cap * 8),
+        count: 0,
+        capacity: cap,
+        cookie_name: cookieName,
         ttl: ttl
     )
 end.
-func store_create:
-    in  store: SessionStore
-        session_id: string
-        now: int
-    s = session_new(session_id, store.ttl, now)
-    map_insert(store.sessions, session_id, s)
-    out s
-end.
-func store_load:
-    in  store: SessionStore
-        session_id: string
-        now: int
-    if map_contains(store.sessions, session_id) do
-        s = map_get(store.sessions, session_id)
-        if !session_is_expired(s, now) do
-            out Some(s)
-        end
-        # Expired — remove
-        map_remove(store.sessions, session_id)
-    end
-    out None
-end.
-func store_save(store: SessionStore, s: Session):
-    map_insert(store.sessions, s.id, s)
-    s.modified = false
-end.
-func store_destroy(store: SessionStore, session_id: string):
-    map_remove(store.sessions, session_id)
-end.
-# ═══════════════════════════════════════════════════════
-# Session ID generator (simple counter + random mix)
-# ═══════════════════════════════════════════════════════
 
-entity SessionIdGen:
-    counter:  int,
-        seed:     int
+func store_free(ref store: SessionStore):
+    if store.ids != null do free(store.ids) end
+    if store.payloads != null do free(store.payloads) end
+    if store.created_ats != null do free(store.created_ats) end
+    if store.expires_ats != null do free(store.expires_ats) end
+    store.ids = null
+    store.payloads = null
+    store.created_ats = null
+    store.expires_ats = null
+    store.count = 0
+    store.capacity = 0
 end.
-func sidgen_new(seed: int):
-    out SessionIdGen ( counter: 0, seed: seed )
-end.
-func sidgen_next(gen: SessionIdGen):
-    gen.counter = gen.counter + 1
-    # xorshift-style mix
-    x = gen.seed  xor  (gen.counter * 2654435761)
-    x = x  xor  (x  shr  13)
-    x = x  xor  (x  shl  7)
-    x = x  xor  (x  shr  17)
-    if x < 0 do
-        x = -x
-    end
-    gen.seed = x
 
-    # Hex encode
-    hex_chars = "0123456789abcdef"
-    sb = sb_new()
-    sb_append(sb, "sid_")
-    i = 0
-    val = x
-    when i < 16 loop
-        nibble = val & 0xF
-        sb_append(sb, str_substr(hex_chars, nibble, nibble + 1))
-        val = val  shr  4
-        if val == 0 do
-            val = gen.counter  xor  (i * 31)
+func _storeFindIndexRaw(ids: ptr, count: int, targetAddr: int) -> int:
+    var i = 0
+    when i < count loop
+        let idAddr = native_read_i64(ids as int, i * 8)
+        if _sessCstrEq(idAddr, targetAddr) do
+            out i
         end
         i = i + 1
     end
-
-    out sb_build(sb)
+    out -1
 end.
-# ═══════════════════════════════════════════════════════
-# Cookie for session
-# ═══════════════════════════════════════════════════════
 
-func session_cookie(store: SessionStore, session_id: string):
-    c = cookie_new(store.cookie_name, session_id)
+func _storeGrow(ref store: SessionStore):
+    let
+        newCap = store.capacity * 2
+        newIds = alloc(newCap * 8)
+        newPayloads = alloc(newCap * 8)
+        newCreated = alloc(newCap * 8)
+        newExpires = alloc(newCap * 8)
+    var i = 0
+    when i < store.count loop
+        native_write_i64(newIds as int, i * 8, native_read_i64(store.ids as int, i * 8))
+        native_write_i64(newPayloads as int, i * 8, native_read_i64(store.payloads as int, i * 8))
+        native_write_i64(newCreated as int, i * 8, native_read_i64(store.created_ats as int, i * 8))
+        native_write_i64(newExpires as int, i * 8, native_read_i64(store.expires_ats as int, i * 8))
+        i = i + 1
+    end
+    free(store.ids)
+    free(store.payloads)
+    free(store.created_ats)
+    free(store.expires_ats)
+    store.ids = newIds
+    store.payloads = newPayloads
+    store.created_ats = newCreated
+    store.expires_ats = newExpires
+    store.capacity = newCap
+end.
+
+func _storeRemoveAt(ref store: SessionStore, idx: int):
+    if idx < 0 || idx >= store.count do out end
+    let last = store.count - 1
+    if idx != last do
+        native_write_i64(store.ids as int, idx * 8, native_read_i64(store.ids as int, last * 8))
+        native_write_i64(store.payloads as int, idx * 8, native_read_i64(store.payloads as int, last * 8))
+        native_write_i64(store.created_ats as int, idx * 8, native_read_i64(store.created_ats as int, last * 8))
+        native_write_i64(store.expires_ats as int, idx * 8, native_read_i64(store.expires_ats as int, last * 8))
+    end
+    store.count = last
+end.
+
+func store_save(ref store: SessionStore, s: &Session):
+    let
+        idAddr = (s.id as ptr) as int
+        payloadAddr = (s.payload as ptr) as int
+        idx = _storeFindIndexRaw(store.ids, store.count, idAddr)
+    if idx >= 0 do
+        native_write_i64(store.payloads as int, idx * 8, payloadAddr)
+        native_write_i64(store.created_ats as int, idx * 8, s.created_at)
+        native_write_i64(store.expires_ats as int, idx * 8, s.expires_at)
+        out
+    end
+    if store.count >= store.capacity do
+        _storeGrow(store)
+    end
+    let slot = store.count
+    native_write_i64(store.ids as int, slot * 8, idAddr)
+    native_write_i64(store.payloads as int, slot * 8, payloadAddr)
+    native_write_i64(store.created_ats as int, slot * 8, s.created_at)
+    native_write_i64(store.expires_ats as int, slot * 8, s.expires_at)
+    store.count = slot + 1
+end.
+
+func store_create(ref store: SessionStore, now: int) -> Result of (Session, string):
+    if store.ttl <= 0 do
+        out Failure("web.session: positive TTL required")
+    end
+    var idRes = generate_session_id()
+    case idRes
+        Success(newId):
+            let s = session_new(newId, store.ttl, now)
+            store_save(store, &s)
+            out Success(s)
+        Failure(err):
+            out Failure(err)
+    end
+    out Failure("web.session: unreachable")
+end.
+
+func store_load(ref store: SessionStore, sessionId: string, now: int) -> Option of (Session):
+    let idx = _storeFindIndexRaw(store.ids, store.count, (sessionId as ptr) as int)
+    if idx < 0 do
+        out None
+    end
+    let expiresAt = native_read_i64(store.expires_ats as int, idx * 8)
+    if now >= expiresAt do
+        _storeRemoveAt(store, idx)
+        out None
+    end
+    let
+        idAddr = native_read_i64(store.ids as int, idx * 8)
+        payloadAddr = native_read_i64(store.payloads as int, idx * 8)
+        createdAt = native_read_i64(store.created_ats as int, idx * 8)
+    out Some(Session(
+        id: _sessCloneAddr(idAddr),
+        payload: _sessCloneAddr(payloadAddr),
+        created_at: createdAt,
+        expires_at: expiresAt,
+        modified: false
+    ))
+end.
+
+func store_destroy(ref store: SessionStore, sessionId: string):
+    let idx = _storeFindIndexRaw(store.ids, store.count, (sessionId as ptr) as int)
+    if idx >= 0 do
+        _storeRemoveAt(store, idx)
+    end
+end.
+
+func store_rotate(ref store: SessionStore, oldSessionId: string, now: int) -> Result of (Session, string):
+    let idx = _storeFindIndexRaw(store.ids, store.count, (oldSessionId as ptr) as int)
+    if idx < 0 do
+        out Failure("web.session: cannot rotate unknown session")
+    end
+    let expiresAt = native_read_i64(store.expires_ats as int, idx * 8)
+    if now >= expiresAt do
+        _storeRemoveAt(store, idx)
+        out Failure("web.session: cannot rotate expired session")
+    end
+    let payloadAddr = native_read_i64(store.payloads as int, idx * 8)
+    var idRes = generate_session_id()
+    case idRes
+        Success(newId):
+            _storeRemoveAt(store, idx)
+            let rotated = Session(
+                id: newId,
+                payload: _sessCloneAddr(payloadAddr),
+                created_at: now,
+                expires_at: now + store.ttl,
+                modified: true
+            )
+            store_save(store, &rotated)
+            out Success(rotated)
+        Failure(err):
+            out Failure(err)
+    end
+    out Failure("web.session: unreachable")
+end.
+
+func store_clean_expired(ref store: SessionStore, now: int) -> int:
+    var
+        removed = 0
+        i = 0
+    when i < store.count loop
+        if now >= native_read_i64(store.expires_ats as int, i * 8) do
+            _storeRemoveAt(store, i)
+            removed = removed + 1
+        else
+            i = i + 1
+        end
+    end
+    out removed
+end.
+
+func session_cookie(store: &SessionStore, sessionId: string) -> Cookie:
+    var c = cookie_new(_sessCloneAddr((store.cookie_name as ptr) as int), sessionId)
     c.max_age = store.ttl
     c.http_only = true
     c.secure = true
     c.same_site = "Lax"
     out c
 end.
-func session_delete_cookie(store: SessionStore):
-    c = cookie_new(store.cookie_name, "")
+
+func session_delete_cookie(store: &SessionStore) -> Cookie:
+    var c = cookie_new(_sessCloneAddr((store.cookie_name as ptr) as int), "")
     c.max_age = 0
     out c
 end.
+
+export sessionIdEntropyBytes, sessionIdLength
+export Cookie, cookie_new, cookie_to_header_checked, cookie_to_header
+export CookiePairList, parse_cookies_checked, cookie_list_get, cookie_list_free
+export generate_session_id
+export Session, session_new, session_is_expired, session_touch
+export SessionStore, store_new, store_free, store_create, store_load, store_save, store_destroy, store_rotate, store_clean_expired
+export session_cookie, session_delete_cookie

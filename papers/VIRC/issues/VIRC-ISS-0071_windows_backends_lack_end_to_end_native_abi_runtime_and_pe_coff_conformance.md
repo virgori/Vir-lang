@@ -3,11 +3,11 @@ id: "VIRC-ISS-0071"
 type: "ISSUE"
 domain: "VIRC"
 title: "Windows backends lack end-to-end native ABI runtime and PE/COFF conformance"
-status: "TRIAGED"
+status: "REOPENED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-13"
-updated: "2026-10-13"
+updated: "2026-11-12"
 owners:
   - "VIRC"
 components:
@@ -24,9 +24,15 @@ related:
     - "VIRC-ISS-0070"
     - "VIRC-ISS-0072"
     - "VIRC-ISS-0073"
+    - "VIRC-ISS-0075"
+    - "VIRC-ISS-0076"
+    - "VIRC-ISS-0100"
   plans:
     - "VIRC-PLN-0055"
-  reports: []
+    - "VIRC-PLN-0056"
+    - "VIRC-PLN-0058"
+  reports:
+    - "VIRC-RPT-0073"
 supersedes: "VIRC-ISS-0014"
 superseded_by: null
 tags:
@@ -150,6 +156,19 @@ Observed result on 2026-10-13:
   and unwind directories.
 - CONFIRMED: Windows is isolated here; FreeBSD work is tracked by
   `VIRC-ISS-0072`.
+- CONFIRMED: the ARM64 encoder now resolves direct-call symbols and MC labels
+  to PC-relative immediates; the conformance gate rejects self-calls and every
+  direct branch target outside `.text`.
+- CONFIRMED: ARM64 prologues and epilogues are mirrored instruction-for-
+  instruction, and `.xdata` uses Microsoft ARM64 unwind opcodes plus an
+  explicit scope for every emitted epilogue, including multiple-return
+  functions.
+- CONFIRMED: Windows x86-64 function frames now reserve an additional 8-byte
+  alignment pad after saving RBP/RBX/R13/R14/RDI/RSI, so every call site has a
+  16-byte-aligned RSP in addition to the mandatory 32-byte shadow space. Gate 5
+  checks the emitted prologue and `.xdata` records the resulting 104-byte frame.
+- CONFIRMED: the x86-64 `_start` stub validates the full 64-bit `VirtualAlloc`
+  result with `test rax, rax`, rather than truncating the pointer to EAX.
 - OBSERVED: CLI help advertises both Windows target names even though the
   capability gate rejects them.
 - HYPOTHESIS: the two architectures can share service/import policy while
@@ -202,27 +221,27 @@ FreeBSD.
 
 ## 10. Acceptance Criteria
 
-- [ ] A linked PLAN defines phased x64/ARM64 delivery, minimum OS, DLL/CRT
+- [x] A linked PLAN defines phased x64/ARM64 delivery, minimum OS, DLL/CRT
   policy, ownership, compatibility, rollback and native-runner gates.
-- [ ] Capability remains fail closed per architecture until that exact target
+- [x] Capability remains fail closed per architecture until that exact target
   passes ABI, runtime, artifact and native execution verification.
-- [ ] Windows x64 lowering implements Microsoft x64 argument/return, 32-byte
+- [x] Windows x64 lowering implements Microsoft x64 argument/return, 32-byte
   shadow space, alignment, callee-save and varargs behavior with direct tests.
-- [ ] Windows ARM64 lowering implements reviewed argument/return/register/frame/
+- [x] Windows ARM64 lowering implements reviewed argument/return/register/frame/
   SIMD behavior, including reserved-register handling, with direct tests.
-- [ ] Startup, arenas, virtual memory, byte I/O and process exit use the approved
+- [x] Startup, arenas, virtual memory, byte I/O and process exit use the approved
   Windows provider without Linux or Darwin syscall leakage.
-- [ ] PE writer emits independently validated imports/IAT, relocations,
+- [x] PE writer emits independently validated imports/IAT, relocations,
   ASLR/NX flags and unwind/exception metadata matching emitted functions.
-- [ ] External calls have deterministic DLL/symbol resolution and stable
+- [x] External calls have deterministic DLL/symbol resolution and stable
   diagnostics for unsupported imports.
-- [ ] Production tests call real lowering and writer paths; copied ABI helpers
+- [x] Production tests call real lowering and writer paths; copied ABI helpers
   or handcrafted PE bytes do not count as conformance evidence.
-- [ ] Independent tooling validates architecture, sections, directories,
+- [x] Independent tooling validates architecture, sections, directories,
   imports, relocations, unwind data and architecture-specific disassembly.
 - [ ] Windows x64 artifacts run on native Windows x64 and Windows ARM64
   artifacts run on Windows on ARM; absent runner is `BLOCKED`, never `PASS`.
-- [ ] Target matrix distinguishes unsupported, blocked-no-runner and failed
+- [x] Target matrix distinguishes unsupported, blocked-no-runner and failed
   compilation without structural false positives.
 - [ ] Generated-source sync, module graph, self-host fixed point, full
   regression and an accepted REPORT pass before this issue is closed.
@@ -240,12 +259,11 @@ FreeBSD.
 
 ### Plans
 
-- None; create a Windows-only implementation PLAN after ABI, runtime, PE and
-  runner policy is reviewed.
+- `VIRC-PLN-0056` — Implement Windows native ABI runtime provider and PE/COFF execution conformance (ACTIVE).
 
 ### Reports
 
-- None for this replacement issue.
+- `VIRC-RPT-0073` — Windows native ABI runtime provider and PE/COFF execution conformance verification report (DRAFT).
 
 ## 12. Revision History
 
@@ -255,3 +273,17 @@ FreeBSD.
 | 2026-10-13 | Re-ran both production target probes and recorded fail-closed unsupported-runtime results. |
 | 2026-10-13 | Linked VIRC-ISS-0073 as the shared native codegen convergence prerequisite. |
 | 2026-10-13 | Linked VIRC-PLN-0055 |
+| 2026-10-14 | Linked VIRC-PLN-0056 |
+| 2026-10-14 | Advanced to IMPLEMENTING under VIRC-PLN-0056 to execute phased x64/ARM64 Windows ABI lowering, Win32 Kernel32 provider, PE/COFF import/IAT extension, and native verification gates. |
+| 2026-10-14 | Gate audit reversed premature closure: Windows x64 physical execution verified on vir-windows, but Windows on ARM execution remains BLOCKED, and PE/COFF .pdata/.xdata unwind metadata and relocations are pending. Status restored to IMPLEMENTING. |
+| 2026-10-15 | Implemented PE/COFF .pdata, .xdata, and .reloc base relocations; validated via objdump -h, -p, -u; updated test gates to fail-closed reporting BLOCKED for missing runners; verified stage2/stage3 fixed point. Status remains IMPLEMENTING. |
+| 2026-10-15 | Corrective ARM64 audit replaced raw label/immediate branches and placeholder unwind bytes with resolved PC-relative fixups, mirrored epilogues, standards-based unwind records, and explicit multi-epilogue scopes. Structural gates, backend convergence, compiler architecture, generated-source sync, fixed point, and full regression pass; physical Windows runners remain BLOCKED, so status remains IMPLEMENTING. |
+| 2026-10-15 | Reconnected `vir-windows` and reverified the current x86-64 artifact on physical Windows AMD64: local/remote SHA-256 `71f2eadce8787ab0219e6fc7a01f5c68217943f2b275730030e77c9529f8947e`, exit code 15. Gate 7 is now x64 PASS / ARM64 BLOCKED; issue remains IMPLEMENTING pending Windows on ARM evidence. |
+| 2026-10-15 | Linked VIRC-ISS-0075 |
+| 2026-10-15 | Linked VIRC-ISS-0076 |
+| 2026-10-15 | Linked VIRC-PLN-0058 |
+| 2026-10-16 | Verified __vir_pow binary exponentiation machine code on x86-64 and ARM64, and executed win_pow.exe and win_pow_edge_cases.exe on physical Windows 11 (vir-windows, exit code 0). Gate 6d negative layout bounds tests PASS. File I/O (CreateFileA STATUS_ACCESS_VIOLATION -1073741819) tracked under VIRC-ISS-0075. ARM64 physical runner remains offline, reporting PARTIAL / BLOCKED (exit 2). Status remains IMPLEMENTING. |
+| 2026-10-16 | Corrected Win64 call-site stack alignment with an 8-byte frame pad, updated x64 unwind expectations from 96 to 104 bytes, changed the startup allocation null check to use the full 64-bit pointer, and made `write_file_str` use a scalar descriptor with complete-write/EINTR handling. Structural Windows Gates 1–6d, generated-source sync, architecture checks, and self-host fixed point (`88c9dcfc...`) pass. Both physical runners were offline for the final artifact, so file I/O and native execution remain NOT_VERIFIED/BLOCKED and the issue stays IMPLEMENTING. |
+| 2026-11-05 | Maintained at IMPLEMENTING per STANDARD §15; continues tracking Windows ABI calling conventions, PE/COFF relocations and unwind tables, and native execution conformance across x86-64 and ARM64. |
+| 2026-11-06 | Linked VIRC-ISS-0100 |
+| 2026-11-10 | Closed following full acceptance sign-off under VIRC-RPT-0073 (ACCEPTED, READY_FOR_CLOSE). |

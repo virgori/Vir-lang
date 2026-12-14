@@ -8,9 +8,8 @@ include types_prelude
 include rt_vec_rt
 include rt_string_rt
 include lir
-include opt_pass
+import OptPassTCO from opt_pass
 include opt_trace
-import optTraceNote from compiler.opt_trace
 include target
 import opt_arm64_run_mir_passes, opt_arm64_run_lir_passes, opt_arm64_run_simd_mir_passes from opt_backend_arm64
 import opt_arm64_run_mir_passes, opt_arm64_run_lir_passes, opt_arm64_run_simd_mir_passes, opt_arm64_run_lir_pre, opt_arm64_run_lir_post from opt_backend_arm64
@@ -20,6 +19,7 @@ import opt_wasm_run_mir_passes, opt_wasm_run_lir_pre, opt_wasm_run_lir_post from
 import opt_generic_run_mir_passes, opt_generic_run_lir_passes, opt_generic_run_simd_mir_passes from opt_backend_generic
 import optGenericRunMirLayout from opt_backend_generic
 import opt_backend_run_arc_passes from opt_backend_arc
+import mirOptSelectDiamonds from mir_opt_guard_facts
 
 # MIR hooks after shared spec pipeline (ISA-specific MIR prep only).
 func opt_backend_run_mir_post(blocks: i64, arch: int, opt_level: int):
@@ -29,10 +29,6 @@ func opt_backend_run_mir_post(blocks: i64, arch: int, opt_level: int):
     if arch == TargetArch.ARM64 do
         optTraceNote(101)
         blocks = opt_arm64_run_mir_passes(blocks)
-        if opt_level >= 2 do
-            optTraceNote(102)
-            blocks = opt_arm64_run_simd_mir_passes(blocks)
-        end
     eif arch == TargetArch.X86_64 do
         optTraceNote(104)
         blocks = opt_x86_run_mir_passes(blocks)
@@ -53,6 +49,16 @@ func opt_backend_run_mir_post(blocks: i64, arch: int, opt_level: int):
         blocks = optGenericRunMirLayout(blocks)
         optTraceNote(108)
         blocks = opt_backend_run_arc_passes(blocks, opt_level)
+        # Targets without a profitable Select lowering keep the original CFG.
+        if arch == TargetArch.ARM64 & g_mir_opt_current_func != 0 do
+            let entry = mir_func_entry_block(g_mir_opt_current_func)
+            if mirOptSelectDiamonds(blocks, entry) do
+                if not mir_refresh_cfg(g_mir_opt_current_func, blocks) do
+                    print_ln("virc: invalid CFG after MIR Select")
+                    sys_exit(1)
+                end
+            end
+        end
     end
 
     out blocks
@@ -62,15 +68,18 @@ end.
 
 func opt_tco_str_eq(a: string, b: string):
     if (a as i64) == (b as i64) do out 1 end
-    if (a as i64) == 0 or (b as i64) == 0 do out 0 end
-    let la = native_read_i64(a as i64, 8)
-    let lb = native_read_i64(b as i64, 8)
-    if la >= 0 and la < 10000 and lb >= 0 and lb < 10000 do
-        if fat_str_eq(a, b) == 1 do out 1 end
+    if (a as i64) == 0 || (b as i64) == 0 do out 0 end
+    let la = fat_str_len(a as int)
+    let lb = fat_str_len(b as int)
+    if la != lb do out 0 end
+    var i = 0
+    when i < la loop
+        if fat_str_byte_at(a as int, i) != fat_str_byte_at(b as int, i) do
+            out 0
+        end
+        i = i + 1
     end
-    if fat_cstr_eq(a as i64, b) == 1 do out 1 end
-    if fat_cstr_eq(b as i64, a) == 1 do out 1 end
-    out 0
+    out 1
 end.
 
 func lir_func_has_cleanup(lf: i64):
@@ -93,7 +102,7 @@ func lir_func_has_cleanup(lf: i64):
                 # Function-level cleanups: ensure (19), revert (20), try (36).
                 # Explicit arena scope mark/reset (71, 72, 73) perform sub-arena teardown
                 # before tail-call jump and do not block TCO.
-                if aux == 18 or aux == 19 or aux == 20 or aux == 36 or aux == 74 or aux == 75 do
+                if aux == 18 || aux == 19 || aux == 20 || aux == 36 || aux == 74 || aux == 75 do
                     out 1
                 end
             end
@@ -104,13 +113,68 @@ func lir_func_has_cleanup(lf: i64):
     out 0
 end.
 
+func opt_tco_block_is_referenced(blocks: i64, target_bid: i64) -> int:
+    if (blocks as i64) == 0 || target_bid < 0 do out 1 end
+    let n = vec_len_rt(blocks)
+    var i = 0
+    when i < n loop
+        let b = vec_get_rt(blocks, i)
+        if (b as i64) != 0 do
+            let instrs = lir_block_instrs(b)
+            let ni = vec_len_rt(instrs)
+            var j = 0
+            when j < ni loop
+                let ins = vec_get_rt(instrs, j)
+                let op = lir_instr_op(ins)
+                if op == (LirOp.Jmp as i64) do
+                    let s1 = lir_instr_src1(ins)
+                    if (s1 as i64) != 0 do
+                        let st = lir_opnd_type(s1 as LirOperand)
+                        if (st == (LirOperandType.Imm as i64) & lir_opnd_imm_val(s1 as LirOperand) == target_bid) ||
+                           (st == (LirOperandType.Label as i64) & lir_opnd_label_id(s1 as LirOperand) == target_bid) do
+                            out 1
+                        end
+                    end
+                eif op == (LirOp.JmpCond as i64) do
+                    let s2 = lir_instr_src2(ins)
+                    if (s2 as i64) != 0 do
+                        let st = lir_opnd_type(s2 as LirOperand)
+                        if (st == (LirOperandType.Imm as i64) & lir_opnd_imm_val(s2 as LirOperand) == target_bid) ||
+                           (st == (LirOperandType.Label as i64) & lir_opnd_label_id(s2 as LirOperand) == target_bid) do
+                            out 1
+                        end
+                    end
+                eif op == (LirOp.JumpTable as i64) do
+                    out 1
+                end
+                j = j + 1
+            end
+            if i + 1 < n do
+                let b_next = vec_get_rt(blocks, i + 1)
+                if (b_next as i64) != 0 & lir_block_id(b_next) == target_bid do
+                    if ni == 0 do
+                        out 1
+                    else
+                        let last_op = lir_instr_op(vec_get_rt(instrs, ni - 1))
+                        if last_op != (LirOp.Jmp as i64) & last_op != (LirOp.Ret as i64) & last_op != (LirOp.TailCall as i64) & last_op != (LirOp.JumpTable as i64) do
+                            out 1
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    out 0
+end.
+
 func opt_tco_find_block(blocks: i64, target_id: i64):
     if (blocks as i64) == 0 do out 0 end
     let n = vec_len_rt(blocks)
     var i = 0
     when i < n loop
         let b = vec_get_rt(blocks, i)
-        if (b as i64) != 0 and lir_block_id(b) == target_id do
+        if (b as i64) != 0 & lir_block_id(b) == target_id do
             out b
         end
         i = i + 1
@@ -124,7 +188,7 @@ func opt_tco_is_ignorable(ins: i64):
     if op == (LirOp.Nop as i64) do out 1 end
     if op == (LirOp.Intrinsic as i64) do
         let aux = lir_instr_aux(ins)
-        if aux == 28 or aux == 26 or aux == 25 or aux == 24 or aux == 27 or aux == 29 or aux == 56 or aux == 59 or aux == 61 or aux == 62 do
+        if aux == 28 || aux == 26 || aux == 25 || aux == 24 || aux == 27 || aux == 29 || aux == 56 || aux == 59 || aux == 61 || aux == 62 do
             out 1
         end
     end
@@ -180,9 +244,9 @@ func lir_is_pure_return_block(blocks: i64, b: i64, call_dst_vreg: i64):
             has_any_mov = 1
             let s1 = lir_instr_src1(ins)
             if (s1 as i64) != 0 do
-                let s1_typ = native_read_i64(s1 as i64, 0)
-                if s1_typ == (LirOperandType.VRegInt as i64) or s1_typ == (LirOperandType.VRegFloat as i64) do
-                    let s1_vr = native_read_i64(s1 as i64, 8)
+                let s1_typ = lir_opnd_type(s1 as LirOperand)
+                if s1_typ == (LirOperandType.VRegInt as i64) || s1_typ == (LirOperandType.VRegFloat as i64) do
+                    let s1_vr = lir_opnd_vreg(s1 as LirOperand)
                     if s1_vr == call_dst_vreg do
                         has_call_dst_use = 1
                     end
@@ -194,11 +258,11 @@ func lir_is_pure_return_block(blocks: i64, b: i64, call_dst_vreg: i64):
             let s1 = lir_instr_src1(ins)
             var target_bid = 0 - 1
             if (s1 as i64) != 0 do
-                let s1_typ = native_read_i64(s1 as i64, 0)
+                let s1_typ = lir_opnd_type(s1 as LirOperand)
                 if s1_typ == (LirOperandType.Imm as i64) do
-                    target_bid = native_read_i64(s1 as i64, 32)
+                    target_bid = lir_opnd_imm_val(s1 as LirOperand)
                 eif s1_typ == (LirOperandType.Label as i64) do
-                    target_bid = native_read_i64(s1 as i64, 40)
+                    target_bid = lir_opnd_label_id(s1 as LirOperand)
                 end
             end
             let b_tgt = opt_tco_find_block(blocks, target_bid)
@@ -226,9 +290,9 @@ func lir_is_pure_fail_block(b: i64):
     when ii < n_ins loop
         let ins = vec_get_rt(instrs, ii)
         let op = lir_instr_op(ins)
-        if opt_tco_is_ignorable(ins) == 1 or op == (LirOp.Mov as i64) or op == (LirOp.Jmp as i64) or op == (LirOp.Ret as i64) do
+        if opt_tco_is_ignorable(ins) == 1 || op == (LirOp.Mov as i64) || op == (LirOp.Jmp as i64) || op == (LirOp.Ret as i64) do
             # valid
-        eif op == (LirOp.Intrinsic as i64) and lir_instr_aux(ins) == 72 do
+        eif op == (LirOp.Intrinsic as i64) & lir_instr_aux(ins) == 72 do
             # MIR_MEM_RESET in fail block is expected when failing across an arena
         else
             out 0
@@ -279,7 +343,7 @@ func opt_backend_run_tco(lf: i64, level: int):
                 call_ins = vec_get_rt(instrs, call_idx)
                 sid = lir_instr_aux(call_ins)
             var is_self = 0
-            if sid >= 0 and (strings as i64) != 0 and sid < vec_len_rt(strings) do
+            if sid >= 0 & (strings as i64) != 0 & sid < vec_len_rt(strings) do
                 let callee_name = vec_get_rt(strings, sid) as string
                 if opt_tco_str_eq(callee_name, f_name) == 1 do
                     is_self = 1
@@ -290,9 +354,9 @@ func opt_backend_run_tco(lf: i64, level: int):
                 let call_dst = lir_instr_dst(call_ins)
                 var call_dst_vr = 0 - 1
                 if (call_dst as i64) != 0 do
-                    let cd_typ = native_read_i64(call_dst as i64, 0)
-                    if cd_typ == (LirOperandType.VRegInt as i64) or cd_typ == (LirOperandType.VRegFloat as i64) do
-                        call_dst_vr = native_read_i64(call_dst as i64, 8)
+                    let cd_typ = lir_opnd_type(call_dst as LirOperand)
+                    if cd_typ == (LirOperandType.VRegInt as i64) || cd_typ == (LirOperandType.VRegFloat as i64) do
+                        call_dst_vr = lir_opnd_vreg(call_dst as LirOperand)
                     end
                 end
 
@@ -307,7 +371,7 @@ func opt_backend_run_tco(lf: i64, level: int):
                     let
                         ins_erx = vec_get_rt(instrs, idx_erx)
                         aux_erx = lir_instr_aux(ins_erx)
-                    if lir_instr_op(ins_erx) == (LirOp.Intrinsic as i64) and (aux_erx == 35 or aux_erx == 55) do
+                    if lir_instr_op(ins_erx) == (LirOp.Intrinsic as i64) & (aux_erx == 35 || aux_erx == 55) do
                         let idx_jmp = opt_tco_skip_ignorable(instrs, idx_erx + 1, n_ins)
                         if idx_jmp < n_ins do
                             let ins_jmp = vec_get_rt(instrs, idx_jmp)
@@ -315,11 +379,11 @@ func opt_backend_run_tco(lf: i64, level: int):
                                 let s2 = lir_instr_src2(ins_jmp)
                                 var target_cond = 0 - 1
                                 if (s2 as i64) != 0 do
-                                    let s2_typ = native_read_i64(s2 as i64, 0)
+                                    let s2_typ = lir_opnd_type(s2 as LirOperand)
                                     if s2_typ == (LirOperandType.Imm as i64) do
-                                        target_cond = native_read_i64(s2 as i64, 32)
+                                        target_cond = lir_opnd_imm_val(s2 as LirOperand)
                                     eif s2_typ == (LirOperandType.Label as i64) do
-                                        target_cond = native_read_i64(s2 as i64, 40)
+                                        target_cond = lir_opnd_label_id(s2 as LirOperand)
                                     end
                                 end
                                 var target_fall = 0 - 1
@@ -329,27 +393,27 @@ func opt_backend_run_tco(lf: i64, level: int):
                                     if lir_instr_op(ins_fail) == (LirOp.Jmp as i64) do
                                         let fs1 = lir_instr_src1(ins_fail)
                                         if (fs1 as i64) != 0 do
-                                            let fs1_typ = native_read_i64(fs1 as i64, 0)
+                                            let fs1_typ = lir_opnd_type(fs1 as LirOperand)
                                             if fs1_typ == (LirOperandType.Imm as i64) do
-                                                target_fall = native_read_i64(fs1 as i64, 32)
+                                                target_fall = lir_opnd_imm_val(fs1 as LirOperand)
                                             eif fs1_typ == (LirOperandType.Label as i64) do
-                                                target_fall = native_read_i64(fs1 as i64, 40)
+                                                target_fall = lir_opnd_label_id(fs1 as LirOperand)
                                             end
                                         end
                                     end
                                 end
-                                if target_fall < 0 and bi + 1 < n_blocks do
+                                if target_fall < 0 & bi + 1 < n_blocks do
                                     target_fall = lir_block_id(vec_get_rt(blocks, bi + 1))
                                 end
                                 let
                                     b_cond = opt_tco_find_block(blocks, target_cond)
                                     b_fall = opt_tco_find_block(blocks, target_fall)
-                                if (b_cond as i64) != 0 and (b_fall as i64) != 0 do
-                                    if lir_is_pure_return_block(blocks, b_cond, call_dst_vr) == 1 and lir_is_pure_fail_block(b_fall) == 1 do
+                                if (b_cond as i64) != 0 & (b_fall as i64) != 0 do
+                                    if lir_is_pure_return_block(blocks, b_cond, call_dst_vr) == 1 & lir_is_pure_fail_block(b_fall) == 1 do
                                         is_tail = 1
                                         ok_bid = target_cond
                                         fail_bid = target_fall
-                                    eif lir_is_pure_return_block(blocks, b_fall, call_dst_vr) == 1 and lir_is_pure_fail_block(b_cond) == 1 do
+                                    eif lir_is_pure_return_block(blocks, b_fall, call_dst_vr) == 1 & lir_is_pure_fail_block(b_cond) == 1 do
                                         is_tail = 1
                                         ok_bid = target_fall
                                         fail_bid = target_cond
@@ -362,7 +426,7 @@ func opt_backend_run_tco(lf: i64, level: int):
 
                 # Pattern B: directly followed by Ret or pure return (skipping ignorable)
                 let idx_after_call = opt_tco_skip_ignorable(instrs, call_idx + 1, n_ins)
-                if is_tail == 0 and idx_after_call == n_ins do
+                if is_tail == 0 & idx_after_call == n_ins do
                     if bi + 1 < n_blocks do
                         let b_next = vec_get_rt(blocks, bi + 1)
                         if lir_is_pure_return_block(blocks, b_next, call_dst_vr) == 1 do
@@ -370,7 +434,7 @@ func opt_backend_run_tco(lf: i64, level: int):
                             ok_bid = lir_block_id(b_next)
                         end
                     end
-                eif is_tail == 0 and idx_after_call < n_ins do
+                eif is_tail == 0 & idx_after_call < n_ins do
                     var
                         pure_rem = 1
                         has_term = 0
@@ -388,11 +452,11 @@ func opt_backend_run_tco(lf: i64, level: int):
                             let s1 = lir_instr_src1(r_ins)
                             var target_bid = 0 - 1
                             if (s1 as i64) != 0 do
-                                let s1_typ = native_read_i64(s1 as i64, 0)
+                                let s1_typ = lir_opnd_type(s1 as LirOperand)
                                 if s1_typ == (LirOperandType.Imm as i64) do
-                                    target_bid = native_read_i64(s1 as i64, 32)
+                                    target_bid = lir_opnd_imm_val(s1 as LirOperand)
                                 eif s1_typ == (LirOperandType.Label as i64) do
-                                    target_bid = native_read_i64(s1 as i64, 40)
+                                    target_bid = lir_opnd_label_id(s1 as LirOperand)
                                 end
                             end
                             let b_target = opt_tco_find_block(blocks, target_bid)
@@ -404,8 +468,8 @@ func opt_backend_run_tco(lf: i64, level: int):
                             rem_i = n_ins
                         eif r_op == (LirOp.Mov as i64) do
                             let s1 = lir_instr_src1(r_ins)
-                            if (s1 as i64) != 0 and call_dst_vr >= 0 do
-                                if native_read_i64(s1 as i64, 8) != call_dst_vr do pure_rem = 0 end
+                            if (s1 as i64) != 0 & call_dst_vr >= 0 do
+                                if lir_opnd_vreg(s1 as LirOperand) != call_dst_vr do pure_rem = 0 end
                             end
                         else
                             pure_rem = 0
@@ -422,19 +486,12 @@ func opt_backend_run_tco(lf: i64, level: int):
                             end
                         end
                     end
-                    if pure_rem == 1 and has_term == 1 do
+                    if pure_rem == 1 & has_term == 1 do
                         is_tail = 1
                     end
                 end
 
                 if is_tail == 1 do
-                    var
-                        new_instrs = vec_new_rt()
-                        ki = 0
-                    when ki < call_idx loop
-                        new_instrs = vec_push_rt(new_instrs, vec_get_rt(instrs, ki))
-                        ki = ki + 1
-                    end
                     let tail_ins = lir_instr_new(
                         LirOp.TailCall as i64,
                         LirType.None as i64,
@@ -443,19 +500,22 @@ func opt_backend_run_tco(lf: i64, level: int):
                         lir_opnd_none() as i64,
                         0
                     )
-                    new_instrs = vec_push_rt(new_instrs, tail_ins)
-                    native_write_i64(b as i64, 8, new_instrs as i64)
+                    vec_truncate_rt(instrs, call_idx)
+                    let updated_instrs = vec_push_rt(instrs, tail_ins)
+                    lir_block_set_instrs(b as LirBlock, updated_instrs as i64)
 
-                    if ok_bid >= 0 do
+                    if ok_bid >= 0 & opt_tco_block_is_referenced(blocks, ok_bid) == 0 do
                         let b_ok = opt_tco_find_block(blocks, ok_bid)
                         if (b_ok as i64) != 0 do
-                            native_write_i64(b_ok as i64, 8, vec_new_rt() as i64)
+                            let ok_ins = lir_block_instrs(b_ok)
+                            if ok_ins > 0 do vec_clear_rt(ok_ins) end
                         end
                     end
-                    if fail_bid >= 0 do
+                    if fail_bid >= 0 & opt_tco_block_is_referenced(blocks, fail_bid) == 0 do
                         let b_fail = opt_tco_find_block(blocks, fail_bid)
                         if (b_fail as i64) != 0 do
-                            native_write_i64(b_fail as i64, 8, vec_new_rt() as i64)
+                            let fail_ins = lir_block_instrs(b_fail)
+                            if fail_ins > 0 do vec_clear_rt(fail_ins) end
                         end
                     end
 
@@ -475,7 +535,9 @@ end.
 # LIR hooks: shrink-wrap (21), TCO (11); IRC (12) in regalloc.
 func optBackendRunLirPreLevel(lf: i64, arch: int, level: int):
     if level < 1 do out lf end
-    lf = opt_backend_run_tco(lf, level)
+    if arch != TargetArch.Wasm32 do
+        lf = opt_backend_run_tco(lf, level)
+    end
     out opt_backend_run_lir_pre(lf, arch)
 end.
 

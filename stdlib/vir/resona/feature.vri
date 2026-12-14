@@ -1,0 +1,420 @@
+##
+ * stdlib/vir/resona/feature.vri — Resona Mel, MFCC & Spectral Features
+ * =======================================================================
+ * STLB-PLN-0052 Phase 4: Mel spectrogram, MFCC, spectral centroid, bandwidth,
+ * rolloff, flatness, framed RMS energy, and zero-crossing rate.
+ ##
+module vir.resona.feature
+
+include audio.math
+include audio.model
+include resona.transform
+include resona.filter
+
+entity FeatureSeries:
+    values: ptr,
+    frameCount: int,
+    hopLength: int,
+    sampleRate: int
+end.
+
+func featureSeriesCreate(frameCount: int, hopLength: int, sampleRate: int) -> FeatureSeries:
+    var raw: ptr = null
+    if frameCount > 0 do
+        raw = allocFloatArray(frameCount)
+    end
+    out FeatureSeries(
+        values: raw,
+        frameCount: frameCount,
+        hopLength: hopLength,
+        sampleRate: sampleRate
+    )
+end.
+
+func featureSeriesGet(series: &FeatureSeries, frame: int) -> float:
+    if series.values == null || frame < 0 || frame >= series.frameCount do
+        out 0.0
+    end
+    out readSample(series.values, frame)
+end.
+
+func featureSeriesSet(series: &FeatureSeries, frame: int, value: float):
+    if series.values != null & frame >= 0 & frame < series.frameCount do
+        writeSample(series.values, frame, value)
+    end
+end.
+
+func binMagnitudeAt(spec: &Spectrogram, frame: int, bin: int) -> float:
+    let r = spectrogramGetReal(spec, frame, bin)
+    if spec.kind == SpectrogramKind.Complex do
+        let im = spectrogramGetImag(spec, frame, bin)
+        out mathSqrt(r * r + im * im)
+    end
+    out mathAbs(r)
+end.
+
+func melSpectrogram:
+    in  spec: &Spectrogram
+        bank: &MelFilterBank
+        powerExp: float
+    if spec.frameCount <= 0 || spec.binCount <= 0 || bank.melCount <= 0 || bank.binCount != spec.binCount do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Power)
+    end
+    let melSpec = spectrogramCreate(
+        spec.frameCount,
+        bank.melCount,
+        spec.fftSize,
+        spec.hopLength,
+        spec.sampleRate,
+        spec.centered,
+        SpectrogramKind.Power
+    )
+    arena:
+        let nBins = spec.binCount
+        let nMels = bank.melCount
+        let bankW = bank.weights
+        let rowEnergy = allocFloatArray(nBins)
+        # Precompute exact non-zero support [bandStart[m]..bandEnd[m]] per Mel band (40-60x fewer ops, bit-exact!)
+        let bandStart = allocIntArray(nMels)
+        let bandEnd = allocIntArray(nMels)
+        var mb0 = 0
+        when mb0 < nMels loop
+            let wBase0 = mb0 * nBins
+            var lo = nBins
+            var hi = -1
+            var kb = 0
+            when kb < nBins loop
+                let w0: float = bankW[wBase0 + kb]
+                if w0 != 0.0 do
+                    if kb < lo do lo = kb end
+                    hi = kb
+                end
+                kb = kb + 1
+            end
+            bandStart[mb0] = lo
+            bandEnd[mb0] = hi
+            mb0 = mb0 + 1
+        end
+
+        let isPower2 = mathAbs(powerExp - 2.0) < 1.0e-12
+        let isPower1 = mathAbs(powerExp - 1.0) < 1.0e-12
+        let isComplex = spec.kind == SpectrogramKind.Complex
+        let isPowerKind = spec.kind == SpectrogramKind.Power
+        let specRe = spec.realData
+        let specIm = spec.imagData
+        let outRe = melSpec.realData
+
+        var f = 0
+        when f < spec.frameCount loop
+            let srcRow = f * nBins
+            if isComplex & isPower2 do
+                var k = 0
+                when k < nBins loop
+                    let r: float = specRe[srcRow + k]
+                    let im: float = specIm[srcRow + k]
+                    rowEnergy[k] = r * r + im * im
+                    k = k + 1
+                end
+            eif isPowerKind do
+                var k = 0
+                when k < nBins loop
+                    let r: float = specRe[srcRow + k]
+                    rowEnergy[k] = mathAbs(r)
+                    k = k + 1
+                end
+            else
+                var k = 0
+                when k < nBins loop
+                    let m = binMagnitudeAt(spec, f, k)
+                    var e = 0.0
+                    if isPower2 do
+                        e = m * m
+                    eif isPower1 do
+                        e = m
+                    else
+                        e = mathPow(m, powerExp)
+                    end
+                    rowEnergy[k] = e
+                    k = k + 1
+                end
+            end
+
+            let dstRow = f * nMels
+            var mBand = 0
+            when mBand < nMels loop
+                let lo: int = bandStart[mBand]
+                let hi: int = bandEnd[mBand]
+                var acc = 0.0
+                if lo <= hi do
+                    let wBase = mBand * nBins
+                    var k2 = lo
+                    when k2 <= hi loop
+                        let w: float = bankW[wBase + k2]
+                        let re: float = rowEnergy[k2]
+                        acc = acc + w * re
+                        k2 = k2 + 1
+                    end
+                end
+                outRe[dstRow + mBand] = acc
+                mBand = mBand + 1
+            end
+            f = f + 1
+        end
+    end
+    out melSpec
+end.
+
+func mfcc:
+    in  melPowerSpec: &Spectrogram
+        coeffCount: int
+        refValue: float
+        amin: float
+        topDb: float
+    if melPowerSpec.frameCount <= 0 || melPowerSpec.binCount <= 0 || coeffCount <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Magnitude)
+    end
+    let outSpec = spectrogramCreate(
+        melPowerSpec.frameCount,
+        coeffCount,
+        melPowerSpec.fftSize,
+        melPowerSpec.hopLength,
+        melPowerSpec.sampleRate,
+        melPowerSpec.centered,
+        SpectrogramKind.Magnitude
+    )
+    arena:
+        let melDb = powerToDb(melPowerSpec, refValue, amin, topDb)
+        let rowIn = allocFloatArray(melDb.binCount)
+        let rowOut = allocFloatArray(coeffCount)
+
+        var f = 0
+        when f < melDb.frameCount loop
+            var m = 0
+            when m < melDb.binCount loop
+                writeSample(rowIn, m, spectrogramGetReal(melDb, f, m))
+                m = m + 1
+            end
+            dctType2Ortho(rowIn, melDb.binCount, rowOut, coeffCount)
+            var c = 0
+            when c < coeffCount loop
+                spectrogramSetValue(outSpec, f, c, readSample(rowOut, c))
+                c = c + 1
+            end
+            f = f + 1
+        end
+    end
+    out outSpec
+end.
+
+func spectralCentroid(spec: &Spectrogram) -> FeatureSeries:
+    let series = featureSeriesCreate(spec.frameCount, spec.hopLength, spec.sampleRate)
+    if spec.frameCount <= 0 || spec.binCount <= 0 || spec.fftSize <= 0 do out series end
+    let binStep = (spec.sampleRate as float) / (spec.fftSize as float)
+    var f = 0
+    when f < spec.frameCount loop
+        var num = 0.0
+        var den = 0.0
+        var k = 0
+        when k < spec.binCount loop
+            let mag = binMagnitudeAt(spec, f, k)
+            num = num + ((k as float) * binStep) * mag
+            den = den + mag
+            k = k + 1
+        end
+        if den > 1.0e-15 do
+            featureSeriesSet(series, f, num / den)
+        else
+            featureSeriesSet(series, f, 0.0)
+        end
+        f = f + 1
+    end
+    out series
+end.
+
+func spectralBandwidth:
+    in  spec: &Spectrogram
+        centroid: &FeatureSeries
+        pOrder: float
+    let series = featureSeriesCreate(spec.frameCount, spec.hopLength, spec.sampleRate)
+    if spec.frameCount <= 0 || spec.binCount <= 0 || spec.fftSize <= 0 || pOrder <= 0.0 do out series end
+    let binStep = (spec.sampleRate as float) / (spec.fftSize as float)
+    let invP = 1.0 / pOrder
+    var f = 0
+    when f < spec.frameCount loop
+        let c = featureSeriesGet(centroid, f)
+        var num = 0.0
+        var den = 0.0
+        var k = 0
+        when k < spec.binCount loop
+            let mag = binMagnitudeAt(spec, f, k)
+            let diff = mathAbs(((k as float) * binStep) - c)
+            var term = 0.0
+            if mathAbs(pOrder - 2.0) < 1.0e-12 do
+                term = diff * diff
+            else
+                term = mathPow(diff, pOrder)
+            end
+            num = num + mag * term
+            den = den + mag
+            k = k + 1
+        end
+        if den > 1.0e-15 do
+            let ratio = num / den
+            if mathAbs(pOrder - 2.0) < 1.0e-12 do
+                featureSeriesSet(series, f, mathSqrt(ratio))
+            else
+                featureSeriesSet(series, f, mathPow(ratio, invP))
+            end
+        else
+            featureSeriesSet(series, f, 0.0)
+        end
+        f = f + 1
+    end
+    out series
+end.
+
+func spectralRolloff(spec: &Spectrogram, rollPercent: float) -> FeatureSeries:
+    let series = featureSeriesCreate(spec.frameCount, spec.hopLength, spec.sampleRate)
+    if spec.frameCount <= 0 || spec.binCount <= 0 || spec.fftSize <= 0 do out series end
+    let pct = mathClamp(rollPercent, 0.0, 1.0)
+    let binStep = (spec.sampleRate as float) / (spec.fftSize as float)
+    var f = 0
+    when f < spec.frameCount loop
+        var total = 0.0
+        var k = 0
+        when k < spec.binCount loop
+            total = total + binMagnitudeAt(spec, f, k)
+            k = k + 1
+        end
+        let threshold = pct * total
+        var cum = 0.0
+        var rollFreq = 0.0
+        var found = false
+        var k2 = 0
+        when k2 < spec.binCount loop
+            cum = cum + binMagnitudeAt(spec, f, k2)
+            if !found & cum >= threshold do
+                rollFreq = (k2 as float) * binStep
+                found = true
+            end
+            k2 = k2 + 1
+        end
+        featureSeriesSet(series, f, rollFreq)
+        f = f + 1
+    end
+    out series
+end.
+
+func spectralFlatness:
+    in  spec: &Spectrogram
+        amin: float
+        powerExp: float
+    let series = featureSeriesCreate(spec.frameCount, spec.hopLength, spec.sampleRate)
+    if spec.frameCount <= 0 || spec.binCount <= 0 do out series end
+    var floorVal = amin
+    if floorVal <= 0.0 do floorVal = 1.0e-10 end
+    let invBins = 1.0 / (spec.binCount as float)
+
+    var f = 0
+    when f < spec.frameCount loop
+        var logSum = 0.0
+        var arithSum = 0.0
+        var k = 0
+        when k < spec.binCount loop
+            let m = binMagnitudeAt(spec, f, k)
+            var v = 0.0
+            if mathAbs(powerExp - 2.0) < 1.0e-12 do
+                v = m * m
+            else
+                if mathAbs(powerExp - 1.0) < 1.0e-12 do
+                    v = m
+                else
+                    v = mathPow(m, powerExp)
+                end
+            end
+            if v < floorVal do v = floorVal end
+            logSum = logSum + mathLog(v)
+            arithSum = arithSum + v
+            k = k + 1
+        end
+        let gmean = mathExp(logSum * invBins)
+        let amean = arithSum * invBins
+        if amean > 1.0e-15 do
+            featureSeriesSet(series, f, gmean / amean)
+        else
+            featureSeriesSet(series, f, 0.0)
+        end
+        f = f + 1
+    end
+    out series
+end.
+
+func rmsEnergy:
+    in  buf: &AudioBuffer
+        frameLength: int
+        hopLength: int
+        center: bool
+    if !audioBufferIsValid(buf) || frameLength <= 0 || hopLength <= 0 || buf.frameCount <= 0 do
+        out featureSeriesCreate(0, 0, 0)
+    end
+    let frames = stftFrameCount(buf.frameCount, frameLength, hopLength, center)
+    let series = featureSeriesCreate(frames, hopLength, buf.sampleRate)
+    var padOffset = 0
+    if center do padOffset = frameLength / 2 end
+    let invLen = 1.0 / (frameLength as float)
+
+    var f = 0
+    when f < frames loop
+        let startIdx = (f * hopLength) - padOffset
+        var sumSq = 0.0
+        var n = 0
+        when n < frameLength loop
+            let s = sampleWithPadding(buf.samples, buf.frameCount, startIdx + n, PadMode.Constant)
+            sumSq = sumSq + s * s
+            n = n + 1
+        end
+        featureSeriesSet(series, f, mathSqrt(sumSq * invLen))
+        f = f + 1
+    end
+    out series
+end.
+
+func zeroCrossingRate:
+    in  buf: &AudioBuffer
+        frameLength: int
+        hopLength: int
+        center: bool
+    if !audioBufferIsValid(buf) || frameLength <= 1 || hopLength <= 0 || buf.frameCount <= 0 do
+        out featureSeriesCreate(0, 0, 0)
+    end
+    let frames = stftFrameCount(buf.frameCount, frameLength, hopLength, center)
+    let series = featureSeriesCreate(frames, hopLength, buf.sampleRate)
+    var padOffset = 0
+    if center do padOffset = frameLength / 2 end
+    let invLen = 1.0 / (frameLength as float)
+
+    var f = 0
+    when f < frames loop
+        let startIdx = (f * hopLength) - padOffset
+        var crossings = 0
+        var prev = sampleWithPadding(buf.samples, buf.frameCount, startIdx, PadMode.Constant)
+        var n = 1
+        when n < frameLength loop
+            let cur = sampleWithPadding(buf.samples, buf.frameCount, startIdx + n, PadMode.Constant)
+            let prevNeg = prev < 0.0
+            let curNeg = cur < 0.0
+            if prevNeg != curNeg do
+                crossings = crossings + 1
+            end
+            prev = cur
+            n = n + 1
+        end
+        featureSeriesSet(series, f, (crossings as float) * invLen)
+        f = f + 1
+    end
+    out series
+end.
+
+export FeatureSeries, featureSeriesCreate, featureSeriesGet, featureSeriesSet
+export melSpectrogram, mfcc, spectralCentroid, spectralBandwidth, spectralRolloff, spectralFlatness
+export rmsEnergy, zeroCrossingRate

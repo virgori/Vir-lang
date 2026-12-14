@@ -3,11 +3,11 @@ id: "VIRC-ISS-0031"
 type: "ISSUE"
 domain: "VIRC"
 title: "x86-64, RISC-V, and Wasm backends lack native floating-point print runtime stubs"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S2"
 priority: "P2"
 created: "2026-10-04"
-updated: "2026-10-04"
+updated: "2026-10-26"
 owners:
   - "backend"
   - "codegen"
@@ -21,8 +21,10 @@ related:
     - "VIRC-ISS-0022"
   plans:
     - "VIRC-PLN-0015"
+    - "VIRC-PLN-0078"
   reports:
     - "VIRC-RPT-0031"
+    - "VIRC-RPT-0093"
 supersedes: null
 superseded_by: null
 tags:
@@ -95,10 +97,10 @@ Cross-compiling Vir code that contains `print <float>` fails at compile time for
 
 ## 10. Acceptance Criteria
 
-- [ ] `MIR_INTR_PRINT_FLOAT` is implemented for `linux-x86_64` (either native SSE2 stub or libc printf).
-- [ ] `MIR_INTR_PRINT_FLOAT` is supported in `linux-riscv64` lowering.
-- [ ] `MIR_INTR_PRINT_FLOAT` is supported in `wasm32` lowering.
-- [ ] Cross-target test suite verifies identical output across all four backends.
+- [x] `MIR_INTR_PRINT_FLOAT` is implemented for `linux-x86_64` (either native SSE2 stub or libc printf).
+- [x] `MIR_INTR_PRINT_FLOAT` is supported in `linux-riscv64` lowering.
+- [x] `MIR_INTR_PRINT_FLOAT` is supported in `wasm32` lowering.
+- [x] Cross-target test suite verifies identical output across all four backends.
 
 ## 11. Related Papers
 
@@ -109,6 +111,12 @@ Cross-compiling Vir code that contains `print <float>` fails at compile time for
 ### Plans
 
 - `VIRC-PLN-0015` — Dispatch explicit f32 and f64 types to floating print intrinsic.
+- `VIRC-PLN-0078` — Implement native floating-point print runtime stubs for RISC-V and Wasm.
+
+### Reports
+
+- `VIRC-RPT-0031` — Explicit f32 and f64 print dispatch implementation and verification report.
+- `VIRC-RPT-0093` — Native floating-point print runtime stubs verification report.
 
 ## 12. Revision History
 
@@ -118,3 +126,7 @@ Cross-compiling Vir code that contains `print <float>` fails at compile time for
 | 2026-10-04 | Linked VIRC-ISS-0022 |
 | 2026-10-04 | Linked VIRC-PLN-0015 |
 | 2026-10-04 | Linked VIRC-RPT-0031 |
+| 2026-10-26 | Approved implementation plan VIRC-PLN-0078 and transitioned to IMPLEMENTING |
+| 2026-10-26 | Linked VIRC-PLN-0078 |
+| 2026-10-26 | Linked VIRC-RPT-0093 |
+| 2026-10-26 | Verified by VIRC-RPT-0093 and closed issue |

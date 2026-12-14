@@ -1,0 +1,181 @@
+##
+ * tests/audio/benchAudioSuite.vri — Native Pure-Vir DSP Benchmark (1.0s @ 16 kHz)
+ * ==================================================================================
+ * Measures wall-clock time (ms) and Realtime Factor (RTF = 1000 / ms) for Resona,
+ * Muxera, and Flexion workloads compiled with `virc -O1` on native macos-arm64.
+ ##
+include types
+include resona
+include muxera
+include flexion
+
+func nowMicros() -> int:
+    arena:
+        let buf = alloc(32)
+        let plat = sys_platform()
+        if plat == Platform.MacOS_ARM64 || plat == Platform.MacOS_x86_64 do
+            if syscall3(0x2000074, buf, 0, 0) != 0 do out 0 end
+            let sec = read_word(buf, 0)
+            let usec = read_word(buf, 8) bit_and 0xFFFFFFFF
+            out sec * 1000000 + usec
+        end
+        if sys_clock_gettime(1, buf) != 0 do out 0 end
+        let sec = read_word(buf, 0)
+        let nsec = read_word(buf, 8)
+        out sec * 1000000 + (nsec / 1000)
+    end
+end.
+
+func printMetric(name: string, elapsedUs: int, audioMs: int):
+    var us = elapsedUs
+    if us <= 0 do us = 1 end
+    let ms100 = us / 10
+    let msWhole = ms100 / 100
+    let msFrac = ms100 mod 100
+    let rtf10 = (audioMs * 10000) / us
+    let rtfWhole = rtf10 / 10
+    let rtfFrac = rtf10 mod 10
+    print(name)
+    print(": ")
+    print(msWhole)
+    print(".")
+    if msFrac < 10 do print("0") end
+    print(msFrac)
+    print(" ms (")
+    print(rtfWhole)
+    print(".")
+    print(rtfFrac)
+    print("x realtime)\n")
+end.
+
+func main:
+    let sr = 16000
+    let frames = 16000
+    # 1.0 second mono & stereo 16 kHz harmonic signals
+    var mono = audioBufferCreate(1, frames, sr)
+    var stereo = audioBufferCreate(2, frames, sr)
+    var i = 0
+    when i < frames loop
+        let t = (i as float) / (sr as float)
+        let lVal = 0.55 * mathSin(mathTwoPi * 440.0 * t) + 0.25 * mathSin(mathTwoPi * 880.0 * t)
+        let rVal = 0.50 * mathCos(mathTwoPi * 330.0 * t) + 0.20 * mathSin(mathTwoPi * 660.0 * t)
+        audioBufferSet(mono, 0, i, lVal)
+        audioBufferSet(stereo, 0, i, lVal)
+        audioBufferSet(stereo, 1, i, rVal)
+        i = i + 1
+    end
+
+    # Export 1.0s stereo WAV so external FFmpeg benchmark uses the EXACT same audio
+    saveWavFile("/tmp/bench_1s_stereo.wav", stereo, MediaCodec.PcmS16Le)
+
+    # 1. Resona STFT + ISTFT (nFft=512, hop=128)
+    let stftCfg = stftDefaultConfig(512, 128)
+    let t0 = nowMicros()
+    arena:
+        let sp = stft(mono, stftCfg)
+        let rec = istft(sp, stftCfg, frames)
+        if rec.frameCount != frames do panic("bench_stft") end
+    end
+    printMetric("Resona STFT+ISTFT (1s mono)", nowMicros() - t0, 1000)
+
+    # 2. Resona Mel (40 bands) + MFCC (13 coeffs) + Centroid
+    let t1 = nowMicros()
+    arena:
+        let bank = melFilterBankCreate(sr, 512, 40, 0.0, 8000.0, MelScale.Slaney, MelNorm.Slaney)
+        let plan = analysisPlanCreate(mono, stftCfg)
+        let mel = melSpectrogram(plan.complexSpec, bank, 2.0)
+        let mf = mfcc(mel, 13, 1.0, 1.0e-10, 80.0)
+        let cent = spectralCentroid(plan.magnitudeSpec)
+        if mf.binCount != 13 || cent.frameCount <= 0 do panic("bench_mfcc") end
+    end
+    printMetric("Resona STFT+Mel40+MFCC13+Centroid (1s)", nowMicros() - t1, 1000)
+
+    # 3. Resona YIN Pitch Track (1s mono)
+    let t2 = nowMicros()
+    arena:
+        let pt = yinPitchTrack(mono, 1024, 256, 80.0, 1000.0, 0.15)
+        if pt.frameCount <= 0 do panic("bench_yin") end
+    end
+    printMetric("Resona YIN Pitch Track (1s mono)", nowMicros() - t2, 1000)
+
+    # 4. Muxera Biquad LowPass + Compressor + Brickwall Limiter (1s stereo)
+    let lp = biquadDesign(BiquadKind.LowPass, sr, 4000.0, 0.70710678, 0.0)
+    let cCfg = compressorDefaultConfig()
+    let t3 = nowMicros()
+    arena:
+        let f1 = applyBiquad(stereo, lp)
+        let f2 = applyCompressor(f1, cCfg)
+        let f3 = applyBrickwallLimiter(f2, -1.0, 50.0, 5.0)
+        if f3.frameCount != frames do panic("bench_dyn") end
+    end
+    printMetric("Muxera Biquad+Comp+Limiter (1s stereo)", nowMicros() - t3, 1000)
+
+    # 5. Muxera Kaiser Resample 16 kHz -> 48 kHz (1s mono)
+    let rCfg = resampleDefaultConfig(48000)
+    let t4 = nowMicros()
+    arena:
+        let up = resampleAudio(mono, rCfg)
+        if up.frameCount != 48000 do panic("bench_resample") end
+    end
+    printMetric("Muxera Kaiser Resample 16k->48k (1s)", nowMicros() - t4, 1000)
+
+    # 6. Muxera Compressed FLAC Encode + Decode (1s stereo, 64 KB raw PCM)
+    var flacEncUs = 0
+    var flacDecUs = 0
+    var flacSize = 0
+    arena:
+        let t5 = nowMicros()
+        let flacBytes = flacEncode(stereo, 16)
+        let t5Mid = nowMicros()
+        let flacDec = flacDecode(flacBytes)
+        let t5End = nowMicros()
+        if !mediaFrameIsOk(flacDec) do panic("bench_flac") end
+        flacEncUs = t5Mid - t5
+        flacDecUs = t5End - t5Mid
+        flacSize = flacBytes.length
+    end
+    printMetric("Muxera FLAC Encode FIXED+Rice (1s stereo)", flacEncUs, 1000)
+    printMetric("Muxera FLAC Decode (1s stereo)", flacDecUs, 1000)
+    print("Muxera FLAC size: "); print(flacSize); print(" bytes / 64000 bytes raw\n")
+
+    # 7. Muxera OggFLAC Mux + Demux (1s stereo)
+    let t6 = nowMicros()
+    arena:
+        let ogg = oggFlacMux(stereo, 16)
+        let oDec = oggFlacDemux(ogg)
+        if !mediaFrameIsOk(oDec) do panic("bench_ogg") end
+    end
+    printMetric("Muxera OggFLAC Mux+Demux (1s stereo)", nowMicros() - t6, 1000)
+
+    # 8. Flexion R3 3-Scale Time-Stretch 1.25x (1s mono)
+    let fCfg = flexionDefaultConfig(sr, 1, 1.25, 1.0)
+    let t7 = nowMicros()
+    arena:
+        let st = flexionStretch(mono, fCfg)
+        if !flexionResultIsOk(st) do panic("bench_flex_stretch") end
+    end
+    printMetric("Flexion R3 3-Scale Stretch 1.25x (1s)", nowMicros() - t7, 1000)
+
+    # 9. Flexion R3 Pitch +4 st + Formant Preserved (1s mono)
+    let fpCfg = StretchConfig(
+        timeRatio: 1.0,
+        pitchScale: semitonesToPitchScale(4.0),
+        sampleRate: sr,
+        channels: 1,
+        shortFftSize: 256,
+        standardFftSize: 512,
+        longFftSize: 1024,
+        mode: FlexionMode.Offline,
+        formantMode: FormantMode.Preserved,
+        phaseLocking: true,
+        kaiserBeta: 7.0
+    )
+    let t8 = nowMicros()
+    arena:
+        let fp = flexionStretch(mono, fpCfg)
+        if !flexionResultIsOk(fp) do panic("bench_flex_formant") end
+    end
+    printMetric("Flexion R3 Pitch+4st+Formant (1s)", nowMicros() - t8, 1000)
+
+    out 0
+end.

@@ -48,6 +48,8 @@ func mirOpName(op: i64) -> string:
     if op == MirOp.Pow do out "Pow" end
     if op == MirOp.MatMul do out "MatMul" end
     if op == MirOp.Fma do out "Fma" end
+    if op == MirOp.JumpTable do out "JumpTable" end
+    if op == MirOp.Select do out "Select" end
     out "Vec"
 end.
 
@@ -85,10 +87,10 @@ func mirVecContains(items: i64, value: i64) -> bool:
 end.
 
 func mirBlockEdgeTargets(blocks: i64, index: int) -> i64:
-    var targets = vec_new_rt()
+    var targets = avec_new_rt()
     let blockCount = vec_len_rt(blocks)
     let instrs = mir_block_head(vec_get_rt(blocks, index))
-    var lastOp = MirOp.Nop as i64
+    var terminatesFlow = false
     if instrs >= 0 do
         let count = vec_len_rt(instrs)
         var at = 0
@@ -98,15 +100,29 @@ func mirBlockEdgeTargets(blocks: i64, index: int) -> i64:
             if op == MirOp.Jump do
                 let operand = mir_instr_src1(ins)
                 targets = mirPushUnique(targets, mir_find_block_index(blocks, mir_opnd_imm_val(operand)))
-            eif op == MirOp.JumpIf or op == MirOp.JumpIfNot do
+            eif op == MirOp.JumpIf || op == MirOp.JumpIfNot do
                 let operand = mir_instr_src2(ins)
                 targets = mirPushUnique(targets, mir_find_block_index(blocks, mir_opnd_imm_val(operand)))
+            eif op == MirOp.JumpTable do
+                let jt = mir_instr_quant_meta(ins)
+                if jt != 0 do
+                    targets = mirPushUnique(targets, mir_find_block_index(blocks, mir_jt_default_block(jt)))
+                    let jt_tgts = mir_jt_targets(jt)
+                    let jt_span = mir_jt_span(jt)
+                    var jti = 0
+                    when jti < jt_span loop
+                        targets = mirPushUnique(targets, mir_find_block_index(blocks, vec_get_rt(jt_tgts, jti)))
+                        jti = jti + 1
+                    end
+                end
             end
-            if op != MirOp.Nop do lastOp = op end
+            if not mir_instr_is_ignored_marker(ins as i64) do
+                terminatesFlow = mir_instr_is_tail_terminator(ins as i64)
+            end
             at = at + 1
         end
     end
-    if lastOp != MirOp.Jump and lastOp != MirOp.Return do
+    if not terminatesFlow do
         if index + 1 < blockCount do
             targets = mirPushUnique(targets, index + 1)
         else
@@ -142,7 +158,7 @@ func mirSnapshotBlocks(blocks: i64) -> i64:
 
         sb = sb_append(sb, " phi=")
         let phis = mir_block_phis(block)
-        if phis < 0 or vec_len_rt(phis) == 0 do
+        if phis < 0 || vec_len_rt(phis) == 0 do
             sb = sb_append(sb, "-")
         else
             var phiAt = 0
@@ -166,7 +182,7 @@ func mirSnapshotBlocks(blocks: i64) -> i64:
 
         sb = sb_append(sb, " ins=")
         let instrs = mir_block_head(block)
-        if instrs < 0 or vec_len_rt(instrs) == 0 do
+        if instrs < 0 || vec_len_rt(instrs) == 0 do
             sb = sb_append(sb, "-")
         else
             var insAt = 0
@@ -187,7 +203,7 @@ end.
 
 # Vector ops (VLoad..Shuffle) use their dst operand as a use, not a definition.
 func mirOpDefinesDst(op: i64) -> bool:
-    if op >= MirOp.VLoad as i64 and op <= MirOp.Shuffle as i64 do
+    if op >= MirOp.VLoad as i64 & op <= MirOp.Shuffle as i64 do
         out false
     end
     out true
@@ -207,237 +223,249 @@ func mirVerifyCfgSsa(blocks: i64) -> bool:
     let n_blocks = vec_len_rt(blocks)
     if n_blocks == 0 do out true end
 
-    # 1. Verify block IDs are unique and branch targets exist
-    var b_idx = 0
-    when b_idx < n_blocks loop
-        let b = vec_get_rt(blocks, b_idx)
-        let b_id = mir_block_id(b)
-        if mir_find_block_index(blocks, b_id) != b_idx do
-            out mir_verify_fail("cfg: duplicate block id", b_idx, 0 - 1, b_id)
-        end
-        let instrs = mir_block_head(b)
-        if instrs >= 0 do
-            let ni = vec_len_rt(instrs)
-            var ii = 0
-            when ii < ni loop
-                let ins = vec_get_rt(instrs, ii)
-                let op = mir_instr_op(ins)
-                if op == MirOp.Jump do
-                    let tgt = mir_instr_src1(ins)
-                    if mir_opnd_type(tgt) != MirOperandType.Imm do
-                        out mir_verify_fail("cfg: jump target is not a block id", b_idx, ii, 0 - 1)
-                    end
-                    if mir_find_block_index(blocks, mir_opnd_imm_val(tgt)) < 0 do
-                        out mir_verify_fail("cfg: unresolved jump target", b_idx, ii, mir_opnd_imm_val(tgt))
-                    end
-                eif op == MirOp.JumpIf or op == MirOp.JumpIfNot do
-                    let tgt2 = mir_instr_src2(ins)
-                    if mir_opnd_type(tgt2) != MirOperandType.Imm do
-                        out mir_verify_fail("cfg: branch target is not a block id", b_idx, ii, 0 - 1)
-                    end
-                    if mir_find_block_index(blocks, mir_opnd_imm_val(tgt2)) < 0 do
-                        out mir_verify_fail("cfg: unresolved branch target", b_idx, ii, mir_opnd_imm_val(tgt2))
-                    end
-                end
-                ii = ii + 1
+    arena:
+        # 1. Verify block IDs are unique and branch targets exist
+        var b_idx = 0
+        when b_idx < n_blocks loop
+            let b = vec_get_rt(blocks, b_idx)
+            let b_id = mir_block_id(b)
+            if mir_find_block_index(blocks, b_id) != b_idx do
+                out mir_verify_fail("cfg: duplicate block id", b_idx, 0 - 1, b_id)
             end
-        end
-
-        # Cached successor metadata must describe exactly the terminator edges.
-        let expected = mirBlockEdgeTargets(blocks, b_idx)
-        let successors = mir_block_successors(b)
-        if vec_len_rt(expected) != vec_len_rt(successors) do
-            out mir_verify_fail("cfg: cached successor count differs from terminators", b_idx, 0 - 1, vec_len_rt(successors))
-        end
-        var edge_at = 0
-        when edge_at < vec_len_rt(expected) loop
-            let target_index = vec_get_rt(expected, edge_at)
-            if target_index < 0 or target_index >= n_blocks do
-                out mir_verify_fail("cfg: invalid lexical fallthrough", b_idx, 0 - 1, target_index)
-            end
-            if not mirVecContains(successors, target_index) do
-                out mir_verify_fail("cfg: cached successor differs from terminator", b_idx, 0 - 1, target_index)
-            end
-            edge_at = edge_at + 1
-        end
-
-        # Successor and predecessor caches are a bidirectional relation.
-        edge_at = 0
-        when edge_at < vec_len_rt(successors) loop
-            let successor_index = vec_get_rt(successors, edge_at)
-            if successor_index < 0 or successor_index >= n_blocks do
-                out mir_verify_fail("cfg: cached successor index out of range", b_idx, 0 - 1, successor_index)
-            end
-            if not mirVecContains(mir_block_preds(vec_get_rt(blocks, successor_index)), b_idx) do
-                out mir_verify_fail("cfg: successor is missing predecessor", b_idx, 0 - 1, successor_index)
-            end
-            edge_at = edge_at + 1
-        end
-        let cached_preds = mir_block_preds(b)
-        var pred_at = 0
-        when pred_at < vec_len_rt(cached_preds) loop
-            let pred_index = vec_get_rt(cached_preds, pred_at)
-            if pred_index < 0 or pred_index >= n_blocks do
-                out mir_verify_fail("cfg: cached predecessor index out of range", b_idx, 0 - 1, pred_index)
-            end
-            if not mirVecContains(mir_block_successors(vec_get_rt(blocks, pred_index)), b_idx) do
-                out mir_verify_fail("cfg: predecessor is missing successor", b_idx, 0 - 1, pred_index)
-            end
-            pred_at = pred_at + 1
-        end
-        b_idx = b_idx + 1
-    end
-
-    # 2. Verify phi predecessors match CFG predecessors
-    b_idx = 0
-    when b_idx < n_blocks loop
-        let b = vec_get_rt(blocks, b_idx)
-        let phis = mir_block_phis(b)
-        let preds = mir_block_preds(b)
-        let n_preds = vec_len_rt(preds)
-        if phis >= 0 and vec_len_rt(phis) > 0 do
-            let n_phis = vec_len_rt(phis)
-            var pi = 0
-            when pi < n_phis loop
-                let phi = vec_get_rt(phis, pi)
-                let inc_blks = mir_phi_incoming_blocks(phi)
-                let inc_vals = mir_phi_incoming_values(phi)
-                let n_inc = vec_len_rt(inc_blks)
-                if vec_len_rt(inc_vals) != n_inc do
-                    out mir_verify_fail("ssa: phi value/block arity differs", b_idx, 0 - 1, mir_phi_dst(phi))
-                end
-                if n_inc != n_preds do
-                    out mir_verify_fail("ssa: phi incoming arity differs from pred count", b_idx, 0 - 1, mir_phi_dst(phi))
-                end
-                # Phi incoming blocks are block-vector indices, unlike Jump
-                # operands which carry block IDs. Require an exact predecessor
-                # set: valid, present, and never duplicated.
-                var ik = 0
-                when ik < n_inc loop
-                    let inc_bidx = vec_get_rt(inc_blks, ik)
-                    if inc_bidx < 0 or inc_bidx >= n_blocks do
-                        out mir_verify_fail("ssa: phi incoming block index out of range", b_idx, 0 - 1, inc_bidx)
-                    end
-                    if not mirVecContains(preds, inc_bidx) do
-                        out mir_verify_fail("ssa: phi incoming block is not a cfg predecessor", b_idx, 0 - 1, inc_bidx)
-                    end
-                    var prior = 0
-                    when prior < ik loop
-                        if vec_get_rt(inc_blks, prior) == inc_bidx do
-                            out mir_verify_fail("ssa: phi incoming block is duplicated", b_idx, 0 - 1, inc_bidx)
+            let instrs = mir_block_head(b)
+            if instrs >= 0 do
+                let ni = vec_len_rt(instrs)
+                var ii = 0
+                when ii < ni loop
+                    let ins = vec_get_rt(instrs, ii)
+                    let op = mir_instr_op(ins)
+                    if op == MirOp.Jump do
+                        let tgt = mir_instr_src1(ins)
+                        if mir_opnd_type(tgt) != MirOperandType.Imm do
+                            out mir_verify_fail("cfg: jump target is not a block id", b_idx, ii, 0 - 1)
                         end
-                        prior = prior + 1
+                        if mir_find_block_index(blocks, mir_opnd_imm_val(tgt)) < 0 do
+                            out mir_verify_fail("cfg: unresolved jump target", b_idx, ii, mir_opnd_imm_val(tgt))
+                        end
+                    eif op == MirOp.JumpIf || op == MirOp.JumpIfNot do
+                        let tgt2 = mir_instr_src2(ins)
+                        if mir_opnd_type(tgt2) != MirOperandType.Imm do
+                            out mir_verify_fail("cfg: branch target is not a block id", b_idx, ii, 0 - 1)
+                        end
+                        if mir_find_block_index(blocks, mir_opnd_imm_val(tgt2)) < 0 do
+                            out mir_verify_fail("cfg: unresolved branch target", b_idx, ii, mir_opnd_imm_val(tgt2))
+                        end
+                    eif op == MirOp.JumpTable do
+                        let jt = mir_instr_quant_meta(ins)
+                        if jt == 0 do
+                            out mir_verify_fail("cfg: null jump table metadata", b_idx, ii, 0 - 1)
+                        end
+                        if mir_find_block_index(blocks, mir_jt_default_block(jt)) < 0 do
+                            out mir_verify_fail("cfg: unresolved jump table default", b_idx, ii, mir_jt_default_block(jt))
+                        end
+                        let jt_tgts = mir_jt_targets(jt)
+                        let jt_span = mir_jt_span(jt)
+                        var jti = 0
+                        when jti < jt_span loop
+                            let tbid = vec_get_rt(jt_tgts, jti)
+                            if mir_find_block_index(blocks, tbid) < 0 do
+                                out mir_verify_fail("cfg: unresolved jump table target", b_idx, ii, tbid)
+                            end
+                            jti = jti + 1
+                        end
                     end
-                    ik = ik + 1
+                    ii = ii + 1
                 end
-                pi = pi + 1
             end
+
+            # Cached successor metadata must describe exactly the terminator edges.
+            let expected = mirBlockEdgeTargets(blocks, b_idx)
+            let successors = mir_block_successors(b)
+            if vec_len_rt(expected) != vec_len_rt(successors) do
+                out mir_verify_fail("cfg: cached successor count differs from terminators", b_idx, 0 - 1, vec_len_rt(successors))
+            end
+            var edge_at = 0
+            when edge_at < vec_len_rt(expected) loop
+                let target_index = vec_get_rt(expected, edge_at)
+                if target_index < 0 || target_index >= n_blocks do
+                    out mir_verify_fail("cfg: invalid lexical fallthrough", b_idx, 0 - 1, target_index)
+                end
+                if not mirVecContains(successors, target_index) do
+                    out mir_verify_fail("cfg: cached successor differs from terminator", b_idx, 0 - 1, target_index)
+                end
+                edge_at = edge_at + 1
+            end
+
+            # Successor and predecessor caches are a bidirectional relation.
+            edge_at = 0
+            when edge_at < vec_len_rt(successors) loop
+                let successor_index = vec_get_rt(successors, edge_at)
+                if successor_index < 0 || successor_index >= n_blocks do
+                    out mir_verify_fail("cfg: cached successor index out of range", b_idx, 0 - 1, successor_index)
+                end
+                if not mirVecContains(mir_block_preds(vec_get_rt(blocks, successor_index)), b_idx) do
+                    out mir_verify_fail("cfg: successor is missing predecessor", b_idx, 0 - 1, successor_index)
+                end
+                edge_at = edge_at + 1
+            end
+            let cached_preds = mir_block_preds(b)
+            var pred_at = 0
+            when pred_at < vec_len_rt(cached_preds) loop
+                let pred_index = vec_get_rt(cached_preds, pred_at)
+                if pred_index < 0 || pred_index >= n_blocks do
+                    out mir_verify_fail("cfg: cached predecessor index out of range", b_idx, 0 - 1, pred_index)
+                end
+                if not mirVecContains(mir_block_successors(vec_get_rt(blocks, pred_index)), b_idx) do
+                    out mir_verify_fail("cfg: predecessor is missing successor", b_idx, 0 - 1, pred_index)
+                end
+                pred_at = pred_at + 1
+            end
+            b_idx = b_idx + 1
         end
-        b_idx = b_idx + 1
-    end
 
-    # 3. Verify single definition rule for SSA
-    let max_v = max_vreg_mir(blocks)
-    var def_counts = vec_new_rt()
-    var def_block = vec_new_rt()
-    var def_pos = vec_new_rt()
-    var vi = 0
-    when vi <= max_v loop
-        def_counts = vec_push_rt(def_counts, 0 as i64)
-        def_block = vec_push_rt(def_block, 0 - 1)
-        def_pos = vec_push_rt(def_pos, 0 - 1)
-        vi = vi + 1
-    end
-
-    b_idx = 0
-    when b_idx < n_blocks loop
-        let b = vec_get_rt(blocks, b_idx)
-        let phis = mir_block_phis(b)
-        if phis >= 0 do
-            let n_phis = vec_len_rt(phis)
-            var pi = 0
-            when pi < n_phis loop
-                let phi_dst = mir_phi_dst(vec_get_rt(phis, pi))
-                if phi_dst >= 0 and phi_dst <= max_v do
-                    let prev = vec_get_rt(def_counts, phi_dst)
-                    if prev > 0 do
-                        out mir_verify_fail("ssa: vreg defined more than once (phi)", b_idx, 0 - 1, phi_dst)
+        # 2. Verify phi predecessors match CFG predecessors
+        b_idx = 0
+        when b_idx < n_blocks loop
+            let b = vec_get_rt(blocks, b_idx)
+            let phis = mir_block_phis(b)
+            let preds = mir_block_preds(b)
+            let n_preds = vec_len_rt(preds)
+            if phis >= 0 & vec_len_rt(phis) > 0 do
+                let n_phis = vec_len_rt(phis)
+                var pi = 0
+                when pi < n_phis loop
+                    let phi = vec_get_rt(phis, pi)
+                    let inc_blks = mir_phi_incoming_blocks(phi)
+                    let inc_vals = mir_phi_incoming_values(phi)
+                    let n_inc = vec_len_rt(inc_blks)
+                    if vec_len_rt(inc_vals) != n_inc do
+                        out mir_verify_fail("ssa: phi value/block arity differs", b_idx, 0 - 1, mir_phi_dst(phi))
                     end
-                    vec_set_rt(def_counts, phi_dst, 1 as i64)
-                    vec_set_rt(def_block, phi_dst, b_idx)
-                    vec_set_rt(def_pos, phi_dst, 0 - 1)
+                    if n_inc != n_preds do
+                        out mir_verify_fail("ssa: phi incoming arity differs from pred count", b_idx, 0 - 1, mir_phi_dst(phi))
+                    end
+                    # Phi incoming blocks are block-vector indices, unlike Jump
+                    # operands which carry block IDs. Require an exact predecessor
+                    # set: valid, present, and never duplicated.
+                    var ik = 0
+                    when ik < n_inc loop
+                        let inc_bidx = vec_get_rt(inc_blks, ik)
+                        if inc_bidx < 0 || inc_bidx >= n_blocks do
+                            out mir_verify_fail("ssa: phi incoming block index out of range", b_idx, 0 - 1, inc_bidx)
+                        end
+                        if not mirVecContains(preds, inc_bidx) do
+                            out mir_verify_fail("ssa: phi incoming block is not a cfg predecessor", b_idx, 0 - 1, inc_bidx)
+                        end
+                        var prior = 0
+                        when prior < ik loop
+                            if vec_get_rt(inc_blks, prior) == inc_bidx do
+                                out mir_verify_fail("ssa: phi incoming block is duplicated", b_idx, 0 - 1, inc_bidx)
+                            end
+                            prior = prior + 1
+                        end
+                        ik = ik + 1
+                    end
+                    pi = pi + 1
                 end
-                pi = pi + 1
             end
+            b_idx = b_idx + 1
         end
-        let instrs = mir_block_head(b)
-        if instrs >= 0 do
-            let ni = vec_len_rt(instrs)
-            var ii = 0
-            when ii < ni loop
-                let ins = vec_get_rt(instrs, ii)
-                let dst = mir_instr_dst(ins)
-                if mir_opnd_type(dst) == MirOperandType.VReg and mirOpDefinesDst(mir_instr_op(ins)) do
-                    let vid = mir_opnd_vreg_id(dst)
-                    if vid >= 0 and vid <= max_v do
-                        let prev = vec_get_rt(def_counts, vid)
+
+        # 3. Verify single definition rule for SSA
+        let max_v = max_vreg_mir(blocks)
+        let def_counts = avec_new_zeroed_rt(max_v + 1)
+        let def_block = avec_new_filled_rt(max_v + 1, 0 - 1)
+        let def_pos = avec_new_filled_rt(max_v + 1, 0 - 1)
+
+        b_idx = 0
+        when b_idx < n_blocks loop
+            let b = vec_get_rt(blocks, b_idx)
+            let phis = mir_block_phis(b)
+            if phis >= 0 do
+                let n_phis = vec_len_rt(phis)
+                var pi = 0
+                when pi < n_phis loop
+                    let phi_dst = mir_phi_dst(vec_get_rt(phis, pi))
+                    if phi_dst >= 0 & phi_dst <= max_v do
+                        let prev = vec_get_rt(def_counts, phi_dst)
                         if prev > 0 do
-                            out mir_verify_fail("ssa: vreg defined more than once (instruction)", b_idx, ii, vid)
+                            out mir_verify_fail("ssa: vreg defined more than once (phi)", b_idx, 0 - 1, phi_dst)
                         end
-                        vec_set_rt(def_counts, vid, 1 as i64)
-                        vec_set_rt(def_block, vid, b_idx)
-                        vec_set_rt(def_pos, vid, ii)
+                        vec_set_rt(def_counts, phi_dst, 1 as i64)
+                        vec_set_rt(def_block, phi_dst, b_idx)
+                        vec_set_rt(def_pos, phi_dst, 0 - 1)
                     end
+                    pi = pi + 1
                 end
-                ii = ii + 1
             end
+            let instrs = mir_block_head(b)
+            if instrs >= 0 do
+                let ni = vec_len_rt(instrs)
+                var ii = 0
+                when ii < ni loop
+                    let ins = vec_get_rt(instrs, ii)
+                    let dst = mir_instr_dst(ins)
+                    if mir_opnd_type(dst) == MirOperandType.VReg & mirOpDefinesDst(mir_instr_op(ins)) do
+                        let vid = mir_opnd_vreg_id(dst)
+                        if vid >= 0 & vid <= max_v do
+                            let prev = vec_get_rt(def_counts, vid)
+                            if prev > 0 do
+                                out mir_verify_fail("ssa: vreg defined more than once (instruction)", b_idx, ii, vid)
+                            end
+                            vec_set_rt(def_counts, vid, 1 as i64)
+                            vec_set_rt(def_block, vid, b_idx)
+                            vec_set_rt(def_pos, vid, ii)
+                        end
+                    end
+                    ii = ii + 1
+                end
+            end
+            b_idx = b_idx + 1
         end
-        b_idx = b_idx + 1
-    end
 
-    # 4. Verify dominance for uses
-    b_idx = 0
-    when b_idx < n_blocks loop
-        let b = vec_get_rt(blocks, b_idx)
-        let instrs = mir_block_head(b)
-        if instrs >= 0 do
-            let ni = vec_len_rt(instrs)
-            var ii = 0
-            when ii < ni loop
-                let ins = vec_get_rt(instrs, ii)
-                var slot = 0
-                when slot < 2 loop
-                    var opnd = mir_instr_src1(ins)
-                    if slot == 1 do opnd = mir_instr_src2(ins) end
-                    if mir_opnd_type(opnd) == MirOperandType.VReg do
-                        let vid = mir_opnd_vreg_id(opnd)
-                        if vid >= 0 and vid <= max_v do
-                            if vec_get_rt(def_counts, vid) == 1 do
-                                let d_bidx = vec_get_rt(def_block, vid)
-                                if d_bidx == b_idx do
-                                    let d_pos = vec_get_rt(def_pos, vid)
-                                    if d_pos >= ii do
-                                        out mir_verify_fail("ssa: use precedes definition in block", b_idx, ii, vid)
-                                    end
-                                else
-                                    if not mir_block_dominates(blocks, n_blocks, d_bidx, b_idx) do
-                                        out mir_verify_fail("ssa: definition does not dominate use", b_idx, ii, vid)
+        # 4. Verify dominance for uses
+        b_idx = 0
+        when b_idx < n_blocks loop
+            let b = vec_get_rt(blocks, b_idx)
+            let instrs = mir_block_head(b)
+            if instrs >= 0 do
+                let ni = vec_len_rt(instrs)
+                var ii = 0
+                when ii < ni loop
+                    let ins = vec_get_rt(instrs, ii)
+                    var slot = 0
+                    var sourceCount = 2
+                    if mir_instr_op(ins) == MirOp.Select do sourceCount = 3 end
+                    when slot < sourceCount loop
+                        var opnd = mir_instr_src1(ins)
+                        if slot == 1 do opnd = mir_instr_src2(ins) end
+                        if slot == 2 do opnd = mir_opnd_vreg(mir_instr_aux(ins)) end
+                        if mir_opnd_type(opnd) == MirOperandType.VReg do
+                            let vid = mir_opnd_vreg_id(opnd)
+                            if vid >= 0 & vid <= max_v do
+                                if vec_get_rt(def_counts, vid) == 1 do
+                                    let d_bidx = vec_get_rt(def_block, vid)
+                                    if d_bidx == b_idx do
+                                        let d_pos = vec_get_rt(def_pos, vid)
+                                        if d_pos >= ii do
+                                            out mir_verify_fail("ssa: use precedes definition in block", b_idx, ii, vid)
+                                        end
+                                    else
+                                        if not mir_block_dominates(blocks, n_blocks, d_bidx, b_idx) do
+                                            out mir_verify_fail("ssa: definition does not dominate use", b_idx, ii, vid)
+                                        end
                                     end
                                 end
                             end
                         end
+                        slot = slot + 1
                     end
-                    slot = slot + 1
+                    ii = ii + 1
                 end
-                ii = ii + 1
             end
+            b_idx = b_idx + 1
         end
-        b_idx = b_idx + 1
     end
-
-    vec_free_rt(def_counts)
-    vec_free_rt(def_block)
-    vec_free_rt(def_pos)
     out true
 end.
 

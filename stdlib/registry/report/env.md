@@ -1,6 +1,6 @@
 # Report — `env`
 
-Source: `stdlib/vir/env.vri` (sync `env/env.vri`)  
+Source: `stdlib/vir/env.vri`
 Registry: [`../env.md`](../env.md)
 
 | API | Status | Notes |

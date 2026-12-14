@@ -8,7 +8,7 @@ source:
   - name: compiler.file
     path: vir/compiler/file.vri
     notes: bootstrap IoError shape must conform (today diverges)
-status: closed
+status: stable
 notes: >-
   Architecture closed: sole ErrorKind; no public IoErrorKind; IoError.kind:
   ErrorKind; thin error.*; fromErrno SSOT; panic out. .vri not yet migrated.

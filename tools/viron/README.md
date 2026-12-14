@@ -2,6 +2,9 @@
 
 Viron is the standalone, Vir-native package manager, toolchain lifecycle orchestrator, and build tool for the Vir programming language.
 
+Registry configuration, both web login flows, CI credentials and the service
+adapter contract are described in [WEB.md](WEB.md).
+
 ## Key Features
 
 - **Project Scaffolding**: `viron new <name>` and `viron new --lib <name>` create standard projects with mandatory `module.list`, `vir.toml`, entrypoint, and test suite.

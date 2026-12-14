@@ -1,0 +1,929 @@
+##
+ * tests/backend_convergence/test_arm64_branch_relaxation.vri — ARM64 Branch Relaxation Tests
+ * ==========================================================================================
+ * Governed by VIRC-PLN-0063.
+ * Verifies ARM64 conditional branch relaxation for targets exceeding imm19 range (±1 MiB).
+ *
+ * Test cases:
+ *  1. Forward conditional branch > 1 MiB (BEQ) relaxes to BNE + B + LABEL_DEF and encodes
+ *  2. Backward conditional branch > 1 MiB (BNE) relaxes to BEQ + B + LABEL_DEF and encodes
+ *  3. Condition code inversion completeness for all 12 opcodes (including CBZ/CBNZ operand preservation)
+ *  4. Cascade expansion: Multi-iteration convergence when branch 1 pushes branch 2 out of range
+ *  5. Tracing flag activation and controlled execution
+ *  6. Unresolved labels fail closed
+ *  7. Labels reused across functions remain isolated
+ *  8. Relaxed instruction sequences remain printable
+ *  9. Multi-word load/store sizes participate in layout
+ * 10. Scope/label pair identity survives packed-key and hash collisions
+ * 11. Signed imm19/imm26 boundaries reject overflow without truncation
+ * 12. Unresolved unconditional branches fail closed in stable layout
+ * Runtime mode: <output-prefix> <0..47>, for executable encoder/printer parity
+ * Boundary mode: --imm26 <0..3>, for full-layout imm26 limits
+ ##
+
+module test.backend_convergence.arm64_branch_relaxation
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include rt_alloc
+import print_ln, print_str, print_int, write_file_bytes from rt_io
+import sys_exit from rt_syscall
+include mc
+include mc_module
+include mc_verify
+include mc_printer
+include mc_encoder
+
+func write_mc_case(prefix: int, m: &MCModule) -> int:
+    let encoded = mc_encode_module(m)
+    if (encoded as i64) == 0 do out 0 end
+    let
+        section = vec_get_rt(encoded_module_sections(encoded), 0) as EncodedSection
+        bytes = encoded_section_bytes(section)
+        binary_path = fat_str_to_cstr(fat_str_concat(fat_str_new(prefix) as int, fat_str_new(".bin") as int) as int)
+        asm_path = fat_str_to_cstr(fat_str_concat(fat_str_new(prefix) as int, fat_str_new(".s") as int) as int)
+        f = vec_get_rt(mc_module_functions(m), 0) as MCFunction
+    if write_file_bytes(binary_path, bvec_data_ptr(bytes), bvec_len(bytes), 420) == false do out 0 end
+    var assembly = bvec_new()
+    assembly = print_mc_function_header(("main" as ptr) as int, AsmDialect.DarwinAsm, assembly)
+    let relaxed = mc_function_instructions(f)
+    var index = 0
+    when index < vec_len_rt(relaxed) loop
+        assembly = print_mc_inst(vec_get_rt(relaxed, index) as MCInst, AsmDialect.DarwinAsm, assembly)
+        if assembly == 0 do out 0 end
+        index = index + 1
+    end
+    if mc_module_standalone_runtime(m) == 1 do assembly = print_mc_module(m) end
+    if write_file_bytes(asm_path, bvec_data_ptr(assembly), bvec_len(assembly), 420) == false do out 0 end
+    out 1
+end.
+
+func write_opcode_case(prefix: int, case_id: int) -> int:
+    if case_id < 0 || case_id >= 30 do out 0 end
+    let
+        n = mc_opnd_none()
+        m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var
+        opc = MCOpcode.ARM64_MVN_RR
+        op0 = mc_opnd_reg(0)
+        op1 = mc_opnd_reg(31)
+        op2 = n
+        op3 = n
+        insts = vec_new_rt()
+    if case_id == 1 do
+        opc = MCOpcode.ARM64_MADD_RRRR
+        op1 = mc_opnd_reg(1); op2 = mc_opnd_reg(2); op3 = mc_opnd_reg(3)
+    end
+    if case_id >= 2 & case_id <= 5 do
+        opc = MCOpcode.ARM64_LDR_REG
+        if case_id == 3 do opc = MCOpcode.ARM64_STR_REG; op0 = mc_opnd_reg(31) end
+        if case_id == 4 do opc = MCOpcode.ARM64_LDRB_REG end
+        if case_id == 5 do opc = MCOpcode.ARM64_STRB_REG; op0 = mc_opnd_reg(31) end
+        op2 = mc_opnd_reg(9)
+    end
+    if case_id >= 6 & case_id <= 11 do
+        opc = MCOpcode.ARM64_LSL_IMM
+        if case_id >= 9 do opc = MCOpcode.ARM64_LSR_IMM end
+        op0 = mc_opnd_reg(31); op1 = mc_opnd_reg(0)
+        var shift = (case_id - 6) mod 3
+        if shift == 2 do shift = 63 end
+        op2 = mc_opnd_imm(shift)
+    end
+    if case_id >= 12 & case_id < 28 do
+        opc = MCOpcode.ARM64_CSEL
+        op1 = mc_opnd_reg(1); op2 = mc_opnd_reg(31); op3 = mc_opnd_imm(case_id - 12)
+    end
+    if case_id == 28 do opc = MCOpcode.ARM64_CLZ end
+    if case_id == 29 do opc = MCOpcode.ARM64_RBIT end
+    insts = vec_push_rt(insts, mc_inst_new(opc, op0, op1, op2, op3, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, n, n, n, n, 0) as i64)
+    mc_module_add_function(m, mc_function_new("main", insts, 1, 4))
+    mc_module_set_entry(m, "main")
+    out write_mc_case(prefix, m)
+end.
+
+func write_provider_case(prefix: int, case_id: int) -> int:
+    if case_id < 0 || case_id > 1 do out 0 end
+    var
+        target_os = TargetOS.Darwin
+        format = ObjectFormat.MachO
+        dialect = AsmDialect.DarwinAsm
+    if case_id == 1 do
+        target_os = TargetOS.Linux
+        format = ObjectFormat.ELF
+        dialect = AsmDialect.GNU_ELF
+    end
+    let
+        m = mc_module_new(TargetArch.ARM64, target_os, TargetABI.AAPCS64, format, dialect)
+        n = mc_opnd_none()
+    var insts = vec_new_rt()
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_MOVZ, mc_opnd_reg(9), mc_opnd_imm(42), n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_STR_UOFF, mc_opnd_reg(9), mc_opnd_mem(28, 32), n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_LDR_UOFF, mc_opnd_reg(0), mc_opnd_mem(28, 32), n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, n, n, n, n, 0) as i64)
+    mc_module_add_function(m, mc_function_new("main", insts, 1, 4))
+    mc_module_add_symbol(m, mc_symbol_new("main", 1, 1, 0, 0))
+    mc_module_set_entry(m, "main")
+    mc_module_set_standalone_runtime(m, 1)
+    out write_mc_case(prefix, m)
+end.
+
+func write_memory_case(prefix: int, case_id: int) -> int:
+    if case_id < 0 || case_id >= 80 do out 0 end
+    let
+        n = mc_opnd_none()
+        m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+        offset_kind = case_id mod 10
+    var
+        offset = 0 - 8192
+        base = 29
+        data_reg = 9
+        opc = MCOpcode.ARM64_LDR_UOFF
+        insts = vec_new_rt()
+    if offset_kind == 1 do offset = 0 - 4096 end
+    if offset_kind == 2 do offset = 0 - 4095 end
+    if offset_kind == 3 do offset = 0 - 257 end
+    if offset_kind == 4 do offset = 0 - 256 end
+    if offset_kind == 5 do offset = 0 end
+    if offset_kind == 6 do offset = 32760 end
+    if offset_kind == 7 do offset = 32768 end
+    if offset_kind == 8 do offset = 65536 end
+    if offset_kind == 9 do offset = 4294967296 end
+    if (case_id / 10) mod 2 == 1 do opc = MCOpcode.ARM64_STR_UOFF end
+    if (case_id / 20) mod 2 == 1 do base = 31 end
+    if case_id / 40 == 1 do data_reg = 31 end
+    insts = vec_push_rt(insts, mc_inst_new(opc, mc_opnd_reg(data_reg), mc_opnd_mem(base, offset), n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, n, n, n, n, 0) as i64)
+    mc_module_add_function(m, mc_function_new("main", insts, 1, 4))
+    mc_module_set_entry(m, "main")
+    out write_mc_case(prefix, m)
+end.
+
+func runtime_exit(insts: i64, status: int) -> i64:
+    let n = mc_opnd_none()
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_MOVZ, mc_opnd_reg(0), mc_opnd_imm(status), n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_MOVZ, mc_opnd_reg(16), mc_opnd_imm(1), n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_MOVK, mc_opnd_reg(16), mc_opnd_imm(512), mc_opnd_imm(16), n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_SVC, mc_opnd_imm(128), n, n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, n, n, n, n, 0) as i64)
+    out insts
+end.
+
+# Optional native fixture generator: twelve predicates, both outcomes/directions.
+# Each generated function exits directly, without compiler startup/runtime stubs.
+func write_runtime_case(prefix: int, case_id: int) -> int:
+    if case_id < 0 || case_id >= 48 do out 0 end
+    let
+        n = mc_opnd_none()
+        m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+        kind = case_id mod 12
+        taken = (case_id / 12) mod 2
+        backward = case_id / 24
+    var
+        opc = MCOpcode.ARM64_BEQ
+        a = 0
+        b = 0
+        insts = vec_new_rt()
+    if kind == 1 do opc = MCOpcode.ARM64_BNE end
+    if kind == 2 do opc = MCOpcode.ARM64_BGE end
+    if kind == 3 do opc = MCOpcode.ARM64_BLT end
+    if kind == 4 do opc = MCOpcode.ARM64_BGT end
+    if kind == 5 do opc = MCOpcode.ARM64_BLE end
+    if kind == 6 do opc = MCOpcode.ARM64_BHI end
+    if kind == 7 do opc = MCOpcode.ARM64_BLS end
+    if kind == 8 do opc = MCOpcode.ARM64_BVS end
+    if kind == 9 do opc = MCOpcode.ARM64_BVC end
+    if kind == 10 do opc = MCOpcode.ARM64_CBZ end
+    if kind == 11 do opc = MCOpcode.ARM64_CBNZ end
+    if kind == 0 || kind == 10 do a = 1 - taken end
+    if kind == 1 || kind == 11 do a = taken end
+    if kind == 2 do a = taken; b = 1 - taken end
+    if kind == 3 do a = 1 - taken; b = taken end
+    if kind == 4 || kind == 6 do a = taken end
+    if kind == 5 || kind == 7 do a = 1 - taken end
+    if kind == 8 || kind == 9 do b = 1 end
+
+    if backward == 1 do
+        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_B, mc_opnd_imm(2), n, n, n, 0) as i64)
+        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), n, n, n, 0) as i64)
+        insts = runtime_exit(insts, 42)
+    end
+    let nop = mc_inst_new(MCOpcode.NOP, n, n, n, n, 0) as i64
+    var index = 0
+    if backward == 1 do
+        when index < 265000 loop
+            insts = vec_push_rt(insts, nop)
+            index = index + 1
+        end
+    end
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(2), n, n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_MOVZ, mc_opnd_reg(5), mc_opnd_imm(a), n, n, 0) as i64)
+    if (kind == 8 & taken == 1) || (kind == 9 & taken == 0) do
+        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_MOVK, mc_opnd_reg(5), mc_opnd_imm(32768), mc_opnd_imm(48), n, 0) as i64)
+    end
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_MOVZ, mc_opnd_reg(6), mc_opnd_imm(b), n, n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_CMP_RR, mc_opnd_reg(5), mc_opnd_reg(6), n, n, 0) as i64)
+    if kind >= 10 do
+        insts = vec_push_rt(insts, mc_inst_new(opc, mc_opnd_reg(5), mc_opnd_imm(1), n, n, 0) as i64)
+    else
+        insts = vec_push_rt(insts, mc_inst_new(opc, mc_opnd_imm(1), n, n, n, 0) as i64)
+    end
+    insts = runtime_exit(insts, 41)
+    if backward == 0 do
+        when index < 265000 loop
+            insts = vec_push_rt(insts, nop)
+            index = index + 1
+        end
+        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), n, n, n, 0) as i64)
+        insts = runtime_exit(insts, 42)
+    end
+    let f = mc_function_new("main", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "main")
+    out write_mc_case(prefix, m)
+end.
+
+func test_branch_fixup_boundaries() -> int:
+    var width = 19
+    when width <= 26 loop
+        var
+            minimum = 0 - 1048576
+            maximum = 1048572
+        if width == 26 do minimum = 0 - 134217728; maximum = 134217724 end
+        let cb = mc_encoder_codebuf_emit_u32(mc_encoder_codebuf_new(TargetArch.ARM64), 0x14000000)
+        if arm64_patch_pc_relative(cb, 0, minimum, width) != 1 do out 0 end
+        if arm64_patch_pc_relative(cb, 0, maximum, width) != 1 do out 0 end
+        let before = arm64_codebuf_read_u32(cb, 0)
+        if arm64_patch_pc_relative(cb, 0, minimum - 4, width) != 0 do out 0 end
+        if arm64_codebuf_read_u32(cb, 0) != before do out 0 end
+        if arm64_patch_pc_relative(cb, 0, maximum + 4, width) != 0 do out 0 end
+        if arm64_codebuf_read_u32(cb, 0) != before do out 0 end
+        width = width + 7
+    end
+    print_ln("PASS: test_branch_fixup_boundaries (inclusive signed limits; overflow never truncates)")
+    out 1
+end.
+
+func test_long_branch_fail_closed() -> int:
+    let
+        m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+        n = mc_opnd_none()
+        insts = vec_push_rt(vec_new_rt(), mc_inst_new(MCOpcode.ARM64_B, mc_opnd_imm(999), n, n, n, 0) as i64)
+        f = mc_function_new("test_missing_long_target", insts, 1, 4)
+    mc_module_add_function(m, f)
+    if mc_arm64_relax_module(m) != 0 do
+        print_ln("FAIL: relaxation accepted an unresolved long branch")
+        out 0
+    end
+    print_ln("PASS: test_long_branch_fail_closed")
+    out 1
+end.
+
+func test_full_imm26_layout(case_id: int) -> int:
+    if case_id < 0 || case_id > 3 do out 0 end
+    let
+        n = mc_opnd_none()
+        m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+        backward = case_id / 2
+        overflow = case_id mod 2
+        load = mc_inst_new(MCOpcode.ARM64_LDR_UOFF, mc_opnd_reg(9), mc_opnd_mem(29, 0x1111222233334444), n, n, 0)
+        boundary_nop = mc_inst_new(MCOpcode.NOP, n, n, n, n, 0) as i64
+    # Forward: expansion moves target and B site by four, leaving delta intact.
+    # Backward: the new B site moves four bytes beyond the original predicate.
+    var
+        distance = 134217724 + overflow * 4
+        insts = vec_new_rt()
+    if backward == 1 do
+        distance = 134217724 + overflow * 4
+        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), n, n, n, 0) as i64)
+    else
+        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(1), n, n, n, 0) as i64)
+        distance = distance - 4
+    end
+    let size = mc_arm64_inst_bytes(load)
+    var emitted = 0
+    when emitted + size <= distance loop
+        insts = vec_push_rt(insts, load as i64)
+        emitted = emitted + size
+    end
+    when emitted < distance loop
+        insts = vec_push_rt(insts, boundary_nop)
+        emitted = emitted + 4
+    end
+    if backward == 1 do
+        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(1), n, n, n, 0) as i64)
+    else
+        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), n, n, n, 0) as i64)
+    end
+    let f = mc_function_new("test_full_imm26_layout", insts, 1, 4)
+    mc_module_add_function(m, f)
+    let result = mc_arm64_relax_module(m)
+    if result != 1 - overflow do
+        print_ln("FAIL: full-layout imm26 boundary decision")
+        out 0
+    end
+    print_ln("PASS: full-layout imm26 boundary")
+    out 1
+end.
+
+func test_forward_relaxation() -> int:
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var insts = vec_new_rt()
+    let op_n = mc_opnd_none()
+
+    # BEQ label 2 (offset forward > 1 MiB)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(2), op_n, op_n, op_n, 0) as i64)
+
+    # 265,000 NOP instructions: 265,000 * 4 = 1,060,000 bytes > 1,048,572 bytes
+    var i = 0
+    let nop_inst = mc_inst_new(MCOpcode.NOP, op_n, op_n, op_n, op_n, 0) as i64
+    when i < 265000 loop
+        insts = vec_push_rt(insts, nop_inst)
+        i = i + 1
+    end
+
+    # Target label 2
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(2), op_n, op_n, op_n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+
+    let f = mc_function_new("test_forward_kernel", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "test_forward_kernel")
+
+    # Relax module
+    if mc_arm64_relax_module(m) == 0 do
+        print_ln("FAIL: mc_arm64_relax_module failed for forward branch > 1 MiB")
+        out 0
+    end
+
+    # Verify instruction count expansion (+2 instructions: BNE + B + LABEL_DEF replacing BEQ)
+    let relaxed_insts = mc_function_instructions(f)
+    let actual_count = vec_len_rt(relaxed_insts)
+    if actual_count != (265000 + 5) do
+        print_str("FAIL: unexpected instruction count after forward relaxation: expected ")
+        print_int(265000 + 5)
+        print_str(", got ")
+        print_int(actual_count)
+        print_ln("")
+        out 0
+    end
+
+    # Check relaxed 3-instruction sequence
+    let i0 = vec_get_rt(relaxed_insts, 0) as MCInst
+    let i1 = vec_get_rt(relaxed_insts, 1) as MCInst
+    let i2 = vec_get_rt(relaxed_insts, 2) as MCInst
+
+    if mc_inst_opc(i0) != MCOpcode.ARM64_BNE do
+        print_ln("FAIL: inst 0 is not BNE")
+        out 0
+    end
+    if mc_inst_opc(i1) != MCOpcode.ARM64_B || mc_opnd_imm_val(mc_inst_op0(i1)) != 2 do
+        print_ln("FAIL: inst 1 is not B targeting label 2")
+        out 0
+    end
+    if mc_inst_opc(i2) != MCOpcode.LABEL_DEF do
+        print_ln("FAIL: inst 2 is not LABEL_DEF")
+        out 0
+    end
+    let skip_lbl = mc_opnd_imm_val(mc_inst_op0(i0))
+    if skip_lbl != mc_opnd_imm_val(mc_inst_op0(i2)) do
+        print_ln("FAIL: skip label mismatch between BNE and LABEL_DEF")
+        out 0
+    end
+
+    # Verify module encodes cleanly
+    let em = mc_encode_module(m)
+    if (em as i64) == 0 do
+        print_ln("FAIL: mc_encode_module failed for relaxed forward branch module")
+        out 0
+    end
+
+    print_ln("PASS: test_forward_relaxation (BEQ > 1 MiB relaxed to BNE + B + LABEL_DEF and encoded)")
+    out 1
+end.
+
+func test_backward_relaxation() -> int:
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var insts = vec_new_rt()
+    let op_n = mc_opnd_none()
+
+    # Target label 1 at offset 0
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), op_n, op_n, op_n, 0) as i64)
+
+    # 265,000 NOPs
+    var i = 0
+    let nop_inst = mc_inst_new(MCOpcode.NOP, op_n, op_n, op_n, op_n, 0) as i64
+    when i < 265000 loop
+        insts = vec_push_rt(insts, nop_inst)
+        i = i + 1
+    end
+
+    # BNE label 1 (backward > 1 MiB: delta = 0 - 1,060,000 < -1,048,576)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BNE, mc_opnd_imm(1), op_n, op_n, op_n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+
+    let f = mc_function_new("test_backward_kernel", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "test_backward_kernel")
+
+    if mc_arm64_relax_module(m) == 0 do
+        print_ln("FAIL: mc_arm64_relax_module failed for backward branch")
+        out 0
+    end
+
+    let relaxed_insts = mc_function_instructions(f)
+    let b_idx = 1 + 265000
+    let i0 = vec_get_rt(relaxed_insts, b_idx) as MCInst
+    let i1 = vec_get_rt(relaxed_insts, b_idx + 1) as MCInst
+    let i2 = vec_get_rt(relaxed_insts, b_idx + 2) as MCInst
+
+    if mc_inst_opc(i0) != MCOpcode.ARM64_BEQ do
+        print_ln("FAIL: backward inst 0 is not BEQ (inverted BNE)")
+        out 0
+    end
+    if mc_inst_opc(i1) != MCOpcode.ARM64_B || mc_opnd_imm_val(mc_inst_op0(i1)) != 1 do
+        print_ln("FAIL: backward inst 1 is not B targeting label 1")
+        out 0
+    end
+    if mc_inst_opc(i2) != MCOpcode.LABEL_DEF do
+        print_ln("FAIL: backward inst 2 is not LABEL_DEF")
+        out 0
+    end
+
+    let em = mc_encode_module(m)
+    if (em as i64) == 0 do
+        print_ln("FAIL: mc_encode_module failed for relaxed backward branch module")
+        out 0
+    end
+
+    print_ln("PASS: test_backward_relaxation (BNE backward > 1 MiB relaxed to BEQ + B + LABEL_DEF and encoded)")
+    out 1
+end.
+
+func test_condition_inversions() -> int:
+    # 1. Verify predicate function
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BEQ) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BNE) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BGE) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BLT) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BGT) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BLE) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BHI) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BLS) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BVS) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BVC) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_CBZ) != 1 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_CBNZ) != 1 do out 0 end
+
+    # Non-conditional branches must return 0
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_B) != 0 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_BL) != 0 do out 0 end
+    if mc_arm64_is_cond_branch(MCOpcode.ARM64_ADD_RRR) != 0 do out 0 end
+
+    # 2. Verify all condition inversions pairwise
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BEQ) != MCOpcode.ARM64_BNE do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BNE) != MCOpcode.ARM64_BEQ do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BGE) != MCOpcode.ARM64_BLT do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BLT) != MCOpcode.ARM64_BGE do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BGT) != MCOpcode.ARM64_BLE do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BLE) != MCOpcode.ARM64_BGT do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BHI) != MCOpcode.ARM64_BLS do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BLS) != MCOpcode.ARM64_BHI do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BVS) != MCOpcode.ARM64_BVC do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_BVC) != MCOpcode.ARM64_BVS do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_CBZ) != MCOpcode.ARM64_CBNZ do out 0 end
+    if mc_arm64_invert_cond_opc(MCOpcode.ARM64_CBNZ) != MCOpcode.ARM64_CBZ do out 0 end
+
+    # 3. Verify CBZ relaxation preserves register operand (op0 = reg)
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var insts = vec_new_rt()
+    let op_n = mc_opnd_none()
+    let op_x5 = mc_opnd_reg(5)
+
+    # CBZ x5, label 3
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_CBZ, op_x5, mc_opnd_imm(3), op_n, op_n, 0) as i64)
+    var i = 0
+    let nop_inst = mc_inst_new(MCOpcode.NOP, op_n, op_n, op_n, op_n, 0) as i64
+    when i < 265000 loop
+        insts = vec_push_rt(insts, nop_inst)
+        i = i + 1
+    end
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(3), op_n, op_n, op_n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+
+    let f = mc_function_new("test_cbz_kernel", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "test_cbz_kernel")
+
+    if mc_arm64_relax_module(m) == 0 do
+        print_ln("FAIL: mc_arm64_relax_module failed for CBZ")
+        out 0
+    end
+
+    let relaxed_insts = mc_function_instructions(f)
+    let i0 = vec_get_rt(relaxed_insts, 0) as MCInst
+    if mc_inst_opc(i0) != MCOpcode.ARM64_CBNZ do
+        print_ln("FAIL: CBZ was not relaxed to CBNZ")
+        out 0
+    end
+    if mc_opnd_reg_val(mc_inst_op0(i0)) != 5 do
+        print_ln("FAIL: CBNZ did not preserve register operand x5")
+        out 0
+    end
+
+    print_ln("PASS: test_condition_inversions (all 12 opcodes inverted accurately, CBZ operand preserved)")
+    out 1
+end.
+
+func test_cascade_expansion() -> int:
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var insts = vec_new_rt()
+    let op_n = mc_opnd_none()
+
+    # Inst 0: BGE label 2 (target at offset 1,048,572 bytes: exactly 262,143 insts ahead)
+    # In iteration 1: delta = 1,048,572 -> IN RANGE!
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BGE, mc_opnd_imm(2), op_n, op_n, op_n, 0) as i64)
+
+    # Inst 1: BEQ label 1 (target at offset > 1 MiB)
+    # In iteration 1: delta = 1,060,572 -> OUT OF RANGE!
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(1), op_n, op_n, op_n, 0) as i64)
+
+    # 262,141 NOPs (between Inst 1 and LABEL_DEF 2)
+    # Inst 0 is at offset 0
+    # Inst 1 is at offset 4
+    # NOPs are at offsets 8, 12, ..., 8 + 262,141 * 4 - 4 = 1,048,568
+    # LABEL_DEF 2 is at offset 1,048,572 (delta from inst 0 = 1,048,572 - 0 = 1,048,572)
+    var i = 0
+    let nop_inst = mc_inst_new(MCOpcode.NOP, op_n, op_n, op_n, op_n, 0) as i64
+    when i < 262141 loop
+        insts = vec_push_rt(insts, nop_inst)
+        i = i + 1
+    end
+
+    # Target label 2
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(2), op_n, op_n, op_n, 0) as i64)
+
+    # 3,000 NOPs
+    i = 0
+    when i < 3000 loop
+        insts = vec_push_rt(insts, nop_inst)
+        i = i + 1
+    end
+
+    # Target label 1
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), op_n, op_n, op_n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+
+    let f = mc_function_new("test_cascade_kernel", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "test_cascade_kernel")
+
+    # In iteration 1: BEQ at inst 1 relaxes, adding 8 bytes.
+    # LABEL_DEF 2 moves from offset 1,048,572 to 1,048,580.
+    # In iteration 2: BGE at inst 0 has delta = 1,048,580 > 1,048,572, so it also relaxes!
+    # In iteration 3: Fixed point reached.
+    if mc_arm64_relax_module(m) == 0 do
+        print_ln("FAIL: mc_arm64_relax_module failed in cascade expansion")
+        out 0
+    end
+
+    let relaxed_insts = mc_function_instructions(f)
+    # Inst 0 was BGE, now relaxed to BLT
+    let i0 = vec_get_rt(relaxed_insts, 0) as MCInst
+    if mc_inst_opc(i0) != MCOpcode.ARM64_BLT do
+        print_ln("FAIL: cascade did not relax BGE (inst 0) to BLT")
+        out 0
+    end
+
+    # Inst 3 was BEQ (offset pushed by 3 insts of BGE expansion), now relaxed to BNE
+    let i3 = vec_get_rt(relaxed_insts, 3) as MCInst
+    if mc_inst_opc(i3) != MCOpcode.ARM64_BNE do
+        print_ln("FAIL: cascade did not relax BEQ (inst 3) to BNE")
+        out 0
+    end
+
+    let em = mc_encode_module(m)
+    if (em as i64) == 0 do
+        print_ln("FAIL: mc_encode_module failed for cascade relaxed module")
+        out 0
+    end
+
+    print_ln("PASS: test_cascade_expansion (multi-iteration cascade expansion converged cleanly)")
+    out 1
+end.
+
+func test_relaxation_tracing() -> int:
+    # Activate tracing
+    mc_arm64_set_trace_branch_relax(1)
+
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var insts = vec_new_rt()
+    let op_n = mc_opnd_none()
+
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BGT, mc_opnd_imm(9), op_n, op_n, op_n, 0) as i64)
+    var i = 0
+    let nop_inst = mc_inst_new(MCOpcode.NOP, op_n, op_n, op_n, op_n, 0) as i64
+    when i < 265000 loop
+        insts = vec_push_rt(insts, nop_inst)
+        i = i + 1
+    end
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(9), op_n, op_n, op_n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+
+    let f = mc_function_new("test_trace_kernel", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "test_trace_kernel")
+
+    if mc_arm64_relax_module(m) == 0 do
+        print_ln("FAIL: mc_arm64_relax_module failed with tracing enabled")
+        mc_arm64_set_trace_branch_relax(0)
+        out 0
+    end
+
+    # Disable tracing
+    mc_arm64_set_trace_branch_relax(0)
+
+    print_ln("PASS: test_relaxation_tracing (trace logging executed cleanly)")
+    out 1
+end.
+
+func test_unresolved_label_fail_closed() -> int:
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var insts = vec_new_rt()
+    let op_n = mc_opnd_none()
+
+    # BEQ to non-existent label 88888 (with offset > 1 MiB to trigger relaxation)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(88888), op_n, op_n, op_n, 0) as i64)
+    var i = 0
+    let nop_inst = mc_inst_new(MCOpcode.NOP, op_n, op_n, op_n, op_n, 0) as i64
+    when i < 265000 loop
+        insts = vec_push_rt(insts, nop_inst)
+        i = i + 1
+    end
+    # Label 88888 is intentionally missing!
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+
+    let f = mc_function_new("test_unresolved_kernel", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "test_unresolved_kernel")
+
+    # Relaxation MUST fail closed (return 0) on unresolved label
+    if mc_arm64_relax_module(m) != 0 do
+        print_ln("FAIL: mc_arm64_relax_module should have failed closed on unresolved label")
+        out 0
+    end
+
+    print_ln("PASS: test_unresolved_label_fail_closed (unresolved label fails closed cleanly)")
+    out 1
+end.
+
+func test_multifunc_label_isolation() -> int:
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    let op_n = mc_opnd_none()
+    let nop_inst = mc_inst_new(MCOpcode.NOP, op_n, op_n, op_n, op_n, 0) as i64
+
+    # Function 1 uses label 1 at offset 0 and branches backward from >1 MiB
+    var insts1 = vec_new_rt()
+    insts1 = vec_push_rt(insts1, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), op_n, op_n, op_n, 0) as i64)
+    var i = 0
+    when i < 265000 loop
+        insts1 = vec_push_rt(insts1, nop_inst)
+        i = i + 1
+    end
+    insts1 = vec_push_rt(insts1, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(1), op_n, op_n, op_n, 0) as i64)
+    insts1 = vec_push_rt(insts1, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+    let f1 = mc_function_new("func_alpha", insts1, 1, 4)
+    mc_module_add_function(m, f1)
+
+    # Function 2 also uses label 1 locally (within imm19 range: 4 bytes away)
+    # Without per-function label isolation, func_beta's BEQ to label 1 or func_alpha's BEQ to label 1 would collide!
+    var insts2 = vec_new_rt()
+    insts2 = vec_push_rt(insts2, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(1), op_n, op_n, op_n, 0) as i64)
+    insts2 = vec_push_rt(insts2, nop_inst)
+    insts2 = vec_push_rt(insts2, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), op_n, op_n, op_n, 0) as i64)
+    insts2 = vec_push_rt(insts2, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+    let f2 = mc_function_new("func_beta", insts2, 1, 4)
+    mc_module_add_function(m, f2)
+    mc_module_set_entry(m, "func_beta")
+
+    if mc_arm64_relax_module(m) == 0 do
+        print_ln("FAIL: mc_arm64_relax_module failed in test_multifunc_label_isolation")
+        out 0
+    end
+
+    # func_beta's BEQ to its own local label 1 is only 4 bytes away and must NOT be relaxed
+    let insts2_after = mc_function_instructions(f2)
+    if vec_len_rt(insts2_after) != 4 do
+        print_ln("FAIL: func_beta local branch was erroneously relaxed due to cross-function label collision")
+        out 0
+    end
+
+    let em = mc_encode_module(m)
+    if (em as i64) == 0 do
+        print_ln("FAIL: mc_encode_module failed in test_multifunc_label_isolation")
+        out 0
+    end
+
+    print_ln("PASS: test_multifunc_label_isolation (per-function label resolution isolated cleanly)")
+    out 1
+end.
+
+func test_printer_parity_after_relaxation() -> int:
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var insts = vec_new_rt()
+    let op_n = mc_opnd_none()
+    let nop_inst = mc_inst_new(MCOpcode.NOP, op_n, op_n, op_n, op_n, 0) as i64
+
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(77), op_n, op_n, op_n, 0) as i64)
+    var i = 0
+    when i < 265000 loop
+        insts = vec_push_rt(insts, nop_inst)
+        i = i + 1
+    end
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(77), op_n, op_n, op_n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+
+    let f = mc_function_new("test_printer_kernel", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "test_printer_kernel")
+
+    if mc_arm64_relax_module(m) == 0 do
+        print_ln("FAIL: mc_arm64_relax_module failed in test_printer_parity_after_relaxation")
+        out 0
+    end
+
+    # Replace the 265,000 NOPs with 1 NOP after relaxation so print_mc_module executes quickly while printing the relaxed head
+    let relaxed_insts = mc_function_instructions(f)
+    var compact_insts = vec_new_rt()
+    compact_insts = vec_push_rt(compact_insts, vec_get_rt(relaxed_insts, 0))
+    compact_insts = vec_push_rt(compact_insts, vec_get_rt(relaxed_insts, 1))
+    compact_insts = vec_push_rt(compact_insts, vec_get_rt(relaxed_insts, 2))
+    compact_insts = vec_push_rt(compact_insts, nop_inst)
+    compact_insts = vec_push_rt(compact_insts, vec_get_rt(relaxed_insts, vec_len_rt(relaxed_insts) - 2))
+    compact_insts = vec_push_rt(compact_insts, vec_get_rt(relaxed_insts, vec_len_rt(relaxed_insts) - 1))
+    mc_function_set_instructions(f, compact_insts)
+
+    let asm_text = print_mc_module(m)
+    if rt_strlen(asm_text) == 0 do
+        print_ln("FAIL: print_mc_module returned empty output after relaxation")
+        out 0
+    end
+
+    print_ln("PASS: test_printer_parity_after_relaxation (print_mc_module serializes relaxed sequence cleanly)")
+    out 1
+end.
+
+func test_multiword_uoff_layout_relaxation() -> int:
+    let m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+    var insts = vec_new_rt()
+    let op_n = mc_opnd_none()
+
+    # 150,000 ARM64_LDR_UOFF instructions with uoff = -512:
+    # Naive 4-byte count = 600,000 bytes (< 1 MiB), but actual encoded size is 8 bytes each = 1,200,000 bytes (> 1 MiB).
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(55), op_n, op_n, op_n, 0) as i64)
+    let ldr_neg512 = mc_inst_new(MCOpcode.ARM64_LDR_UOFF, mc_opnd_reg(9), mc_opnd_mem(29, 0 - 512), op_n, op_n, 0) as i64
+    var i = 0
+    when i < 150000 loop
+        insts = vec_push_rt(insts, ldr_neg512)
+        i = i + 1
+    end
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(55), op_n, op_n, op_n, 0) as i64)
+    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.ARM64_RET, op_n, op_n, op_n, op_n, 0) as i64)
+
+    let f = mc_function_new("test_multiword_uoff_kernel", insts, 1, 4)
+    mc_module_add_function(m, f)
+    mc_module_set_entry(m, "test_multiword_uoff_kernel")
+
+    if mc_arm64_relax_module(m) == 0 do
+        print_ln("FAIL: mc_arm64_relax_module failed in test_multiword_uoff_layout_relaxation")
+        out 0
+    end
+
+    let em = mc_encode_module(m)
+    if (em as i64) == 0 do
+        print_ln("FAIL: mc_encode_module failed for multi-word uoff relaxed module")
+        out 0
+    end
+
+    print_ln("PASS: test_multiword_uoff_layout_relaxation (multi-word LDR_UOFF/STR_UOFF byte layout relaxed and encoded cleanly)")
+    out 1
+end.
+
+func test_scoped_label_key_case(other_label: int) -> int:
+    let
+        m = mc_module_new(TargetArch.ARM64, TargetOS.Darwin, TargetABI.AAPCS64, ObjectFormat.MachO, AsmDialect.DarwinAsm)
+        n = mc_opnd_none()
+        nop_inst = mc_inst_new(MCOpcode.NOP, n, n, n, n, 0) as i64
+
+    # A raw module label must never alias the second function's scoped label 1.
+    var first_insts = vec_new_rt()
+    first_insts = vec_push_rt(first_insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(other_label), n, n, n, 0) as i64)
+    first_insts = vec_push_rt(first_insts, mc_inst_new(MCOpcode.ARM64_RET, n, n, n, n, 0) as i64)
+    let first = mc_function_new("test_key_first", first_insts, 1, 4)
+    mc_module_add_function(m, first)
+
+    var branch_insts = vec_new_rt()
+    branch_insts = vec_push_rt(branch_insts, mc_inst_new(MCOpcode.ARM64_BEQ, mc_opnd_imm(1), n, n, n, 0) as i64)
+    var index = 0
+    when index < 265000 loop
+        branch_insts = vec_push_rt(branch_insts, nop_inst)
+        index = index + 1
+    end
+    branch_insts = vec_push_rt(branch_insts, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(1), n, n, n, 0) as i64)
+    branch_insts = vec_push_rt(branch_insts, mc_inst_new(MCOpcode.ARM64_RET, n, n, n, n, 0) as i64)
+    let branch_func = mc_function_new("test_key_branch", branch_insts, 1, 4)
+    mc_module_add_function(m, branch_func)
+    mc_module_set_entry(m, "test_key_first")
+
+    if mc_arm64_relax_module(m) == 0 do out 0 end
+    let head = vec_get_rt(mc_function_instructions(branch_func), 0) as MCInst
+    if mc_inst_opc(head) != MCOpcode.ARM64_BNE do
+        print_ln("FAIL: scoped label key collision hid a forward branch beyond imm19")
+        out 0
+    end
+    let encoded = mc_encode_module(m)
+    if (encoded as i64) == 0 do out 0 end
+    out 1
+end.
+
+func test_scoped_label_key_collision() -> int:
+    if test_scoped_label_key_case(42) == 0 do out 0 end
+    # (module scope 0, label 3) and (function scope 2, label 1) hash alike.
+    if test_scoped_label_key_case(3) == 0 do out 0 end
+    # The old packed key for (function 2, label 1) was 2 * 1000000000 + 1.
+    if test_scoped_label_key_case(2000000001) == 0 do out 0 end
+    print_ln("PASS: test_scoped_label_key_collision (module/scoped label identities stay disjoint)")
+    out 1
+end.
+
+func main:
+    if arg_count() == 3 do
+        let
+            prefix = get_arg(1) as int
+            case_text = get_arg(2) as int
+        var
+            case_id = 0
+            index = 0
+        when index < rt_strlen(case_text) loop
+            let digit = native_read_u8(case_text, index)
+            if digit < 48 || digit > 57 do sys_exit(1) end
+            case_id = case_id * 10 + digit - 48
+            index = index + 1
+        end
+        var ok = 0
+        if rt_streq(prefix, "--imm26") == 1 do
+            ok = test_full_imm26_layout(case_id)
+        eif case_id >= 130 do
+            ok = write_opcode_case(prefix, case_id - 130)
+        eif case_id >= 128 do
+            ok = write_provider_case(prefix, case_id - 128)
+        eif case_id >= 48 do
+            ok = write_memory_case(prefix, case_id - 48)
+        else
+            ok = write_runtime_case(prefix, case_id)
+        end
+        if ok == 0 do sys_exit(1) end
+        sys_exit(0)
+    end
+    print_ln("=== Starting ARM64 Branch Relaxation Tests ===")
+    let invalid_operand = mc_opnd_none()
+    let invalid_inst = mc_inst_new(999999, invalid_operand, invalid_operand, invalid_operand, invalid_operand, 0)
+    if print_mc_inst(invalid_inst, AsmDialect.DarwinAsm, bvec_new()) != 0 do
+        print_ln("FAIL: printer silently accepted an unknown opcode")
+        sys_exit(1)
+    end
+    if test_forward_relaxation() == 0 do
+        sys_exit(1)
+    end
+    if test_backward_relaxation() == 0 do
+        sys_exit(1)
+    end
+    if test_condition_inversions() == 0 do
+        sys_exit(1)
+    end
+    if test_cascade_expansion() == 0 do
+        sys_exit(1)
+    end
+    if test_relaxation_tracing() == 0 do
+        sys_exit(1)
+    end
+    if test_unresolved_label_fail_closed() == 0 do
+        sys_exit(1)
+    end
+    if test_multifunc_label_isolation() == 0 do
+        sys_exit(1)
+    end
+    if test_printer_parity_after_relaxation() == 0 do
+        sys_exit(1)
+    end
+    if test_multiword_uoff_layout_relaxation() == 0 do
+        sys_exit(1)
+    end
+    if test_scoped_label_key_collision() == 0 do
+        sys_exit(1)
+    end
+    if test_branch_fixup_boundaries() == 0 do sys_exit(1) end
+    if test_long_branch_fail_closed() == 0 do sys_exit(1) end
+    print_ln("=== ALL ARM64 Branch Relaxation Tests PASSED ===")
+end.

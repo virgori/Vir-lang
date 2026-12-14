@@ -1,0 +1,172 @@
+##
+ * PORTGAP-001 — Typed MPSC Port Executable Conformance:
+ *   - Copy & Move owned-graph payloads (entity + nested string)
+ *   - Pending recv wake across tasks on the same executor
+ *   - Bounded full-port cooperative send suspension (never blocks OS thread)
+ *   - Non-blocking trySend returning Full/Closed with payload ownership intact
+ *   - Unbounded dynamic growth beyond 64/1024 (1200 messages)
+ *   - Close drain & non-consuming selectTwoPorts
+ ##
+import createSerialExecutor, shutdownExecutor, runOnExecutor from async.executor
+import createPort, trySend, tryRecv, closePort, portLen, portIsClosed,
+    selectTwoPorts, SEND_OK, SEND_FULL, SEND_CLOSED, RECV_OK, RECV_CLOSED from sync.port
+
+entity Packet:
+    producer: int,
+    sequence: int,
+    label:    string
+end.
+
+port(cap: 2) boundedPipe: int
+port packetPipe: Packet
+
+var g_producer_done: int = 0
+var g_consumer_sum: int = 0
+
+async func boundedProducer() -> int:
+    # Capacity is 2: 3rd and 4th sends MUST cooperatively suspend until consumer drains!
+    send boundedPipe <- 10
+    send boundedPipe <- 20
+    send boundedPipe <- 30
+    send boundedPipe <- 40
+    g_producer_done = 1
+    out 4
+end.
+
+async func boundedConsumer() -> int:
+    # Start consumer BEFORE producer sends 3rd/4th, exercising both pending recv & full send wake!
+    var i = 0
+    var total = 0
+    when i < 4 loop
+        let v = recv boundedPipe
+        total = total + v
+        i = i + 1
+    end
+    g_consumer_sum = total
+    out total
+end.
+
+async func boundedRoot() -> int:
+    let c = task boundedConsumer()
+    await pass
+    let p = task boundedProducer()
+    let pn = wait p
+    let cn = wait c
+    out pn * 1000 + cn
+end.
+
+async func packetProducer(pid: int, count: int) -> int:
+    var i = 0
+    when i < count loop
+        let pkt = Packet(producer: pid, sequence: i + 1, label: "owned-graph-payload")
+        send packetPipe <- pkt
+        i = i + 1
+        await pass
+    end
+    out count
+end.
+
+async func packetConsumer(total: int) -> int:
+    var last1 = 0
+    var last2 = 0
+    var seqSum = 0
+    var i = 0
+    when i < total loop
+        let pkt = recv packetPipe
+        # Verify per-producer FIFO ordering AND intact nested owned string!
+        if pkt.producer == 1 do
+            if pkt.sequence != last1 + 1 do out -10 end
+            last1 = pkt.sequence
+        eif pkt.producer == 2 do
+            if pkt.sequence != last2 + 1 do out -11 end
+            last2 = pkt.sequence
+        else
+            out -12
+        end
+        if str_len(pkt.label) != 19 do out -13 end
+        seqSum = seqSum + pkt.sequence
+        i = i + 1
+    end
+    out seqSum
+end.
+
+async func mpscMoveRoot() -> int:
+    let p1 = task packetProducer(1, 5)
+    let p2 = task packetProducer(2, 5)
+    let c = task packetConsumer(10)
+    let _r1 = wait p1
+    let _r2 = wait p2
+    out wait c
+end.
+
+func main() -> int:
+    let exec = createSerialExecutor()
+
+    # 1. Bounded cooperative send backpressure + pending recv wake on single OS thread
+    g_producer_done = 0
+    g_consumer_sum = 0
+    let br = runOnExecutor(exec, boundedRoot())
+    if br != 4100 do out 10 end
+    if g_producer_done != 1 || g_consumer_sum != 100 do out 11 end
+
+    # 2. Typed MPSC Move owned-graph payload with per-producer FIFO
+    let mr = runOnExecutor(exec, mpscMoveRoot())
+    # Two producers sending 1..5 each => 2 * 15 = 30
+    if mr != 30 do out 12 end
+
+    # 3. Non-blocking trySend: Full & Closed preserve payload ownership
+    let bp = createPort(2)
+    let o1 = trySend(bp, 101)
+    let o2 = trySend(bp, 202)
+    let o3 = trySend(bp, 303)
+    if o1.status != SEND_OK || o2.status != SEND_OK do out 13 end
+    if o3.status != SEND_FULL || o3.payload != 303 do out 14 end
+    closePort(bp)
+    if not portIsClosed(bp) do out 15 end
+    let o4 = trySend(bp, 404)
+    if o4.status != SEND_CLOSED || o4.payload != 404 do out 16 end
+    # Close drains already-committed buffered items FIFO, then returns RECV_CLOSED
+    let d1 = tryRecv(bp)
+    let d2 = tryRecv(bp)
+    let d3 = tryRecv(bp)
+    if d1.status != RECV_OK || d1.payload != 101 do out 17 end
+    if d2.status != RECV_OK || d2.payload != 202 do out 18 end
+    if d3.status != RECV_CLOSED do out 19 end
+
+    # 4. Unbounded port dynamic growth beyond 64/1024 (1200 messages)
+    let up = createPort(0)
+    var k = 0
+    when k < 1200 loop
+        let res = trySend(up, k + 1)
+        if res.status != SEND_OK do out 20 end
+        k = k + 1
+    end
+    if portLen(up) != 1200 do out 21 end
+    var drainSum = 0
+    k = 0
+    when k < 1200 loop
+        let r = tryRecv(up)
+        if r.status != RECV_OK || r.payload != k + 1 do out 22 end
+        drainSum = drainSum + r.payload
+        k = k + 1
+    end
+    if drainSum != 720600 do out 23 end
+    closePort(up)
+
+    # 5. Non-consuming selectTwoPorts: loser retains its committed message!
+    let pA = createPort(4)
+    let pB = createPort(4)
+    trySend(pA, 555)
+    trySend(pB, 666)
+    let (arm, st, val) = selectTwoPorts(pA, pB)
+    if arm != 1 || st != RECV_OK || val != 555 do out 24 end
+    if portLen(pB) != 1 do out 25 end
+    let rB = tryRecv(pB)
+    if rB.status != RECV_OK || rB.payload != 666 do out 26 end
+    closePort(pA)
+    closePort(pB)
+
+    shutdownExecutor(exec)
+    print(2301)
+    out 0
+end.

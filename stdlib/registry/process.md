@@ -8,7 +8,7 @@ source:
   - name: env
     path: vir/env.vri
     notes: exit/abort migrate from env public surface
-status: closed
+status: draft
 notes: >-
   Design closed P1–P6. Flat process.*; exit/abort here not env. shell deferred.
   Output stdout/stderr = Buffer. Result of (T); Child pipes = Reader/Writer.

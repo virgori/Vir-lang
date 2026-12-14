@@ -5,15 +5,13 @@
  ##
 
 include types
-include string
-import str_new, str_from_bytes, str_concat, str_to_upper, str_join from string
-include vec
-import Vec, vec_new, vec_push, vec_len, vec_get, vec_set from vec
-include result
+import alloc, free from alloc
+import str_new, str_from_bytes, str_to_upper from string.legacy
+import StringBuilder, sb_new, sb_append, sb_append_byte, sb_build, sb_free from builder
+import Vec, vec_new, vec_push, vec_len, vec_get, vec_set, vec_free from vec
 import Result, Success, Failure from result
-include format
-import format from format
-include stdio
+import FormatNamespace, format from format
+import panic_msg from error
 import print, println from stdio
 
 enum FmtArgTag:
@@ -24,16 +22,16 @@ enum FmtArgTag:
 end.
 
 entity FmtArg:
-    tag:     FmtArgTag,
-        int_val: int,
-        flt_val: float,
-        str_val: string,
-        bool_val: bool
+    tag:      FmtArgTag,
+    int_val:  int,
+    flt_val:  float,
+    str_val:  string,
+    bool_val: bool
 end.
 
 func _cstrLen(data: int) -> int:
     if data == 0 do out 0 end
-    n = 0
+    var n = 0
     when native_read_u8(data, n) != 0 loop
         n = n + 1
     end
@@ -49,165 +47,278 @@ func _cstrSlice(data: int, start: int, stop: int) -> string:
     out str_from_bytes((data + start) as ptr, stop - start)
 end.
 
-func _fmtErr(msg: string):
-    out Failure(msg)
+func _sbAppendAddr(ref sb: StringBuilder, addr: int):
+    let n = _cstrLen(addr)
+    var i = 0
+    when i < n loop
+        sb_append_byte(sb, native_read_u8(addr, i))
+        i = i + 1
+    end
 end.
 
-func _fmtApplySpec(arg: FmtArg, spec: string) -> string:
-    tag = arg.tag
-    iv = arg.int_val
-    fv = arg.flt_val
-    sv = arg.str_val
-    bv = arg.bool_val
-    sp = (spec as ptr) as int
-    slen = _cstrLen(sp)
+func _sbAppendRange(ref sb: StringBuilder, addr: int, start: int, stop: int):
+    var i = start
+    when i < stop loop
+        sb_append_byte(sb, native_read_u8(addr, i))
+        i = i + 1
+    end
+end.
+
+func _fmtPackArg(a: FmtArg) -> int:
+    # Pack FmtArg into a 24-byte heap slot: [0]=tag, [8]=int_val/bool, [16]=str_addr
+    let slot = alloc(24)
+    let tagInt = a.tag as int
+    native_write_i64(slot as int, 0, tagInt)
+    if tagInt == 4 do
+        var bv = 0
+        if a.bool_val do bv = 1 end
+        native_write_i64(slot as int, 8, bv)
+        native_write_i64(slot as int, 16, 0)
+    eif tagInt == 2 do
+        native_write_i64(slot as int, 8, 0)
+        let fstr = format.floatFixed(a.flt_val, 6)
+        native_write_i64(slot as int, 16, (fstr as ptr) as int)
+    else
+        native_write_i64(slot as int, 8, a.int_val)
+        native_write_i64(slot as int, 16, (a.str_val as ptr) as int)
+    end
+    out slot as int
+end.
+
+func _fmtApplyPackedSpec(slotAddr: int, spec: string) -> string:
+    let
+        tag = native_read_i64(slotAddr, 0)
+        iv = native_read_i64(slotAddr, 8)
+        strAddr = native_read_i64(slotAddr, 16)
+        bv = iv != 0
+        sp = (spec as ptr) as int
+        slen = _cstrLen(sp)
     if slen == 0 do
         if tag == 1 do out format.int(iv) end
-        if tag == 2 do out format.floatFixed(fv, 6) end
-        if tag == 3 do out sv end
+        if tag == 2 do out _cstrSlice(strAddr, 0, _cstrLen(strAddr)) end
+        if tag == 3 do out _cstrSlice(strAddr, 0, _cstrLen(strAddr)) end
         if tag == 4 do out format.bool(bv) end
         out str_new("?")
     end
-    fmt_char = _cstrAt(sp, slen - 1)
+    let fmt_char = _cstrAt(sp, slen - 1)
     if fmt_char == 0x64 do out format.int(iv) end
     if fmt_char == 0x78 do out format.intRadix(iv, 16) end
     if fmt_char == 0x58 do out str_to_upper(format.intRadix(iv, 16)) end
     if fmt_char == 0x62 do out format.intRadix(iv, 2) end
     if fmt_char == 0x6F do out format.intRadix(iv, 8) end
-    if fmt_char == 0x66 do out format.floatFixed(fv, 6) end
-    if fmt_char == 0x73 do out sv end
+    if fmt_char == 0x66 do out _cstrSlice(strAddr, 0, _cstrLen(strAddr)) end
+    if fmt_char == 0x73 do out _cstrSlice(strAddr, 0, _cstrLen(strAddr)) end
     out str_new("?")
 end.
 
-func _fmtRender(template: string, args: Vec of (FmtArg)):
-    tpl = (template as ptr) as int
-    tlen = _cstrLen(tpl)
-    alen = vec_len of (FmtArg)(args)
-    used = vec_new of (int)()
-    k = 0
-    when k < alen loop
-        used = vec_push of (int)(used, 0)
-        k = k + 1
+func _fmtRenderRaw(template: string, slots: ptr, alen: int) -> Result of (string, string):
+    let
+        tpl = (template as ptr) as int
+        tlen = _cstrLen(tpl)
+    var usedBuf: ptr = null
+    if alen > 0 do
+        usedBuf = alloc(alen * 8)
+        var k = 0
+        when k < alen loop
+            native_write_i64(usedBuf as int, k * 8, 0)
+            k = k + 1
+        end
     end
-    max_idx = -1
-    parts = vec_new of (string)()
-    run_start = 0
-    i = 0
+
+    var
+        max_idx = 0 - 1
+        sb = sb_new()
+        run_start = 0
+        i = 0
+
     when i < tlen loop
-        c = _cstrAt(tpl, i)
+        let c = _cstrAt(tpl, i)
         if c != 0x24 do
             i = i + 1
             skip
         end
         if i > run_start do
-            parts = vec_push of (string)(parts, _cstrSlice(tpl, run_start, i))
+            _sbAppendRange(sb, tpl, run_start, i)
         end
         if i + 1 < tlen do
             if _cstrAt(tpl, i + 1) == 0x24 do
-                parts = vec_push of (string)(parts, str_new("$"))
+                sb_append_byte(sb, 0x24)
                 i = i + 2
                 run_start = i
                 skip
             end
         end
         i = i + 1
-        if i >= tlen do out _fmtErr(str_new("invalid placeholder syntax")) end
-        spec = str_new("")
-        idx = 0
+        if i >= tlen do
+            sb_free(sb)
+            if usedBuf != null do free(usedBuf) end
+            out Failure(str_new("invalid placeholder syntax"))
+        end
+        var
+            spec = str_new("")
+            idx = 0
         if _cstrAt(tpl, i) == 0x28 do
             i = i + 1
-            idx = 0
-            started = false
+            var started = false
             when i < tlen loop
-                ch = _cstrAt(tpl, i)
-                if ch == 0x3A do skip end
-                if ch < 48 or ch > 57 do out _fmtErr(str_new("invalid placeholder syntax")) end
+                let ch = _cstrAt(tpl, i)
+                if ch == 0x3A do break end
+                if ch < 48 || ch > 57 do
+                    sb_free(sb)
+                    if usedBuf != null do free(usedBuf) end
+                    out Failure(str_new("invalid placeholder syntax"))
+                end
                 idx = idx * 10 + (ch - 48)
                 started = true
                 i = i + 1
             end
-            if started == false do out _fmtErr(str_new("invalid placeholder syntax")) end
-            if i >= tlen or _cstrAt(tpl, i) != 0x3A do out _fmtErr(str_new("invalid placeholder syntax")) end
+            if !started || i >= tlen || _cstrAt(tpl, i) != 0x3A do
+                sb_free(sb)
+                if usedBuf != null do free(usedBuf) end
+                out Failure(str_new("invalid placeholder syntax"))
+            end
             i = i + 1
-            spec_start = i
-            found_rparen = false
+            let spec_start = i
+            var found_rparen = false
             when i < tlen loop
                 if _cstrAt(tpl, i) == 0x29 do
                     spec = _cstrSlice(tpl, spec_start, i)
                     i = i + 1
                     found_rparen = true
-                    skip
+                    break
                 end
                 i = i + 1
             end
-            if found_rparen == false do out _fmtErr(str_new("invalid placeholder syntax")) end
+            if !found_rparen do
+                sb_free(sb)
+                if usedBuf != null do free(usedBuf) end
+                out Failure(str_new("invalid placeholder syntax"))
+            end
         else
-            idx = 0
-            started = false
+            var started = false
             when i < tlen loop
-                ch = _cstrAt(tpl, i)
-                if ch < 48 or ch > 57 do skip end
+                let ch = _cstrAt(tpl, i)
+                if ch < 48 || ch > 57 do break end
                 idx = idx * 10 + (ch - 48)
                 started = true
                 i = i + 1
             end
-            if started == false do out _fmtErr(str_new("invalid placeholder syntax")) end
+            if !started do
+                sb_free(sb)
+                if usedBuf != null do free(usedBuf) end
+                out Failure(str_new("invalid placeholder syntax"))
+            end
         end
-        if idx >= alen do out _fmtErr(str_new("missing format argument")) end
-        vec_set of (int)(used, idx, 1)
+        if idx >= alen do
+            sb_free(sb)
+            if usedBuf != null do free(usedBuf) end
+            out Failure(str_new("missing format argument"))
+        end
+        native_write_i64(usedBuf as int, idx * 8, 1)
         if idx > max_idx do max_idx = idx end
-        arg = vec_get of (FmtArg)(args, idx)
-        piece = _fmtApplySpec(arg, spec)
-        parts = vec_push of (string)(parts, piece)
+        let slotAddr = native_read_i64(slots as int, idx * 8)
+        let piece = _fmtApplyPackedSpec(slotAddr, spec)
+        _sbAppendAddr(sb, (piece as ptr) as int)
         run_start = i
     end
+
     if run_start < tlen do
-        parts = vec_push of (string)(parts, _cstrSlice(tpl, run_start, tlen))
+        _sbAppendRange(sb, tpl, run_start, tlen)
     end
     if max_idx < 0 do
-        if alen != 0 do out _fmtErr(str_new("extra format argument")) end
-        out Success(str_join(parts, str_new("")))
+        if alen != 0 do
+            sb_free(sb)
+            if usedBuf != null do free(usedBuf) end
+            out Failure(str_new("extra format argument"))
+        end
+        let outStr = sb_build(sb)
+        sb_free(sb)
+        if usedBuf != null do free(usedBuf) end
+        out Success(outStr)
     end
-    if alen != max_idx + 1 do out _fmtErr(str_new("extra format argument")) end
-    u = 0
+    if alen != max_idx + 1 do
+        sb_free(sb)
+        if usedBuf != null do free(usedBuf) end
+        out Failure(str_new("extra format argument"))
+    end
+    var u = 0
     when u <= max_idx loop
-        if vec_get of (int)(used, u) == 0 do out _fmtErr(str_new("extra format argument")) end
+        if native_read_i64(usedBuf as int, u * 8) == 0 do
+            sb_free(sb)
+            if usedBuf != null do free(usedBuf) end
+            out Failure(str_new("extra format argument"))
+        end
         u = u + 1
     end
-    out Success(str_join(parts, str_new("")))
+    let outStr = sb_build(sb)
+    sb_free(sb)
+    if usedBuf != null do free(usedBuf) end
+    out Success(outStr)
 end.
 
-func fmt_must(template: string, args: Vec of (FmtArg)) -> string:
-    r = _fmtRender(template, args)
+func _fmtRender(template: string, ref args: Vec) -> Result of (string, string):
+    let alen = vec_len(args)
+    var slots: ptr = null
+    if alen > 0 do
+        slots = alloc(alen * 8)
+        var i = 0
+        when i < alen loop
+            native_write_i64(slots as int, i * 8, vec_get(args, i))
+            i = i + 1
+        end
+    end
+    let res = _fmtRenderRaw(template, slots, alen)
+    if slots != null do free(slots) end
+    out res
+end.
+
+func _fmtMustRaw(template: string, slots: ptr, alen: int) -> string:
+    let r = _fmtRenderRaw(template, slots, alen)
+    var i = 0
+    when i < alen loop
+        let slot = native_read_i64(slots as int, i * 8)
+        if slot != 0 do free(slot as ptr) end
+        i = i + 1
+    end
+    if slots != null do free(slots) end
     case r
         Success(s): out s
-        Failure(_): panic("fmt: format error")
+        Failure(_): panic_msg("fmt: format error")
     end
-    panic("fmt: unreachable result variant")
+    out str_new("")
+end.
+
+func fmt_must(template: string, ref args: Vec) -> string:
+    let r = _fmtRender(template, args)
+    case r
+        Success(s): out s
+        Failure(_): panic_msg("fmt: format error")
+    end
+    out str_new("")
 end.
 
 entity FmtNamespace:
     method int(n: int) -> FmtArg:
-        out FmtArg ( tag: 1, int_val: n, flt_val: 0.0, str_val: str_new(""), bool_val: false )
+        out FmtArg(tag: FmtArgTag.FmtTagInt, int_val: n, flt_val: 0.0, str_val: str_new(""), bool_val: false)
     end
 
     method str(s: string) -> FmtArg:
-        out FmtArg ( tag: 3, int_val: 0, flt_val: 0.0, str_val: s, bool_val: false )
+        out FmtArg(tag: FmtArgTag.FmtTagStr, int_val: 0, flt_val: 0.0, str_val: s, bool_val: false)
     end
 
     method bool(value: bool) -> FmtArg:
-        out FmtArg ( tag: 4, int_val: 0, flt_val: 0.0, str_val: str_new(""), bool_val: value )
+        out FmtArg(tag: FmtArgTag.FmtTagBool, int_val: 0, flt_val: 0.0, str_val: str_new(""), bool_val: value)
     end
 
-    method format(template: string, args: Vec of (FmtArg)):
+    method format(template: string, ref args: Vec) -> Result of (string, string):
         out _fmtRender(template, args)
     end
 
-    method printf(template: string, args: Vec of (FmtArg)):
+    method printf(template: string, ref args: Vec):
         print(fmt_must(template, args))
     end
 
-    method printfln(template: string, args: Vec of (FmtArg)):
+    method printfln(template: string, ref args: Vec):
         println(fmt_must(template, args))
     end
 end.
@@ -215,33 +326,33 @@ end.
 var fmt: FmtNamespace
 
 func fmt_must1(template: string, a: FmtArg) -> string:
-    args = vec_new of (FmtArg)()
-    args = vec_push of (FmtArg)(args, a)
-    out fmt_must(template, args)
+    let slots = alloc(8)
+    native_write_i64(slots as int, 0, _fmtPackArg(a))
+    out _fmtMustRaw(template, slots, 1)
 end.
 
 func fmt_must2(template: string, a: FmtArg, b: FmtArg) -> string:
-    args = vec_new of (FmtArg)()
-    args = vec_push of (FmtArg)(args, a)
-    args = vec_push of (FmtArg)(args, b)
-    out fmt_must(template, args)
+    let slots = alloc(16)
+    native_write_i64(slots as int, 0, _fmtPackArg(a))
+    native_write_i64(slots as int, 8, _fmtPackArg(b))
+    out _fmtMustRaw(template, slots, 2)
 end.
 
 func fmt_must3(template: string, a: FmtArg, b: FmtArg, c: FmtArg) -> string:
-    args = vec_new of (FmtArg)()
-    args = vec_push of (FmtArg)(args, a)
-    args = vec_push of (FmtArg)(args, b)
-    args = vec_push of (FmtArg)(args, c)
-    out fmt_must(template, args)
+    let slots = alloc(24)
+    native_write_i64(slots as int, 0, _fmtPackArg(a))
+    native_write_i64(slots as int, 8, _fmtPackArg(b))
+    native_write_i64(slots as int, 16, _fmtPackArg(c))
+    out _fmtMustRaw(template, slots, 3)
 end.
 
 func fmt_must4(template: string, a: FmtArg, b: FmtArg, c: FmtArg, d: FmtArg) -> string:
-    args = vec_new of (FmtArg)()
-    args = vec_push of (FmtArg)(args, a)
-    args = vec_push of (FmtArg)(args, b)
-    args = vec_push of (FmtArg)(args, c)
-    args = vec_push of (FmtArg)(args, d)
-    out fmt_must(template, args)
+    let slots = alloc(32)
+    native_write_i64(slots as int, 0, _fmtPackArg(a))
+    native_write_i64(slots as int, 8, _fmtPackArg(b))
+    native_write_i64(slots as int, 16, _fmtPackArg(c))
+    native_write_i64(slots as int, 24, _fmtPackArg(d))
+    out _fmtMustRaw(template, slots, 4)
 end.
 
 export FmtNamespace, fmt, fmt_must, fmt_must1, fmt_must2, fmt_must3, fmt_must4, FmtArg, FmtArgTag

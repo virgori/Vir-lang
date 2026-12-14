@@ -1,0 +1,821 @@
+# Typed scalar evaluation. Unsupported coercions/operators return an error,
+# never a guessed SQLite result. Traversal uses a growable explicit stack.
+include types
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import str_from_bytes, str_free, str_byte_len, i64_to_str from string.legacy
+import sql
+import SqlValue, sqlPayload, sqlCloneValue, sqlReleaseValue, sqlReleaseParameters from sql.core
+import SqlAst, sqlTokenSlot, sqlSpanEqual from sql.syntax
+import Slice from slice
+import SqRecord from sqlite.btree
+import SqContext, sqFail from sqlite.codec
+import SqTable, sqTokenName, sqTokenIs, sqFindColumn, sqResolveColumn from sqlite.model
+import SqNumeric, sqParseNumeric, sqRealText, sqTruth, sqCoerceNumeric, sqNumericInt, sqNumericReal, sqRealValue, sqValueText from sqlite.numeric
+import sqCompare from sqlite.compare
+import sqScalarId, sqCallCount, sqScalarCheck, sqScalar, sqHexDigit, sqScalarAppend from sqlite.scalar
+
+func sqIntegerLiteral(ref context: SqContext, ref tree: SqlAst, token: int) -> SqlValue:
+    let source = (tree.source as ptr) as int; start = tree.tokenStart(token); finish = tree.tokenEnd(token)
+    var parsed: SqNumeric = sqParseNumeric(source + start, finish - start, false, false, false)
+    if !parsed.valid do sqFail(context, 1, start, "invalid SQLite numeric literal") end
+    out parsed.value
+end.
+
+func sqStringLiteral(ref context: SqContext, ref tree: SqlAst, token: int) -> SqlValue:
+    let source = (tree.source as ptr) as int; start = tree.tokenStart(token); finish = tree.tokenEnd(token)
+    var bytes = buffer_new(64); position = start + 1
+    when position < finish - 1 loop
+        let byte = native_read_u8(source, position)
+        if bytes.len >= context.maximumValueBytes do buffer_free(bytes); sqFail(context, 18, start, "configured SQLite value byte budget exceeded"); out sql.null() end
+        buffer_push(bytes, byte)
+        if byte == 39 do position = position + 1 end
+        position = position + 1
+    end
+    let text = (str_from_bytes(bytes.data, bytes.len) as ptr) as int
+    let value = sql.text(text as string)
+    str_free(text as string); buffer_free(bytes)
+    out value
+end.
+
+func sqAtom -> SqlValue:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; columns: Buffer
+    in tableAddress: int; node: int; rowid: int
+    let token = tree.nodeToken(node); kind = tree.tokenKind(token) as int
+    if kind == 5 do
+        let index = sqlTokenSlot(tree, token, 3) - 1
+        if index < 0 || index >= bindings.len / 8 do sqFail(context, 25, tree.nodeStart(node), "SQLite parameter index out of range"); out sql.null() end
+        var value = SqlValue(storage: sqlCloneValue(native_read_i64(bindings.data, index * 8)))
+        sqApplyAffinity(context, value.storage, 4)
+        out value
+    end
+    if kind == 4 do out sqIntegerLiteral(context, tree, token) end
+    if kind == 3 do out sqStringLiteral(context, tree, token) end
+    if kind == 1 do
+        if sqTokenIs(tree, token, "NULL") do out sql.null() end
+        if sqTokenIs(tree, token, "TRUE") do out sql.integer(1) end
+        if sqTokenIs(tree, token, "FALSE") do out sql.integer(0) end
+    end
+    if tableAddress == 0 do sqFail(context, 1, tree.nodeStart(node), "column expression requires a table"); out sql.null() end
+    var table = tableAddress as SqTable
+    let index = sqResolveColumn(tree, tableAddress, node)
+    if index == -2 do sqFail(context, 1, tree.nodeStart(node), "ambiguous SQLite column name"); out sql.null() end
+    if index >= 0 do
+        if index == table.primaryColumn do out sql.integer(rowid) end
+        if index >= columns.len / 8 do sqFail(context, 11, 0, "SQLite row is missing a column"); out sql.null() end
+        out SqlValue(storage: sqlCloneValue(native_read_i64(columns.data, index * 8)))
+    end
+    let rowidName = sqTokenIs(tree, token, "rowid") || sqTokenIs(tree, token, "_rowid_") || sqTokenIs(tree, token, "oid")
+    if rowidName & table.rootPage >= 0 do out sql.integer(rowid) end
+    sqFail(context, 1, tree.nodeStart(node), "unknown SQLite column")
+    out sql.null()
+end.
+
+
+
+func sqLogicalValue(value: int) -> SqlValue:
+    if value < 0 do out sql.null() end
+    out sql.integer(value)
+end.
+
+func sqApplyAffinity(ref context: SqContext, address: int, affinity: int):
+    let item = sqlPayload(address)
+    if item.tag == 5 do item.tag = 1 end
+    if item.tag == 2 & item.fractional != item.fractional do item.tag = 0 end
+    if affinity == 1 || affinity == 2 do
+        if item.tag == 3 do sqCoerceNumeric(address, false) end
+        if affinity == 2 & item.tag == 1 do item.fractional = item.integral as float; item.tag = 2
+        eif affinity == 1 & item.tag == 2 & item.fractional >= -9223372036854775808.0 & item.fractional < 9223372036854775808.0 do
+            let whole = item.fractional as int
+            if (whole as float) == item.fractional do item.integral = whole; item.tag = 1 end
+        end
+    eif affinity == 3 do
+        if item.tag == 1 do
+            str_free(((item.content as ptr) as int) as string)
+            item.content = i64_to_str(item.integral); item.tag = 3
+        eif item.tag == 2 do
+            let text = (sqRealText(address) as ptr) as int
+            str_free(((item.content as ptr) as int) as string)
+            item.content = text as string; item.tag = 3
+        end
+    end
+end.
+
+
+
+
+
+
+func sqArithmetic -> SqlValue:
+    ref context: SqContext; tree: SqlAst
+    in token: int; first: int; second: int
+    let left = sqlPayload(first); right = sqlPayload(second)
+    if left.tag == 0 || right.tag == 0 do out sql.null() end
+    sqCoerceNumeric(first, true); sqCoerceNumeric(second, true)
+    let integer = left.tag == 1 & right.tag == 1
+        a = left.integral; b = right.integral
+        minimum = -9223372036854775807 - 1; maximum = 9223372036854775807
+    if sqTokenIs(tree, token, "%") do
+        let x = sqNumericInt(first); y = sqNumericInt(second)
+        if y == 0 do out sql.null() end
+        var remainder = 0
+        if !(x == minimum & y == -1) do remainder = x mod y end
+        if integer do out sql.integer(remainder) end
+        out sqRealValue(remainder as float)
+    end
+    var overflow = false
+    if integer do
+        if sqTokenIs(tree, token, "+") do
+            overflow = (b > 0 & a > maximum - b) || (b < 0 & a < minimum - b)
+            if !overflow do out sql.integer(a + b) end
+        eif sqTokenIs(tree, token, "-") do
+            overflow = (b < 0 & a > maximum + b) || (b > 0 & a < minimum + b)
+            if !overflow do out sql.integer(a - b) end
+        eif sqTokenIs(tree, token, "*") do
+            if a > 0 & b > 0 do overflow = a > maximum / b
+            eif a > 0 & b < 0 do overflow = b < minimum / a
+            eif a < 0 & b > 0 do overflow = a < minimum / b
+            eif a < 0 & b < 0 do overflow = a < maximum / b end
+            if !overflow do out sql.integer(a * b) end
+        else
+            if b == 0 do out sql.null() end
+            overflow = a == minimum & b == -1
+            if !overflow do out sql.integer(a / b) end
+        end
+    end
+    let x = sqNumericReal(first); y = sqNumericReal(second)
+    if sqTokenIs(tree, token, "+") do out sqRealValue(x + y) end
+    if sqTokenIs(tree, token, "-") do out sqRealValue(x - y) end
+    if sqTokenIs(tree, token, "*") do out sqRealValue(x * y) end
+    if y == 0.0 do out sql.null() end
+    out sqRealValue(x / y)
+end.
+
+func sqExpressionAffinity(ref tree: SqlAst, tableAddress: int, node: int) -> int:
+    var current = node
+    when (tree.nodeKind(current) as int) == 14 loop current = tree.nodeLeft(current) end
+    if (tree.nodeKind(current) as int) == 21 do
+        let affinity = sqCastAffinity(tree, tree.nodeRight(current))
+        if affinity == 5 do out 1 end
+        out affinity
+    end
+    if tableAddress == 0 do out 0 end
+    if (tree.nodeKind(current) as int) != 10 do out 0 end
+    let token = tree.nodeToken(current); kind = tree.tokenKind(token) as int
+    if kind != 1 & kind != 2 do out 0 end
+    var table = tableAddress as SqTable
+    let column = sqResolveColumn(tree, tableAddress, current)
+    if column >= 0 do out native_read_i64(table.columns.data, column * 24 + 8) end
+    if sqTokenIs(tree, token, "rowid") || sqTokenIs(tree, token, "_rowid_") || sqTokenIs(tree, token, "oid") do out 1 end
+    out 0
+end.
+
+func sqCastAffinity(ref tree: SqlAst, typeNode: int) -> int:
+    let source = (tree.source as ptr) as int; start = tree.nodeStart(typeNode); size = tree.nodeEnd(typeNode) - start
+    var index = 0; textual = false; blob = false; real = false
+    when index < size loop
+        if index + 3 <= size do
+            if sqlSpanEqual(source, start + index, 3, "INT", true) do out 1 end
+        end
+        if index + 4 <= size do
+            if sqlSpanEqual(source, start + index, 4, "CHAR", true) || sqlSpanEqual(source, start + index, 4, "TEXT", true) || sqlSpanEqual(source, start + index, 4, "CLOB", true) do textual = true end
+            if sqlSpanEqual(source, start + index, 4, "BLOB", true) do blob = true end
+            if sqlSpanEqual(source, start + index, 4, "REAL", true) || sqlSpanEqual(source, start + index, 4, "FLOA", true) || sqlSpanEqual(source, start + index, 4, "DOUB", true) do real = true end
+        end
+        index = index + 1
+    end
+    if textual do out 3 end
+    if blob do out 4 end
+    if real do out 2 end
+    out 5
+end.
+
+func sqCastInteger(address: int) -> int:
+    let item = sqlPayload(address)
+    if item.tag != 3 & item.tag != 4 do out sqNumericInt(address) end
+    let source = (item.content as ptr) as int; size = str_byte_len(source as string)
+    var position = 0; negative = false; magnitude = 0
+    when position < size loop
+        let byte = native_read_u8(source, position)
+        if byte != 32 & (byte < 9 || byte > 13) do break end
+        position = position + 1
+    end
+    if position < size do
+        let byte = native_read_u8(source, position)
+        if byte == 45 || byte == 43 do negative = byte == 45; position = position + 1 end
+    end
+    # Accumulate negatively to represent INT64_MIN without an unsigned cast.
+    var limit = -9223372036854775807
+    if negative do limit = limit - 1 end
+    when position < size loop
+        let byte = native_read_u8(source, position)
+        if byte < 48 || byte > 57 do break end
+        let digit = byte - 48
+        if magnitude < limit / 10 || magnitude == limit / 10 & digit > -(limit mod 10) do
+            if negative do out -9223372036854775807 - 1 end
+            out 9223372036854775807
+        end
+        magnitude = magnitude * 10 - digit; position = position + 1
+    end
+    if negative do out magnitude end
+    out -magnitude
+end.
+
+func sqCast(ref tree: SqlAst, node: int, address: int) -> SqlValue:
+    let item = sqlPayload(address); affinity = sqCastAffinity(tree, tree.nodeRight(node))
+    if item.tag == 0 do out sql.null() end
+    if affinity == 3 || affinity == 4 do
+        let text = (sqValueText(address) as ptr) as int
+        var value = sql.null()
+        value.free()
+        if affinity == 3 do value = sql.text(text as string)
+        else value = sql.blob(Slice(data: text as ptr, len: str_byte_len(text as string))) end
+        str_free(text as string); out value
+    end
+    # NUMERIC uses the numeric conversion, whereas an INTEGER cast ignores
+    # exponent suffixes in TEXT and saturates at the signed 64-bit endpoints.
+    if affinity == 1 do out sql.integer(sqCastInteger(address)) end
+    if affinity == 5 & (item.tag == 1 || item.tag == 2) do out SqlValue(storage: sqlCloneValue(address)) end
+    sqCoerceNumeric(address, true)
+    if affinity == 2 do out sqRealValue(sqNumericReal(address)) end
+    if item.tag == 2 & item.fractional >= -2251799813685248.0 & item.fractional < 2251799813685248.0 do
+        let whole = item.fractional as int
+        if whole as float == item.fractional do out sql.integer(whole) end
+    end
+    out SqlValue(storage: sqlCloneValue(address))
+end.
+
+func sqBinary -> SqlValue:
+    ref context: SqContext; tree: SqlAst
+    in token: int; first: int; second: int
+    let left = sqlPayload(first); right = sqlPayload(second)
+    if sqTokenIs(tree, token, "LIKE") || sqTokenIs(tree, token, "GLOB") || (sqTokenIs(tree, token, "NOT") & (sqTokenIs(tree, token + 1, "LIKE") || sqTokenIs(tree, token + 1, "GLOB"))) do
+        var arguments = buffer_new(16); functionId = 23
+        if sqTokenIs(tree, token, "GLOB") || sqTokenIs(tree, token + 1, "GLOB") do functionId = 24 end
+        buffer_push_u64(arguments, second); buffer_push_u64(arguments, first)
+        let value = sqScalar(context, arguments, functionId)
+        buffer_free(arguments)
+        let result = sqlPayload(value.storage)
+        if sqTokenIs(tree, token, "NOT") & result.tag != 0 do result.integral = 1 - result.integral end
+        out value
+    end
+    if sqTokenIs(tree, token, "&") || sqTokenIs(tree, token, "|") || sqTokenIs(tree, token, "<<") || sqTokenIs(tree, token, ">>") do
+        if left.tag == 0 || right.tag == 0 do out sql.null() end
+        sqCoerceNumeric(first, true); sqCoerceNumeric(second, true)
+        let a = sqNumericInt(first); b = sqNumericInt(second)
+        if sqTokenIs(tree, token, "&") do out sql.integer(a and b) end
+        if sqTokenIs(tree, token, "|") do out sql.integer(a or b) end
+        var shift = b; rightward = sqTokenIs(tree, token, ">>")
+        if shift < 0 do
+            rightward = !rightward
+            if shift == -9223372036854775807 - 1 do shift = 64 else shift = -shift end
+        end
+        if shift >= 64 do
+            if rightward & a < 0 do out sql.integer(-1) end
+            out sql.integer(0)
+        end
+        if !rightward do out sql.integer(a shl shift) end
+        var shifted = a shr shift
+        if a < 0 & shift > 0 do shifted = shifted or (-1 shl (64 - shift)) end
+        out sql.integer(shifted)
+    end
+    if sqTokenIs(tree, token, "+") || sqTokenIs(tree, token, "-") || sqTokenIs(tree, token, "*") || sqTokenIs(tree, token, "/") || sqTokenIs(tree, token, "%") do out sqArithmetic(context, tree, token, first, second) end
+    if sqTokenIs(tree, token, "||") do
+        if left.tag == 0 || right.tag == 0 do out sql.null() end
+        let a = (sqValueText(first) as ptr) as int; b = (sqValueText(second) as ptr) as int
+        var bytes = buffer_new(64)
+        sqScalarAppend(context, bytes, a, str_byte_len(a as string)); sqScalarAppend(context, bytes, b, str_byte_len(b as string))
+        let text = (str_from_bytes(bytes.data, bytes.len) as ptr) as int
+        let value = sql.text(text as string)
+        str_free(a as string); str_free(b as string); str_free(text as string); buffer_free(bytes)
+        out value
+    end
+    if sqTokenIs(tree, token, "AND") || sqTokenIs(tree, token, "OR") do
+        let a = sqTruth(context, first); b = sqTruth(context, second)
+        if sqTokenIs(tree, token, "AND") do
+            if a == 0 || b == 0 do out sql.integer(0) end
+            if a < 0 || b < 0 do out sql.null() end
+            out sql.integer(1)
+        end
+        if a == 1 || b == 1 do out sql.integer(1) end
+        if a < 0 || b < 0 do out sql.null() end
+        out sql.integer(0)
+    end
+    let isIs = sqTokenIs(tree, token, "IS")
+        comparison = sqTokenIs(tree, token, "=") || sqTokenIs(tree, token, "==") || sqTokenIs(tree, token, "!=") || sqTokenIs(tree, token, "<>") || sqTokenIs(tree, token, "<") || sqTokenIs(tree, token, ">") || sqTokenIs(tree, token, "<=") || sqTokenIs(tree, token, ">=") || isIs
+    if !comparison do sqFail(context, 1000, tree.tokenStart(token), "unsupported SQLite scalar operator"); out sql.null() end
+    if !isIs & (left.tag == 0 || right.tag == 0) do out sql.null() end
+    let order = sqCompare(context, first, second)
+    var result = false
+    if isIs || sqTokenIs(tree, token, "=") || sqTokenIs(tree, token, "==") do result = order == 0
+    eif sqTokenIs(tree, token, "!=") || sqTokenIs(tree, token, "<>") do result = order != 0
+    eif sqTokenIs(tree, token, "<") do result = order < 0
+    eif sqTokenIs(tree, token, ">") do result = order > 0
+    eif sqTokenIs(tree, token, "<=") do result = order <= 0
+    else result = order >= 0 end
+    if isIs & sqTokenIs(tree, token + 1, "NOT") do result = !result end
+    if result do out sql.integer(1) end
+    out sql.integer(0)
+end.
+
+func sqComparisonAffinity:
+    ref context: SqContext; tree: SqlAst
+    in tableAddress: int; firstNode: int; secondNode: int; first: int; second: int
+    let a = sqExpressionAffinity(tree, tableAddress, firstNode)
+        b = sqExpressionAffinity(tree, tableAddress, secondNode)
+    if (a == 1 || a == 2) & (b == 0 || b == 3 || b == 4) do sqApplyAffinity(context, second, 1)
+    eif (b == 1 || b == 2) & (a == 0 || a == 3 || a == 4) do sqApplyAffinity(context, first, 1)
+    eif a == 3 & (b == 0 || b == 4) do sqApplyAffinity(context, second, 3)
+    eif b == 3 & (a == 0 || a == 4) do sqApplyAffinity(context, first, 3) end
+end.
+
+func sqIsAggregate(ref tree: SqlAst, node: int) -> bool:
+    if (tree.nodeKind(node) as int) != 13 do out false end
+    let functionId = sqScalarId(tree, node)
+    out functionId >= 101 || (functionId == 21 || functionId == 22) & sqCallCount(tree, node) == 1
+end.
+
+func sqBindWithAggregates:
+    ref context: SqContext; tree: SqlAst
+    in tableAddress: int; root: int; allowAggregate: bool
+    var pending = buffer_new(64)
+    if root >= 0 do buffer_push_u64(pending, root) end
+    when pending.len > 0 & context.code == 0 loop
+        let node = native_read_i64(pending.data, pending.len - 8); kind = tree.nodeKind(node) as int
+        pending.len = pending.len - 8
+        if kind == 10 do
+            let token = tree.nodeToken(node); tokenKind = tree.tokenKind(token) as int
+            if tokenKind == 3 || tokenKind == 4 || tokenKind == 5 || sqTokenIs(tree, token, "NULL") || sqTokenIs(tree, token, "TRUE") || sqTokenIs(tree, token, "FALSE") do skip end
+            let column = sqResolveColumn(tree, tableAddress, node)
+            if column == -2 do sqFail(context, 1, tree.nodeStart(node), "ambiguous SQLite column name")
+            eif column < 0 do sqFail(context, 1, tree.nodeStart(node), "unknown SQLite column") end
+        eif kind == 13 do
+            let functionId = sqScalarCheck(context, tree, node)
+                aggregate = sqIsAggregate(tree, node)
+            if aggregate & !allowAggregate do sqFail(context, 1, tree.nodeStart(node), "misuse of SQLite aggregate function"); break end
+            if aggregate & sqTokenIs(tree, tree.nodeToken(node) + 2, "DISTINCT") & sqCallCount(tree, node) != 1 do
+                sqFail(context, 1, tree.nodeStart(node), "DISTINCT aggregates require exactly one argument"); break
+            end
+            var argument = tree.nodeRight(node)
+            when argument >= 0 loop
+                if !(functionId == 101 & sqTokenIs(tree, tree.nodeToken(argument), "*")) do
+                    if aggregate do sqBindWithAggregates(context, tree, tableAddress, argument, false)
+                    else buffer_push_u64(pending, argument) end
+                end
+                argument = tree.nodeNext(argument)
+            end
+        eif kind == 12 do
+            buffer_push_u64(pending, tree.nodeLeft(node)); buffer_push_u64(pending, tree.nodeRight(node))
+        eif kind == 11 || kind == 14 || kind == 16 || kind == 17 || kind == 21 do
+            buffer_push_u64(pending, tree.nodeLeft(node))
+        eif kind == 15 do
+            var item = tree.nodeLeft(node)
+            when item >= 0 loop buffer_push_u64(pending, item); item = tree.nodeNext(item) end
+            if tree.nodeRight(node) >= 0 do buffer_push_u64(pending, tree.nodeRight(node)) end
+        eif kind == 22 do
+            if tree.nodeLeft(node) >= 0 do buffer_push_u64(pending, tree.nodeLeft(node)) end
+            var branch = tree.nodeRight(node)
+            when branch >= 0 loop
+                if tree.nodeLeft(branch) >= 0 do buffer_push_u64(pending, tree.nodeLeft(branch)) end
+                buffer_push_u64(pending, tree.nodeRight(branch)); branch = tree.nodeNext(branch)
+            end
+        eif kind != 24 do sqFail(context, 1000, tree.nodeStart(node), "expression requires an unsupported query scope") end
+    end
+    buffer_free(pending)
+end.
+
+func sqBindExpression:
+    ref context: SqContext; tree: SqlAst
+    in tableAddress: int; root: int
+    sqBindWithAggregates(context, tree, tableAddress, root, false)
+end.
+
+func sqBindGroupExpression:
+    ref context: SqContext; tree: SqlAst
+    in tableAddress: int; root: int
+    sqBindWithAggregates(context, tree, tableAddress, root, true)
+end.
+
+entity SqSum:
+    integral: int
+    count: int
+    approximate: bool
+    overflow: bool
+    total: float
+    error: float
+end.
+
+func sqSumStep(ref sum: SqSum, value: float):
+    let before = sum.total; after = before + value
+    var a = before; b = value
+    if a < 0.0 do a = -a end
+    if b < 0.0 do b = -b end
+    if a > b do sum.error = sum.error + ((before - after) + value)
+    else sum.error = sum.error + ((value - after) + before) end
+    sum.total = after
+end.
+
+func sqSumInteger(ref sum: SqSum, value: int):
+    if value <= -4503599627370496 || value >= 4503599627370496 do
+        let small = value mod 16384
+        sqSumStep(sum, (value - small) as float); sqSumStep(sum, small as float)
+    else sqSumStep(sum, value as float) end
+end.
+
+func sqSumInitialize(ref sum: SqSum):
+    let small = sum.integral mod 16384
+    sum.total = (sum.integral - small) as float; sum.error = small as float
+    sum.approximate = true
+end.
+
+func sqAggregate -> SqlValue:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer
+    in tableAddress: int; node: int; groupAddress: int
+    let functionId = sqScalarId(tree, node); group = groupAddress as SqRecord
+        argument = tree.nodeRight(node); distinct = sqTokenIs(tree, tree.nodeToken(node) + 2, "DISTINCT")
+    var sum = SqSum(integral: 0, count: 0, approximate: false, overflow: false, total: 0.0, error: 0.0)
+    var chosen = sql.null(); seen = buffer_new(64); bytes = buffer_new(64); position = 0; count = 0
+    when position < group.payload.len & context.code == 0 loop
+        let entryAddress = native_read_i64(group.payload.data, position)
+        var entry = entryAddress as SqRecord
+        position = position + 8
+        if functionId == 101 do
+            var star = argument < 0
+            if argument >= 0 do star = sqTokenIs(tree, tree.nodeToken(argument), "*") end
+            if star do count = count + 1; skip end
+        end
+        var value = sqEvalGroup(context, tree, bindings, entry.payload, tableAddress, argument, entry.rowid, 0)
+        let item = sqlPayload(value.storage)
+        if item.tag == 0 do value.free(); skip end
+        if distinct do
+            var previous = 0; duplicate = false
+            when previous < seen.len loop
+                if sqCompare(context, value.storage, native_read_i64(seen.data, previous)) == 0 do duplicate = true; break end
+                previous = previous + 8
+            end
+            if duplicate do value.free(); skip end
+            buffer_push_u64(seen, sqlCloneValue(value.storage))
+        end
+        if functionId == 101 do count = count + 1
+        eif functionId == 21 || functionId == 22 do
+            let comparison = sqCompare(context, value.storage, chosen.storage)
+            if sqlPayload(chosen.storage).tag == 0 || functionId == 21 & comparison < 0 || functionId == 22 & comparison > 0 do
+                chosen.free(); chosen = SqlValue(storage: sqlCloneValue(value.storage)); group.rowid = entryAddress
+            end
+        eif functionId == 105 do
+            if count > 0 do
+                if tree.nodeNext(argument) >= 0 do
+                    var separator = sqEvalGroup(context, tree, bindings, entry.payload, tableAddress, tree.nodeNext(argument), entry.rowid, 0)
+                    if sqlPayload(separator.storage).tag != 0 do
+                        let text = (sqValueText(separator.storage) as ptr) as int
+                        sqScalarAppend(context, bytes, text, str_byte_len(text as string)); str_free(text as string)
+                    end
+                    separator.free()
+                else sqScalarAppend(context, bytes, "," as int, 1) end
+            end
+            let text = (sqValueText(value.storage) as ptr) as int
+            sqScalarAppend(context, bytes, text, str_byte_len(text as string)); str_free(text as string); count = count + 1
+        else
+            # SQLite numeric_type keeps malformed numeric TEXT/BLOB as a
+            # non-integer summand, even when its numeric prefix is integral.
+            let blob = item.tag == 4
+            if !blob do sqCoerceNumeric(value.storage, false) end
+            let integer = item.tag == 1 & !blob
+            sqCoerceNumeric(value.storage, true)
+            sum.count = sum.count + 1
+            if !sum.approximate & integer do
+                let n = item.integral
+                if n > 0 & sum.integral > 9223372036854775807 - n || n < 0 & sum.integral < -9223372036854775807 - 1 - n do
+                    sum.overflow = true; sqSumInitialize(sum); sqSumInteger(sum, n)
+                else sum.integral = sum.integral + n end
+            else
+                if !sum.approximate do sqSumInitialize(sum) end
+                if integer do sqSumInteger(sum, item.integral)
+                else sum.overflow = false; sqSumStep(sum, sqNumericReal(value.storage)) end
+            end
+        end
+        value.free()
+    end
+    sqlReleaseParameters(seen)
+    var result = sql.null()
+    result.free()
+    if functionId == 101 do result = sql.integer(count)
+    eif functionId == 21 || functionId == 22 do result = SqlValue(storage: sqlCloneValue(chosen.storage))
+    eif functionId == 105 do
+        if count == 0 do result = sql.null()
+        else
+            let text = (str_from_bytes(bytes.data, bytes.len) as ptr) as int
+            result = sql.text(text as string); str_free(text as string)
+        end
+    eif sum.count == 0 & functionId != 104 do result = sql.null()
+    eif functionId == 102 & sum.overflow do sqFail(context, 1, tree.nodeStart(node), "SQLite integer overflow"); result = sql.null()
+    eif functionId == 102 & !sum.approximate do result = sql.integer(sum.integral)
+    else
+        var total = sum.integral as float
+        if sum.approximate do
+            total = sum.total
+            if sum.error == sum.error & sum.error <= 1.7976931348623157e308 & sum.error >= -1.7976931348623157e308 do total = total + sum.error end
+        end
+        if functionId == 103 do total = total / (sum.count as float) end
+        result = sqRealValue(total)
+    end
+    chosen.free(); buffer_free(bytes)
+    out result
+end.
+
+func sqEvalGroup -> SqlValue:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; columns: Buffer
+    in tableAddress: int; root: int; rowid: int; groupAddress: int
+    var stack = buffer_new(64); results = buffer_new(64)
+    buffer_push_u64(stack, root); buffer_push_u64(stack, 0)
+    when stack.len > 0 & context.code == 0 loop
+        let node = native_read_i64(stack.data, stack.len - 16); state = native_read_i64(stack.data, stack.len - 8)
+        stack.len = stack.len - 16
+        let kind = tree.nodeKind(node) as int
+        var listExpression = false
+        if kind == 12 do listExpression = (tree.nodeKind(tree.nodeRight(node)) as int) == 15 end
+        if kind == 24 do
+            let token = tree.nodeToken(node) + 1; start = tree.tokenStart(token) + 1; finish = tree.tokenEnd(token) - 1
+                source = (tree.source as ptr) as int
+            var bytes = buffer_new(64); position = start
+            if (finish - start) mod 2 != 0 do sqFail(context, 1, start, "invalid hexadecimal BLOB literal") end
+            when position + 1 < finish & context.code == 0 loop
+                let high = sqHexDigit(native_read_u8(source, position)); low = sqHexDigit(native_read_u8(source, position + 1))
+                if high < 0 || low < 0 do sqFail(context, 1, position, "invalid hexadecimal BLOB literal"); break end
+                buffer_push(bytes, high * 16 + low); position = position + 2
+            end
+            let value = sql.blob(Slice(data: bytes.data, len: bytes.len))
+            buffer_free(bytes); buffer_push_u64(results, value.storage)
+        eif kind == 22 do
+            let base = tree.nodeLeft(node)
+            if state == 0 & base >= 0 do
+                buffer_push_u64(stack, node); buffer_push_u64(stack, 1)
+                buffer_push_u64(stack, base); buffer_push_u64(stack, 0)
+            eif state == 0 || state == 1 do
+                let branch = tree.nodeRight(node)
+                buffer_push_u64(stack, node); buffer_push_u64(stack, branch + 2)
+                buffer_push_u64(stack, tree.nodeLeft(branch)); buffer_push_u64(stack, 0)
+            else
+                let branch = state - 2; address = native_read_i64(results.data, results.len - 8)
+                results.len = results.len - 8
+                var matched = false
+                if base >= 0 do
+                    let original = native_read_i64(results.data, results.len - 8); copy = sqlCloneValue(original)
+                    sqComparisonAffinity(context, tree, tableAddress, base, tree.nodeLeft(branch), copy, address)
+                    matched = sqlPayload(copy).tag != 0 & sqlPayload(address).tag != 0 & sqCompare(context, copy, address) == 0
+                    sqlReleaseValue(copy)
+                else matched = sqTruth(context, address) == 1 end
+                sqlReleaseValue(address)
+                var chosen = -1
+                if matched do chosen = tree.nodeRight(branch)
+                else
+                    let next = tree.nodeNext(branch)
+                    if next >= 0 do
+                        if tree.nodeLeft(next) < 0 do chosen = tree.nodeRight(next)
+                        else
+                            buffer_push_u64(stack, node); buffer_push_u64(stack, next + 2)
+                            buffer_push_u64(stack, tree.nodeLeft(next)); buffer_push_u64(stack, 0)
+                            skip
+                        end
+                    end
+                end
+                if base >= 0 do sqlReleaseValue(native_read_i64(results.data, results.len - 8)); results.len = results.len - 8 end
+                if chosen >= 0 do buffer_push_u64(stack, chosen); buffer_push_u64(stack, 0)
+                else let value = sql.null(); buffer_push_u64(results, value.storage) end
+            end
+        eif kind == 10 do
+            let value = sqAtom(context, tree, bindings, columns, tableAddress, node, rowid)
+            buffer_push_u64(results, value.storage)
+        eif listExpression do
+            let listNode = tree.nodeRight(node); firstNode = tree.nodeLeft(listNode)
+                operator = tree.nodeToken(node); negated = sqTokenIs(tree, operator, "NOT")
+                between = sqTokenIs(tree, operator, "BETWEEN") || negated & sqTokenIs(tree, operator + 1, "BETWEEN")
+            let like = sqTokenIs(tree, operator, "LIKE") || negated & sqTokenIs(tree, operator + 1, "LIKE")
+            if like do
+                if state == 0 do
+                    buffer_push_u64(stack, node); buffer_push_u64(stack, 1)
+                    buffer_push_u64(stack, tree.nodeRight(listNode)); buffer_push_u64(stack, 0)
+                    buffer_push_u64(stack, firstNode); buffer_push_u64(stack, 0)
+                    buffer_push_u64(stack, tree.nodeLeft(node)); buffer_push_u64(stack, 0)
+                else
+                    let escaped = native_read_i64(results.data, results.len - 8); pattern = native_read_i64(results.data, results.len - 16)
+                        text = native_read_i64(results.data, results.len - 24)
+                    results.len = results.len - 24
+                    var arguments = buffer_new(24)
+                    buffer_push_u64(arguments, pattern); buffer_push_u64(arguments, text); buffer_push_u64(arguments, escaped)
+                    let value = sqScalar(context, arguments, 23)
+                    let result = sqlPayload(value.storage)
+                    if negated & result.tag != 0 do result.integral = 1 - result.integral end
+                    sqlReleaseParameters(arguments); buffer_push_u64(results, value.storage)
+                end
+            eif between do
+                if state == 0 do
+                    buffer_push_u64(stack, node); buffer_push_u64(stack, 1)
+                    buffer_push_u64(stack, tree.nodeRight(listNode)); buffer_push_u64(stack, 0)
+                    buffer_push_u64(stack, firstNode); buffer_push_u64(stack, 0)
+                    buffer_push_u64(stack, tree.nodeLeft(node)); buffer_push_u64(stack, 0)
+                else
+                    let upper = native_read_i64(results.data, results.len - 8); lower = native_read_i64(results.data, results.len - 16)
+                        first = native_read_i64(results.data, results.len - 24); copy = sqlCloneValue(first)
+                    results.len = results.len - 24
+                    sqComparisonAffinity(context, tree, tableAddress, tree.nodeLeft(node), firstNode, first, lower)
+                    sqComparisonAffinity(context, tree, tableAddress, tree.nodeLeft(node), tree.nodeRight(listNode), copy, upper)
+                    var a = -1; b = -1
+                    if sqlPayload(first).tag != 0 & sqlPayload(lower).tag != 0 do
+                        a = 0; if sqCompare(context, first, lower) >= 0 do a = 1 end
+                    end
+                    if sqlPayload(copy).tag != 0 & sqlPayload(upper).tag != 0 do
+                        b = 0; if sqCompare(context, copy, upper) <= 0 do b = 1 end
+                    end
+                    var answer = -1
+                    if a == 0 || b == 0 do answer = 0
+                    eif a == 1 & b == 1 do answer = 1 end
+                    if negated & answer >= 0 do answer = 1 - answer end
+                    let value = sqLogicalValue(answer)
+                    sqlReleaseValue(first); sqlReleaseValue(copy); sqlReleaseValue(lower); sqlReleaseValue(upper)
+                    buffer_push_u64(results, value.storage)
+                end
+            eif state == 0 do
+                if firstNode >= 0 do
+                    if (tree.nodeKind(firstNode) as int) == 1 do sqFail(context, 1000, tree.nodeStart(node), "IN subquery requires a query scope"); break end
+                end
+                buffer_push_u64(stack, node); buffer_push_u64(stack, -1)
+                buffer_push_u64(stack, tree.nodeLeft(node)); buffer_push_u64(stack, 0)
+            eif state == -1 do
+                if firstNode < 0 do
+                    let address = native_read_i64(results.data, results.len - 8)
+                    var answer = 0
+                    if negated do answer = 1 end
+                    let value = sql.integer(answer)
+                    sqlReleaseValue(address); native_write_i64(results.data, results.len - 8, value.storage)
+                else
+                    let marker = sql.integer(0)
+                    buffer_push_u64(results, marker.storage)
+                    buffer_push_u64(stack, node); buffer_push_u64(stack, firstNode + 2)
+                    buffer_push_u64(stack, firstNode); buffer_push_u64(stack, 0)
+                end
+            else
+                let candidate = native_read_i64(results.data, results.len - 8); marker = native_read_i64(results.data, results.len - 16)
+                    address = native_read_i64(results.data, results.len - 24); copy = sqlCloneValue(address)
+                results.len = results.len - 8
+                let affinity = sqExpressionAffinity(tree, tableAddress, tree.nodeLeft(node))
+                if affinity == 1 || affinity == 2 do sqApplyAffinity(context, candidate, 1)
+                eif affinity == 3 do sqApplyAffinity(context, candidate, 3) end
+                let missing = sqlPayload(address).tag == 0 || sqlPayload(candidate).tag == 0
+                let matched = !missing & sqCompare(context, copy, candidate) == 0
+                let markerValue = sqlPayload(marker)
+                if missing do markerValue.integral = 1 end
+                sqlReleaseValue(copy); sqlReleaseValue(candidate)
+                let next = tree.nodeNext(state - 2)
+                if matched || next < 0 do
+                    var answer = 0
+                    if matched do answer = 1
+                    eif markerValue.integral != 0 do answer = -1 end
+                    if negated & answer >= 0 do answer = 1 - answer end
+                    let value = sqLogicalValue(answer)
+                    sqlReleaseValue(address); sqlReleaseValue(marker); results.len = results.len - 16
+                    buffer_push_u64(results, value.storage)
+                else
+                    buffer_push_u64(stack, node); buffer_push_u64(stack, next + 2)
+                    buffer_push_u64(stack, next); buffer_push_u64(stack, 0)
+                end
+            end
+        eif kind == 13 do
+            let functionId = sqScalarCheck(context, tree, node)
+            if context.code != 0 do break end
+            if functionId >= 101 || (functionId == 21 || functionId == 22) & sqCallCount(tree, node) == 1 do
+                if groupAddress == 0 do sqFail(context, 1, tree.nodeStart(node), "aggregate function requires a query group"); break end
+                let value = sqAggregate(context, tree, bindings, tableAddress, node, groupAddress)
+                buffer_push_u64(results, value.storage); skip
+            end
+            if state == 0 do
+                let argument = tree.nodeRight(node)
+                if functionId == 18 || functionId == 19 do
+                    buffer_push_u64(stack, node); buffer_push_u64(stack, -argument - 1)
+                    buffer_push_u64(stack, argument); buffer_push_u64(stack, 0)
+                eif functionId == 20 do
+                    buffer_push_u64(stack, node); buffer_push_u64(stack, argument + 2)
+                    buffer_push_u64(stack, argument); buffer_push_u64(stack, 0)
+                else
+                    var arguments = buffer_new(64); current = argument
+                    when current >= 0 loop buffer_push_u64(arguments, current); current = tree.nodeNext(current) end
+                    buffer_push_u64(stack, node); buffer_push_u64(stack, 1)
+                    var position = arguments.len - 8
+                    when position >= 0 loop
+                        buffer_push_u64(stack, native_read_i64(arguments.data, position)); buffer_push_u64(stack, 0); position = position - 8
+                    end
+                    buffer_free(arguments)
+                end
+            eif state < 0 do
+                let address = native_read_i64(results.data, results.len - 8)
+                    next = tree.nodeNext(-state - 1)
+                if sqlPayload(address).tag == 0 & next >= 0 do
+                    results.len = results.len - 8; sqlReleaseValue(address)
+                    buffer_push_u64(stack, node); buffer_push_u64(stack, -next - 1)
+                    buffer_push_u64(stack, next); buffer_push_u64(stack, 0)
+                end
+            eif state >= 2 do
+                let condition = state - 2; valueNode = tree.nodeNext(condition)
+                    address = native_read_i64(results.data, results.len - 8); truth = sqTruth(context, address)
+                results.len = results.len - 8; sqlReleaseValue(address)
+                if truth == 1 do buffer_push_u64(stack, valueNode); buffer_push_u64(stack, 0)
+                else
+                    let next = tree.nodeNext(valueNode)
+                    if next < 0 do let value = sql.null(); buffer_push_u64(results, value.storage)
+                    eif tree.nodeNext(next) < 0 do buffer_push_u64(stack, next); buffer_push_u64(stack, 0)
+                    else
+                        buffer_push_u64(stack, node); buffer_push_u64(stack, next + 2)
+                        buffer_push_u64(stack, next); buffer_push_u64(stack, 0)
+                    end
+                end
+            else
+                let count = sqCallCount(tree, node); begin = results.len - count * 8
+                var arguments = buffer_new(64); position = begin
+                when position < results.len loop buffer_push_u64(arguments, native_read_i64(results.data, position)); position = position + 8 end
+                results.len = begin
+                let value = sqScalar(context, arguments, functionId)
+                sqlReleaseParameters(arguments); buffer_push_u64(results, value.storage)
+            end
+        eif state == 0 do
+            if kind == 11 & sqTokenIs(tree, tree.nodeToken(node), "-") & (tree.nodeKind(tree.nodeLeft(node)) as int) == 10 & (tree.tokenKind(tree.nodeToken(tree.nodeLeft(node))) as int) == 4 do
+                let childToken = tree.nodeToken(tree.nodeLeft(node)); start = tree.tokenStart(childToken)
+                var number: SqNumeric = sqParseNumeric((tree.source as ptr) as int + start, tree.tokenEnd(childToken) - start, false, false, true)
+                if !number.valid do sqFail(context, 1, start, "invalid negative numeric literal") end
+                buffer_push_u64(results, number.value.storage)
+                skip
+            end
+            if kind != 11 & kind != 12 & kind != 14 & kind != 16 & kind != 21 do sqFail(context, 1000, tree.nodeStart(node), "unsupported SQLite scalar expression"); break end
+            if kind == 14 & tree.nodeNext(tree.nodeLeft(node)) >= 0 do sqFail(context, 1000, tree.nodeStart(node), "row-valued expression unsupported"); break end
+            buffer_push_u64(stack, node); buffer_push_u64(stack, 1)
+            if kind == 12 do buffer_push_u64(stack, tree.nodeRight(node)); buffer_push_u64(stack, 0) end
+            buffer_push_u64(stack, tree.nodeLeft(node)); buffer_push_u64(stack, 0)
+        eif kind == 21 do
+            let address = native_read_i64(results.data, results.len - 8)
+                value = sqCast(tree, node, address)
+            sqlReleaseValue(address); native_write_i64(results.data, results.len - 8, value.storage)
+        eif kind == 12 do
+            let right = native_read_i64(results.data, results.len - 8); left = native_read_i64(results.data, results.len - 16)
+            results.len = results.len - 16
+            let operator = tree.nodeToken(node)
+            var rightNode = tree.nodeRight(node)
+            when (tree.nodeKind(rightNode) as int) == 14 loop rightNode = tree.nodeLeft(rightNode) end
+            if sqTokenIs(tree, operator, "IS") & (tree.nodeKind(rightNode) as int) == 10 & (sqTokenIs(tree, tree.nodeToken(rightNode), "TRUE") || sqTokenIs(tree, tree.nodeToken(rightNode), "FALSE")) do
+                let truth = sqTruth(context, left)
+                var matches = truth == 0
+                if sqTokenIs(tree, tree.nodeToken(rightNode), "TRUE") do matches = truth == 1 end
+                if sqTokenIs(tree, operator + 1, "NOT") do matches = !matches end
+                var result = 0
+                if matches do result = 1 end
+                let value = sql.integer(result)
+                sqlReleaseValue(left); sqlReleaseValue(right); buffer_push_u64(results, value.storage); skip
+            end
+            if sqTokenIs(tree, operator, "=") || sqTokenIs(tree, operator, "==") || sqTokenIs(tree, operator, "!=") || sqTokenIs(tree, operator, "<>") || sqTokenIs(tree, operator, "<") || sqTokenIs(tree, operator, ">") || sqTokenIs(tree, operator, "<=") || sqTokenIs(tree, operator, ">=") || sqTokenIs(tree, operator, "IS") do
+                sqComparisonAffinity(context, tree, tableAddress, tree.nodeLeft(node), tree.nodeRight(node), left, right)
+            end
+            let value = sqBinary(context, tree, tree.nodeToken(node), left, right)
+            sqlReleaseValue(left); sqlReleaseValue(right); buffer_push_u64(results, value.storage)
+        eif kind == 11 do
+            let address = native_read_i64(results.data, results.len - 8); token = tree.nodeToken(node)
+            if sqTokenIs(tree, token, "NOT") do
+                let truth = sqTruth(context, address)
+                var inverted = -1
+                if truth >= 0 do inverted = 1 - truth end
+                let value = sqLogicalValue(inverted)
+                sqlReleaseValue(address); native_write_i64(results.data, results.len - 8, value.storage)
+            eif sqTokenIs(tree, token, "-") do
+                sqCoerceNumeric(address, true)
+                let item = sqlPayload(address)
+                if item.tag == 1 || item.tag == 5 do
+                    if item.integral == -9223372036854775807 - 1 do
+                        let value = sql.real(9223372036854775808.0)
+                        sqlReleaseValue(address); native_write_i64(results.data, results.len - 8, value.storage)
+                    else item.integral = -item.integral; item.tag = 1 end
+                eif item.tag == 2 do item.fractional = -item.fractional
+                end
+            eif sqTokenIs(tree, token, "~") & sqlPayload(address).tag != 0 do
+                sqCoerceNumeric(address, true)
+                let value = sql.integer(sqNumericInt(address) xor -1)
+                sqlReleaseValue(address); native_write_i64(results.data, results.len - 8, value.storage)
+            end
+        end
+    end
+    buffer_free(stack)
+    if context.code != 0 || results.len != 8 do sqlReleaseParameters(results); out sql.null() end
+    let address = native_read_i64(results.data, 0)
+    buffer_free(results)
+    let item = sqlPayload(address)
+    if item.tag == 3 || item.tag == 4 do
+        if str_byte_len(((item.content as ptr) as int) as string) > context.maximumValueBytes do
+            sqlReleaseValue(address); sqFail(context, 18, 0, "configured SQLite value byte budget exceeded"); out sql.null()
+        end
+    end
+    out SqlValue(storage: address)
+end.
+
+func sqEval -> SqlValue:
+    ref context: SqContext; tree: SqlAst; bindings: Buffer; columns: Buffer
+    in tableAddress: int; root: int; rowid: int
+    out sqEvalGroup(context, tree, bindings, columns, tableAddress, root, rowid, 0)
+end.
+
+export sqEval, sqTruth, sqCompare, sqApplyAffinity, sqCoerceNumeric, sqNumericInt, sqNumericReal, sqValueText
+export sqBindExpression, sqBindGroupExpression, sqIsAggregate, sqEvalGroup

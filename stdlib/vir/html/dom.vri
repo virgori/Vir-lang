@@ -1,0 +1,336 @@
+# DOM-style immutable snapshots. Explicit shared ownership keeps handles alive.
+include types
+import Buffer, buffer_new, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import Result from result
+import Option from option
+import str_byte_len, str_from_bytes, str_free from string.legacy
+import HtmlTree, htmlParse, htmlFreeDocument, htmlNodeCount, htmlNodeSlot from html.tree
+import htmlTagName, htmlAttribute, htmlTextContent, htmlSerialize, htmlFind from html.tree
+import htmlSpace, htmlAlpha, htmlLower, htmlAppend, htmlTake from html.codec
+
+func htmlCloneTree(ref tree: HtmlTree) -> HtmlTree:
+    if (tree.owners as int) == 0 do panic("html: document already freed") end
+    let count = native_read_i64(tree.owners, 0)
+    if count == 9223372036854775807 do panic("html: owner count overflow") end
+    native_write_i64(tree.owners, 0, count + 1)
+    # Copy only headers, retaining one immutable payload. Each handle releases
+    # a reference; source/nodes are freed only by the final owner. Local-thread
+    # ownership only: refcounts are not atomic and must not cross workers.
+    out HtmlTree(source: ((tree.source as ptr) as int) as string,
+        nodes: Buffer(data: tree.nodes.data, len: tree.nodes.len, cap: tree.nodes.cap),
+        owners: tree.owners)
+end.
+
+func htmlSelectorName(byte: int) -> bool:
+    out htmlAlpha(byte) || (byte >= 48 & byte <= 57) || byte == 45 || byte == 95
+end.
+
+func htmlSelectorEqual:
+    in first: int; count: int; second: int; start: int; size: int; insensitive: bool
+    if count != size do out false end
+    var index = 0
+    when index < size loop
+        var a = native_read_u8(first, index); b = native_read_u8(second, start + index)
+        if insensitive do a = htmlLower(a); b = htmlLower(b) end
+        if a != b do out false end
+        index = index + 1
+    end
+    out true
+end.
+
+func htmlSelectorAttribute:
+    ref tree: HtmlTree
+    in node: int; keyData: int; keyStart: int; keySize: int; selectorData: int; valueStart: int; valueSize: int; mode: int
+    let key = (str_from_bytes((keyData + keyStart) as ptr, keySize) as ptr) as int
+    var matched = false
+    case htmlAttribute(tree, node, key as string)
+        Option.Some(value):
+            let address = (value as ptr) as int; size = str_byte_len(address as string)
+            if mode == 0 do matched = true
+            eif mode == 1 do matched = htmlSelectorEqual(address, size, selectorData, valueStart, valueSize, false)
+            else
+                var position = 0
+                when position < size loop
+                    when position < size & htmlSpace(native_read_u8(address, position)) loop position = position + 1 end
+                    let start = position
+                    when position < size & !htmlSpace(native_read_u8(address, position)) loop position = position + 1 end
+                    if htmlSelectorEqual(address + start, position - start, selectorData, valueStart, valueSize, false) do matched = true; break end
+                end
+            end
+            str_free(address as string)
+        Option.None: ()
+    end
+    str_free(key as string)
+    out matched
+end.
+
+# node=-1 validates grammar without touching a document or matching attributes.
+func htmlSelectorSimple:
+    ref tree: HtmlTree
+    in node: int; source: int; start: int; size: int
+    let finish = start + size
+    var position = start; matched = true
+    if position < finish & native_read_u8(source, position) == 42 do position = position + 1
+    eif position < finish & htmlSelectorName(native_read_u8(source, position)) do
+        let tagStart = position
+        when position < finish & htmlSelectorName(native_read_u8(source, position)) loop position = position + 1 end
+        if node >= 0 do
+            let name = (htmlTagName(tree, node) as ptr) as int
+            matched = htmlSelectorEqual(name, str_byte_len(name as string), source, tagStart, position - tagStart, true)
+            str_free(name as string)
+        end
+    end
+    when position < finish loop
+        let marker = native_read_u8(source, position)
+        position = position + 1
+        if marker == 35 || marker == 46 do
+            let valueStart = position
+            when position < finish & htmlSelectorName(native_read_u8(source, position)) loop position = position + 1 end
+            if position == valueStart do panic("html selector: missing id/class name") end
+            if node >= 0 do
+                var key = "id"; mode = 1
+                if marker == 46 do key = "class"; mode = 2 end
+                if !htmlSelectorAttribute(tree, node, (key as ptr) as int, 0, str_byte_len(key), source, valueStart, position - valueStart, mode) do matched = false end
+            end
+        eif marker == 91 do
+            when position < finish & htmlSpace(native_read_u8(source, position)) loop position = position + 1 end
+            let keyStart = position
+            when position < finish & htmlSelectorName(native_read_u8(source, position)) loop position = position + 1 end
+            let keySize = position - keyStart
+            if keySize == 0 do panic("html selector: missing attribute name") end
+            when position < finish & htmlSpace(native_read_u8(source, position)) loop position = position + 1 end
+            var mode = 0; valueStart = position; valueSize = 0
+            if position < finish & native_read_u8(source, position) == 61 do
+                mode = 1
+                position = position + 1
+                when position < finish & htmlSpace(native_read_u8(source, position)) loop position = position + 1 end
+                if position == finish do panic("html selector: missing attribute value") end
+                let quote = native_read_u8(source, position)
+                if quote == 34 || quote == 39 do
+                    position = position + 1; valueStart = position
+                    when position < finish & native_read_u8(source, position) != quote loop position = position + 1 end
+                    if position == finish do panic("html selector: unterminated attribute value") end
+                    valueSize = position - valueStart
+                    position = position + 1
+                else
+                    valueStart = position
+                    when position < finish & htmlSelectorName(native_read_u8(source, position)) loop position = position + 1 end
+                    valueSize = position - valueStart
+                    if valueSize == 0 do panic("html selector: missing attribute value") end
+                end
+                when position < finish & htmlSpace(native_read_u8(source, position)) loop position = position + 1 end
+            end
+            if position == finish || native_read_u8(source, position) != 93 do panic("html selector: invalid attribute selector") end
+            position = position + 1
+            if node >= 0 do
+                if !htmlSelectorAttribute(tree, node, source, keyStart, keySize, source, valueStart, valueSize, mode) do matched = false end
+            end
+        else panic("html selector: unsupported syntax") end
+    end
+    out matched
+end.
+
+# Terms: source start/length/relation to previous (0 group, 1 descendant, 2 child).
+func htmlSelectorTerms(ref tree: HtmlTree, selector: string) -> Buffer:
+    let source = (selector as ptr) as int; size = str_byte_len(source as string)
+    var terms = buffer_new(192); position = 0; relation = 0; needTerm = true
+    when position < size loop
+        when position < size & htmlSpace(native_read_u8(source, position)) loop position = position + 1 end
+        if position == size do break end
+        if native_read_u8(source, position) == 44 || native_read_u8(source, position) == 62 do
+            if needTerm do buffer_free(terms); panic("html selector: misplaced combinator") end
+            relation = 2
+            if native_read_u8(source, position) == 44 do relation = 0 end
+            position = position + 1
+            needTerm = true
+            skip
+        end
+        let start = position
+        var quote = 0; brackets = 0
+        when position < size loop
+            let byte = native_read_u8(source, position)
+            if quote != 0 do
+                if byte == quote do quote = 0 end
+            eif byte == 34 || byte == 39 do quote = byte
+            eif byte == 91 do brackets = brackets + 1
+            eif byte == 93 do brackets = brackets - 1
+            eif brackets == 0 & (htmlSpace(byte) || byte == 44 || byte == 62) do break end
+            position = position + 1
+        end
+        if position == start || quote != 0 || brackets != 0 do buffer_free(terms); panic("html selector: invalid syntax") end
+        htmlSelectorSimple(tree, -1, source, start, position - start)
+        buffer_push_u64(terms, start)
+        buffer_push_u64(terms, position - start)
+        buffer_push_u64(terms, relation)
+        relation = 1
+        needTerm = false
+    end
+    if needTerm do buffer_free(terms); panic("html selector: empty or incomplete selector") end
+    out terms
+end.
+
+func htmlSelectorMatch:
+    ref tree: HtmlTree
+    in candidate: int; root: int; termsData: int; last: int; source: int
+    var chain = buffer_new(128); previous = buffer_new(128); current = buffer_new(128)
+        node = candidate; first = last
+    when first > 0 & native_read_i64(termsData, first * 24 + 16) != 0 loop first = first - 1 end
+    when node > root loop
+        buffer_push_u64(chain, node)
+        buffer_push_u64(previous, 0)
+        buffer_push_u64(current, 0)
+        node = htmlNodeSlot(tree, node, 5)
+    end
+    var term = first
+    when term <= last loop
+        let start = native_read_i64(termsData, term * 24)
+            size = native_read_i64(termsData, term * 24 + 8)
+            relation = native_read_i64(termsData, term * 24 + 16)
+        var index = chain.len / 8 - 1; ancestorMatched = false
+        when index >= 0 loop
+            var eligible = term == first
+            if term > first & index + 1 < chain.len / 8 do
+                let adjacent = native_read_i64(previous.data, (index + 1) * 8) != 0
+                ancestorMatched = ancestorMatched || adjacent
+                if relation == 2 do eligible = adjacent else eligible = ancestorMatched end
+            end
+            var matched = 0
+            if eligible & htmlSelectorSimple(tree, native_read_i64(chain.data, index * 8), source, start, size) do matched = 1 end
+            native_write_i64(current.data, index * 8, matched)
+            index = index - 1
+        end
+        index = 0
+        when index < chain.len loop
+            native_write_i64(previous.data, index, native_read_i64(current.data, index))
+            index = index + 8
+        end
+        term = term + 1
+    end
+    let matched = native_read_i64(previous.data, 0) != 0
+    buffer_free(chain); buffer_free(previous); buffer_free(current)
+    out matched
+end.
+
+func htmlSelect(ref tree: HtmlTree, root: int, selector: string) -> Buffer:
+    let address = (selector as ptr) as int
+    var terms = htmlSelectorTerms(tree, address as string)
+        matches = buffer_new(128)
+    let termCount = terms.len / 24; count = htmlNodeSlot(tree, root, 10)
+    var node = root + 1
+    when node < count loop
+        if htmlNodeSlot(tree, node, 0) == 1 do
+            var term = 0
+            when term < termCount loop
+                if term + 1 == termCount || native_read_i64(terms.data, (term + 1) * 24 + 16) == 0 do
+                    if htmlSelectorMatch(tree, node, root, terms.data as int, term, address) do
+                        buffer_push_u64(matches, node)
+                        break
+                    end
+                end
+                term = term + 1
+            end
+        end
+        node = node + 1
+    end
+    buffer_free(terms)
+    out matches
+end.
+
+entity HtmlNode:
+    tree: HtmlTree
+    index: int
+    method tagName() -> string:
+        out htmlTagName(this.tree, this.index)
+    end
+    method textContent() -> string:
+        out htmlTextContent(this.tree, this.index)
+    end
+    method outerHTML() -> string:
+        out htmlSerialize(this.tree, this.index)
+    end
+    method innerHTML() -> string:
+        var target = buffer_new(64); child = htmlNodeSlot(this.tree, this.index, 6)
+        when child >= 0 loop
+            let markup = (htmlSerialize(this.tree, child) as ptr) as int
+            htmlAppend(target, markup as string)
+            str_free(markup as string)
+            child = htmlNodeSlot(this.tree, child, 8)
+        end
+        out htmlTake(target)
+    end
+    method getAttribute(name: string) -> Option of (string):
+        out htmlAttribute(this.tree, this.index, name)
+    end
+    method hasAttribute(name: string) -> bool:
+        case htmlAttribute(this.tree, this.index, name)
+            Option.Some(value): str_free(value); out true
+            Option.None: out false
+        end
+        out false
+    end
+    method free():
+        htmlFreeDocument(this.tree)
+    end
+end.
+
+entity HtmlNodeList:
+    tree: HtmlTree
+    indices: Buffer
+    method length() -> int:
+        out this.indices.len / 8
+    end
+    method item(index: int) -> Option of (HtmlNode):
+        if index < 0 || index >= this.indices.len / 8 do out Option.None end
+        let node = native_read_i64(this.indices.data, index * 8)
+        out Option.Some(HtmlNode(tree: htmlCloneTree(this.tree), index: node))
+    end
+    method free():
+        buffer_free(this.indices)
+        htmlFreeDocument(this.tree)
+    end
+end.
+
+func htmlQuery(ref tree: HtmlTree, selector: string) -> Option of (HtmlNode):
+    var indices = htmlSelect(tree, 0, selector)
+    if indices.len == 0 do buffer_free(indices); out Option.None end
+    let index = native_read_i64(indices.data, 0)
+    buffer_free(indices)
+    out Option.Some(HtmlNode(tree: htmlCloneTree(tree), index: index))
+end.
+
+entity HtmlDocument:
+    tree: HtmlTree
+    method getElementById(id: string) -> Option of (HtmlNode):
+        case htmlFind(this.tree, id, true)
+            Option.Some(index): out Option.Some(HtmlNode(tree: htmlCloneTree(this.tree), index: index))
+            Option.None: out Option.None
+        end
+        out Option.None
+    end
+    method querySelector(selector: string) -> Option of (HtmlNode):
+        out htmlQuery(this.tree, selector)
+    end
+    method querySelectorAll(selector: string) -> HtmlNodeList:
+        let indices = htmlSelect(this.tree, 0, selector)
+        out HtmlNodeList(tree: htmlCloneTree(this.tree), indices: indices)
+    end
+    method textContent() -> string:
+        out htmlTextContent(this.tree, 0)
+    end
+    method serialize() -> string:
+        out htmlSerialize(this.tree, 0)
+    end
+    method free():
+        htmlFreeDocument(this.tree)
+    end
+end.
+
+func htmlLoad(text: string) -> Result of (HtmlDocument):
+    case htmlParse(text)
+        Result.Success(value): out Result.Success(HtmlDocument(tree: value as HtmlTree))
+        Result.Failure(problem): out Result.Failure(problem)
+    end
+    out Result.Failure(0)
+end.
+
+export HtmlDocument, HtmlNode, HtmlNodeList

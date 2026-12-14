@@ -1,0 +1,466 @@
+##
+ * stdlib/vir/cinera/gpu.vri — Opt-In Metal GPU RGBA -> NV12 / YUV420p Converter
+ * ==============================================================================
+ * STLB-PLN-0060 Phase 1: Strictly opt-in per VIR-SPC-0007. Matches cinera.color
+ * fixed-point ITU-R BT.709/BT.601 conversion identically (0..1 LSB parity).
+ ##
+module vir.cinera.gpu
+
+include types
+include pictura.model
+include cinera.model
+include cinera.color
+import MetalDevice, MetalBuffer, MetalPipeline, MetalSize,
+       metal_is_available, metal_init, metal_alloc_buffer,
+       metal_free_buffer, metal_compile_library, metal_create_pipeline from gpu.metal
+
+extern from "/usr/lib/libobjc.A.dylib" func sel_registerName(name: ptr) -> ptr
+extern from "/usr/lib/libobjc.A.dylib" func objc_msgSend(obj: ptr, sel: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr) -> ptr
+extern from "/usr/lib/libSystem.B.dylib" func memcpy(dst: ptr, src: ptr, n: int) -> ptr
+
+entity CineraGpuContext:
+    device: MetalDevice,
+    libraryPtr: ptr,
+    pipeNv12: MetalPipeline,
+    pipeYuv420p: MetalPipeline,
+    poolState: ptr,
+    active: bool
+end.
+
+var gCineraSelReady: bool = false
+var gCineraSelCmdBuf: ptr = 0 as ptr
+var gCineraSelEncoder: ptr = 0 as ptr
+var gCineraSelSetPipe: ptr = 0 as ptr
+var gCineraSelSetBuf: ptr = 0 as ptr
+var gCineraSelSetBytes: ptr = 0 as ptr
+var gCineraSelDispatch: ptr = 0 as ptr
+var gCineraSelEndEnc: ptr = 0 as ptr
+var gCineraSelCommit: ptr = 0 as ptr
+var gCineraSelWait: ptr = 0 as ptr
+var gCineraSelRelease: ptr = 0 as ptr
+
+func initCineraGpuSelectors:
+    if gCineraSelReady do out 0 end
+    gCineraSelCmdBuf = sel_registerName("commandBuffer\0" as ptr)
+    gCineraSelEncoder = sel_registerName("computeCommandEncoder\0" as ptr)
+    gCineraSelSetPipe = sel_registerName("setComputePipelineState:\0" as ptr)
+    gCineraSelSetBuf = sel_registerName("setBuffer:offset:atIndex:\0" as ptr)
+    gCineraSelSetBytes = sel_registerName("setBytes:length:atIndex:\0" as ptr)
+    gCineraSelDispatch = sel_registerName("dispatchThreads:threadsPerThreadgroup:\0" as ptr)
+    gCineraSelEndEnc = sel_registerName("endEncoding\0" as ptr)
+    gCineraSelCommit = sel_registerName("commit\0" as ptr)
+    gCineraSelWait = sel_registerName("waitUntilCompleted\0" as ptr)
+    gCineraSelRelease = sel_registerName("release\0" as ptr)
+    gCineraSelReady = true
+    out 0
+end.
+
+func cineraGpuMslSource() -> ptr:
+    out "
+#include <metal_stdlib>
+using namespace metal;
+
+struct ColorParams {
+    int width;
+    int height;
+    int matrix;
+    int pad;
+};
+
+inline uchar calc_y(int r, int g, int b, int m) {
+    if (m == 0) {
+        int y = ((11966 * r + 40254 * g + 4064 * b + 32768) >> 16) + 16;
+        return uchar(clamp(y, 16, 235));
+    } else if (m == 1) {
+        int y = (13933 * r + 46871 * g + 4732 * b + 32768) >> 16;
+        return uchar(clamp(y, 0, 255));
+    }
+    int y = ((16829 * r + 33039 * g + 6416 * b + 32768) >> 16) + 16;
+    return uchar(clamp(y, 16, 235));
+}
+
+inline uchar calc_cb(int r, int g, int b, int m) {
+    if (m == 0) {
+        int cb = ((-6596 * r - 22189 * g + 28784 * b + 32768) >> 16) + 128;
+        return uchar(clamp(cb, 16, 240));
+    } else if (m == 1) {
+        int cb = ((-7509 * r - 25259 * g + 32768 * b + 32768) >> 16) + 128;
+        return uchar(clamp(cb, 0, 255));
+    }
+    int cb = ((-9714 * r - 19070 * g + 28784 * b + 32768) >> 16) + 128;
+    return uchar(clamp(cb, 16, 240));
+}
+
+inline uchar calc_cr(int r, int g, int b, int m) {
+    if (m == 0) {
+        int cr = ((28784 * r - 26145 * g - 2639 * b + 32768) >> 16) + 128;
+        return uchar(clamp(cr, 16, 240));
+    } else if (m == 1) {
+        int cr = ((32768 * r - 29763 * g - 3005 * b + 32768) >> 16) + 128;
+        return uchar(clamp(cr, 0, 255));
+    }
+    int cr = ((28784 * r - 24103 * g - 4681 * b + 32768) >> 16) + 128;
+    return uchar(clamp(cr, 16, 240));
+}
+
+kernel void cinera_rgba_to_nv12(
+    device const uchar* src [[buffer(0)]],
+    device uchar* yOut [[buffer(1)]],
+    device uchar* uvOut [[buffer(2)]],
+    constant ColorParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int bx = int(gid.x);
+    int by = int(gid.y);
+    int x = bx * 2;
+    int y = by * 2;
+    if (x + 1 >= p.width || y + 1 >= p.height) return;
+
+    int stride = p.width * 4;
+    int p00 = y * stride + x * 4;
+    int p10 = p00 + 4;
+    int p01 = (y + 1) * stride + x * 4;
+    int p11 = p01 + 4;
+
+    int r00 = src[p00], g00 = src[p00 + 1], b00 = src[p00 + 2];
+    int r10 = src[p10], g10 = src[p10 + 1], b10 = src[p10 + 2];
+    int r01 = src[p01], g01 = src[p01 + 1], b01 = src[p01 + 2];
+    int r11 = src[p11], g11 = src[p11 + 1], b11 = src[p11 + 2];
+
+    yOut[y * p.width + x] = calc_y(r00, g00, b00, p.matrix);
+    yOut[y * p.width + x + 1] = calc_y(r10, g10, b10, p.matrix);
+    yOut[(y + 1) * p.width + x] = calc_y(r01, g01, b01, p.matrix);
+    yOut[(y + 1) * p.width + x + 1] = calc_y(r11, g11, b11, p.matrix);
+
+    int avgR = (r00 + r10 + r01 + r11 + 2) >> 2;
+    int avgG = (g00 + g10 + g01 + g11 + 2) >> 2;
+    int avgB = (b00 + b10 + b01 + b11 + 2) >> 2;
+    int uvOff = by * p.width + x;
+    uvOut[uvOff] = calc_cb(avgR, avgG, avgB, p.matrix);
+    uvOut[uvOff + 1] = calc_cr(avgR, avgG, avgB, p.matrix);
+}
+
+kernel void cinera_rgba_to_yuv420p(
+    device const uchar* src [[buffer(0)]],
+    device uchar* yOut [[buffer(1)]],
+    device uchar* uOut [[buffer(2)]],
+    device uchar* vOut [[buffer(3)]],
+    constant ColorParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int bx = int(gid.x);
+    int by = int(gid.y);
+    int x = bx * 2;
+    int y = by * 2;
+    if (x + 1 >= p.width || y + 1 >= p.height) return;
+
+    int stride = p.width * 4;
+    int p00 = y * stride + x * 4;
+    int p10 = p00 + 4;
+    int p01 = (y + 1) * stride + x * 4;
+    int p11 = p01 + 4;
+
+    int r00 = src[p00], g00 = src[p00 + 1], b00 = src[p00 + 2];
+    int r10 = src[p10], g10 = src[p10 + 1], b10 = src[p10 + 2];
+    int r01 = src[p01], g01 = src[p01 + 1], b01 = src[p01 + 2];
+    int r11 = src[p11], g11 = src[p11 + 1], b11 = src[p11 + 2];
+
+    yOut[y * p.width + x] = calc_y(r00, g00, b00, p.matrix);
+    yOut[y * p.width + x + 1] = calc_y(r10, g10, b10, p.matrix);
+    yOut[(y + 1) * p.width + x] = calc_y(r01, g01, b01, p.matrix);
+    yOut[(y + 1) * p.width + x + 1] = calc_y(r11, g11, b11, p.matrix);
+
+    int avgR = (r00 + r10 + r01 + r11 + 2) >> 2;
+    int avgG = (g00 + g10 + g01 + g11 + 2) >> 2;
+    int avgB = (b00 + b10 + b01 + b11 + 2) >> 2;
+    int uvIdx = by * (p.width / 2) + bx;
+    uOut[uvIdx] = calc_cb(avgR, avgG, avgB, p.matrix);
+    vOut[uvIdx] = calc_cr(avgR, avgG, avgB, p.matrix);
+}
+\0" as ptr
+end.
+
+func cineraGpuIsAvailable() -> bool:
+    out metal_is_available()
+end.
+
+func cineraPoolFreeBuffers(poolState: ptr):
+    if poolState == null do out end
+    let p = poolState as int
+    let srcPtr = native_read_i64(p, 16)
+    let yPtr = native_read_i64(p, 32)
+    let uvPtr = native_read_i64(p, 48)
+    let uPtr = native_read_i64(p, 64)
+    let vPtr = native_read_i64(p, 80)
+    if srcPtr != 0 do metal_free_buffer(srcPtr as ptr) end
+    if yPtr != 0 do metal_free_buffer(yPtr as ptr) end
+    if uvPtr != 0 do metal_free_buffer(uvPtr as ptr) end
+    if uPtr != 0 do metal_free_buffer(uPtr as ptr) end
+    if vPtr != 0 do metal_free_buffer(vPtr as ptr) end
+    var off = 0
+    when off < 96 loop
+        native_write_i64(p, off, 0)
+        off = off + 8
+    end
+end.
+
+func cineraPoolEnsureNv12(context: &CineraGpuContext, width: int, height: int) -> bool:
+    if !context.active || context.poolState == null do out false end
+    let p = context.poolState as int
+    let curW = native_read_i64(p, 0)
+    let curH = native_read_i64(p, 8)
+    if curW == width & curH == height & native_read_i64(p, 16) != 0 & native_read_i64(p, 32) != 0 & native_read_i64(p, 48) != 0 do
+        out true
+    end
+    cineraPoolFreeBuffers(context.poolState)
+    let rgbaBytes = width * height * 4
+    let yBytes = width * height
+    let uvBytes = width * (height / 2)
+    let srcBuf = metal_alloc_buffer(context.device, rgbaBytes)
+    let yBuf = metal_alloc_buffer(context.device, yBytes)
+    let uvBuf = metal_alloc_buffer(context.device, uvBytes)
+    if srcBuf.buf_ptr == (0 as ptr) || yBuf.buf_ptr == (0 as ptr) || uvBuf.buf_ptr == (0 as ptr) do
+        if srcBuf.buf_ptr != (0 as ptr) do metal_free_buffer(srcBuf.buf_ptr) end
+        if yBuf.buf_ptr != (0 as ptr) do metal_free_buffer(yBuf.buf_ptr) end
+        if uvBuf.buf_ptr != (0 as ptr) do metal_free_buffer(uvBuf.buf_ptr) end
+        out false
+    end
+    native_write_i64(p, 0, width)
+    native_write_i64(p, 8, height)
+    native_write_i64(p, 16, srcBuf.buf_ptr as int)
+    native_write_i64(p, 24, srcBuf.data_ptr as int)
+    native_write_i64(p, 32, yBuf.buf_ptr as int)
+    native_write_i64(p, 40, yBuf.data_ptr as int)
+    native_write_i64(p, 48, uvBuf.buf_ptr as int)
+    native_write_i64(p, 56, uvBuf.data_ptr as int)
+    out true
+end.
+
+func cineraPoolEnsureYuv420p(context: &CineraGpuContext, width: int, height: int) -> bool:
+    if !cineraPoolEnsureNv12(context, width, height) do out false end
+    let p = context.poolState as int
+    if native_read_i64(p, 64) != 0 & native_read_i64(p, 80) != 0 do
+        out true
+    end
+    let uvPlaneBytes = (width / 2) * (height / 2)
+    let uBuf = metal_alloc_buffer(context.device, uvPlaneBytes)
+    let vBuf = metal_alloc_buffer(context.device, uvPlaneBytes)
+    if uBuf.buf_ptr == (0 as ptr) || vBuf.buf_ptr == (0 as ptr) do
+        if uBuf.buf_ptr != (0 as ptr) do metal_free_buffer(uBuf.buf_ptr) end
+        if vBuf.buf_ptr != (0 as ptr) do metal_free_buffer(vBuf.buf_ptr) end
+        out false
+    end
+    native_write_i64(p, 64, uBuf.buf_ptr as int)
+    native_write_i64(p, 72, uBuf.data_ptr as int)
+    native_write_i64(p, 80, vBuf.buf_ptr as int)
+    native_write_i64(p, 88, vBuf.data_ptr as int)
+    out true
+end.
+
+func cineraGpuInit() -> CineraGpuContext:
+    let emptyDev = MetalDevice(device_ptr: 0 as ptr, queue_ptr: 0 as ptr, name: "")
+    let emptyPipe = MetalPipeline(pipeline_ptr: 0 as ptr, name: "")
+    if !metal_is_available() do
+        out CineraGpuContext(device: emptyDev, libraryPtr: 0 as ptr, pipeNv12: emptyPipe, pipeYuv420p: emptyPipe, poolState: null, active: false)
+    end
+    initCineraGpuSelectors()
+    let devPtr = metal_init()
+    let dev = MetalDevice(device_ptr: devPtr.device_ptr, queue_ptr: devPtr.queue_ptr, name: devPtr.name)
+    if dev.device_ptr == (0 as ptr) || dev.queue_ptr == (0 as ptr) do
+        out CineraGpuContext(device: emptyDev, libraryPtr: 0 as ptr, pipeNv12: emptyPipe, pipeYuv420p: emptyPipe, poolState: null, active: false)
+    end
+    let libPtr = metal_compile_library(dev, cineraGpuMslSource())
+    if libPtr == (0 as ptr) do
+        out CineraGpuContext(device: dev, libraryPtr: 0 as ptr, pipeNv12: emptyPipe, pipeYuv420p: emptyPipe, poolState: null, active: false)
+    end
+    let pNv12 = metal_create_pipeline(dev, libPtr, "cinera_rgba_to_nv12\0" as ptr)
+    let pYuv = metal_create_pipeline(dev, libPtr, "cinera_rgba_to_yuv420p\0" as ptr)
+    let ok = pNv12.pipeline_ptr != (0 as ptr) & pYuv.pipeline_ptr != (0 as ptr)
+    let pool = alloc(96)
+    if pool != null do
+        let p = pool as int
+        var off = 0
+        when off < 96 loop
+            native_write_i64(p, off, 0)
+            off = off + 8
+        end
+    end
+    out CineraGpuContext(device: dev, libraryPtr: libPtr, pipeNv12: pNv12, pipeYuv420p: pYuv, poolState: pool, active: ok)
+end.
+
+func cineraGpuShutdown(ref context: CineraGpuContext):
+    if !context.active do out end
+    cineraPoolFreeBuffers(context.poolState)
+    if context.pipeNv12.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeNv12.pipeline_ptr, gCineraSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pipeYuv420p.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeYuv420p.pipeline_ptr, gCineraSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.libraryPtr != (0 as ptr) do objc_msgSend(context.libraryPtr, gCineraSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    context.active = false
+end.
+
+func cineraWriteU32Le(base: int, offset: int, val: int):
+    native_write_u8(base, offset, val bit_and 255)
+    native_write_u8(base, offset + 1, (val shr 8) bit_and 255)
+    native_write_u8(base, offset + 2, (val shr 16) bit_and 255)
+    native_write_u8(base, offset + 3, (val shr 24) bit_and 255)
+end.
+
+func matrixToInt(matrix: ColorMatrix) -> int:
+    var code = 0
+    case matrix
+        ColorMatrix.Bt709Full: code = 1
+        ColorMatrix.Bt601Limited: code = 2
+        else code = 0
+    end
+    out code
+end.
+
+func cineraGpuStageSurface(context: &CineraGpuContext, width: int, height: int) -> Surface:
+    if width <= 0 || height <= 0 || (width bit_and 1) != 0 || (height bit_and 1) != 0 do
+        out surfaceError(PicturaError.InvalidArgument)
+    end
+    if !cineraPoolEnsureNv12(context, width, height) do
+        out surfaceCreate(width, height)
+    end
+    let p = context.poolState as int
+    let dataPtr = native_read_i64(p, 24) as ptr
+    out Surface(
+        width: width,
+        height: height,
+        stride: width * 4,
+        byteCount: width * height * 4,
+        pixels: dataPtr,
+        errorKind: PicturaError.None
+    )
+end.
+
+func cineraGpuDispatchNv12(context: &CineraGpuContext, surface: &Surface, matrix: ColorMatrix) -> bool:
+    if !cineraPoolEnsureNv12(context, surface.width, surface.height) do out false end
+    let p = context.poolState as int
+    let srcBufPtr = native_read_i64(p, 16) as ptr
+    let srcDataPtr = native_read_i64(p, 24) as ptr
+    let yBufPtr = native_read_i64(p, 32) as ptr
+    let uvBufPtr = native_read_i64(p, 48) as ptr
+
+    if (surface.pixels as int) != (srcDataPtr as int) do
+        memcpy(srcDataPtr, surface.pixels, surface.byteCount)
+    end
+
+    let paramBuf = alloc(16)
+    let pBase = paramBuf as int
+    cineraWriteU32Le(pBase, 0, surface.width)
+    cineraWriteU32Le(pBase, 4, surface.height)
+    cineraWriteU32Le(pBase, 8, matrixToInt(matrix))
+    cineraWriteU32Le(pBase, 12, 0)
+
+    let cmdBuf = objc_msgSend(context.device.queue_ptr, gCineraSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let enc = objc_msgSend(cmdBuf, gCineraSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let grid = MetalSize(width: surface.width / 2, height: surface.height / 2, depth: 1)
+    let group = MetalSize(width: 16, height: 16, depth: 1)
+
+    objc_msgSend(enc, gCineraSelSetPipe, context.pipeNv12.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBuf, srcBufPtr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBuf, yBufPtr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBuf, uvBufPtr, 0 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBytes, paramBuf as ptr, 16 as ptr, 3 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelDispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gCineraSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gCineraSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    out true
+end.
+
+func cineraGpuRgbaToNv12View(context: &CineraGpuContext, surface: &Surface, matrix: ColorMatrix) -> Nv12Frame:
+    if !surfaceIsOk(surface) do out nv12FrameError(CineraError.InvalidArgument) end
+    if !context.active do out rgbaToNv12(surface, matrix) end
+    if !cineraGpuDispatchNv12(context, surface, matrix) do
+        out rgbaToNv12(surface, matrix)
+    end
+    let p = context.poolState as int
+    let yData = native_read_i64(p, 40) as ptr
+    let uvData = native_read_i64(p, 56) as ptr
+    out Nv12Frame(
+        width: surface.width,
+        height: surface.height,
+        yStride: surface.width,
+        uvStride: surface.width,
+        yPlane: yData,
+        uvPlane: uvData,
+        colorMatrix: matrix,
+        errorKind: CineraError.None
+    )
+end.
+
+func cineraGpuRgbaToNv12(context: &CineraGpuContext, surface: &Surface, matrix: ColorMatrix) -> Nv12Frame:
+    if !surfaceIsOk(surface) do out nv12FrameError(CineraError.InvalidArgument) end
+    if !context.active do out rgbaToNv12(surface, matrix) end
+    let frame = nv12FrameCreate(surface.width, surface.height, matrix)
+    if !nv12FrameIsOk(frame) do out frame end
+    if !cineraGpuDispatchNv12(context, surface, matrix) do
+        out rgbaToNv12(surface, matrix)
+    end
+    let p = context.poolState as int
+    let yData = native_read_i64(p, 40) as ptr
+    let uvData = native_read_i64(p, 56) as ptr
+    memcpy(frame.yPlane, yData, surface.width * surface.height)
+    memcpy(frame.uvPlane, uvData, surface.width * (surface.height / 2))
+    out frame
+end.
+
+func cineraGpuRgbaToYuv420p(context: &CineraGpuContext, surface: &Surface, matrix: ColorMatrix) -> Yuv420pFrame:
+    if !surfaceIsOk(surface) do out yuv420pFrameError(CineraError.InvalidArgument) end
+    if !context.active do out rgbaToYuv420p(surface, matrix) end
+    let frame = yuv420pFrameCreate(surface.width, surface.height, matrix)
+    if !yuv420pFrameIsOk(frame) do out frame end
+
+    let yBytes = surface.width * surface.height
+    let uvBytes = (surface.width / 2) * (surface.height / 2)
+    if !cineraPoolEnsureYuv420p(context, surface.width, surface.height) do
+        out rgbaToYuv420p(surface, matrix)
+    end
+    let p = context.poolState as int
+    let srcBufPtr = native_read_i64(p, 16) as ptr
+    let srcDataPtr = native_read_i64(p, 24) as ptr
+    let yBufPtr = native_read_i64(p, 32) as ptr
+    let yDataPtr = native_read_i64(p, 40) as ptr
+    let uBufPtr = native_read_i64(p, 64) as ptr
+    let uDataPtr = native_read_i64(p, 72) as ptr
+    let vBufPtr = native_read_i64(p, 80) as ptr
+    let vDataPtr = native_read_i64(p, 88) as ptr
+
+    if (surface.pixels as int) != (srcDataPtr as int) do
+        memcpy(srcDataPtr, surface.pixels, surface.byteCount)
+    end
+
+    let paramBuf = alloc(16)
+    let pBase = paramBuf as int
+    cineraWriteU32Le(pBase, 0, surface.width)
+    cineraWriteU32Le(pBase, 4, surface.height)
+    cineraWriteU32Le(pBase, 8, matrixToInt(matrix))
+    cineraWriteU32Le(pBase, 12, 0)
+
+    let cmdBuf = objc_msgSend(context.device.queue_ptr, gCineraSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let enc = objc_msgSend(cmdBuf, gCineraSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let grid = MetalSize(width: surface.width / 2, height: surface.height / 2, depth: 1)
+    let group = MetalSize(width: 16, height: 16, depth: 1)
+
+    objc_msgSend(enc, gCineraSelSetPipe, context.pipeYuv420p.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBuf, srcBufPtr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBuf, yBufPtr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBuf, uBufPtr, 0 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBuf, vBufPtr, 0 as ptr, 3 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelSetBytes, paramBuf as ptr, 16 as ptr, 4 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelDispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gCineraSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gCineraSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gCineraSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    memcpy(frame.yPlane, yDataPtr, yBytes)
+    memcpy(frame.uPlane, uDataPtr, uvBytes)
+    memcpy(frame.vPlane, vDataPtr, uvBytes)
+    out frame
+end.
+
+export CineraGpuContext
+export cineraGpuIsAvailable, cineraGpuInit, cineraGpuShutdown
+export cineraGpuStageSurface, cineraGpuRgbaToNv12View
+export cineraGpuRgbaToNv12, cineraGpuRgbaToYuv420p

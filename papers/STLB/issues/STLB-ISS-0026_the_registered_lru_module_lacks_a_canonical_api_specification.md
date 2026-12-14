@@ -3,11 +3,11 @@ id: "STLB-ISS-0026"
 type: "ISSUE"
 domain: "STLB"
 title: "The registered LRU module lacks a canonical API specification"
-status: "OPEN"
+status: "CLOSED"
 severity: "S4"
 priority: "P3"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-04"
 owners:
   - "stdlib"
 components:
@@ -18,8 +18,10 @@ components:
 related:
   issues:
     - "STLB-ISS-0013"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0037"
+  reports:
+    - "STLB-RPT-0037"
 supersedes: null
 superseded_by: null
 tags:
@@ -116,20 +118,20 @@ The source is publicly registered while the API registry classifies LRU as defer
 
 ## 10. Acceptance Criteria
 
-- [ ] Decide and record whether `collections.lru` is public stable, public
+- [x] Decide and record whether `collections.lru` is public stable, public
   experimental, deferred, or internal.
-- [ ] If public, add a schema-conforming API document at the reviewed canonical
+- [x] If public, add a schema-conforming API document at the reviewed canonical
   namespace path and include a migration map from current module/source names.
-- [ ] Define exported types and functions, parameter/return contracts,
+- [x] Define exported types and functions, parameter/return contracts,
   ownership and lifetime behavior, error model, resource cleanup, concurrency,
   determinism, and platform constraints where applicable.
-- [ ] Align `stdlib/stdlib.vri`, source exports, registry documentation, and
+- [x] Align `stdlib/stdlib.vri`, source exports, registry documentation, and
   `STLB-SPC-0001`; remove or label misleading public aliases.
-- [ ] Add at least one external consumer contract test plus negative tests for
+- [x] Add at least one external consumer contract test plus negative tests for
   documented failures or invalid use.
-- [ ] Keep implementation buildability work independently traceable and do not
+- [x] Keep implementation buildability work independently traceable and do not
   mark this issue complete merely because the source compiles.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
@@ -139,11 +141,11 @@ The source is publicly registered while the API registry classifies LRU as defer
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0037` — Define canonical API specification for LRU cache module.
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0037` — Verified canonical API specification for LRU cache module.
 
 ## 12. Revision History
 
@@ -151,3 +153,9 @@ The source is publicly registered while the API registry classifies LRU as defer
 |---|---|
 | 2026-10-09 | Opened from the stdlib API-registry coverage audit |
 | 2026-10-09 | Linked STLB-ISS-0013 |
+| 2026-11-03 | Resolved via STLB-PLN-0037 and verified in STLB-RPT-0037 |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |
+| 2026-11-04 | Reopened following selective-import collision regression (E2004 duplicate symbol alloc) in collections.lru |
+| 2026-11-04 | Repaired selective-import collision via module collections.lru boundary isolation; standardized parameter name to capacity per VIR-SPC-0020; verified lru_edges.vri, documented_lru.vri, and contract tests across -O0..-O3 |
+| 2026-11-04 | Closed after verifying 11/11 deep probes pass cleanly across -O0..-O3 including lru_edges.vri and documented_lru.vri |
+| 2026-11-05 | Reconciled report and registry status documentation: draft for proposed generic receiver API, verified for collections.lru |

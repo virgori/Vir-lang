@@ -7,10 +7,11 @@ source:
     path: vir/core/option.vri
   - name: compiler.option.def
     path: vir/compiler/option.vri
-status: closed
+status: draft
 notes: >-
-  Design closed (O1–O4). zip deferred until Pair of (T,U). Callable HOF → planned.
-  and planned. Ownership: payload only; move vs copy rules. No .vri (Q5).
+  Design closed (O1–O4), implementation maturity remains draft. Canonical
+  namespace extraction operations are present; legacy free unwrap/expect/map
+  were removed. zip is deferred until Pair of (T,U); callable HOF stay planned.
 ---
 
 # Option
@@ -225,11 +226,11 @@ end
 
 ### Status
 
-`proposed` — **present** as `is_some`.
+`proposed` — present on the canonical `option` namespace.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `is_some`.
+`vir/core/option.vri` → `OptionNamespace.isSome`.
 
 ### See also
 
@@ -254,11 +255,11 @@ option.isNone(opt: Option of (T)) -> bool
 
 ### Status
 
-`proposed` — **present** as `is_none`.
+`proposed` — present on the canonical `option` namespace.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `is_none`.
+`vir/core/option.vri` → `OptionNamespace.isNone`.
 
 ### See also
 
@@ -291,11 +292,11 @@ Valid primitive; **not** preferred normal flow when absence is expected
 
 ### Status
 
-`proposed` — **present** as free `unwrap`.
+`proposed` — present on the canonical `option` namespace.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `unwrap`.
+`vir/core/option.vri` → `OptionNamespace.unwrap`.
 
 ### See also
 
@@ -327,11 +328,11 @@ option.expect(opt, "configuration required")
 
 ### Status
 
-`proposed` — **present** as `expect`.
+`proposed` — present on the canonical `option` namespace.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `expect`.
+`vir/core/option.vri` → `OptionNamespace.expect`.
 
 ### See also
 
@@ -369,11 +370,11 @@ let v = option.unwrapOr(opt, 0)
 
 ### Status
 
-`proposed` — **present** as `unwrap_or`.
+`proposed` — present on the canonical `option` namespace.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `unwrap_or`.
+`vir/core/option.vri` → `OptionNamespace.unwrapOr`.
 
 ### See also
 
@@ -407,11 +408,11 @@ fallback) and from former name collision with `or_else`.
 
 ### Status
 
-`proposed` — **present** as `unwrap_or_else`.
+`planned` — callable ABI is not closed.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `unwrap_or_else`.
+No source mapping yet.
 
 ### See also
 
@@ -445,11 +446,11 @@ alongside `orWith`.
 
 ### Status
 
-`proposed` — **present** as `or_else`.
+`proposed` — present on the canonical `option` namespace.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `or_else`.
+`vir/core/option.vri` → `OptionNamespace.otherwise`.
 
 ### See also
 
@@ -518,11 +519,11 @@ Target algebra. Status **`planned`** until callable ABI confirmed (O2).
 
 ### Status
 
-`proposed` — **present** as `map`.
+`planned` — callable ABI is not closed.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `map`.
+No source mapping yet.
 
 ### See also
 
@@ -551,11 +552,11 @@ option.flatMap(opt: Option of (T), f: …) -> Option of (U)
 
 ### Status
 
-`proposed` — **present** as `flat_map`.
+`planned` — callable ABI is not closed.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `flat_map`.
+No source mapping yet.
 
 ### See also
 
@@ -585,11 +586,11 @@ option.filter(opt: Option of (T), predicate: …) -> Option of (T)
 
 ### Status
 
-`proposed` — **present** as `filter`.
+`planned` — callable ABI is not closed.
 
 ### Implementation mapping
 
-`vir/core/option.vri` → `filter`.
+No source mapping yet.
 
 ### See also
 

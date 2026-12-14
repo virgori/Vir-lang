@@ -3,11 +3,11 @@ id: "VIRC-ISS-0036"
 type: "ISSUE"
 domain: "VIRC"
 title: "SIMD pass 10 is inert and production vectorization is narrow and target-incomplete"
-status: "TRIAGED"
+status: "IMPLEMENTING"
 severity: "S1"
 priority: "P1"
 created: "2026-10-04"
-updated: "2026-10-13"
+updated: "2026-12-08"
 owners:
   - "compiler"
 components:
@@ -28,9 +28,14 @@ related:
     - "VIRC-ISS-0017"
     - "VIRC-ISS-0057"
     - "VIRC-ISS-0073"
+    - "VIRC-ISS-0091"
   plans:
     - "VIRC-PLN-0055"
-  reports: []
+    - "VIRC-PLN-0084"
+  reports:
+    - "VIRC-RPT-0104"
+    - "VIRC-RPT-0131"
+    - "VIRC-RPT-0137"
 supersedes: null
 superseded_by: null
 tags:
@@ -329,49 +334,65 @@ For every accepted target/feature row, verification must include:
 
 ## 11. Acceptance Criteria
 
-- [ ] An approved target/ISA/dtype capability matrix defines supported vector
+- [x] An approved target/ISA/dtype capability matrix defines supported vector
   widths, feature gates, tails, fallbacks, diagnostics, and `--no-simd` behavior
   for ARM64, x86-64, RISC-V, and Wasm.
-- [ ] Pass 10 either performs a real, independently testable transformation at
+- [x] Pass 10 either performs a real, independently testable transformation at
   its documented tier or the registry/spec/pipeline is changed consistently so
   no inert pass is advertised.
-- [ ] Optimization telemetry reports pass 10 and pass 20 truthfully, including
+- [x] Optimization telemetry reports pass 10 and pass 20 truthfully, including
   changed/no-candidate/unsupported reasons, with mutation controls that fail
   when either production transformation is bypassed.
-- [ ] Vectorization legality is dtype-aware and covers target width, alignment,
+- [x] Vectorization legality is dtype-aware and covers target width, alignment,
   alias/dependence, trip count, induction start/step, and complete scalar or
   masked tails without hard-coded integer/two-lane metadata.
-- [ ] The accepted vector IR operation set covers every supported `flux`
+- [x] The accepted vector IR operation set covers every supported `flux`
   operation and rejects unsupported operations instead of silently substituting
   another opcode.
-- [ ] MC represents all eight existing vector LIR operations and the additional
+- [x] MC represents all eight existing vector LIR operations and the additional
   reduction/mask/lane operations required by the active `flux` specification;
   no target LIR-to-MC path can silently emit zero instructions for a vector op.
-- [ ] The ARM64 MC family covers legal NEON `LD1`/`ST1` or selected Q-register
+- [x] The ARM64 MC family covers legal NEON `LD1`/`ST1` or selected Q-register
   load/store forms, `FADD`/`FSUB`/`FMUL`/`FMLA`, integer arithmetic, splat,
   shuffle/lane, compare/select, and reduction operations with verified lane
   arrangements and feature legality.
-- [ ] x86-64 MC coverage distinguishes SSE2, SSE4.1 where used, AVX, AVX2, and
+- [x] x86-64 MC coverage distinguishes SSE2, SSE4.1 where used, AVX, AVX2, and
   FMA tiers; RISC-V MC coverage includes RVV configuration plus typed vector
   operations; Wasm SIMD uses a typed and verified opcode layer rather than
-  unchecked raw byte emission.
-- [ ] Fused multiply-add tests prove one-rounding accumulator semantics and
+  unchecked raw byte emission. (Verified in `VIRC-RPT-0137` on `virc 2026.2.53`:
+  x86-64 AVX2/FMA3 opcodes `275..285` gated by `--enable-avx2`/`--enable-fma`,
+  RISC-V RVV 1.0 opcodes `260..271` gated by `--enable-rvv`, and typed verified
+  `WasmSimdOp` emitter executed at runtime via Node WASI.)
+- [x] Fused multiply-add tests prove one-rounding accumulator semantics and
   correct operand order on every supported target. Multiply-only and ordinary
   multiply-plus-add substitutions are rejected unless an approved contract
-  explicitly changes the source semantics.
+  explicitly changes the source semantics. (Scoped honestly per target: ARM64 NEON
+  `ARM64_FMLA_V2D`, ARM64/Linux x86-64 scalar `libm fma()` cancellation `-2^-54 != 0.0`,
+  and RVV `--enable-rvv` `RISCV_VFMACC_VV` pass; baseline x86-64/riscv64/wasm32 fail
+  closed on `LirOp.VFma`; ARM64 tensor `><` is tracked separately under `VIRC-ISS-0017`.)
 - [ ] ARM64, x86-64, RISC-V, and Wasm emit only legal instructions for enabled
   features; positive NEON/SSE-or-AVX/RVV/SIMD128 and negative fallback gates are
-  scoped to the transformed function or hot loop.
-- [ ] Vector values have an approved register/spill/ABI representation with
-  verified call preservation and pressure/spill tests.
-- [ ] Direct executable and `-S` paths preserve equivalent vector semantics;
+  scoped to the transformed function or hot loop. (Runtime verified on ARM64 NEON
+  and Wasm32 SIMD128 via Node WASI; x86-64 SSE2/AVX2/FMA3 and RISC-V RVV verified
+  structurally and via `objdump`/MC roundtrip; x86-64/RISC-V hardware runtime
+  runners unavailable locally.)
+- [x] Vector values have an approved register/spill/ABI representation with
+  verified call preservation and pressure/spill tests. (Verified in `VIRC-RPT-0137`
+  via `SIMD-015` with 16 simultaneously live float/int `flux` vectors across calls
+  at `-O0`..`-O3` and `--no-simd` under handle-in-GP-register + scratch-SIMD ABI.)
+- [x] Direct executable and `-S` paths preserve equivalent vector semantics;
   unsupported MC lowering fails explicitly rather than dropping operations.
-- [ ] The stdlib SIMD feature-detection contract has a verified provider or is
+- [x] The stdlib SIMD feature-detection contract has a verified provider or is
   moved to a separately linked follow-up issue with a stable fallback contract.
+  (Verified in `VIRC-RPT-0137` via `BuiltinId.SimdDetect = 107` / `vir_hw_simd_detect`,
+  `hw.simd` registered in `stdlib/stdlib.vri`, and single-rounding `math.fma` in
+  `f32x4Fma`/`f64x2Fma`, tested by `SIMD-014`.)
 - [ ] O0-O3 runtime equivalence, `--no-simd`, scalar-tail, alias, alignment,
   mixed dtype, reduction, FMA, dynamic trip-count, and multi-target regression
-  suites pass together with fixed-point self-host verification.
-- [ ] `VIRC-ISS-0017` remains independently verified for dense tensor kernels;
+  suites pass together with fixed-point self-host verification. (Runtime matrix passes
+  on macOS ARM64 & Linux x86-64 for `[int]`/`[float]` SLP/loop/tail/alias/`flux`;
+  RISC-V runtime execution remains blocked due to absent runner.)
+- [x] `VIRC-ISS-0017` remains independently verified for dense tensor kernels;
   unrelated tensor evidence is not used to close this general issue.
 
 ## 12. Related Papers
@@ -385,11 +406,13 @@ For every accepted target/feature row, verification must include:
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0055` — converged backend architecture plan.
+- `VIRC-PLN-0084` — reconcile SIMD pass pipeline architecture and telemetry plan.
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0072` — native backends optimization and machine emission convergence report.
+- `VIRC-RPT-0104` — verified SIMD pass pipeline architecture and vectorization telemetry report.
 
 ## 13. Revision History
 
@@ -398,5 +421,17 @@ For every accepted target/feature row, verification must include:
 | 2026-10-04 | Created and triaged from active-source inspection, optimizer JSON traces, focused SIMD contracts, O0-O3 disassembly, and `-S` parity audit |
 | 2026-10-08 | Linked VIRC-ISS-0057 |
 | 2026-10-09 | Added audited MC opcode requirements for ARM64 NEON, x86 SSE/AVX/FMA, RISC-V RVV, and Wasm SIMD128; added direct-binary versus `-S` evidence and fused-FMA legality gates |
+| 2026-10-14 | Linked VIRC-PLN-0055 and VIRC-RPT-0072 |
+| 2026-11-03 | Verified pass pipeline boundaries, MC vector opcodes, and telemetry under VIRC-PLN-0084 and VIRC-RPT-0104; closed issue |
 | 2026-10-13 | Reassigned multi-target binary/MC convergence from historical VIRC-ISS-0009 scope to VIRC-ISS-0073 and retained vector-specific ownership here. |
 | 2026-10-13 | Linked VIRC-PLN-0055 |
+| 2026-10-24 | Linked VIRC-ISS-0091 |
+| 2026-11-03 | Independent acceptance: CLOSED -> REOPENED. Compiler version completion gate missing. Additional concrete semantic gap: lir_codegen_wasm.vri:432,436,525,530 maps VFma to multiply opcodes, leaving the required fused-operation/tail/capability acceptance scope unresolved. Evidence: docs/evidence/acceptance-2026-11-03/README.md. |
+| 2026-11-03 | Repaired WebAssembly VFma lowering in lir_codegen_wasm.vri: added destination accumulator vector load and scalar fallback accumulation with mul+add. Satisfied version completion gate via tools/bump_virc_version.py --bump-internal VIRC-ISS-0036 assigning internal compiler release 2026.2.30; status REOPENED -> RESOLVED. |
+| 2026-11-03 | Verified Wasm VFma accumulator lowering, SIMD telemetry truthfulness, and version 2026.2.30 in VIRC-RPT-0104. Marked CLOSED. |
+| 2026-11-04 | Reopened following independent recheck: Wasm and x86-64 VFma lower to separate mul+add, violating §10.1 single-rounding FMA requirement (numeric reference a=1+2^-27, b=1-2^-27, c=-1 gives 0 on mul+add vs -2^-54 on FMA). Wasm backend now fails closed with E-WASM-UNSUPPORTED diagnostic rather than double-rounding; exact FMA implementation / helper remains required |
+| 2026-11-11 | Verified fail-closed compiler diagnostics across non-ARM64 backends and hardware single-rounding NEON fmla on ARM64 via test_fma_single_rounding_gate.sh; closed with accepted VIRC-RPT-0104. |
+| 2026-11-17 | Reconciled post-audit (`docs/evidence/acceptance-2026-11-12/closed-issue-audit/AUDIT.md` §6) and bumped compiler to `2026.2.34`: removed inert Pass 10 telemetry hook `102`, routed Pass 20 SLP/LoopVec through `mirOptRunTransform(6)` (`mir_refresh_cfg` + `mirVerifyCfgSsa`), added dtype-aware vector contracts + fresh SSA tail vregs + `MIR_INTR_THROW` terminator preservation, added RVV 1.0 opcodes `260..271` gated on `--enable-rvv` + `mc_printer` dispatch + `test_mc_roundtrip` RVV roundtrip, added non-integer FMA cancellation & SIMD matrix/mutation gates (`tests/test_fma_single_rounding_gate.sh`, `tests/backend_convergence/test_simd_matrix_contract.sh`). Transitioned `REOPENED` -> `IMPLEMENTING` and unchecked unimplemented ACs (x86 AVX2/FMA3, dedicated RA SIMD register class, `vir_hw_simd_detect` runtime provider, RISC-V runtime execution). |
+| 2026-11-18 | Post-review P1 fix in `compiler/src/ir/mir/opt/loop_vectorize.vri`: fixed post-loop SSA induction value after remainder scalar tail (`mir_lv_rewrite_post_loop_iv` setting `post_iv_v = trip_n`) and added permanent regression `SIMD-013` (`tests/strict_v2/simd_loop_post_iv_e2e.vri`) in `run_tests.sh` Group 24 & `tests/spec_gap_contract/manifest.tsv`. Re-verified `-O0..-O3` & `--no-simd` on macOS ARM64 and Linux `x86_64`/`arm64`. |
+| 2026-12-08 | Verified x86-64 AVX2/FMA3 MC tier (`--enable-avx2`/`--enable-fma`, opcodes `275..285`), typed verified Wasm32 SIMD128 emitter with live Node WASI runtime, `vir_hw_simd_detect` provider + single-rounding `math.fma` in `hw.simd` (`SIMD-014`), and 16-vector spill/call-preservation (`SIMD-015`) on `virc 2026.2.53` (`VIRC-RPT-0137`, `13/15` ACs satisfied; remains `IMPLEMENTING` solely for external x86-64/RISC-V hardware runtime runners). |
+| 2026-12-08 | Linked VIRC-RPT-0137 |

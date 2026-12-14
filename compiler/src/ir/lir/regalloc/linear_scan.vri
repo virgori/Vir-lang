@@ -1,0 +1,247 @@
+##
+ * compiler/src/ir/lir/regalloc/linear_scan.vri — -O0 Fast Linear-Scan Register Allocator
+ ##
+
+include types_prelude
+include rt_vec_rt
+include lir
+include lir_liveness
+include lir_target_desc
+include lir_regalloc_rewrite
+
+func ls_heap_sift_up(heap_end: i64, heap_slot: i64):
+    var idx = vec_len_rt(heap_end) - 1
+    when idx > 0 loop
+        let parent = (idx - 1) / 2
+        let e_cur = vec_get_rt(heap_end, idx)
+        let e_par = vec_get_rt(heap_end, parent)
+        if e_cur >= e_par do break end
+        vec_set_rt(heap_end, idx, e_par)
+        vec_set_rt(heap_end, parent, e_cur)
+        let s_cur = vec_get_rt(heap_slot, idx)
+        let s_par = vec_get_rt(heap_slot, parent)
+        vec_set_rt(heap_slot, idx, s_par)
+        vec_set_rt(heap_slot, parent, s_cur)
+        idx = parent
+    end
+    out 0
+end.
+
+func ls_heap_pop_slot(heap_end: i64, heap_slot: i64) -> i64:
+    let
+        n = vec_len_rt(heap_end)
+        top_slot = vec_get_rt(heap_slot, 0)
+        last_end = vec_pop_rt(heap_end)
+        last_slot = vec_pop_rt(heap_slot)
+    if n <= 1 do out top_slot end
+    vec_set_rt(heap_end, 0, last_end)
+    vec_set_rt(heap_slot, 0, last_slot)
+    let rem = n - 1
+    var idx = 0
+    when true loop
+        let left_ch = idx * 2 + 1
+        if left_ch >= rem do break end
+        var min_idx = idx
+        if vec_get_rt(heap_end, left_ch) < vec_get_rt(heap_end, min_idx) do
+            min_idx = left_ch
+        end
+        let right_ch = left_ch + 1
+        if right_ch < rem & vec_get_rt(heap_end, right_ch) < vec_get_rt(heap_end, min_idx) do
+            min_idx = right_ch
+        end
+        if min_idx == idx do break end
+        let
+            te = vec_get_rt(heap_end, idx)
+            ts = vec_get_rt(heap_slot, idx)
+        vec_set_rt(heap_end, idx, vec_get_rt(heap_end, min_idx))
+        vec_set_rt(heap_slot, idx, vec_get_rt(heap_slot, min_idx))
+        vec_set_rt(heap_end, min_idx, te)
+        vec_set_rt(heap_slot, min_idx, ts)
+        idx = min_idx
+    end
+    out top_slot
+end.
+
+func lir_allocate_registers_linear_scan(func_obj: &LirFunc, intervals: i64):
+    let
+        is_leaf = func_has_calls(func_obj) == 0
+        K = target_desc_k(is_leaf as i64)
+        n_nodes = vec_len_rt(intervals)
+        assigned_phys = avec_new_filled_rt(n_nodes, 0 - 1)
+        assigned_stack = avec_new_zeroed_rt(n_nodes)
+        f_blocks = func_obj.blocks
+        n_fb = vec_len_rt(f_blocks)
+
+    var num_ref_slots = 0
+    var max_spill_slots = 0
+
+    arena:
+        var scan_bi = 0
+        when scan_bi < n_fb loop
+            let
+                blk = vec_get_rt(f_blocks, scan_bi) as LirBlock
+                blk_ins = blk.instrs
+                n_ins = vec_len_rt(blk_ins)
+            var scan_ii = 0
+            when scan_ii < n_ins loop
+                let
+                    test_ins = vec_get_rt(blk_ins, scan_ii) as LirInstr
+                    op_test = test_ins.op as i64
+                if op_test == LirOp.Intrinsic as int do
+                    let k_test = test_ins.aux
+                    if k_test == MIR_INTR_LOAD_ADDR do
+                        let s1_opnd = test_ins.src1
+                        if (s1_opnd as i64) != 0 do
+                            let slot_val = s1_opnd.imm
+                            if slot_val + 1 > num_ref_slots do
+                                num_ref_slots = slot_val + 1
+                            end
+                        end
+                    end
+                end
+                scan_ii = scan_ii + 1
+            end
+            scan_bi = scan_bi + 1
+        end
+
+        var active_sorted = avec_new_rt()
+        var i = 0
+        when i < n_nodes loop
+            let iv = vec_get_rt(intervals, i)
+            if iv != 0 & (iv as LiveInterval).start_pos != 0 - 1 do
+                active_sorted = vec_push_rt(active_sorted, i)
+            end
+            i = i + 1
+        end
+        let n_active = vec_len_rt(active_sorted)
+        if n_active > 1 do
+            sort_intervals_by_start(active_sorted, intervals, 0, n_active - 1)
+        end
+
+        let
+            reg_vreg = avec_new_filled_rt(K, 0 - 1)
+            reg_end = avec_new_filled_rt(K, 0 - 1)
+        var
+            spill_heap_end = avec_new_rt()
+            spill_heap_slot = avec_new_rt()
+            free_slots = avec_new_rt()
+            ai = 0
+
+        when ai < n_active loop
+            let
+                u = vec_get_rt(active_sorted, ai)
+                iv = vec_get_rt(intervals, u) as LiveInterval
+                st = iv.start_pos
+                en = iv.end_pos
+            var
+                free_c = 0 - 1
+                max_c = 0 - 1
+                max_end = en
+                c = 0
+            when c < K loop
+                let rv = vec_get_rt(reg_vreg, c)
+                if rv >= 0 do
+                    let re = vec_get_rt(reg_end, c)
+                    # CFG live-in ranges start at the first instruction's
+                    # position, even when that instruction defines a dead
+                    # temporary. Both ranges include that position.
+                    if re < st do
+                        vec_set_rt(reg_vreg, c, 0 - 1)
+                        vec_set_rt(reg_end, c, 0 - 1)
+                        if free_c < 0 do free_c = c end
+                    eif re > max_end do
+                        max_end = re
+                        max_c = c
+                    end
+                else
+                    if free_c < 0 do free_c = c end
+                end
+                c = c + 1
+            end
+
+            if free_c >= 0 do
+                vec_set_rt(assigned_phys, u, free_c)
+                vec_set_rt(reg_vreg, free_c, u)
+                vec_set_rt(reg_end, free_c, en)
+            else
+                # Expire strictly disjoint spilled slots (end < st) for current-interval reuse.
+                when vec_len_rt(spill_heap_end) > 0 & vec_get_rt(spill_heap_end, 0) < st loop
+                    let rec_slot = ls_heap_pop_slot(spill_heap_end, spill_heap_slot)
+                    free_slots = vec_push_rt(free_slots, rec_slot)
+                end
+
+                if max_c >= 0 do
+                    # Evict furthest-ending active vreg into a fresh never-before-used slot
+                    # (cannot reuse free_slots because evicted vreg started earlier than st).
+                    let
+                        evict_v = vec_get_rt(reg_vreg, max_c)
+                        evict_end = vec_get_rt(reg_end, max_c)
+                        slot_id = max_spill_slots
+                        off = 0 - (88 + 8 * (num_ref_slots + slot_id))
+                    max_spill_slots = max_spill_slots + 1
+                    vec_set_rt(assigned_phys, evict_v, 0 - 1)
+                    vec_set_rt(assigned_stack, evict_v, off)
+                    spill_heap_end = vec_push_rt(spill_heap_end, evict_end)
+                    spill_heap_slot = vec_push_rt(spill_heap_slot, slot_id)
+                    ls_heap_sift_up(spill_heap_end, spill_heap_slot)
+
+                    vec_set_rt(assigned_phys, u, max_c)
+                    vec_set_rt(reg_vreg, max_c, u)
+                    vec_set_rt(reg_end, max_c, en)
+                else
+                    var slot_id = 0
+                    if vec_len_rt(free_slots) > 0 do
+                        slot_id = vec_pop_rt(free_slots)
+                    else
+                        slot_id = max_spill_slots
+                        max_spill_slots = max_spill_slots + 1
+                    end
+                    let off = 0 - (88 + 8 * (num_ref_slots + slot_id))
+                    vec_set_rt(assigned_stack, u, off)
+                    spill_heap_end = vec_push_rt(spill_heap_end, en)
+                    spill_heap_slot = vec_push_rt(spill_heap_slot, slot_id)
+                    ls_heap_sift_up(spill_heap_end, spill_heap_slot)
+                end
+            end
+            ai = ai + 1
+        end
+    end
+
+    # Single-pass in-place instruction rewrite & post-coloring redundant copy cleanup
+    var r_bi = 0
+    when r_bi < n_fb loop
+        let
+            lb = vec_get_rt(f_blocks, r_bi) as LirBlock
+            instrs = lb.instrs
+            n_instrs = vec_len_rt(instrs)
+        var r_ii = 0
+        when r_ii < n_instrs loop
+            let ins = vec_get_rt(instrs, r_ii)
+            lir_rewrite_instr(ins, assigned_phys, assigned_stack, n_nodes, is_leaf as i64)
+            r_ii = r_ii + 1
+        end
+        r_bi = r_bi + 1
+    end
+
+    let stack_size = func_obj.stack_size
+    var new_stack_size = stack_size
+    if (max_spill_slots + num_ref_slots) > 0 do
+        var needed = 88 + 8 * (num_ref_slots + max_spill_slots)
+        if (needed mod 16) != 0 do
+            needed = needed + (16 - (needed mod 16))
+        end
+        if needed > new_stack_size do
+            new_stack_size = needed
+        end
+    end
+    func_obj.stack_size = new_stack_size
+
+    let v_ok = lir_verify_func(func_obj, 0 as InterferenceGraph, assigned_phys, assigned_stack, is_leaf as i64, intervals)
+    if v_ok == 0 do
+        print_str("virc: error [E-RA-FAIL]: LIR linear-scan register allocation verification failed\n")
+        sys_exit(1)
+    end
+
+    out (func_obj, assigned_phys, assigned_stack)
+end.
+

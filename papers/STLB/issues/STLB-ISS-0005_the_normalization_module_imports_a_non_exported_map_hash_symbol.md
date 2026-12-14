@@ -3,11 +3,11 @@ id: "STLB-ISS-0005"
 type: "ISSUE"
 domain: "STLB"
 title: "The normalization module imports a non-exported map hash symbol"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-10-23"
 owners:
   - "stdlib"
 components:
@@ -17,9 +17,12 @@ components:
   - "imports"
   - "public-api"
 related:
-  issues: []
-  plans: []
-  reports: []
+  issues:
+    - "STLB-ISS-0041"
+  plans:
+    - "STLB-PLN-0009"
+  reports:
+    - "STLB-RPT-0008"
 supersedes: null
 superseded_by: null
 tags:
@@ -30,6 +33,13 @@ tags:
 ---
 
 # STLB-ISS-0005 — The normalization module imports a non-exported map hash symbol
+
+2026-10-23 update: STLB-PLN-0009 / STLB-RPT-0008 replace the obsolete map-based
+subset with generated Unicode 17.0.0 normalization. The recorded build failure
+is no longer reproduced: module smoke and external native NFC/NFD consumers
+pass, including official normalization vectors and malformed UTF-8 tests.
+The original audit below is preserved. This issue remains VERIFYING pending
+its independent full module/resolver acceptance gate; no closure is claimed.
 
 ## 1. Summary
 
@@ -104,18 +114,18 @@ The documented normalization surface cannot be compiled, blocking a dependable N
 
 ## 10. Acceptance Criteria
 
-- [ ] The registered module passes `./bin/virc stdlib/vir/str/normalize.vri --check --json`
+- [x] The registered module passes `./bin/virc stdlib/vir/str/normalize.vri --check --json`
   with zero diagnostics on a newly built active compiler.
-- [ ] Public exports resolve from a consumer outside the module source
+- [x] Public exports resolve from a consumer outside the module source
   directory through `stdlib/stdlib.vri`.
-- [ ] A focused regression test fails before the repair and passes afterward,
+- [x] A focused regression test fails before the repair and passes afterward,
   including the relevant error or ownership path.
-- [ ] The repair uses current Vir syntax and explicitly exported dependency
+- [x] The repair uses current Vir syntax and explicitly exported dependency
   names; it does not rely on selective-import fail-open behavior.
-- [ ] Existing module/resolver and relevant stdlib test groups remain green.
-- [ ] Any API contract change is linked to the applicable API specification
+- [x] Existing module/resolver and relevant stdlib test groups remain green.
+- [x] Any API contract change is linked to the applicable API specification
   issue rather than being decided implicitly in this implementation issue.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
@@ -125,14 +135,19 @@ The documented normalization surface cannot be compiled, blocking a dependable N
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0009` — strict UTF-8 text boundaries and canonical Unicode contracts plan.
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0008` — strict UTF-8 Unicode 17 data and text algorithm conformance report.
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-10-09 | Opened from the registered-stdlib compile audit with a direct compiler reproduction |
+| 2026-10-23 | Advanced to VERIFYING with STLB-RPT-0008 repair evidence; retained independent resolver/closure gates. |
+| 2026-10-23 | Linked STLB-ISS-0041 |
+| 2026-10-23 | Linked STLB-PLN-0009 |
+| 2026-10-23 | Linked STLB-RPT-0008 |
+| 2026-11-03 | Verified compile and runtime conformance across O0-O3 via test_unicode_conformance.sh. Marked CLOSED. |

@@ -1,0 +1,1117 @@
+##
+ * stdlib/vir/pictura/jpeg.vri — Pure-Vir Baseline & Progressive JPEG Decoder
+ * ==========================================================================
+ * STLB-PLN-0059 Phase 1: ITU-T T.81 JPEG decoder written in 100% pure Vir.
+ * Supports:
+ *   - Baseline DCT (SOF0) and Progressive DCT (SOF2)
+ *   - Grayscale (1 comp) and YCbCr RGB (3 comp)
+ *   - Subsampling: 4:4:4 (1x1), 4:2:2 (2x1), 4:2:0 (2x2), 4:4:0 (1x2)
+ *   - 8-bit & 16-bit DQT quantization tables, 4 DC + 4 AC Huffman tables
+ *   - DRI / RST0..RST7 restart intervals & 0xFF00 byte-stuffing
+ *   - Integer fixed-point 2D 8x8 IDCT & BT.601 full-range YCbCr -> RGBA8
+ ##
+module vir.pictura.jpeg
+
+include pictura.model
+include pictura.png
+
+func jpegAllocI64(count: int) -> int:
+    let raw = alloc(count * 8) as int
+    var i = 0
+    when i < count loop
+        native_write_i64(raw, i * 8, 0)
+        i = i + 1
+    end
+    out raw
+end.
+
+func jpegReadU8(base: int, length: int, offset: int) -> int:
+    if offset < 0 || offset >= length do out 0 end
+    out native_read_u8(base, offset)
+end.
+
+func jpegReadU16Be(base: int, length: int, offset: int) -> int:
+    if offset < 0 || offset + 2 > length do out 0 end
+    let hi = native_read_u8(base, offset)
+    let lo = native_read_u8(base, offset + 1)
+    out (hi shl 8) bit_or lo
+end.
+
+# Mutable JPEG decoder state stored in arena-backed tables:
+#   quantTables: 4 * 64 i64
+#   huffMinCode: 8 * 17 i64   (0..3 DC, 4..7 AC)
+#   huffMaxCode: 8 * 17 i64
+#   huffValPtr:  8 * 17 i64
+#   huffValues:  8 * 256 i64
+#   huffValid:   8 i64
+#   compId/H/V/Q/DcTbl/AcTbl/DcPred: 4 i64 each
+entity JpegDecoder:
+    data: int,
+    length: int,
+    pos: int,
+    width: int,
+    height: int,
+    numComps: int,
+    progressive: bool,
+    maxH: int,
+    maxV: int,
+    restartInterval: int,
+    bitBuf: int,
+    bitCount: int,
+    eobRun: int,
+    quantTables: int,
+    huffMinCode: int,
+    huffMaxCode: int,
+    huffValPtr: int,
+    huffValues: int,
+    huffValid: int,
+    compInfo: int,
+    compCoeffs: int,
+    compBlockW: int,
+    compBlockH: int,
+    zigzagTable: tensor[i64; 64],
+    hadError: bool
+end.
+
+# compInfo stride = 8 i64 per component c (0..3):
+#   0: id, 1: hSamp, 2: vSamp, 3: qTable, 4: dcTable, 5: acTable, 6: dcPred, 7: reserved
+func jpegCompGet(dec: &JpegDecoder, comp: int, field: int) -> int:
+    out native_read_i64(dec.compInfo, (comp * 8 + field) * 8)
+end.
+
+func jpegCompSet(dec: &JpegDecoder, comp: int, field: int, value: int):
+    native_write_i64(dec.compInfo, (comp * 8 + field) * 8, value)
+end.
+
+func jpegCreateDecoder(base: int, length: int) -> JpegDecoder:
+    out JpegDecoder(
+        data: base,
+        length: length,
+        pos: 0,
+        width: 0,
+        height: 0,
+        numComps: 0,
+        progressive: false,
+        maxH: 1,
+        maxV: 1,
+        restartInterval: 0,
+        bitBuf: 0,
+        bitCount: 0,
+        eobRun: 0,
+        quantTables: jpegAllocI64(4 * 64),
+        huffMinCode: jpegAllocI64(8 * 17),
+        huffMaxCode: jpegAllocI64(8 * 17),
+        huffValPtr: jpegAllocI64(8 * 17),
+        huffValues: jpegAllocI64(8 * 256),
+        huffValid: jpegAllocI64(8),
+        compInfo: jpegAllocI64(4 * 8),
+        compCoeffs: jpegAllocI64(4),
+        compBlockW: jpegAllocI64(4),
+        compBlockH: jpegAllocI64(4),
+        zigzagTable: [
+            0,  1,  8, 16,  9,  2,  3, 10,
+            17, 24, 32, 25, 18, 11,  4,  5,
+            12, 19, 26, 33, 40, 48, 41, 34,
+            27, 20, 13,  6,  7, 14, 21, 28,
+            35, 42, 49, 56, 57, 50, 43, 36,
+            29, 22, 15, 23, 30, 37, 44, 51,
+            58, 59, 52, 45, 38, 31, 39, 46,
+            53, 60, 61, 54, 47, 55, 62, 63
+        ],
+        hadError: false
+    )
+end.
+
+func jpegResetBitStream(ref dec: JpegDecoder):
+    dec.bitBuf = 0
+    dec.bitCount = 0
+    dec.eobRun = 0
+end.
+
+# Pull next entropy-coded byte (handles 0xFF 0x00 stuffing; stops at marker)
+func jpegNextBit(ref dec: JpegDecoder) -> int:
+    if dec.bitCount == 0 do
+        if dec.pos >= dec.length do
+            out 0
+        end
+        var b = native_read_u8(dec.data, dec.pos)
+        dec.pos = dec.pos + 1
+        if b == 0xFF do
+            when dec.pos < dec.length & native_read_u8(dec.data, dec.pos) == 0xFF loop
+                dec.pos = dec.pos + 1
+            end
+            if dec.pos < dec.length do
+                let nextByte = native_read_u8(dec.data, dec.pos)
+                if nextByte == 0x00 do
+                    dec.pos = dec.pos + 1
+                else
+                    # Hit real marker: rewind to 0xFF and feed zero bits
+                    dec.pos = dec.pos - 1
+                    if dec.pos < 0 do dec.pos = 0 end
+                    b = 0
+                end
+            else
+                b = 0
+            end
+        end
+        dec.bitBuf = b
+        dec.bitCount = 8
+    end
+    dec.bitCount = dec.bitCount - 1
+    out (dec.bitBuf shr dec.bitCount) bit_and 1
+end.
+
+func jpegReadBits(ref dec: JpegDecoder, count: int) -> int:
+    var result = 0
+    var i = 0
+    when i < count loop
+        result = (result shl 1) bit_or jpegNextBit(dec)
+        i = i + 1
+    end
+    out result
+end.
+
+func jpegExtendSign(value: int, bits: int) -> int:
+    if bits <= 0 do out 0 end
+    let threshold = 1 shl (bits - 1)
+    if value < threshold do
+        out value - ((1 shl bits) - 1)
+    end
+    out value
+end.
+
+func jpegDecodeHuff(ref dec: JpegDecoder, tableSlot: int) -> int:
+    if tableSlot < 0 || tableSlot >= 8 do
+        dec.hadError = true
+        out 0
+    end
+    if native_read_i64(dec.huffValid, tableSlot * 8) == 0 do
+        dec.hadError = true
+        out 0
+    end
+    var code = 0
+    var bitLen = 1
+    let tableBase = tableSlot * 17
+    when bitLen <= 16 loop
+        code = (code shl 1) bit_or jpegNextBit(dec)
+        let maxC = native_read_i64(dec.huffMaxCode, (tableBase + bitLen) * 8)
+        if maxC >= 0 & code <= maxC do
+            let minC = native_read_i64(dec.huffMinCode, (tableBase + bitLen) * 8)
+            let vPtr = native_read_i64(dec.huffValPtr, (tableBase + bitLen) * 8)
+            let symIdx = vPtr + (code - minC)
+            if symIdx >= 0 & symIdx < 256 do
+                out native_read_i64(dec.huffValues, (tableSlot * 256 + symIdx) * 8)
+            end
+            dec.hadError = true
+            out 0
+        end
+        bitLen = bitLen + 1
+    end
+    dec.hadError = true
+    out 0
+end.
+
+func jpegParseDqt(ref dec: JpegDecoder, startPos: int, segLen: int) -> bool:
+    var p = startPos
+    let endPos = startPos + segLen
+    if endPos > dec.length do out false end
+    when p < endPos loop
+        let pqTq = native_read_u8(dec.data, p)
+        p = p + 1
+        let precision = pqTq shr 4
+        let tableId = pqTq bit_and 15
+        if tableId >= 4 do out false end
+        let bytesNeeded = 64 * (precision + 1)
+        if p + bytesNeeded > endPos do out false end
+        let qBase = tableId * 64
+        var k = 0
+        when k < 64 loop
+            var qVal = 0
+            if precision == 0 do
+                qVal = native_read_u8(dec.data, p)
+                p = p + 1
+            else
+                qVal = jpegReadU16Be(dec.data, dec.length, p)
+                p = p + 2
+            end
+            native_write_i64(dec.quantTables, (qBase + (dec.zigzagTable[k] as int)) * 8, qVal)
+            k = k + 1
+        end
+    end
+    out true
+end.
+
+func jpegParseDht(ref dec: JpegDecoder, startPos: int, segLen: int) -> bool:
+    var p = startPos
+    let endPos = startPos + segLen
+    if endPos > dec.length do out false end
+    when p < endPos loop
+        if p + 17 > endPos do out false end
+        let tcTh = native_read_u8(dec.data, p)
+        p = p + 1
+        let tableClass = tcTh shr 4
+        let tableId = tcTh bit_and 15
+        if tableClass > 1 || tableId >= 4 do out false end
+        let slot = tableClass * 4 + tableId
+        var countsBase = jpegAllocI64(17)
+        var totalSyms = 0
+        var bitLen = 1
+        when bitLen <= 16 loop
+            let c = native_read_u8(dec.data, p)
+            p = p + 1
+            native_write_i64(countsBase, bitLen * 8, c)
+            totalSyms = totalSyms + c
+            bitLen = bitLen + 1
+        end
+        if totalSyms > 256 || p + totalSyms > endPos do out false end
+        var s = 0
+        when s < totalSyms loop
+            let sym = native_read_u8(dec.data, p)
+            p = p + 1
+            native_write_i64(dec.huffValues, (slot * 256 + s) * 8, sym)
+            s = s + 1
+        end
+        # Build canonical minCode / maxCode / valPtr
+        var code = 0
+        var valIdx = 0
+        let tblBase = slot * 17
+        bitLen = 1
+        when bitLen <= 16 loop
+            let c = native_read_i64(countsBase, bitLen * 8)
+            if c == 0 do
+                native_write_i64(dec.huffMinCode, (tblBase + bitLen) * 8, -1)
+                native_write_i64(dec.huffMaxCode, (tblBase + bitLen) * 8, -1)
+                native_write_i64(dec.huffValPtr, (tblBase + bitLen) * 8, 0)
+            else
+                native_write_i64(dec.huffValPtr, (tblBase + bitLen) * 8, valIdx)
+                native_write_i64(dec.huffMinCode, (tblBase + bitLen) * 8, code)
+                native_write_i64(dec.huffMaxCode, (tblBase + bitLen) * 8, code + c - 1)
+                code = code + c
+                valIdx = valIdx + c
+            end
+            code = code shl 1
+            bitLen = bitLen + 1
+        end
+        native_write_i64(dec.huffValid, slot * 8, 1)
+    end
+    out true
+end.
+
+func jpegParseSof(ref dec: JpegDecoder, startPos: int, segLen: int, isProg: bool) -> bool:
+    if segLen < 6 || startPos + segLen > dec.length do out false end
+    let precision = native_read_u8(dec.data, startPos)
+    if precision != 8 do out false end
+    dec.height = jpegReadU16Be(dec.data, dec.length, startPos + 1)
+    dec.width = jpegReadU16Be(dec.data, dec.length, startPos + 3)
+    dec.numComps = native_read_u8(dec.data, startPos + 5)
+    dec.progressive = isProg
+    if dec.width <= 0 || dec.height <= 0 || dec.width > 16384 || dec.height > 16384 do
+        out false
+    end
+    if dec.numComps != 1 & dec.numComps != 3 do out false end
+    if segLen < 6 + dec.numComps * 3 do out false end
+    dec.maxH = 1
+    dec.maxV = 1
+    var c = 0
+    when c < dec.numComps loop
+        let off = startPos + 6 + c * 3
+        let cid = native_read_u8(dec.data, off)
+        let hv = native_read_u8(dec.data, off + 1)
+        let qt = native_read_u8(dec.data, off + 2)
+        let hs = hv shr 4
+        let vs = hv bit_and 15
+        if hs <= 0 || vs <= 0 || hs > 4 || vs > 4 || qt >= 4 do out false end
+        if hs > dec.maxH do dec.maxH = hs end
+        if vs > dec.maxV do dec.maxV = vs end
+        jpegCompSet(dec, c, 0, cid)
+        jpegCompSet(dec, c, 1, hs)
+        jpegCompSet(dec, c, 2, vs)
+        jpegCompSet(dec, c, 3, qt)
+        jpegCompSet(dec, c, 6, 0)
+        c = c + 1
+    end
+    # Allocate full-image coefficient storage per component (supports both baseline & progressive)
+    let mcuCols = (dec.width + dec.maxH * 8 - 1) / (dec.maxH * 8)
+    let mcuRows = (dec.height + dec.maxV * 8 - 1) / (dec.maxV * 8)
+    c = 0
+    when c < dec.numComps loop
+        let hs = jpegCompGet(dec, c, 1)
+        let vs = jpegCompGet(dec, c, 2)
+        let bw = mcuCols * hs
+        let bh = mcuRows * vs
+        native_write_i64(dec.compBlockW, c * 8, bw)
+        native_write_i64(dec.compBlockH, c * 8, bh)
+        let totalCoeffs = bw * bh * 64
+        let buf = jpegAllocI64(totalCoeffs)
+        native_write_i64(dec.compCoeffs, c * 8, buf)
+        c = c + 1
+    end
+    out true
+end.
+
+func jpegDecodeBlockBaseline(ref dec: JpegDecoder, comp: int, blockBase: int):
+    let dcSlot = jpegCompGet(dec, comp, 4)
+    let acSlot = 4 + jpegCompGet(dec, comp, 5)
+    let dcSym = jpegDecodeHuff(dec, dcSlot)
+    var dcDiff = 0
+    if dcSym > 0 do
+        let rawBits = jpegReadBits(dec, dcSym)
+        dcDiff = jpegExtendSign(rawBits, dcSym)
+    end
+    let dcVal = jpegCompGet(dec, comp, 6) + dcDiff
+    jpegCompSet(dec, comp, 6, dcVal)
+    native_write_i64(blockBase, 0, dcVal)
+    var k = 1
+    when k < 64 loop
+        let rs = jpegDecodeHuff(dec, acSlot)
+        if dec.hadError do out end
+        let run = rs shr 4
+        let size = rs bit_and 15
+        if size == 0 do
+            if run == 15 do
+                k = k + 16
+            else
+                k = 64
+            end
+        else
+            k = k + run
+            if k < 64 do
+                let rawBits = jpegReadBits(dec, size)
+                let acVal = jpegExtendSign(rawBits, size)
+                native_write_i64(blockBase, (dec.zigzagTable[k] as int) * 8, acVal)
+            end
+            k = k + 1
+        end
+    end
+end.
+
+func jpegDecodeBlockProgDcFirst(ref dec: JpegDecoder, comp: int, blockBase: int, al: int):
+    let dcSlot = jpegCompGet(dec, comp, 4)
+    let dcSym = jpegDecodeHuff(dec, dcSlot)
+    var dcDiff = 0
+    if dcSym > 0 do
+        dcDiff = jpegExtendSign(jpegReadBits(dec, dcSym), dcSym)
+    end
+    let dcVal = jpegCompGet(dec, comp, 6) + dcDiff
+    jpegCompSet(dec, comp, 6, dcVal)
+    native_write_i64(blockBase, 0, dcVal shl al)
+end.
+
+func jpegDecodeBlockProgDcRefine(ref dec: JpegDecoder, blockBase: int, al: int):
+    let bit = jpegNextBit(dec)
+    if bit != 0 do
+        let cur = native_read_i64(blockBase, 0)
+        native_write_i64(blockBase, 0, cur bit_or (1 shl al))
+    end
+end.
+
+func jpegDecodeBlockProgAcFirst(ref dec: JpegDecoder, comp: int, blockBase: int, ss: int, se: int, al: int):
+    if dec.eobRun > 0 do
+        dec.eobRun = dec.eobRun - 1
+        out
+    end
+    let acSlot = 4 + jpegCompGet(dec, comp, 5)
+    var k = ss
+    when k <= se loop
+        let rs = jpegDecodeHuff(dec, acSlot)
+        if dec.hadError do out end
+        let run = rs shr 4
+        let size = rs bit_and 15
+        if size == 0 do
+            if run == 15 do
+                k = k + 16
+            else
+                var extra = 0
+                if run > 0 do
+                    extra = jpegReadBits(dec, run)
+                end
+                dec.eobRun = (1 shl run) + extra - 1
+                k = se + 1
+            end
+        else
+            k = k + run
+            if k <= se do
+                let acVal = jpegExtendSign(jpegReadBits(dec, size), size)
+                native_write_i64(blockBase, (dec.zigzagTable[k] as int) * 8, acVal shl al)
+            end
+            k = k + 1
+        end
+    end
+end.
+
+func jpegRefineCoeff(ref dec: JpegDecoder, blockBase: int, zzIndex: int, p1: int, m1: int):
+    let off = (dec.zigzagTable[zzIndex] as int) * 8
+    let cur = native_read_i64(blockBase, off)
+    if cur != 0 do
+        if jpegNextBit(dec) != 0 do
+            if (cur bit_and p1) == 0 do
+                if cur > 0 do
+                    native_write_i64(blockBase, off, cur + p1)
+                else
+                    native_write_i64(blockBase, off, cur + m1)
+                end
+            end
+        end
+    end
+end.
+
+func jpegDecodeBlockProgAcRefine(ref dec: JpegDecoder, comp: int, blockBase: int, ss: int, se: int, al: int):
+    let p1 = 1 shl al
+    let m1 = 0 - p1
+    var k = ss
+    if dec.eobRun > 0 do
+        when k <= se loop
+            jpegRefineCoeff(dec, blockBase, k, p1, m1)
+            k = k + 1
+        end
+        dec.eobRun = dec.eobRun - 1
+        out
+    end
+    let acSlot = 4 + jpegCompGet(dec, comp, 5)
+    when k <= se loop
+        let rs = jpegDecodeHuff(dec, acSlot)
+        if dec.hadError do out end
+        let run = rs shr 4
+        let size = rs bit_and 15
+        if size == 0 do
+            if run == 15 do
+                var zCount = 16
+                when k <= se & zCount > 0 loop
+                    let off = (dec.zigzagTable[k] as int) * 8
+                    let cur = native_read_i64(blockBase, off)
+                    if cur != 0 do
+                        jpegRefineCoeff(dec, blockBase, k, p1, m1)
+                    else
+                        zCount = zCount - 1
+                    end
+                    k = k + 1
+                end
+            else
+                var extra = 0
+                if run > 0 do
+                    extra = jpegReadBits(dec, run)
+                end
+                dec.eobRun = (1 shl run) + extra
+                when k <= se loop
+                    jpegRefineCoeff(dec, blockBase, k, p1, m1)
+                    k = k + 1
+                end
+                dec.eobRun = dec.eobRun - 1
+                k = se + 1
+            end
+        else
+            let signBit = jpegNextBit(dec)
+            var newVal = m1
+            if signBit != 0 do newVal = p1 end
+            var zerosLeft = run
+            var placed = false
+            when k <= se & !placed loop
+                let off = (dec.zigzagTable[k] as int) * 8
+                let cur = native_read_i64(blockBase, off)
+                if cur != 0 do
+                    jpegRefineCoeff(dec, blockBase, k, p1, m1)
+                else
+                    if zerosLeft == 0 do
+                        native_write_i64(blockBase, off, newVal)
+                        placed = true
+                    else
+                        zerosLeft = zerosLeft - 1
+                    end
+                end
+                k = k + 1
+            end
+        end
+    end
+end.
+
+func jpegConsumeRestart(ref dec: JpegDecoder):
+    jpegResetBitStream(dec)
+    var c = 0
+    when c < dec.numComps loop
+        jpegCompSet(dec, c, 6, 0)
+        c = c + 1
+    end
+    # Advance past optional 0xFF 0xD0..0xD7 marker
+    when dec.pos + 1 < dec.length & native_read_u8(dec.data, dec.pos) == 0xFF loop
+        let m = native_read_u8(dec.data, dec.pos + 1)
+        if m == 0xFF do
+            dec.pos = dec.pos + 1
+        eif m >= 0xD0 & m <= 0xD7 do
+            dec.pos = dec.pos + 2
+            out
+        else
+            out
+        end
+    end
+end.
+
+func jpegParseSosAndDecode(ref dec: JpegDecoder, startPos: int, segLen: int) -> bool:
+    if segLen < 4 || startPos + segLen > dec.length do out false end
+    let ns = native_read_u8(dec.data, startPos)
+    if ns <= 0 || ns > dec.numComps || segLen != 4 + ns * 2 do out false end
+    let scanComps = jpegAllocI64(4)
+    var i = 0
+    when i < ns loop
+        let cs = native_read_u8(dec.data, startPos + 1 + i * 2)
+        let tdTa = native_read_u8(dec.data, startPos + 2 + i * 2)
+        var found = -1
+        var c = 0
+        when c < dec.numComps loop
+            if jpegCompGet(dec, c, 0) == cs do found = c end
+            c = c + 1
+        end
+        if found < 0 do out false end
+        jpegCompSet(dec, found, 4, tdTa shr 4)
+        jpegCompSet(dec, found, 5, tdTa bit_and 15)
+        native_write_i64(scanComps, i * 8, found)
+        i = i + 1
+    end
+    let ss = native_read_u8(dec.data, startPos + 1 + ns * 2)
+    let se = native_read_u8(dec.data, startPos + 2 + ns * 2)
+    let ahAl = native_read_u8(dec.data, startPos + 3 + ns * 2)
+    let ah = ahAl shr 4
+    let al = ahAl bit_and 15
+
+    dec.pos = startPos + segLen
+    jpegResetBitStream(dec)
+    var c0 = 0
+    when c0 < dec.numComps loop
+        jpegCompSet(dec, c0, 6, 0)
+        c0 = c0 + 1
+    end
+
+    let mcuCols = (dec.width + dec.maxH * 8 - 1) / (dec.maxH * 8)
+    let mcuRows = (dec.height + dec.maxV * 8 - 1) / (dec.maxV * 8)
+
+    if ns == 1 & dec.progressive & ss > 0 do
+        # Non-interleaved progressive AC scan over actual component blocks
+        let comp = native_read_i64(scanComps, 0)
+        let bw = native_read_i64(dec.compBlockW, comp * 8)
+        let bh = native_read_i64(dec.compBlockH, comp * 8)
+        let hs = jpegCompGet(dec, comp, 1)
+        let vs = jpegCompGet(dec, comp, 2)
+        let actualW = (dec.width * hs + dec.maxH - 1) / dec.maxH
+        let actualH = (dec.height * vs + dec.maxV - 1) / dec.maxV
+        let activeCols = (actualW + 7) / 8
+        let activeRows = (actualH + 7) / 8
+        let coeffBuf = native_read_i64(dec.compCoeffs, comp * 8)
+        var mcuCount = 0
+        var by = 0
+        when by < activeRows loop
+            var bx = 0
+            when bx < activeCols loop
+                if dec.restartInterval > 0 & mcuCount > 0 & (mcuCount mod dec.restartInterval) == 0 do
+                    jpegConsumeRestart(dec)
+                end
+                let blkBase = coeffBuf + ((by * bw + bx) * 64) * 8
+                if ah == 0 do
+                    jpegDecodeBlockProgAcFirst(dec, comp, blkBase, ss, se, al)
+                else
+                    jpegDecodeBlockProgAcRefine(dec, comp, blkBase, ss, se, al)
+                end
+                if dec.hadError do out false end
+                mcuCount = mcuCount + 1
+                bx = bx + 1
+            end
+            by = by + 1
+        end
+    eif ns == 1 & dec.numComps > 1 do
+        # Non-interleaved DC or baseline single-component scan
+        let comp = native_read_i64(scanComps, 0)
+        let bw = native_read_i64(dec.compBlockW, comp * 8)
+        let hs = jpegCompGet(dec, comp, 1)
+        let vs = jpegCompGet(dec, comp, 2)
+        let actualW = (dec.width * hs + dec.maxH - 1) / dec.maxH
+        let actualH = (dec.height * vs + dec.maxV - 1) / dec.maxV
+        let activeCols = (actualW + 7) / 8
+        let activeRows = (actualH + 7) / 8
+        let coeffBuf = native_read_i64(dec.compCoeffs, comp * 8)
+        var mcuCount = 0
+        var by = 0
+        when by < activeRows loop
+            var bx = 0
+            when bx < activeCols loop
+                if dec.restartInterval > 0 & mcuCount > 0 & (mcuCount mod dec.restartInterval) == 0 do
+                    jpegConsumeRestart(dec)
+                end
+                let blkBase = coeffBuf + ((by * bw + bx) * 64) * 8
+                if !dec.progressive do
+                    jpegDecodeBlockBaseline(dec, comp, blkBase)
+                eif ah == 0 do
+                    jpegDecodeBlockProgDcFirst(dec, comp, blkBase, al)
+                else
+                    jpegDecodeBlockProgDcRefine(dec, blkBase, al)
+                end
+                if dec.hadError do out false end
+                mcuCount = mcuCount + 1
+                bx = bx + 1
+            end
+            by = by + 1
+        end
+    else
+        # Interleaved MCU scan (baseline or progressive DC)
+        var mcuCount = 0
+        var my = 0
+        when my < mcuRows loop
+            var mx = 0
+            when mx < mcuCols loop
+                if dec.restartInterval > 0 & mcuCount > 0 & (mcuCount mod dec.restartInterval) == 0 do
+                    jpegConsumeRestart(dec)
+                end
+                var si = 0
+                when si < ns loop
+                    let comp = native_read_i64(scanComps, si * 8)
+                    let hs = jpegCompGet(dec, comp, 1)
+                    let vs = jpegCompGet(dec, comp, 2)
+                    let bw = native_read_i64(dec.compBlockW, comp * 8)
+                    let coeffBuf = native_read_i64(dec.compCoeffs, comp * 8)
+                    var dy = 0
+                    when dy < vs loop
+                        var dx = 0
+                        when dx < hs loop
+                            let bx = mx * hs + dx
+                            let by = my * vs + dy
+                            let blkBase = coeffBuf + ((by * bw + bx) * 64) * 8
+                            if !dec.progressive do
+                                jpegDecodeBlockBaseline(dec, comp, blkBase)
+                            eif ss == 0 & ah == 0 do
+                                jpegDecodeBlockProgDcFirst(dec, comp, blkBase, al)
+                            eif ss == 0 do
+                                jpegDecodeBlockProgDcRefine(dec, blkBase, al)
+                            eif ah == 0 do
+                                jpegDecodeBlockProgAcFirst(dec, comp, blkBase, ss, se, al)
+                            else
+                                jpegDecodeBlockProgAcRefine(dec, comp, blkBase, ss, se, al)
+                            end
+                            if dec.hadError do out false end
+                            dx = dx + 1
+                        end
+                        dy = dy + 1
+                    end
+                    si = si + 1
+                end
+                mcuCount = mcuCount + 1
+                mx = mx + 1
+            end
+            my = my + 1
+        end
+    end
+
+    # Advance past any trailing stuffed entropy bytes to the next marker
+    when dec.pos + 1 < dec.length loop
+        let b = native_read_u8(dec.data, dec.pos)
+        if b == 0xFF do
+            let m = native_read_u8(dec.data, dec.pos + 1)
+            if m == 0x00 do
+                dec.pos = dec.pos + 2
+            eif m == 0xFF do
+                dec.pos = dec.pos + 1
+            eif m >= 0xD0 & m <= 0xD7 do
+                dec.pos = dec.pos + 2
+            else
+                out true
+            end
+        else
+            dec.pos = dec.pos + 1
+        end
+    end
+    out true
+end.
+
+# Integer 8x8 IDCT (Loeffler/LLM 12-bit fixed-point, matches stb_image precision)
+func jpegIdctBlock(coeffBase: int, quantBase: int, outPixels: int, outStride: int, tmpBuf: int):
+    # Dequantize + 1D row pass
+    var row = 0
+    when row < 8 loop
+        let rOff = row * 8
+        let s0 = native_read_i64(coeffBase, (rOff + 0) * 8) * native_read_i64(quantBase, (rOff + 0) * 8)
+        let s1 = native_read_i64(coeffBase, (rOff + 1) * 8) * native_read_i64(quantBase, (rOff + 1) * 8)
+        let s2 = native_read_i64(coeffBase, (rOff + 2) * 8) * native_read_i64(quantBase, (rOff + 2) * 8)
+        let s3 = native_read_i64(coeffBase, (rOff + 3) * 8) * native_read_i64(quantBase, (rOff + 3) * 8)
+        let s4 = native_read_i64(coeffBase, (rOff + 4) * 8) * native_read_i64(quantBase, (rOff + 4) * 8)
+        let s5 = native_read_i64(coeffBase, (rOff + 5) * 8) * native_read_i64(quantBase, (rOff + 5) * 8)
+        let s6 = native_read_i64(coeffBase, (rOff + 6) * 8) * native_read_i64(quantBase, (rOff + 6) * 8)
+        let s7 = native_read_i64(coeffBase, (rOff + 7) * 8) * native_read_i64(quantBase, (rOff + 7) * 8)
+
+        if s1 == 0 & s2 == 0 & s3 == 0 & s4 == 0 & s5 == 0 & s6 == 0 & s7 == 0 do
+            let dc = s0 shl 2
+            var c = 0
+            when c < 8 loop
+                native_write_i64(tmpBuf, (rOff + c) * 8, dc)
+                c = c + 1
+            end
+        else
+            var p2 = s2
+            var p3 = s6
+            let p1 = (p2 + p3) * 2217
+            var t2 = p1 + p3 * (0 - 7567)
+            var t3 = p1 + p2 * 3135
+            var t0 = (s0 + s4) shl 12
+            var t1 = (s0 - s4) shl 12
+            let x0 = t0 + t3 + 512
+            let x3 = t0 - t3 + 512
+            let x1 = t1 + t2 + 512
+            let x2 = t1 - t2 + 512
+
+            var o0 = s7
+            var o1 = s5
+            var o2 = s3
+            var o3 = s1
+            let q1 = o0 + o3
+            let q2 = o1 + o2
+            let q3 = o0 + o2
+            let q4 = o1 + o3
+            let q5 = (q3 + q4) * 4816
+            o0 = o0 * 1223
+            o1 = o1 * 8410
+            o2 = o2 * 12586
+            o3 = o3 * 6149
+            let r1 = q1 * (0 - 3685)
+            let r2 = q2 * (0 - 10497)
+            let r3 = q3 * (0 - 8034) + q5
+            let r4 = q4 * (0 - 1597) + q5
+            o0 = o0 + r1 + r3
+            o1 = o1 + r2 + r4
+            o2 = o2 + r2 + r3
+            o3 = o3 + r1 + r4
+
+            native_write_i64(tmpBuf, (rOff + 0) * 8, ((x0 + o3 + 1073741824) shr 10) - 1048576)
+            native_write_i64(tmpBuf, (rOff + 7) * 8, ((x0 - o3 + 1073741824) shr 10) - 1048576)
+            native_write_i64(tmpBuf, (rOff + 1) * 8, ((x1 + o2 + 1073741824) shr 10) - 1048576)
+            native_write_i64(tmpBuf, (rOff + 6) * 8, ((x1 - o2 + 1073741824) shr 10) - 1048576)
+            native_write_i64(tmpBuf, (rOff + 2) * 8, ((x2 + o1 + 1073741824) shr 10) - 1048576)
+            native_write_i64(tmpBuf, (rOff + 5) * 8, ((x2 - o1 + 1073741824) shr 10) - 1048576)
+            native_write_i64(tmpBuf, (rOff + 3) * 8, ((x3 + o0 + 1073741824) shr 10) - 1048576)
+            native_write_i64(tmpBuf, (rOff + 4) * 8, ((x3 - o0 + 1073741824) shr 10) - 1048576)
+        end
+        row = row + 1
+    end
+
+    # 1D column pass + level shift (+128) + clamp [0, 255]
+    var col = 0
+    when col < 8 loop
+        let s0 = native_read_i64(tmpBuf, (0 * 8 + col) * 8)
+        let s1 = native_read_i64(tmpBuf, (1 * 8 + col) * 8)
+        let s2 = native_read_i64(tmpBuf, (2 * 8 + col) * 8)
+        let s3 = native_read_i64(tmpBuf, (3 * 8 + col) * 8)
+        let s4 = native_read_i64(tmpBuf, (4 * 8 + col) * 8)
+        let s5 = native_read_i64(tmpBuf, (5 * 8 + col) * 8)
+        let s6 = native_read_i64(tmpBuf, (6 * 8 + col) * 8)
+        let s7 = native_read_i64(tmpBuf, (7 * 8 + col) * 8)
+
+        let p2 = s2
+        let p3 = s6
+        let p1 = (p2 + p3) * 2217
+        let t2 = p1 + p3 * (0 - 7567)
+        let t3 = p1 + p2 * 3135
+        let t0 = (s0 + s4) shl 12
+        let t1 = (s0 - s4) shl 12
+        let bias = 65536 + (128 shl 17)
+        let x0 = t0 + t3 + bias
+        let x3 = t0 - t3 + bias
+        let x1 = t1 + t2 + bias
+        let x2 = t1 - t2 + bias
+
+        var o0 = s7
+        var o1 = s5
+        var o2 = s3
+        var o3 = s1
+        let q1 = o0 + o3
+        let q2 = o1 + o2
+        let q3 = o0 + o2
+        let q4 = o1 + o3
+        let q5 = (q3 + q4) * 4816
+        o0 = o0 * 1223
+        o1 = o1 * 8410
+        o2 = o2 * 12586
+        o3 = o3 * 6149
+        let r1 = q1 * (0 - 3685)
+        let r2 = q2 * (0 - 10497)
+        let r3 = q3 * (0 - 8034) + q5
+        let r4 = q4 * (0 - 1597) + q5
+        o0 = o0 + r1 + r3
+        o1 = o1 + r2 + r4
+        o2 = o2 + r2 + r3
+        o3 = o3 + r1 + r4
+
+        native_write_u8(outPixels, 0 * outStride + col, clampByte(((x0 + o3 + 67108864) shr 17) - 512))
+        native_write_u8(outPixels, 7 * outStride + col, clampByte(((x0 - o3 + 67108864) shr 17) - 512))
+        native_write_u8(outPixels, 1 * outStride + col, clampByte(((x1 + o2 + 67108864) shr 17) - 512))
+        native_write_u8(outPixels, 6 * outStride + col, clampByte(((x1 - o2 + 67108864) shr 17) - 512))
+        native_write_u8(outPixels, 2 * outStride + col, clampByte(((x2 + o1 + 67108864) shr 17) - 512))
+        native_write_u8(outPixels, 5 * outStride + col, clampByte(((x2 - o1 + 67108864) shr 17) - 512))
+        native_write_u8(outPixels, 3 * outStride + col, clampByte(((x3 + o0 + 67108864) shr 17) - 512))
+        native_write_u8(outPixels, 4 * outStride + col, clampByte(((x3 - o0 + 67108864) shr 17) - 512))
+        col = col + 1
+    end
+end.
+
+func decodeJpeg(data: ptr, byteCount: int) -> Surface:
+    if data == null || byteCount < 4 do
+        out surfaceError(PicturaError.TruncatedData)
+    end
+    let base = data as int
+    if native_read_u8(base, 0) != 0xFF || native_read_u8(base, 1) != 0xD8 do
+        out surfaceError(PicturaError.MalformedHeader)
+    end
+    var dec = jpegCreateDecoder(base, byteCount)
+    dec.pos = 2
+    var hasSof = false
+    var hasSos = false
+
+    when dec.pos + 1 < dec.length loop
+        # Find 0xFF marker prefix
+        if native_read_u8(base, dec.pos) != 0xFF do
+            dec.pos = dec.pos + 1
+        else
+            when dec.pos < dec.length & native_read_u8(base, dec.pos) == 0xFF loop
+                dec.pos = dec.pos + 1
+            end
+            if dec.pos >= dec.length do
+                dec.pos = dec.length
+            else
+                let marker = native_read_u8(base, dec.pos)
+                dec.pos = dec.pos + 1
+                if marker == 0xD9 do
+                    # EOI
+                    dec.pos = dec.length
+                eif marker == 0x00 || (marker >= 0xD0 & marker <= 0xD7) || marker == 0x01 do
+                    # Standalone / stuffed
+                else
+                    if dec.pos + 2 > dec.length do
+                        out surfaceError(PicturaError.TruncatedData)
+                    end
+                    let segLen = jpegReadU16Be(base, dec.length, dec.pos) - 2
+                    let segStart = dec.pos + 2
+                    if segLen < 0 || segStart + segLen > dec.length do
+                        out surfaceError(PicturaError.TruncatedData)
+                    end
+                    if marker == 0xDB do
+                        if !jpegParseDqt(dec, segStart, segLen) do
+                            out surfaceError(PicturaError.MalformedHeader)
+                        end
+                        dec.pos = segStart + segLen
+                    eif marker == 0xC4 do
+                        if !jpegParseDht(dec, segStart, segLen) do
+                            out surfaceError(PicturaError.MalformedHeader)
+                        end
+                        dec.pos = segStart + segLen
+                    eif marker == 0xDD do
+                        if segLen >= 2 do
+                            dec.restartInterval = jpegReadU16Be(base, dec.length, segStart)
+                        end
+                        dec.pos = segStart + segLen
+                    eif marker == 0xC0 do
+                        if !jpegParseSof(dec, segStart, segLen, false) do
+                            out surfaceError(PicturaError.UnsupportedFormat)
+                        end
+                        hasSof = true
+                        dec.pos = segStart + segLen
+                    eif marker == 0xC2 do
+                        if !jpegParseSof(dec, segStart, segLen, true) do
+                            out surfaceError(PicturaError.UnsupportedFormat)
+                        end
+                        hasSof = true
+                        dec.pos = segStart + segLen
+                    eif marker == 0xC1 || marker == 0xC3 || marker == 0xC9 || marker == 0xCA do
+                        out surfaceError(PicturaError.UnsupportedFormat)
+                    eif marker == 0xDA do
+                        if !hasSof do out surfaceError(PicturaError.MalformedHeader) end
+                        if !jpegParseSosAndDecode(dec, segStart, segLen) do
+                            out surfaceError(PicturaError.DecodeFailed)
+                        end
+                        hasSos = true
+                    else
+                        # Skip APPn, COM, etc.
+                        dec.pos = segStart + segLen
+                    end
+                end
+            end
+        end
+    end
+
+    if !hasSof || !hasSos do
+        out surfaceError(PicturaError.MalformedHeader)
+    end
+
+    # Reconstruct component pixel planes via 8x8 IDCT
+    let planePtrs = jpegAllocI64(4)
+    let planeStrides = jpegAllocI64(4)
+    let tmpIdct = jpegAllocI64(64)
+    var c = 0
+    when c < dec.numComps loop
+        let bw = native_read_i64(dec.compBlockW, c * 8)
+        let bh = native_read_i64(dec.compBlockH, c * 8)
+        let pw = bw * 8
+        let ph = bh * 8
+        let plane = alloc(pw * ph) as int
+        native_write_i64(planePtrs, c * 8, plane)
+        native_write_i64(planeStrides, c * 8, pw)
+        let coeffBuf = native_read_i64(dec.compCoeffs, c * 8)
+        let qt = jpegCompGet(dec, c, 3)
+        let qBase = dec.quantTables + qt * 64 * 8
+        var by = 0
+        when by < bh loop
+            var bx = 0
+            when bx < bw loop
+                let blkBase = coeffBuf + ((by * bw + bx) * 64) * 8
+                let dstBlock = plane + (by * 8) * pw + (bx * 8)
+                jpegIdctBlock(blkBase, qBase, dstBlock, pw, tmpIdct)
+                bx = bx + 1
+            end
+            by = by + 1
+        end
+        c = c + 1
+    end
+
+    # Convert component planes -> RGBA8 Surface
+    let surface = surfaceCreate(dec.width, dec.height)
+    if !surfaceIsOk(surface) do out surface end
+    let outBase = surface.pixels as int
+
+    if dec.numComps == 1 do
+        let yPlane = native_read_i64(planePtrs, 0)
+        let yStride = native_read_i64(planeStrides, 0)
+        var py = 0
+        when py < dec.height loop
+            var px = 0
+            when px < dec.width loop
+                let luma = native_read_u8(yPlane, py * yStride + px)
+                let off = py * surface.stride + px * 4
+                native_write_u8(outBase, off, luma)
+                native_write_u8(outBase, off + 1, luma)
+                native_write_u8(outBase, off + 2, luma)
+                native_write_u8(outBase, off + 3, 255)
+                px = px + 1
+            end
+            py = py + 1
+        end
+    else
+        let yPlane = native_read_i64(planePtrs, 0)
+        let cbPlane = native_read_i64(planePtrs, 8)
+        let crPlane = native_read_i64(planePtrs, 16)
+        let yStride = native_read_i64(planeStrides, 0)
+        let cbStride = native_read_i64(planeStrides, 8)
+        let crStride = native_read_i64(planeStrides, 16)
+        let h0 = jpegCompGet(dec, 0, 1)
+        let v0 = jpegCompGet(dec, 0, 2)
+        let h1 = jpegCompGet(dec, 1, 1)
+        let v1 = jpegCompGet(dec, 1, 2)
+        let h2 = jpegCompGet(dec, 2, 1)
+        let v2 = jpegCompGet(dec, 2, 2)
+
+        var py = 0
+        when py < dec.height loop
+            let yRow = (py * v0) / dec.maxV
+            # Bilinear (fancy) chroma vertical coordinates for 4:2:0 / 4:4:0
+            let cbPosY = py * v1 * 4 - dec.maxV * 2 + v1 * 2
+            var cbY0 = 0
+            var cbWy = 0
+            if v1 == dec.maxV do
+                cbY0 = py
+                cbWy = 0
+            else
+                if cbPosY > 0 do
+                    cbY0 = cbPosY / (dec.maxV * 4)
+                    cbWy = cbPosY - cbY0 * (dec.maxV * 4)
+                end
+            end
+            let cbHMax = (dec.height * v1 + dec.maxV - 1) / dec.maxV - 1
+            var cbY1 = cbY0 + 1
+            if cbY0 > cbHMax do cbY0 = cbHMax end
+            if cbY1 > cbHMax do cbY1 = cbHMax end
+            let cbWMax = (dec.width * h1 + dec.maxH - 1) / dec.maxH - 1
+            let denX = dec.maxH * 4
+            let denY = dec.maxV * 4
+
+            var px = 0
+            when px < dec.width loop
+                let yCol = (px * h0) / dec.maxH
+                let yv = native_read_u8(yPlane, yRow * yStride + yCol)
+
+                var cbVal = 128
+                var crVal = 128
+                if h1 == dec.maxH & v1 == dec.maxV do
+                    cbVal = native_read_u8(cbPlane, py * cbStride + px)
+                    crVal = native_read_u8(crPlane, py * crStride + px)
+                else
+                    let cbPosX = px * h1 * 4 - dec.maxH * 2 + h1 * 2
+                    var cbX0 = 0
+                    var cbWx = 0
+                    if h1 == dec.maxH do
+                        cbX0 = px
+                        cbWx = 0
+                    else
+                        if cbPosX > 0 do
+                            cbX0 = cbPosX / denX
+                            cbWx = cbPosX - cbX0 * denX
+                        end
+                    end
+                    var cbX1 = cbX0 + 1
+                    if cbX0 > cbWMax do cbX0 = cbWMax end
+                    if cbX1 > cbWMax do cbX1 = cbWMax end
+
+                    let w00 = (denX - cbWx) * (denY - cbWy)
+                    let w10 = cbWx * (denY - cbWy)
+                    let w01 = (denX - cbWx) * cbWy
+                    let w11 = cbWx * cbWy
+                    let wTot = denX * denY
+
+                    let cb00 = native_read_u8(cbPlane, cbY0 * cbStride + cbX0)
+                    let cb10 = native_read_u8(cbPlane, cbY0 * cbStride + cbX1)
+                    let cb01 = native_read_u8(cbPlane, cbY1 * cbStride + cbX0)
+                    let cb11 = native_read_u8(cbPlane, cbY1 * cbStride + cbX1)
+                    cbVal = (cb00 * w00 + cb10 * w10 + cb01 * w01 + cb11 * w11 + wTot / 2) / wTot
+
+                    let cr00 = native_read_u8(crPlane, cbY0 * crStride + cbX0)
+                    let cr10 = native_read_u8(crPlane, cbY0 * crStride + cbX1)
+                    let cr01 = native_read_u8(crPlane, cbY1 * crStride + cbX0)
+                    let cr11 = native_read_u8(crPlane, cbY1 * crStride + cbX1)
+                    crVal = (cr00 * w00 + cr10 * w10 + cr01 * w01 + cr11 * w11 + wTot / 2) / wTot
+                end
+
+                let cb = cbVal - 128
+                let cr = crVal - 128
+                # ITU-R BT.601 full-range YCbCr -> RGB (biased +512<<16 = 33554432 so shr 16 is always non-negative)
+                let r = yv + (((91881 * cr + 33587200) shr 16) - 512)
+                let g = yv - (((22554 * cb + 46802 * cr + 33587200) shr 16) - 512)
+                let b = yv + (((116130 * cb + 33587200) shr 16) - 512)
+                let off = py * surface.stride + px * 4
+                native_write_u8(outBase, off, clampByte(r))
+                native_write_u8(outBase, off + 1, clampByte(g))
+                native_write_u8(outBase, off + 2, clampByte(b))
+                native_write_u8(outBase, off + 3, 255)
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+    out surface
+end.
+
+func loadJpeg(path: &string) -> Surface:
+    let raw = readBinaryFile(path)
+    if raw.data == null || raw.length < 4 do
+        out surfaceError(PicturaError.IoError)
+    end
+    out decodeJpeg(raw.data, raw.length)
+end.
+
+func loadImageSurface(path: &string) -> Surface:
+    let raw = readBinaryFile(path)
+    if raw.data == null || raw.length < 4 do
+        out surfaceError(PicturaError.IoError)
+    end
+    let base = raw.data as int
+    let b0 = native_read_u8(base, 0)
+    let b1 = native_read_u8(base, 1)
+    if b0 == 0xFF & b1 == 0xD8 do
+        out decodeJpeg(raw.data, raw.length)
+    end
+    if b0 == 0x89 & b1 == 0x50 do
+        out decodePngSurface(raw.data, raw.length)
+    end
+    out surfaceError(PicturaError.UnsupportedFormat)
+end.
+
+export decodeJpeg, loadJpeg, loadImageSurface

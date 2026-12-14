@@ -3,11 +3,11 @@ id: "VIRON-ISS-0001"
 type: "ISSUE"
 domain: "VIRON"
 title: "Viron lacks a standard library lifecycle manager"
-status: "VERIFYING"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-03"
-updated: "2026-10-07"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components:
@@ -27,6 +27,7 @@ related:
     - "VIRON-PLN-0001"
   reports:
     - "VIRON-RPT-0001"
+    - "VIRON-RPT-0004"
 supersedes: null
 superseded_by: null
 tags:
@@ -236,7 +237,7 @@ tách compiler khỏi source-tree stdlib cần contract VIRON này sớm.
 ## 10. Acceptance Criteria
 
 - [x] Một PLAN liên kết issue này xác định rõ ownership VIRON/STLB/VIRC và phân loại stdlib nào compiler-coupled, stdlib nào independently versioned.
-- [ ] Contract release/compatibility cho compiler, sysroot, registry schema và official libraries được chuẩn hóa, versioned và có diagnostics xác định.
+- [x] Contract release/compatibility cho compiler, sysroot, registry schema và official libraries được chuẩn hóa, versioned và có diagnostics xác định.
 - [x] Viron có `std` command family hoạt động end-to-end; command registration, help, exit codes và structured diagnostics đều có test.
 - [x] Install/update/verify dùng authenticated metadata, checksum/signature, staging và atomic publish; corrupt hoặc interrupted operation giữ nguyên installation tốt gần nhất.
 - [x] Installed state ghi exact versions, provenance và compatibility; channel trôi nổi không được ghi làm resolved state.
@@ -277,3 +278,5 @@ tách compiler khỏi source-tree stdlib cần contract VIRON này sớm.
 | 2026-10-06 | Linked VIRC-PLN-0028 |
 | 2026-10-07 | Linked VIRON-RPT-0001 |
 | 2026-10-07 | Status transitioned TRIAGED -> VERIFYING following native implementation and verification of std lifecycle. |
+| 2026-12-08 | Linked VIRON-RPT-0004 |
+| 2026-12-08 | VERIFYING → CLOSED via accepted `VIRON-RPT-0004`: reconciled `VIRON-SPC-0001..0006` (`ACTIVE`), fixed `proc_find_sysroot`, rebuilt `bin/viron 2.1.0` with `virc 2026.2.51`, and verified `localLifecycleContract.cjs` (`VIRON-LC-007`) + `./run_tests.sh viron-web` (`70/70 PASS` at `-O0` & `-O3`). |

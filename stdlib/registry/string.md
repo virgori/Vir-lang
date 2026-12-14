@@ -5,17 +5,58 @@ summary: Immutable UTF-8 text — thin namespace string.*; two-lane char/byte in
 source:
   - name: string
     path: vir/str/string.vri
-status: stable
+  - name: string.legacy
+    path: vir/str/legacy.vri
+    notes: Explicit compatibility implementation; not the canonical application API.
+status: draft
 notes: >-
   Namespace-only string.*. No public str_* aliases. No string.eq (use ==).
   find = codepoint index; byteFind = byte. fromBytes strict UTF-8 → Result of (string).
-  lower/upper/trim Unicode-aware (ASCII-only impl = debt). Parse/format → parse.md / format.md.
-  Builder / unicode pack = separate registries. No .vri until map applied.
+  lower/upper/trim use generated Unicode 17.0.0 data. Parse/format → parse.md / format.md.
+  Builder / unicode pack = separate registries. Canonical namespace exists;
+  strict Slice/Result construction and boundary checks implemented. Embedded NUL
+  fails explicitly pending compiler storage repair VIRC-ISS-0089; retain draft.
 ---
 
 # String
 
 Immutable UTF-8 **text**. Public API is namespace-only: `string.<op>(…)`.
+
+## Canonical module and compatibility
+
+The canonical import is `import string`. The built-in `string` type and the
+`string.*` namespace coexist: type annotations and expression member calls
+occupy different syntax contexts. Do not introduce `str` or `str.string` as
+alternate public names.
+
+`stdlib/stdlib.vri` maps `string` to `vir/str/string.vri`, a facade exporting
+only its own `StringNamespace` and `string`. It owns strict text operations;
+shared codec and generated data are in `str.unicode` and `str.ucd`.
+Compatibility operations and existing snake-case
+consumers use the explicitly registered `string.legacy` compatibility module
+at `vir/str/legacy.vri`. Selective legacy imports from `string` are rejected.
+
+Existing consumers migrate `import str_eq from string` to
+`import str_eq from string.legacy`; new code calls `string.*`. Compatibility
+does not certify the legacy storage model or Unicode algorithms.
+
+The legacy namespace is `LegacyStringNamespace` / `legacyString`, so canonical
+and compatibility consumers can coexist without duplicate namespace globals.
+
+`string.fromBytes` now accepts one `Slice` and returns `Result of (string)`.
+Malformed UTF-8 returns `ErrorKind.InvalidData`. Valid UTF-8 containing U+0000
+also returns an explicit failure until VIRC-ISS-0089 supplies length-aware native
+string storage; it never reports truncated text as success. Use Slice/Buffer
+encoding bridges for binary data containing NUL. Codepoint indexing and byte
+slice boundaries are checked; lower/upper use default full Unicode mappings
+with Final_Sigma context, and trim uses Unicode White_Space.
+
+Compiler `2026.2.19` compares addresses for language string equality in the
+observed native ARM64 tests. Until that compiler defect is repaired,
+`string.cmp(a, b) == 0` is the canonical content-comparison workaround;
+`str_eq` remains available through `string.legacy`. The language contract
+still requires content equality for `a == b`; this naming migration does not
+change it or add a public `string.eq` alias.
 
 ```text
 Slice   = borrowed binary view
@@ -120,8 +161,9 @@ string.find(s, needle)      → Option of (int)  # codepoint index
 string.byteFind(s, needle)  → Option of (int)  # byte index
 ```
 
-Current `str_find` returning a **byte** index is **implementation debt**.
-Contract does **not** follow that bug.
+Canonical `find` converts the legacy byte match into a codepoint index;
+`byteFind` returns the byte offset directly. Compatibility `str_find` retains
+its byte-index behavior.
 
 Engine may stay Two-Way on bytes:
 
@@ -142,9 +184,8 @@ string.lower / string.upper   → Unicode-aware case conversion
 string.trim / trimStart / trimEnd → Unicode whitespace (stdlib Unicode data/version)
 ```
 
-ASCII-only behavior in current `string.vri` is **non-conforming
-implementation debt**, not the public contract. Fast ASCII helpers may remain
-internal.
+Canonical case/trim operations use generated Unicode 17.0.0 data. ASCII-only
+legacy helpers remain compatibility operations and do not define this contract.
 
 ## Equality (closed)
 
@@ -237,7 +278,7 @@ string
 | `str_empty` | `string.empty` | **rename** |
 | `str_new` | — / language literal | **internal** or language path; not required on thin surface |
 | `str_from_bytes` | `string.fromBytes` | **rename** + **strict UTF-8** → `Result of (string)` |
-| `str_len` | `string.len` | **rename** |
+| `str_len` | `string.len` | **replace mapping** · legacy compiler intrinsic counts bytes |
 | `str_byte_len` | `string.bytes` | **rename** |
 | `str_is_empty` | `string.isEmpty` | **rename** |
 | `str_char_at` | `string.char` | **rename** |
@@ -265,13 +306,12 @@ string
 | `utf8_*` / `is_ascii_whitespace` | — | **internal** |
 | public `str_*` aliases | — | **remove** long-term |
 
-### Implementation debt (must fix for conforming)
+### Implementation readiness
 
-1. **`find` / `byteFind`** — split lanes; `find` returns codepoint index.
-2. **`fromBytes`** — validate UTF-8; never mint invalid `string`.
-3. **`byteSlice`** — reject mid-codepoint cuts (panic).
-4. **`lower` / `upper` / `trim*`** — Unicode semantics (ASCII-only = debt).
-5. **`replace` / `split` / `join`** — real Vir impl; not conforming while `native_*` stubs.
+Strict UTF-8 validation, Slice/Result construction, checked byte boundaries,
+Unicode case and whitespace are implemented under STLB-ISS-0041. NUL remains
+an explicit construction Failure pending VIRC-ISS-0089, and language `==`
+remains subject to VIRC-ISS-0088. These limitations keep the namespace draft.
 
 ## API
 
@@ -333,7 +373,7 @@ Empty UTF-8 string.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_empty`.
+`vir/str/legacy.vri` → `str_empty`.
 
 ---
 
@@ -367,12 +407,12 @@ Slice ──validate+copy──→ string
 
 ### Status
 
-`proposed` — **present** as trusting `str_from_bytes`; must gain validation +
-`Result`.
+`proposed` registry maturity; strict Slice/Result construction is implemented.
+Valid embedded NUL returns explicit Failure pending VIRC-ISS-0089.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_from_bytes` (behavior change).
+`vir/str/string.vri` → `_textFromBytes`; legacy raw copy is compatibility-only.
 
 ### See also
 
@@ -399,11 +439,12 @@ Unicode **codepoint** count. Not grapheme count; not byte count.
 
 ### Status
 
-`proposed` — **present** as `str_len`.
+`proposed` — present on `StringNamespace.len`; the legacy `str_len` intrinsic
+counts bytes and is not the canonical implementation.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_len`.
+`vir/str/legacy.vri` → `StringNamespace.len` / `utf8_count_chars`.
 
 ### See also
 
@@ -433,7 +474,7 @@ UTF-8 **byte** length.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_byte_len`.
+`vir/str/legacy.vri` → `str_byte_len`.
 
 ---
 
@@ -458,7 +499,7 @@ True when byte length is `0`.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_is_empty`.
+`vir/str/legacy.vri` → `str_is_empty`.
 
 ---
 
@@ -483,7 +524,7 @@ Codepoint at **codepoint** index `i`. OOB → panic.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_char_at`.
+`vir/str/legacy.vri` → `str_char_at`.
 
 ### See also
 
@@ -512,7 +553,7 @@ Byte at **byte** index `i` (`0…255`). OOB → panic.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_byte_at`.
+`vir/str/legacy.vri` → `str_byte_at`.
 
 ---
 
@@ -537,7 +578,7 @@ New string for codepoint range half-open `[from, to)`. Invalid range → panic.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_slice`.
+`vir/str/legacy.vri` → `str_slice`.
 
 ### See also
 
@@ -567,11 +608,12 @@ OOB / `from > to` → panic. Result is always valid UTF-8.
 
 ### Status
 
-`proposed` — **present** as `str_slice_bytes` without boundary check — **debt**.
+`proposed` registry maturity; implemented canonical boundary checks panic on
+invalid ranges or mid-codepoint cuts. Legacy raw slicing remains unchecked.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_slice_bytes`.
+`vir/str/legacy.vri` → `str_slice_bytes`.
 
 ---
 
@@ -598,7 +640,7 @@ Not collation (see `collation` registry). Equality for users: `a == b`.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_cmp`.
+`vir/str/legacy.vri` → `str_cmp`.
 
 ---
 
@@ -623,7 +665,7 @@ Allocate concatenation `a ‖ b`.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_concat`.
+`vir/str/legacy.vri` → `str_concat`.
 
 ### See also
 
@@ -652,7 +694,7 @@ True iff `string.find(s, needle)` is `Some`.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_contains`.
+`vir/str/legacy.vri` → `str_contains`.
 
 ---
 
@@ -677,11 +719,11 @@ Must not return a raw byte offset. Impl may `byteFind` then convert.
 
 ### Status
 
-`proposed` — **present** but **wrong lane** (byte index) — must fix.
+`proposed` — present on `StringNamespace.find`; returns a codepoint index.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → part of `str_find` split.
+`vir/str/legacy.vri` → `StringNamespace.find` / `str_find_codepoint`.
 
 ### See also
 
@@ -707,11 +749,11 @@ First occurrence as **byte** index, or `None`.
 
 ### Status
 
-`proposed` — new public split from today’s `str_find` engine.
+`proposed` — present on `StringNamespace.byteFind` over the `str_find` byte engine.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → Two-Way path of `str_find`.
+`vir/str/legacy.vri` → `StringNamespace.byteFind` / `str_find`.
 
 ---
 
@@ -734,7 +776,7 @@ string.startsWith(s: string, prefix: string) -> bool
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_starts_with`.
+`vir/str/legacy.vri` → `str_starts_with`.
 
 ---
 
@@ -757,7 +799,7 @@ string.endsWith(s: string, suffix: string) -> bool
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_ends_with`.
+`vir/str/legacy.vri` → `str_ends_with`.
 
 ---
 
@@ -778,11 +820,11 @@ Strip leading and trailing **Unicode** whitespace.
 
 ### Status
 
-`proposed` — **present** ASCII-only — **debt**.
+`proposed` registry maturity; implemented using Unicode 17.0.0 White_Space.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_trim`.
+`vir/str/string.vri` → `_textTrim` using generated Unicode White_Space.
 
 ---
 
@@ -801,11 +843,11 @@ string.trimStart(s: string) -> string
 
 ### Status
 
-`proposed` — ASCII-only today — **debt**.
+`proposed` registry maturity; canonical implementation uses Unicode 17.0.0 data.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_trim_start`.
+`vir/str/string.vri` → `_textTrim` with leading-space mode.
 
 ---
 
@@ -824,11 +866,11 @@ string.trimEnd(s: string) -> string
 
 ### Status
 
-`proposed` — ASCII-only today — **debt**.
+`proposed` registry maturity; canonical implementation uses Unicode 17.0.0 data.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_trim_end`.
+`vir/str/string.vri` → `_textTrim` with trailing-space mode.
 
 ---
 
@@ -849,11 +891,11 @@ Unicode-aware lowercase mapping → new `string`.
 
 ### Status
 
-`proposed` — ASCII-only today — **debt**.
+`proposed` registry maturity; canonical implementation uses Unicode 17.0.0 data.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_to_lower`.
+`vir/str/string.vri` → `_textCase` using generated full lower mappings.
 
 ---
 
@@ -874,11 +916,11 @@ Unicode-aware uppercase mapping → new `string`.
 
 ### Status
 
-`proposed` — ASCII-only today — **debt**.
+`proposed` registry maturity; canonical implementation uses Unicode 17.0.0 data.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_to_upper`.
+`vir/str/string.vri` → `_textCase` using generated full upper mappings.
 
 ---
 
@@ -904,7 +946,7 @@ real impl.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_replace`.
+`vir/str/legacy.vri` → `str_replace`.
 
 ---
 
@@ -929,7 +971,7 @@ Concatenate `s` repeated `n` times (`n == 0` → empty).
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_repeat`.
+`vir/str/legacy.vri` → `str_repeat`.
 
 ---
 
@@ -956,7 +998,7 @@ inventing foreign semantics here.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_split`.
+`vir/str/legacy.vri` → `str_split`.
 
 ---
 
@@ -981,7 +1023,7 @@ Join string parts with `sep`.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_join`.
+`vir/str/legacy.vri` → `str_join`.
 
 ---
 
@@ -1006,7 +1048,7 @@ Release owned UTF-8 storage under the current ownership model.
 
 ### Implementation mapping
 
-`vir/str/string.vri` → `str_free`.
+`vir/str/legacy.vri` → `str_free`.
 
 ---
 

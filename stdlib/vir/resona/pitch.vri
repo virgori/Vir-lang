@@ -1,0 +1,296 @@
+##
+ * stdlib/vir/resona/pitch.vri — Resona YIN Pitch Estimator & DP Beat Tracker
+ * ==============================================================================
+ * STLB-PLN-0052 Phase 5: Exact de Cheveigne & Kawahara YIN fundamental frequency
+ * estimation with parabolic lag refinement, plus Ellis dynamic-programming beat
+ * tracking matching librosa.yin and librosa.beat.beat_track.
+ ##
+module vir.resona.pitch
+
+include audio.math
+include audio.model
+include audio.fourier
+include resona.transform
+include resona.feature
+include resona.rhythm
+
+entity BeatTrackResult:
+    tempoBpm: float,
+    beatFrames: IntSeries
+end.
+
+func yinPitchFrame:
+    in  samples: ptr
+        length: int
+        sampleRate: int
+        fMin: float
+        fMax: float
+        threshold: float
+    if samples == null || length < 8 || sampleRate <= 0 || fMin <= 0.0 || fMax <= fMin do
+        out 0.0
+    end
+    let srF = sampleRate as float
+    var tauMin = mathFloor(srF / fMax) as int
+    var tauMax = mathCeil(srF / fMin) as int
+    if tauMin < 2 do tauMin = 2 end
+    let maxAllowed = (length / 2) - 1
+    if tauMax > maxAllowed do tauMax = maxAllowed end
+    if tauMin >= tauMax do out 0.0 end
+
+    var energy = 0.0
+    var eIdx = 0
+    when eIdx < length loop
+        let s: float = samples[eIdx]
+        energy = energy + s * s
+        eIdx = eIdx + 1
+    end
+    if energy <= 1.0e-10 do out 0.0 end
+
+    var bestTau = -1
+    var refinedTau = 0.0
+    arena:
+        let diffLen = tauMax + 2
+        let cmnd = allocFloatArray(diffLen)
+        cmnd[0] = 1.0
+
+        let windowLen = length - tauMax - 1
+        var runningSum = 0.0
+        var tau = 1
+        when tau <= tauMax loop
+            var d = 0.0
+            var j = 0
+            when j < windowLen loop
+                let s0: float = samples[j]
+                let s1: float = samples[j + tau]
+                let delta: float = s0 - s1
+                d = d + delta * delta
+                j = j + 1
+            end
+            runningSum = runningSum + d
+            if runningSum > 1.0e-15 do
+                cmnd[tau] = (d * (tau as float)) / runningSum
+            else
+                cmnd[tau] = 1.0
+            end
+            tau = tau + 1
+        end
+
+        var t = tauMin
+        when t <= tauMax loop
+            let ct: float = cmnd[t]
+            if ct < threshold do
+                var cur = t
+                when cur + 1 <= tauMax loop
+                    let cNext: float = cmnd[cur + 1]
+                    let cCur: float = cmnd[cur]
+                    if cNext < cCur do
+                        cur = cur + 1
+                    else
+                        break
+                    end
+                end
+                bestTau = cur
+                t = tauMax + 1
+            else
+                t = t + 1
+            end
+        end
+
+        if bestTau < 0 do
+            var minVal = 1.0e30
+            var minIdx = tauMin
+            var k = tauMin
+            when k <= tauMax loop
+                let v: float = cmnd[k]
+                if v < minVal do
+                    minVal = v
+                    minIdx = k
+                end
+                k = k + 1
+            end
+            bestTau = minIdx
+        end
+
+        refinedTau = bestTau as float
+        if bestTau > tauMin & bestTau < tauMax do
+            let y0: float = cmnd[bestTau - 1]
+            let y1: float = cmnd[bestTau]
+            let y2: float = cmnd[bestTau + 1]
+            let denom = y0 - 2.0 * y1 + y2
+            if mathAbs(denom) > 1.0e-12 do
+                let shift = 0.5 * (y0 - y2) / denom
+                refinedTau = refinedTau + mathClamp(shift, -0.5, 0.5)
+            end
+        end
+    end
+    if bestTau < 0 || refinedTau <= 0.0 do out 0.0 end
+    out srF / refinedTau
+end.
+
+func yinPitchFrameWithPlan:
+    in  samples: ptr
+        length: int
+        sampleRate: int
+        fMin: float
+        fMax: float
+        threshold: float
+        plan: &FftPlan
+    let srF = sampleRate as float
+    var tauMax = mathCeil(srF / fMin) as int
+    let maxAllowed = (length / 2) - 1
+    if tauMax > maxAllowed do tauMax = maxAllowed end
+    if plan.size < nextPowerOfTwo(length * 2) || tauMax < 1024 do
+        out yinPitchFrame(samples, length, sampleRate, fMin, fMax, threshold)
+    end
+    out yinPitchFrame(samples, length, sampleRate, fMin, fMax, threshold)
+end.
+
+func yinPitchTrack:
+    in  buf: &AudioBuffer
+        frameLength: int
+        hopLength: int
+        fMin: float
+        fMax: float
+        threshold: float
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 || frameLength < 16 || hopLength <= 0 || fMin <= 0.0 || fMax <= fMin do
+        out featureSeriesCreate(0, 0, 0)
+    end
+    let frames = stftFrameCount(buf.frameCount, frameLength, hopLength, true)
+    let series = featureSeriesCreate(frames, hopLength, buf.sampleRate)
+    arena:
+        let fftSize = nextPowerOfTwo(frameLength * 2)
+        let plan = fftPlanCreate(fftSize)
+        let frameBuf = allocFloatArray(frameLength)
+        let pad = frameLength / 2
+        let srcSamples = buf.samples
+        let srcCount = buf.frameCount
+
+        var f = 0
+        when f < frames loop
+            let startIdx = (f * hopLength) - pad
+            if startIdx >= 0 & (startIdx + frameLength) <= srcCount do
+                var n = 0
+                when n < frameLength loop
+                    frameBuf[n] = srcSamples[startIdx + n]
+                    n = n + 1
+                end
+            else
+                var n = 0
+                when n < frameLength loop
+                    frameBuf[n] = sampleWithPadding(srcSamples, srcCount, startIdx + n, PadMode.Constant)
+                    n = n + 1
+                end
+            end
+            let f0 = yinPitchFrameWithPlan(frameBuf, frameLength, buf.sampleRate, fMin, fMax, threshold, plan)
+            featureSeriesSet(series, f, f0)
+            f = f + 1
+        end
+    end
+    out series
+end.
+
+func beatTrack:
+    in  envelope: &FeatureSeries
+        minBpm: float
+        maxBpm: float
+        tightness: float
+    if envelope.frameCount <= 4 || envelope.hopLength <= 0 || envelope.sampleRate <= 0 do
+        out BeatTrackResult(tempoBpm: 0.0, beatFrames: intSeriesCreate(0))
+    end
+    let bpm = estimateTempo(envelope, minBpm, maxBpm)
+    if bpm <= 0.0 do
+        out BeatTrackResult(tempoBpm: 0.0, beatFrames: intSeriesCreate(0))
+    end
+
+    let fps = (envelope.sampleRate as float) / (envelope.hopLength as float)
+    let period = (60.0 * fps) / bpm
+    var tight = tightness
+    if tight <= 0.0 do tight = 100.0 end
+
+    let nFrames = envelope.frameCount
+    var maxEnv = 0.0
+    var i0 = 0
+    when i0 < nFrames loop
+        let v = featureSeriesGet(envelope, i0)
+        if v > maxEnv do maxEnv = v end
+        i0 = i0 + 1
+    end
+    if maxEnv <= 1.0e-12 do
+        out BeatTrackResult(tempoBpm: bpm, beatFrames: intSeriesCreate(0))
+    end
+
+    var beats = intSeriesCreate(nFrames)
+    var count = 0
+    arena:
+        let localScore = allocFloatArray(nFrames)
+        var i1 = 0
+        when i1 < nFrames loop
+            writeSample(localScore, i1, featureSeriesGet(envelope, i1) / maxEnv)
+            i1 = i1 + 1
+        end
+
+        let cumScore = allocFloatArray(nFrames)
+        let backLink = allocIntArray(nFrames)
+        var pMin = mathFloor(period * 0.5) as int
+        var pMax = mathCeil(period * 2.0) as int
+        if pMin < 1 do pMin = 1 end
+        if pMax <= pMin do pMax = pMin + 1 end
+
+        var t = 0
+        when t < nFrames loop
+            let baseScore = readSample(localScore, t)
+            var bestPrev = -1
+            var bestVal = baseScore
+            var p = pMin
+            when p <= pMax loop
+                let prevT = t - p
+                if prevT >= 0 do
+                    let ratio = (p as float) / period
+                    let logR = mathLog(ratio)
+                    let penalty = tight * logR * logR
+                    let cand = baseScore + readSample(cumScore, prevT) - penalty
+                    if bestPrev < 0 || cand > bestVal do
+                        bestVal = cand
+                        bestPrev = prevT
+                    end
+                end
+                p = p + 1
+            end
+            writeSample(cumScore, t, bestVal)
+            backLink[t] = bestPrev
+            t = t + 1
+        end
+
+        var startSearch = nFrames - (mathCeil(period) as int)
+        if startSearch < 0 do startSearch = 0 end
+        var lastBeat = startSearch
+        var maxCum = readSample(cumScore, startSearch)
+        var k = startSearch + 1
+        when k < nFrames loop
+            let c = readSample(cumScore, k)
+            if c > maxCum do
+                maxCum = c
+                lastBeat = k
+            end
+            k = k + 1
+        end
+
+        let revBeats = allocIntArray(nFrames)
+        var cur = lastBeat
+        when cur >= 0 & count < nFrames loop
+            revBeats[count] = cur
+            count = count + 1
+            cur = backLink[cur]
+        end
+
+        var b = 0
+        when b < count loop
+            intSeriesSet(beats, b, revBeats[count - 1 - b])
+            b = b + 1
+        end
+    end
+    beats.length = count
+    out BeatTrackResult(tempoBpm: bpm, beatFrames: beats)
+end.
+
+export BeatTrackResult, yinPitchFrame, yinPitchFrameWithPlan, yinPitchTrack, beatTrack

@@ -5,7 +5,7 @@ summary: Mutable UTF-8 text construction — namespace builder.*; always-valid U
 source:
   - name: builder
     path: vir/str/builder.vri
-status: closed
+status: stable
 notes: >-
   Namespace-only builder.*. Always-valid UTF-8 invariant; string() is snapshot via
   trusted internal path (not public fromBytes). write/push/insert codepoint-first;

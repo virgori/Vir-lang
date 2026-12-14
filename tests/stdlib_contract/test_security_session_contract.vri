@@ -1,0 +1,186 @@
+import alloc, free from alloc
+import Option, Some, None from option
+import Result, Success, Failure, isSuccess, isFailure from result
+import Cookie, cookie_new, cookie_to_header_checked, parse_cookies_checked, cookie_list_get, cookie_list_free, generate_session_id, Session, SessionStore, store_new, store_free, store_create, store_load, store_save, store_destroy, store_rotate, store_clean_expired, session_cookie, sessionIdLength from web.session
+
+func optIsSome(o: Option of (Session)) -> bool:
+    var ok = false
+    case o
+        Some(_): ok = true
+        None: ok = false
+    end
+    out ok
+end.
+
+func cstrLen(addr: int) -> int:
+    if addr == 0 do out 0 end
+    var n = 0
+    when native_read_u8(addr, n) != 0 loop
+        n = n + 1
+    end
+    out n
+end.
+
+func cstrEq(a: int, b: int) -> bool:
+    let
+        la = cstrLen(a)
+        lb = cstrLen(b)
+    if la != lb do out false end
+    var i = 0
+    when i < la loop
+        if native_read_u8(a, i) != native_read_u8(b, i) do out false end
+        i = i + 1
+    end
+    out true
+end.
+
+func isValidSid(addr: int) -> bool:
+    if cstrLen(addr) != sessionIdLength do out false end
+    if native_read_u8(addr, 0) != 115 || native_read_u8(addr, 1) != 105 || native_read_u8(addr, 2) != 100 || native_read_u8(addr, 3) != 95 do
+        out false
+    end
+    var i = 4
+    when i < sessionIdLength loop
+        let ch = native_read_u8(addr, i)
+        let isDigit = ch >= 48 & ch <= 57
+        let isHex = ch >= 97 & ch <= 102
+        if !isDigit & !isHex do out false end
+        i = i + 1
+    end
+    out true
+end.
+
+func main():
+    # 1. CSPRNG session ID entropy format & collision-freedom over 64 IDs
+    let
+        nIds = 64
+        idBuf = alloc(nIds * 8)
+    var
+        i = 0
+        formatOk = true
+        collisions = 0
+
+    when i < nIds loop
+        let res = generate_session_id()
+        case res
+            Success(sid):
+                let addr = (sid as ptr) as int
+                if !isValidSid(addr) do
+                    formatOk = false
+                end
+                native_write_i64(idBuf as int, i * 8, addr)
+            Failure(_):
+                formatOk = false
+                native_write_i64(idBuf as int, i * 8, 0)
+        end
+        i = i + 1
+    end
+
+    i = 0
+    when i < nIds loop
+        let a = native_read_i64(idBuf as int, i * 8)
+        var j = i + 1
+        when j < nIds loop
+            let b = native_read_i64(idBuf as int, j * 8)
+            if a != 0 & b != 0 & cstrEq(a, b) do
+                collisions = collisions + 1
+            end
+            j = j + 1
+        end
+        i = i + 1
+    end
+    free(idBuf)
+    print(formatOk)
+    print(collisions)
+
+    # 2. Session creation, lookup, fixation-preventing rotation, and expiry
+    var store = store_new("vir_sid", 3600)
+    var oldId = ""
+    let created = store_create(store, 1000)
+    case created
+        Success(sess):
+            oldId = sess.id
+            var copySess = Session(id: (oldId as ptr) as string, payload: "role=admin", created_at: sess.created_at, expires_at: sess.expires_at, modified: true)
+            store_save(store, &copySess)
+        Failure(_):
+            oldId = ""
+    end
+
+    let loadedBefore = store_load(store, (oldId as ptr) as string, 1500)
+    print(optIsSome(loadedBefore))
+
+    var newId = ""
+    var rotatedPayloadOk = false
+    let rotated = store_rotate(store, (oldId as ptr) as string, 2000)
+    case rotated
+        Success(newSess):
+            newId = newSess.id
+            rotatedPayloadOk = cstrEq((newSess.payload as ptr) as int, ("role=admin" as ptr) as int)
+        Failure(_):
+            newId = ""
+    end
+    print(rotatedPayloadOk)
+    print(!cstrEq((oldId as ptr) as int, (newId as ptr) as int))
+
+    # Fixation defense: old session ID MUST be rejected immediately after rotation
+    let oldAfterRotate = store_load(store, (oldId as ptr) as string, 2001)
+    print(!optIsSome(oldAfterRotate))
+
+    # New session ID is active before expiry and rejected at/after expiry
+    let newValid = store_load(store, (newId as ptr) as string, 2500)
+    print(optIsSome(newValid))
+    let newExpired = store_load(store, (newId as ptr) as string, 6000)
+    print(!optIsSome(newExpired))
+    let cleaned = store_clean_expired(store, 6000)
+    print(cleaned == 0)
+    store_free(store)
+
+    # 3. Fail-closed cookie formatting (valid vs injection/misconfiguration negatives)
+    let goodCookie = cookie_new("vir_sid", "sid_0123456789abcdef0123456789abcdef")
+    let goodHdr = cookie_to_header_checked(&goodCookie)
+    print(isSuccess(goodHdr))
+
+    let crlfCookie = cookie_new("vir_sid", "abc\r\nSet-Cookie: evil=1")
+    print(isFailure(cookie_to_header_checked(&crlfCookie)))
+
+    let semiCookie = cookie_new("vir_sid", "abc; Domain=evil.com")
+    print(isFailure(cookie_to_header_checked(&semiCookie)))
+
+    let badNameCookie = cookie_new("bad=name", "val")
+    print(isFailure(cookie_to_header_checked(&badNameCookie)))
+
+    let emptyNameCookie = cookie_new("", "val")
+    print(isFailure(cookie_to_header_checked(&emptyNameCookie)))
+
+    var badSameSite = cookie_new("vir_sid", "val")
+    badSameSite.same_site = "InvalidMode"
+    print(isFailure(cookie_to_header_checked(&badSameSite)))
+
+    var insecureNone = cookie_new("vir_sid", "val")
+    insecureNone.same_site = "None"
+    insecureNone.secure = false
+    print(isFailure(cookie_to_header_checked(&insecureNone)))
+
+    # 4. Fail-closed Cookie header parsing
+    let parsedOk = parse_cookies_checked("vir_sid=abc123; theme=dark")
+    var parseLookupOk = false
+    case parsedOk
+        Success(list):
+            var listMut = list
+            let got = cookie_list_get(&listMut, "vir_sid")
+            case got
+                Some(v):
+                    parseLookupOk = cstrEq((v as ptr) as int, ("abc123" as ptr) as int)
+                None:
+                    parseLookupOk = false
+            end
+            cookie_list_free(listMut)
+        Failure(_):
+            parseLookupOk = false
+    end
+    print(parseLookupOk)
+
+    print(isFailure(parse_cookies_checked("malformed_no_equals")))
+    print(isFailure(parse_cookies_checked("vir_sid=ok\r\nX-Injected: 1")))
+    print(isFailure(parse_cookies_checked("=missing_name")))
+end.

@@ -1,0 +1,399 @@
+##
+ * stdlib/vir/resona/effect.vri — Resona Librosa-Reference Audio Effects
+ * =======================================================================
+ * STLB-PLN-0052 Phase 5: Clean-room pure-Vir implementation of librosa.effects
+ * primitives (`preemphasis`, `deemphasis`, `trimSilence`, `splitNonSilent`,
+ * `librosaPhaseVocoder`, `librosaTimeStretch`, `librosaPitchShift`).
+ *
+ * Explicitly kept separate from Flexion R3 (`flexion.engine`) per STLB-ISS-0062
+ * so callers can verify and benchmark classic single-scale librosa effects
+ * independently of multi-scale R3 transformation.
+ ##
+module vir.resona.effect
+
+include audio.math
+include audio.model
+include audio.resample
+include resona.transform
+
+entity TrimResult:
+    audio: AudioBuffer,
+    startFrame: int,
+    endFrame: int
+end.
+
+entity IntervalList:
+    starts: ptr,
+    ends: ptr,
+    count: int
+end.
+
+func intervalListGetStart(list: &IntervalList, index: int) -> int:
+    if list.starts == null || index < 0 || index >= list.count do out 0 end
+    let val: int = list.starts[index]
+    out val
+end.
+
+func intervalListGetEnd(list: &IntervalList, index: int) -> int:
+    if list.ends == null || index < 0 || index >= list.count do out 0 end
+    let val: int = list.ends[index]
+    out val
+end.
+
+func preemphasis(buf: &AudioBuffer, coef: float) -> AudioBuffer:
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || !mathIsFinite(coef) || buf.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    let outBuf = audioBufferCreate(buf.channels, buf.frameCount, buf.sampleRate)
+    var ch = 0
+    when ch < buf.channels loop
+        var prev = 0.0
+        var f = 0
+        when f < buf.frameCount loop
+            let x = audioBufferGet(buf, ch, f)
+            audioBufferSet(outBuf, ch, f, x - coef * prev)
+            prev = x
+            f = f + 1
+        end
+        ch = ch + 1
+    end
+    out outBuf
+end.
+
+func deemphasis(buf: &AudioBuffer, coef: float) -> AudioBuffer:
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || !mathIsFinite(coef) || buf.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    let outBuf = audioBufferCreate(buf.channels, buf.frameCount, buf.sampleRate)
+    var ch = 0
+    when ch < buf.channels loop
+        var prev = 0.0
+        var f = 0
+        when f < buf.frameCount loop
+            let y = audioBufferGet(buf, ch, f)
+            let x = y + coef * prev
+            audioBufferSet(outBuf, ch, f, x)
+            prev = x
+            f = f + 1
+        end
+        ch = ch + 1
+    end
+    out outBuf
+end.
+
+func computeFrameRmsInto:
+    in  buf: &AudioBuffer
+        frameLength: int
+        hopLength: int
+        numFrames: int
+        rmsOut: ptr
+    let halfLen = frameLength / 2
+    let invN = 1.0 / ((frameLength * buf.channels) as float)
+    var maxRms = 0.0
+    var f = 0
+    when f < numFrames loop
+        let startIdx = (f * hopLength) - halfLen
+        var sumSq = 0.0
+        var ch = 0
+        when ch < buf.channels loop
+            var n = 0
+            when n < frameLength loop
+                let idx = startIdx + n
+                if idx >= 0 & idx < buf.frameCount do
+                    let v = audioBufferGet(buf, ch, idx)
+                    sumSq = sumSq + v * v
+                end
+                n = n + 1
+            end
+            ch = ch + 1
+        end
+        let rms = mathSqrt(sumSq * invN)
+        writeSample(rmsOut, f, rms)
+        if rms > maxRms do maxRms = rms end
+        f = f + 1
+    end
+    out maxRms
+end.
+
+func trimSilence:
+    in  buf: &AudioBuffer
+        topDb: float
+        frameLength: int
+        hopLength: int
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || buf.frameCount <= 0 do
+        out TrimResult(audio: audioBufferCreate(0, 0, 0), startFrame: 0, endFrame: 0)
+    end
+    var fLen = frameLength
+    if fLen <= 0 do fLen = 2048 end
+    var hop = hopLength
+    if hop <= 0 do hop = 512 end
+    var dbThresh = topDb
+    if !mathIsFinite(dbThresh) || dbThresh < 0.0 do dbThresh = 60.0 end
+
+    let numFrames = 1 + (buf.frameCount / hop)
+    var firstNonSilent = -1
+    var lastNonSilent = -1
+
+    arena:
+        let rmsArr = allocFloatArray(numFrames)
+        let maxRms = computeFrameRmsInto(buf, fLen, hop, numFrames, rmsArr)
+        if maxRms > 1.0e-15 do
+            let ampThresh = maxRms * mathPow(10.0, (0.0 - dbThresh) / 20.0)
+            var f = 0
+            when f < numFrames loop
+                if readSample(rmsArr, f) > ampThresh do
+                    if firstNonSilent < 0 do firstNonSilent = f end
+                    lastNonSilent = f
+                end
+                f = f + 1
+            end
+        end
+    end
+
+    if firstNonSilent < 0 || lastNonSilent < firstNonSilent do
+        out TrimResult(audio: audioBufferCreate(buf.channels, 0, buf.sampleRate), startFrame: 0, endFrame: 0)
+    end
+
+    var s0 = firstNonSilent * hop
+    var s1 = (lastNonSilent + 1) * hop
+    if s0 < 0 do s0 = 0 end
+    if s1 > buf.frameCount do s1 = buf.frameCount end
+    let trimmedLen = s1 - s0
+    if trimmedLen <= 0 do
+        out TrimResult(audio: audioBufferCreate(buf.channels, 0, buf.sampleRate), startFrame: 0, endFrame: 0)
+    end
+
+    let trimmed = audioBufferCreate(buf.channels, trimmedLen, buf.sampleRate)
+    var ch = 0
+    when ch < buf.channels loop
+        var i = 0
+        when i < trimmedLen loop
+            audioBufferSet(trimmed, ch, i, audioBufferGet(buf, ch, s0 + i))
+            i = i + 1
+        end
+        ch = ch + 1
+    end
+    out TrimResult(audio: trimmed, startFrame: s0, endFrame: s1)
+end.
+
+func splitNonSilent:
+    in  buf: &AudioBuffer
+        topDb: float
+        frameLength: int
+        hopLength: int
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || buf.frameCount <= 0 do
+        out IntervalList(starts: null, ends: null, count: 0)
+    end
+    var fLen = frameLength
+    if fLen <= 0 do fLen = 2048 end
+    var hop = hopLength
+    if hop <= 0 do hop = 512 end
+    var dbThresh = topDb
+    if !mathIsFinite(dbThresh) || dbThresh < 0.0 do dbThresh = 60.0 end
+
+    let numFrames = 1 + (buf.frameCount / hop)
+    var outStarts: ptr = null
+    var outEnds: ptr = null
+    var count = 0
+
+    arena:
+        let rmsArr = allocFloatArray(numFrames)
+        let maxRms = computeFrameRmsInto(buf, fLen, hop, numFrames, rmsArr)
+        if maxRms > 1.0e-15 do
+            let ampThresh = maxRms * mathPow(10.0, (0.0 - dbThresh) / 20.0)
+            # First pass: count contiguous non-silent intervals
+            var inActive = false
+            var f = 0
+            when f < numFrames loop
+                let active = readSample(rmsArr, f) > ampThresh
+                if active & !inActive do
+                    count = count + 1
+                    inActive = true
+                eif !active & inActive do
+                    inActive = false
+                end
+                f = f + 1
+            end
+
+            if count > 0 do
+                outStarts = allocIntArray(count)
+                outEnds = allocIntArray(count)
+                var idx = 0
+                inActive = false
+                f = 0
+                when f < numFrames loop
+                    let active = readSample(rmsArr, f) > ampThresh
+                    if active & !inActive do
+                        var s0 = f * hop
+                        if s0 > buf.frameCount do s0 = buf.frameCount end
+                        outStarts[idx] = s0
+                        inActive = true
+                    eif !active & inActive do
+                        var s1 = f * hop
+                        if s1 > buf.frameCount do s1 = buf.frameCount end
+                        outEnds[idx] = s1
+                        idx = idx + 1
+                        inActive = false
+                    end
+                    f = f + 1
+                end
+                if inActive & idx < count do
+                    outEnds[idx] = buf.frameCount
+                end
+            end
+        end
+    end
+
+    out IntervalList(starts: outStarts, ends: outEnds, count: count)
+end.
+
+func librosaPhaseVocoder:
+    in  spec: &Spectrogram
+        rate: float
+        hopLength: int
+    if spec.frameCount <= 0 || spec.binCount <= 0 || !mathIsFinite(rate) || rate <= 0.0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Complex)
+    end
+    var hop = hopLength
+    if hop <= 0 do hop = spec.hopLength end
+    if hop <= 0 do hop = spec.fftSize / 4 end
+    if hop <= 0 do hop = 1 end
+
+    let nFft = spec.fftSize
+    let bins = spec.binCount
+    let inFrames = spec.frameCount
+    # Matches numpy.arange(0, inFrames, rate)
+    let outFrames = (mathFloor(((inFrames as float) - 1.0e-12) / rate) as int) + 1
+    if outFrames <= 0 do
+        out spectrogramCreate(0, 0, 0, 0, 0, false, SpectrogramKind.Complex)
+    end
+
+    let outSpec = spectrogramCreate(outFrames, bins, nFft, hop, spec.sampleRate, spec.centered, SpectrogramKind.Complex)
+    let hopScale = (mathTwoPi * (hop as float)) / (nFft as float)
+
+    arena:
+        let phaseAcc = allocFloatArray(bins)
+        let phiAdv = allocFloatArray(bins)
+        var k0 = 0
+        when k0 < bins loop
+            let r0 = spectrogramGetReal(spec, 0, k0)
+            let i0 = spectrogramGetImag(spec, 0, k0)
+            writeSample(phaseAcc, k0, mathAtan2(i0, r0))
+            writeSample(phiAdv, k0, (k0 as float) * hopScale)
+            k0 = k0 + 1
+        end
+
+        var tIdx = 0
+        when tIdx < outFrames loop
+            let t = (tIdx as float) * rate
+            let f0 = mathFloor(t) as int
+            let alpha = t - (f0 as float)
+            let f1 = f0 + 1
+            var k = 0
+            when k < bins loop
+                let r0 = spectrogramGetReal(spec, f0, k)
+                let i0 = spectrogramGetImag(spec, f0, k)
+                var r1 = 0.0
+                var i1 = 0.0
+                if f1 < inFrames do
+                    r1 = spectrogramGetReal(spec, f1, k)
+                    i1 = spectrogramGetImag(spec, f1, k)
+                end
+                let mag0 = mathSqrt(r0 * r0 + i0 * i0)
+                let mag1 = mathSqrt(r1 * r1 + i1 * i1)
+                let bMag = (1.0 - alpha) * mag0 + alpha * mag1
+                let acc = readSample(phaseAcc, k)
+                spectrogramSetComplex(outSpec, tIdx, k, bMag * mathCos(acc), bMag * mathSin(acc))
+
+                let p0 = mathAtan2(i0, r0)
+                let p1 = mathAtan2(i1, r1)
+                let adv = readSample(phiAdv, k)
+                var dphi = p1 - p0 - adv
+                dphi = dphi - mathTwoPi * mathRound(dphi / mathTwoPi)
+                writeSample(phaseAcc, k, acc + adv + dphi)
+                k = k + 1
+            end
+            tIdx = tIdx + 1
+        end
+    end
+
+    out outSpec
+end.
+
+func librosaTimeStretch:
+    in  buf: &AudioBuffer
+        rate: float
+        cfg: &StftConfig
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || !stftConfigIsValid(cfg) do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if !mathIsFinite(rate) || rate <= 0.0 || buf.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    var targetLen = mathRound((buf.frameCount as float) / rate) as int
+    if targetLen <= 0 do targetLen = 1 end
+
+    let result = audioBufferCreate(buf.channels, targetLen, buf.sampleRate)
+    var ch = 0
+    when ch < buf.channels loop
+        arena:
+            var chBuf = audioBufferCreate(1, buf.frameCount, buf.sampleRate)
+            var i = 0
+            when i < buf.frameCount loop
+                audioBufferSet(chBuf, 0, i, audioBufferGet(buf, ch, i))
+                i = i + 1
+            end
+            var spec = stft(chBuf, cfg)
+            var stretchedSpec = librosaPhaseVocoder(spec, rate, cfg.hopLength)
+            var recon = istft(stretchedSpec, cfg, targetLen)
+            var j = 0
+            when j < targetLen & j < recon.frameCount loop
+                audioBufferSet(result, ch, j, audioBufferGet(recon, 0, j))
+                j = j + 1
+            end
+        end
+        ch = ch + 1
+    end
+    out result
+end.
+
+func librosaPitchShift:
+    in  buf: &AudioBuffer
+        nSteps: float
+        cfg: &StftConfig
+    if !audioBufferIsValid(buf) || !audioBufferIsFinite(buf) || !stftConfigIsValid(cfg) do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if !mathIsFinite(nSteps) || buf.frameCount <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if mathAbs(nSteps) < 1.0e-9 do
+        out audioBufferClone(buf)
+    end
+    let rate = mathPow(2.0, (0.0 - nSteps) / 12.0)
+    let outBuf = audioBufferCreate(buf.channels, buf.frameCount, buf.sampleRate)
+    var ok = false
+    arena:
+        let stretched = librosaTimeStretch(buf, rate, cfg)
+        if stretched.frameCount > 0 do
+            let shifted = polyphaseResampleBuffer(stretched, buf.frameCount, buf.sampleRate, 12, 7.0, 0.94)
+            var ch = 0
+            when ch < buf.channels loop
+                var i = 0
+                when i < buf.frameCount & i < shifted.frameCount loop
+                    audioBufferSet(outBuf, ch, i, audioBufferGet(shifted, ch, i))
+                    i = i + 1
+                end
+                ch = ch + 1
+            end
+            ok = true
+        end
+    end
+    if !ok do out audioBufferCreate(0, 0, 0) end
+    out outBuf
+end.
+
+export TrimResult, IntervalList
+export intervalListGetStart, intervalListGetEnd
+export preemphasis, deemphasis, trimSilence, splitNonSilent
+export librosaPhaseVocoder, librosaTimeStretch, librosaPitchShift

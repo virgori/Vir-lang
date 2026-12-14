@@ -1,0 +1,205 @@
+##
+ * stdlib/vir/flexion/timemap.vri — Flexion Dynamic TimeMap Stretch & Pitch Curves
+ * ====================================================================================
+ * STLB-PLN-0053 Phase 5: Piecewise anchor-locked time-varying tempo and pitch-shift
+ * curves (Rubber Band `setKeyFrameMap` equivalent) with padded multi-scale R3
+ * segment stretching and Hann boundary crossfading inside `arena: ... end`.
+ ##
+module vir.flexion.timemap
+
+include audio.math
+include audio.model
+include flexion.model
+include flexion.engine
+
+entity TimeMap:
+    srcFrames: ptr,
+    dstFrames: ptr,
+    pitchScales: ptr,
+    count: int,
+    capacity: int
+end.
+
+func timeMapCreate(capacity: int) -> TimeMap:
+    if capacity <= 1 do
+        out TimeMap(srcFrames: null, dstFrames: null, pitchScales: null, count: 0, capacity: 0)
+    end
+    out TimeMap(
+        srcFrames: allocIntArray(capacity),
+        dstFrames: allocIntArray(capacity),
+        pitchScales: allocFloatArray(capacity),
+        count: 0,
+        capacity: capacity
+    )
+end.
+
+func timeMapAddAnchor:
+    ref tm: TimeMap
+    in  sourceFrame: int
+        targetFrame: int
+        pitchScale: float
+    if tm.srcFrames == null || tm.count >= tm.capacity do out false end
+    if sourceFrame < 0 || targetFrame < 0 || pitchScale < 0.25 || pitchScale > 4.0 do out false end
+    if tm.count > 0 do
+        let srcArr = tm.srcFrames
+        let dstArr = tm.dstFrames
+        let prevSrc: int = srcArr[tm.count - 1]
+        let prevDst: int = dstArr[tm.count - 1]
+        if sourceFrame <= prevSrc || targetFrame <= prevDst do out false end
+    end
+    let srcArr2 = tm.srcFrames
+    let dstArr2 = tm.dstFrames
+    srcArr2[tm.count] = sourceFrame
+    dstArr2[tm.count] = targetFrame
+    writeSample(tm.pitchScales, tm.count, pitchScale)
+    tm.count = tm.count + 1
+    out true
+end.
+
+func timeMapIsValid(tm: &TimeMap, totalSourceFrames: int) -> bool:
+    if tm.srcFrames == null || tm.count < 2 || totalSourceFrames <= 0 do out false end
+    let srcArr = tm.srcFrames
+    let dstArr = tm.dstFrames
+    let firstSrc: int = srcArr[0]
+    let firstDst: int = dstArr[0]
+    let lastSrc: int = srcArr[tm.count - 1]
+    let lastDst: int = dstArr[tm.count - 1]
+    if firstSrc != 0 || firstDst != 0 || lastSrc != totalSourceFrames || lastDst <= 0 do
+        out false
+    end
+    out true
+end.
+
+func timeMapTargetLength(tm: &TimeMap) -> int:
+    if tm.dstFrames == null || tm.count < 2 do out 0 end
+    let dstArr = tm.dstFrames
+    out dstArr[tm.count - 1]
+end.
+
+func flexionStretchWithTimeMap:
+    in  buf: &AudioBuffer
+        cfg: &StretchConfig
+        tm: &TimeMap
+    if !flexionConfigIsValid(cfg) do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 do
+        out flexionResultError(FlexionErrorKind.InvalidInput)
+    end
+    if buf.sampleRate != cfg.sampleRate || buf.channels != cfg.channels do
+        out flexionResultError(FlexionErrorKind.InvalidConfig)
+    end
+    if !timeMapIsValid(tm, buf.frameCount) do
+        out flexionResultError(FlexionErrorKind.InvalidRatio)
+    end
+
+    let totalTarget = timeMapTargetLength(tm)
+    var outBuf = audioBufferCreate(buf.channels, totalTarget, buf.sampleRate)
+    var segFailed = false
+    let xfadeMax = 96
+
+    let srcArr = tm.srcFrames
+    let dstArr = tm.dstFrames
+    var seg = 0
+    when seg < tm.count - 1 & !segFailed loop
+        let s0: int = srcArr[seg]
+        let s1: int = srcArr[seg + 1]
+        let d0: int = dstArr[seg]
+        let d1: int = dstArr[seg + 1]
+        let srcLen = s1 - s0
+        let dstLen = d1 - d0
+        let segRatio = (dstLen as float) / (srcLen as float)
+        let p0 = readSample(tm.pitchScales, seg)
+        let p1 = readSample(tm.pitchScales, seg + 1)
+        let segPitch = 0.5 * (p0 + p1)
+
+        if segRatio < 0.125 || segRatio > 8.0 || segPitch < 0.25 || segPitch > 4.0 do
+            segFailed = true
+        else
+            arena:
+                # Pad source segment on both sides so R3 analysis windows have clean context
+                let padSrc = 256
+                var extStart = s0 - padSrc
+                var extEnd = s1 + padSrc
+                let extLen = extEnd - extStart
+                let segIn = audioBufferCreate(buf.channels, extLen, buf.sampleRate)
+                var ch0 = 0
+                when ch0 < buf.channels loop
+                    var i = 0
+                    when i < extLen loop
+                        var pos = extStart + i
+                        if pos < 0 do pos = 0 end
+                        if pos >= buf.frameCount do pos = buf.frameCount - 1 end
+                        audioBufferSet(segIn, ch0, i, audioBufferGet(buf, ch0, pos))
+                        i = i + 1
+                    end
+                    ch0 = ch0 + 1
+                end
+
+                let segCfg = StretchConfig(
+                    timeRatio: segRatio,
+                    pitchScale: segPitch,
+                    sampleRate: cfg.sampleRate,
+                    channels: cfg.channels,
+                    shortFftSize: cfg.shortFftSize,
+                    standardFftSize: cfg.standardFftSize,
+                    longFftSize: cfg.longFftSize,
+                    mode: FlexionMode.Offline,
+                    formantMode: cfg.formantMode,
+                    phaseLocking: cfg.phaseLocking,
+                    kaiserBeta: cfg.kaiserBeta
+                )
+                let stretched = flexionStretch(segIn, segCfg)
+                if !flexionResultIsOk(stretched) do
+                    segFailed = true
+                else
+                    let trimStart = mathRound((padSrc as float) * segRatio) as int
+                    var xfade = xfadeMax
+                    if seg == 0 do xfade = 0 end
+                    if xfade > dstLen / 2 do xfade = dstLen / 2 end
+                    if xfade > d0 do xfade = d0 end
+
+                    var ch1 = 0
+                    when ch1 < buf.channels loop
+                        var k = 0
+                        when k < dstLen loop
+                            var srcIdx = trimStart + k
+                            if srcIdx < 0 do srcIdx = 0 end
+                            if srcIdx >= stretched.audio.frameCount do srcIdx = stretched.audio.frameCount - 1 end
+                            var val = audioBufferGet(stretched.audio, ch1, srcIdx)
+                            if k < xfade do
+                                let alpha = 0.5 * (1.0 - mathCos((mathPi * (k as float)) / (xfade as float)))
+                                let prevOut = audioBufferGet(outBuf, ch1, d0 + k)
+                                val = prevOut * (1.0 - alpha) + val * alpha
+                            end
+                            audioBufferSet(outBuf, ch1, d0 + k, val)
+                            k = k + 1
+                        end
+                        # Pre-fill fade-out overhang into next segment start for click-free join
+                        if seg < tm.count - 2 do
+                            var tailX = xfadeMax
+                            if d1 + tailX > totalTarget do tailX = totalTarget - d1 end
+                            var t = 0
+                            when t < tailX loop
+                                var srcIdx2 = trimStart + dstLen + t
+                                if srcIdx2 >= stretched.audio.frameCount do srcIdx2 = stretched.audio.frameCount - 1 end
+                                audioBufferSet(outBuf, ch1, d1 + t, audioBufferGet(stretched.audio, ch1, srcIdx2))
+                                t = t + 1
+                            end
+                        end
+                        ch1 = ch1 + 1
+                    end
+                end
+            end
+        end
+        seg = seg + 1
+    end
+
+    if segFailed do
+        out flexionResultError(FlexionErrorKind.InvalidRatio)
+    end
+    out FlexionResult(audio: outBuf, errorKind: FlexionErrorKind.None)
+end.
+
+export TimeMap, timeMapCreate, timeMapAddAnchor, timeMapIsValid, timeMapTargetLength
+export flexionStretchWithTimeMap

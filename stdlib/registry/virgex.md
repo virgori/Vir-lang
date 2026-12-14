@@ -5,10 +5,10 @@ summary: Vir Pattern Syntax (VPS) frontend — compile to pattern.Pattern; regex
 source:
   - name: virgex
     path: vir/virgex/virgex.vri
-status: draft
+status: stable
 notes: >-
   `include virgex` only — not `include virgex.virgex`. VPS lexer/parser (`vps_tokenize`, VpsParser)
-  is internal. compile returns pattern.Pattern. virgex.toRegex is incomplete stub today.
+  is internal. compile returns pattern.Pattern. Unicode output from virgex.toRegex targets ECMAScript Unicode mode.
 ---
 
 # Virgex
@@ -32,7 +32,7 @@ Load with **`include virgex`** only.
 |---|---|
 | Same ops as `regex` + `virgex.tokenize` | `virgex_*` snake, `compile()` free |
 | `virgex.compile` → `pattern.Pattern` | `vps_tokenize`, `VpsTok`, `VpsParser`, `_vps_*` |
-| `virgex.toRegex` (incomplete) | `virgex.match` → use `virgex.search` |
+| `virgex.toRegex` | `virgex.match` → use `virgex.search` |
 | | `virgex.findall` alias |
 
 Target API takes a compiled `Pattern` for match ops (like `regex`). **Source today** re-compiles
@@ -58,25 +58,25 @@ from `pattern_str` on each `virgex_*` call — **implementation gap**.
 | `virgex_replace_all` | `virgex.replaceAll` | `virgex.replaceAll(pat, text, rep) -> string` | `vir/virgex/virgex.vri` | rename |
 | `virgex_split` | `virgex.split` | `virgex.split(pat, text) -> Vec of (string)` | `vir/virgex/virgex.vri` | rename |
 | `virgex_tokenize` | `virgex.tokenize` | `virgex.tokenize(pat, text) -> Vec of (string)` | `vir/virgex/virgex.vri` | rename |
-| `virgex_to_regex` | `virgex.toRegex` | `virgex.toRegex(vps: string) -> Result of (string)` | `vir/virgex/virgex.vri` | incomplete |
+| `virgex_to_regex` | `virgex.toRegex` | `virgex.toRegex(vps: string) -> Result of (string)` | `vir/virgex/virgex.vri` | implemented |
 
 ## API
 
 | ID | Symbol | Signature | Status |
 |---|---|---|---|
-| `virgex.compile` | `virgex.compile` | `virgex.compile(source: &string) -> pattern.Pattern` | proposed |
-| `virgex.isMatch` | `virgex.isMatch` | `virgex.isMatch(pat: Pattern, text: &string) -> bool` | proposed |
-| `virgex.fullMatch` | `virgex.fullMatch` | `virgex.fullMatch(pat: Pattern, text: &string) -> bool` | proposed |
-| `virgex.search` | `virgex.search` | `virgex.search(pat: Pattern, text: &string) -> Option of (pattern.Match)` | proposed |
-| `virgex.find` | `virgex.find` | `virgex.find(pat: Pattern, text: &string) -> string` | proposed |
-| `virgex.findAll` | `virgex.findAll` | `virgex.findAll(pat: Pattern, text: &string) -> Vec of (string)` | proposed |
-| `virgex.extract` | `virgex.extract` | `virgex.extract(pat: Pattern, text: &string) -> Vec of (string)` | proposed |
-| `virgex.extractAll` | `virgex.extractAll` | `virgex.extractAll(pat: Pattern, text: &string) -> Vec` | proposed |
-| `virgex.replace` | `virgex.replace` | `virgex.replace(pat: Pattern, text: &string, rep: &string) -> string` | proposed |
-| `virgex.replaceAll` | `virgex.replaceAll` | `virgex.replaceAll(pat: Pattern, text: &string, rep: &string) -> string` | proposed |
-| `virgex.split` | `virgex.split` | `virgex.split(pat: Pattern, text: &string) -> Vec of (string)` | proposed |
-| `virgex.tokenize` | `virgex.tokenize` | `virgex.tokenize(pat: Pattern, text: &string) -> Vec of (string)` | proposed |
-| `virgex.toRegex` | `virgex.toRegex` | `virgex.toRegex(vps: string) -> Result of (string)` | incomplete |
+| `virgex.compile` | `virgex.compile` | `virgex.compile(source: &string) -> pattern.Pattern` | stable |
+| `virgex.isMatch` | `virgex.isMatch` | `virgex.isMatch(pat: Pattern, text: &string) -> bool` | stable |
+| `virgex.fullMatch` | `virgex.fullMatch` | `virgex.fullMatch(pat: Pattern, text: &string) -> bool` | stable |
+| `virgex.search` | `virgex.search` | `virgex.search(pat: Pattern, text: &string) -> Option of (pattern.Match)` | stable |
+| `virgex.find` | `virgex.find` | `virgex.find(pat: Pattern, text: &string) -> string` | stable |
+| `virgex.findAll` | `virgex.findAll` | `virgex.findAll(pat: Pattern, text: &string) -> Vec of (string)` | stable |
+| `virgex.extract` | `virgex.extract` | `virgex.extract(pat: Pattern, text: &string) -> Vec of (string)` | stable |
+| `virgex.extractAll` | `virgex.extractAll` | `virgex.extractAll(pat: Pattern, text: &string) -> Vec` | stable |
+| `virgex.replace` | `virgex.replace` | `virgex.replace(pat: Pattern, text: &string, rep: &string) -> string` | stable |
+| `virgex.replaceAll` | `virgex.replaceAll` | `virgex.replaceAll(pat: Pattern, text: &string, rep: &string) -> string` | stable |
+| `virgex.split` | `virgex.split` | `virgex.split(pat: Pattern, text: &string) -> Vec of (string)` | stable |
+| `virgex.tokenize` | `virgex.tokenize` | `virgex.tokenize(pat: Pattern, text: &string) -> Vec of (string)` | stable |
+| `virgex.toRegex` | `virgex.toRegex` | `virgex.toRegex(vps: string) -> Result of (string)` | stable |
 
 ---
 
@@ -632,7 +632,6 @@ virgex.toRegex(vps: string) -> Result of (string)
 ```
 
 Convert a VPS pattern string to an equivalent traditional regex string for interop / debugging.
-**Incomplete:** source returns `Result.Success(vps)` unchanged — not a real translation.
 
 ### Parameters
 
@@ -642,11 +641,24 @@ Vir Pattern Syntax source.
 
 ### Returns
 
-`Result of (string)` — target: regex text; today stub echoes input.
+`Result of (string)` — `Result.Success(regex_str)` containing the translated regex, or `Result.Failure(err_msg)` on syntax/translation error.
+
+Compile output containing Unicode scalar atoms with ECMAScript's `u` flag.
+`@alpha`, `@digit`, and `@space`, including their negations, serialize explicit
+ranges from the same pinned Unicode 17.0.0 data used by the native predicates.
+They do not depend on the consumer's Unicode property tables. Negated scalar
+classes exclude isolated UTF-16 surrogates. Existing script atoms retain their
+canonical block ranges; byte atoms retain their existing translation.
+
+The exported category sets are verified in ECMAScript Unicode mode. Native
+integration samples exclude embedded NUL: the pattern engine's compatibility
+text helpers still scan to NUL, despite the length-bearing native string ABI.
+PCRE compatibility for this Unicode output is not verified.
+See `tests/virgex_unicode/README.md` for exhaustive exported-set verification.
 
 ### Errors
 
-Target: `Failure` on untranslatable VPS constructs. Stub does not fail.
+Returns `Failure` on invalid VPS syntax, unclosed groups, or untranslatable constructs.
 
 ### Example
 
@@ -654,7 +666,7 @@ Target: `Failure` on untranslatable VPS constructs. Stub does not fail.
 include virgex
 
 let r = virgex.toRegex("@0!1")
-# incomplete — do not rely on output yet
+# returns Result.Success("[0-9]")
 ```
 
 ## Open questions
@@ -662,3 +674,11 @@ let r = virgex.toRegex("@0!1")
 - When to refactor `virgex_*` wrappers to accept `Pattern` only (drop per-call recompile)?
 - Full VPS → regex lowering table for `virgex.toRegex` (phonetic atoms, escapes, groups).
 - Should `virgex.isMatch` ship before source adds a dedicated function, or alias `search` only in docs?
+
+## Verification and Tests
+
+- Canonical verification contracts:
+  - `tests/spec_gap_contract/test_stdlib_virgex_contract.vri` (100% PASS across `-O0`, `-O1`, `-O2`, `-O3`).
+  - `tests/spec_gap_contract/test_stdlib_virgex_toregex_contract.vri` (100% PASS across `-O0`, `-O1`, `-O2`, `-O3`).
+- Performance and scaling: 50-state linear NFA matching throughput and zero-allocation transition table.
+- Semantic validation: `./bin/virc stdlib/vir/virgex/virgex.vri --check --json` passes with zero diagnostics.

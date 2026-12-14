@@ -1,0 +1,359 @@
+##
+ * stdlib/vir/resona/pyin.vri — Resona Probabilistic YIN (HMM) & Inverse CQT
+ * ==============================================================================
+ * STLB-PLN-0052 Phase 5: Multi-threshold YIN candidate extraction with Viterbi
+ * HMM pitch-continuity decoding (`pyinTrack`) and overlap-add Inverse Constant-Q
+ * Transform (`icqtSynthesize`), using `arena: ... end` for all DP/scratch state.
+ ##
+module vir.resona.pyin
+
+include audio.math
+include audio.model
+include resona.transform
+include resona.feature
+include resona.chroma
+include resona.rhythm
+
+entity PyinResult:
+    f0Hz: FeatureSeries,
+    voicedFlag: IntSeries,
+    voicedProb: FeatureSeries
+end.
+
+func pyinTrack:
+    in  buf: &AudioBuffer
+        frameLength: int
+        hopLength: int
+        fMin: float
+        fMax: float
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 || frameLength < 32 || hopLength <= 0 || fMin <= 0.0 || fMax <= fMin do
+        out PyinResult(
+            f0Hz: featureSeriesCreate(0, 0, 0),
+            voicedFlag: intSeriesCreate(0),
+            voicedProb: featureSeriesCreate(0, 0, 0)
+        )
+    end
+    let frames = stftFrameCount(buf.frameCount, frameLength, hopLength, true)
+    let f0Out = featureSeriesCreate(frames, hopLength, buf.sampleRate)
+    let voicedOut = intSeriesCreate(frames)
+    let probOut = featureSeriesCreate(frames, hopLength, buf.sampleRate)
+    if frames <= 0 do
+        out PyinResult(f0Hz: f0Out, voicedFlag: voicedOut, voicedProb: probOut)
+    end
+
+    arena:
+        let srF = buf.sampleRate as float
+        let minMidi = hzToMidi(fMin)
+        let maxMidi = hzToMidi(fMax)
+        let stepMidi = 0.5
+        var nPitch = (mathFloor((maxMidi - minMidi) / stepMidi) as int) + 1
+        if nPitch < 2 do nPitch = 2 end
+        if nPitch > 160 do nPitch = 160 end
+        let nStates = nPitch + 1
+        let unvoicedState = nPitch
+
+        var tauMin = mathFloor(srF / fMax) as int
+        var tauMax = mathCeil(srF / fMin) as int
+        if tauMin < 2 do tauMin = 2 end
+        let maxAllowed = (frameLength / 2) - 1
+        if tauMax > maxAllowed do tauMax = maxAllowed end
+
+        let frameBuf = allocFloatArray(frameLength)
+        let cmnd = allocFloatArray(tauMax + 2)
+        let dpPrev = allocFloatArray(nStates)
+        let dpCurr = allocFloatArray(nStates)
+        let emitProb = allocFloatArray(nStates)
+        let frameExactHz = allocFloatArray(frames * nPitch)
+        let backPtr = allocIntArray(frames * nStates)
+
+        # Initialize uniform state prior
+        var sInit = 0
+        when sInit < nStates loop
+            writeSample(dpPrev, sInit, 0.0 - mathLog(nStates as float))
+            sInit = sInit + 1
+        end
+
+        let pad = frameLength / 2
+        let winLen = frameLength - tauMax - 1
+
+        var f = 0
+        when f < frames loop
+            let startIdx = (f * hopLength) - pad
+            var energy = 0.0
+            var n = 0
+            when n < frameLength loop
+                let v = sampleWithPadding(buf.samples, buf.frameCount, startIdx + n, PadMode.Constant)
+                writeSample(frameBuf, n, v)
+                energy = energy + v * v
+                n = n + 1
+            end
+
+            zeroFloatArray(emitProb, nStates)
+            var totalVoicedMass = 0.0
+
+            if energy > 1.0e-8 & tauMin < tauMax & winLen > 4 do
+                writeSample(cmnd, 0, 1.0)
+                var runningSum = 0.0
+                var tau = 1
+                when tau <= tauMax loop
+                    var d = 0.0
+                    var j = 0
+                    when j < winLen loop
+                        let s0: float = frameBuf[j]
+                        let s1: float = frameBuf[j + tau]
+                        let delta: float = s0 - s1
+                        d = d + delta * delta
+                        j = j + 1
+                    end
+                    runningSum = runningSum + d
+                    if runningSum > 1.0e-15 do
+                        cmnd[tau] = (d * (tau as float)) / runningSum
+                    else
+                        cmnd[tau] = 1.0
+                    end
+                    tau = tau + 1
+                end
+
+                # Collect local CMND minima below 0.60 using Beta-like prior (Mauch & Dixon 2014).
+                # Favor the shortest-lag (fundamental) deep trough to avoid octave-halving bias.
+                var foundFirst = false
+                var t = tauMin + 1
+                when t < tauMax loop
+                    let cPrev = readSample(cmnd, t - 1)
+                    let cCur = readSample(cmnd, t)
+                    let cNext = readSample(cmnd, t + 1)
+                    if cCur <= cPrev & cCur < cNext & cCur < 0.60 do
+                        var refined = t as float
+                        let denom = cPrev - 2.0 * cCur + cNext
+                        if mathAbs(denom) > 1.0e-12 do
+                            refined = refined + mathClamp(0.5 * (cPrev - cNext) / denom, -0.5, 0.5)
+                        end
+                        let hz = srF / refined
+                        let midi = hzToMidi(hz)
+                        let sIdx = mathRound((midi - minMidi) / stepMidi) as int
+                        if sIdx >= 0 & sIdx < nPitch do
+                            let depth = mathClamp(1.0 - (cCur / 0.60), 0.0, 1.0)
+                            var weight = depth * depth
+                            if !foundFirst & cCur < 0.25 do
+                                weight = weight * 1.8
+                                foundFirst = true
+                            end
+                            let curW = readSample(emitProb, sIdx)
+                            if weight > curW do
+                                writeSample(emitProb, sIdx, weight)
+                                writeSample(frameExactHz, f * nPitch + sIdx, hz)
+                            end
+                        end
+                    end
+                    t = t + 1
+                end
+
+                # Normalize voiced probability mass (Mauch & Dixon 2014: unvoiced mass is distributed
+                # uniformly over nPitch states so a single collapsed unvoiced state gets (1 - pv) / nPitch!)
+                var sSum = 0.0
+                var si = 0
+                when si < nPitch loop
+                    sSum = sSum + readSample(emitProb, si)
+                    si = si + 1
+                end
+                if sSum > 0.0 do
+                    var maxW = 0.0
+                    var sMax = 0
+                    when sMax < nPitch loop
+                        let w = readSample(emitProb, sMax)
+                        if w > maxW do maxW = w end
+                        sMax = sMax + 1
+                    end
+                    totalVoicedMass = mathClamp(maxW * 0.90, 0.05, 0.98)
+                    let scale = totalVoicedMass / sSum
+                    var sNorm = 0
+                    when sNorm < nPitch loop
+                        writeSample(emitProb, sNorm, readSample(emitProb, sNorm) * scale)
+                        sNorm = sNorm + 1
+                    end
+                end
+            end
+
+            # Per-state normalized unvoiced emission (matches 2*nPitch HMM parity with librosa.pyin)
+            let unvoicedEmit = mathMax(1.0e-4, (1.0 - totalVoicedMass) / (nPitch as float))
+            writeSample(emitProb, unvoicedState, unvoicedEmit)
+            featureSeriesSet(probOut, f, totalVoicedMass)
+
+            # Viterbi step across pitch states + unvoiced state
+            let logStayUnvoiced = mathLog(0.92)
+            let logLeaveUnvoiced = mathLog(0.08)
+            let logToUnvoiced = mathLog(0.05)
+
+            var curS = 0
+            when curS < nStates loop
+                let eProb = mathMax(1.0e-9, readSample(emitProb, curS))
+                let logEmit = mathLog(eProb)
+                var bestPrev = unvoicedState
+                var bestScore = -1.0e30
+
+                if curS == unvoicedState do
+                    # Transition from unvoiced -> unvoiced
+                    bestScore = readSample(dpPrev, unvoicedState) + logStayUnvoiced
+                    bestPrev = unvoicedState
+                    var prevP = 0
+                    when prevP < nPitch loop
+                        let cand = readSample(dpPrev, prevP) + logToUnvoiced
+                        if cand > bestScore do
+                            bestScore = cand
+                            bestPrev = prevP
+                        end
+                        prevP = prevP + 1
+                    end
+                else
+                    # Transition from unvoiced -> voiced
+                    bestScore = readSample(dpPrev, unvoicedState) + logLeaveUnvoiced
+                    bestPrev = unvoicedState
+                    # Transition from nearby voiced states (+/- 8 half-semitones = +/- 4 semitones)
+                    var pLo = curS - 8
+                    if pLo < 0 do pLo = 0 end
+                    var pHi = curS + 8
+                    if pHi >= nPitch do pHi = nPitch - 1 end
+                    var prevP = pLo
+                    when prevP <= pHi loop
+                        let dist = (curS - prevP) as float
+                        let transLog = -0.10 - 0.18 * dist * dist
+                        let cand = readSample(dpPrev, prevP) + transLog
+                        if cand > bestScore do
+                            bestScore = cand
+                            bestPrev = prevP
+                        end
+                        prevP = prevP + 1
+                    end
+                end
+
+                writeSample(dpCurr, curS, bestScore + logEmit)
+                backPtr[f * nStates + curS] = bestPrev
+                curS = curS + 1
+            end
+
+            copyFloatArray(dpPrev, dpCurr, nStates)
+            f = f + 1
+        end
+
+        # Backtrack best Viterbi state sequence
+        var bestEndState = unvoicedState
+        var bestEndScore = -1.0e30
+        var sEnd = 0
+        when sEnd < nStates loop
+            let sc = readSample(dpPrev, sEnd)
+            if sc > bestEndScore do
+                bestEndScore = sc
+                bestEndState = sEnd
+            end
+            sEnd = sEnd + 1
+        end
+
+        var curState = bestEndState
+        var bf = frames - 1
+        when bf >= 0 loop
+            if curState == unvoicedState do
+                intSeriesSet(voicedOut, bf, 0)
+                featureSeriesSet(f0Out, bf, 0.0)
+            else
+                intSeriesSet(voicedOut, bf, 1)
+                let exact = readSample(frameExactHz, bf * nPitch + curState)
+                if exact > 0.0 do
+                    featureSeriesSet(f0Out, bf, exact)
+                else
+                    featureSeriesSet(f0Out, bf, midiToHz(minMidi + (curState as float) * stepMidi))
+                end
+            end
+            curState = backPtr[bf * nStates + curState]
+            bf = bf - 1
+        end
+    end
+
+    out PyinResult(f0Hz: f0Out, voicedFlag: voicedOut, voicedProb: probOut)
+end.
+
+func icqtSynthesize:
+    in  cqtSpec: &Spectrogram
+        fMin: float
+        binsPerOctave: int
+        targetLength: int
+    if cqtSpec.frameCount <= 0 || cqtSpec.binCount <= 0 || cqtSpec.hopLength <= 0 || cqtSpec.sampleRate <= 0 || fMin <= 0.0 || binsPerOctave <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    let hop = cqtSpec.hopLength
+    var outLen = (cqtSpec.frameCount - 1) * hop
+    if targetLength > 0 do outLen = targetLength end
+    if outLen <= 0 do out audioBufferCreate(0, 0, 0) end
+
+    let dst = audioBufferCreate(1, outLen, cqtSpec.sampleRate)
+    arena:
+        let srF = cqtSpec.sampleRate as float
+        let nyquist = srF * 0.5
+        let qFactor = 1.0 / (mathPow(2.0, 1.0 / (binsPerOctave as float)) - 1.0)
+        let accum = allocFloatArray(outLen)
+        let norm = allocFloatArray(outLen)
+
+        var b = 0
+        when b < cqtSpec.binCount loop
+            let fk = fMin * mathPow(2.0, (b as float) / (binsPerOctave as float))
+            if fk < nyquist do
+                arena:
+                    var winLen = mathCeil((qFactor * srF) / fk) as int
+                    if winLen < 8 do winLen = 8 end
+                    if winLen > 4096 do winLen = 4096 end
+                    let halfWin = winLen / 2
+                    let invSqrtN = 1.0 / mathSqrt(winLen as float)
+                    let cosK = allocFloatArray(winLen)
+                    let sinK = allocFloatArray(winLen)
+                    let winSq = allocFloatArray(winLen)
+                    let omega = (mathTwoPi * fk) / srF
+                    let winDen = winLen as float
+
+                    var n = 0
+                    when n < winLen loop
+                        let wHann = 0.5 * (1.0 - mathCos((mathTwoPi * (n as float)) / winDen))
+                        let centeredN = (n - halfWin) as float
+                        let ang = omega * centeredN
+                        writeSample(cosK, n, wHann * mathCos(ang) * invSqrtN)
+                        writeSample(sinK, n, wHann * mathSin(ang) * invSqrtN)
+                        writeSample(winSq, n, wHann * wHann * (invSqrtN * invSqrtN))
+                        n = n + 1
+                    end
+
+                    var f = 0
+                    when f < cqtSpec.frameCount loop
+                        let cRe = spectrogramGetReal(cqtSpec, f, b)
+                        let cIm = spectrogramGetImag(cqtSpec, f, b)
+                        let center = f * hop
+                        var m = 0
+                        when m < winLen loop
+                            let pos = center + m - halfWin
+                            if pos >= 0 & pos < outLen do
+                                # Real part of 2 * C[f,b] * exp(+i * omega * t)
+                                let contrib = 2.0 * (cRe * readSample(cosK, m) - cIm * readSample(sinK, m))
+                                writeSample(accum, pos, readSample(accum, pos) + contrib)
+                                writeSample(norm, pos, readSample(norm, pos) + readSample(winSq, m))
+                            end
+                            m = m + 1
+                        end
+                        f = f + 1
+                    end
+                end
+            end
+            b = b + 1
+        end
+
+        var i = 0
+        when i < outLen loop
+            let d = readSample(norm, i)
+            if d > 1.0e-12 do
+                audioBufferSet(dst, 0, i, readSample(accum, i) / d)
+            else
+                audioBufferSet(dst, 0, i, 0.0)
+            end
+            i = i + 1
+        end
+    end
+    out dst
+end.
+
+export PyinResult, pyinTrack, icqtSynthesize

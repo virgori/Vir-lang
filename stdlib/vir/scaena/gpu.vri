@@ -1,0 +1,807 @@
+##
+ * stdlib/vir/scaena/gpu.vri — Opt-In Fused Metal GPU 2D->NV12 & Zero-Copy IOSurface Renderer
+ * ===========================================================================================
+ * STLB-PLN-0062 Phase 3: Strictly opt-in per VIR-SPC-0007.
+ * Renders retained backdrop + cached overlay layers + compact 64-byte AA 2D primitive
+ * command list in ONE single Metal compute pass, converting 2x2 RGB quads straight to
+ * BT.709/BT.601 NV12 in GPU registers and writing directly to zero-copy IOSurface-backed
+ * MTLTextures (R8Unorm Y + RG8Unorm UV) consumed by Apple VideoToolbox with 0 byte memcpy.
+ * Supports double-buffered async GPU <-> VideoToolbox pipelining.
+ ##
+module vir.scaena.gpu
+
+include types
+include pictura.model
+include cinera.model
+include cinera.color
+include cinera.encoder
+include scaena.model
+include scaena.scene
+import MetalDevice, MetalBuffer, MetalPipeline, MetalSize,
+       metal_is_available, metal_init, metal_alloc_buffer,
+       metal_free_buffer, metal_compile_library, metal_create_pipeline from gpu.metal
+
+extern from "/usr/lib/libobjc.A.dylib" func objc_getClass(name: ptr) -> ptr
+extern from "/usr/lib/libobjc.A.dylib" func sel_registerName(name: ptr) -> ptr
+extern from "/usr/lib/libobjc.A.dylib" func objc_msgSend(obj: ptr, sel: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr) -> ptr
+extern from "/usr/lib/libSystem.B.dylib" func memcpy(dst: ptr, src: ptr, n: int) -> ptr
+
+const SCAENA_GPU_MAX_CMDS: int = 1024
+const SCAENA_GPU_CMD_BUF_BYTES: int = 65536
+
+entity ScaenaGpuContext:
+    device: MetalDevice,
+    libraryPtr: ptr,
+    pipeIoSurface: MetalPipeline,
+    pipeLinearNv12: MetalPipeline,
+    backdropBuf: MetalBuffer,
+    layerAtlasBuf: MetalBuffer,
+    layerMetaBuf: MetalBuffer,
+    cmdBuf0: MetalBuffer,
+    cmdBuf1: MetalBuffer,
+    outYBuf: MetalBuffer,
+    outUvBuf: MetalBuffer,
+    descY: ptr,
+    descUv: ptr,
+    width: int,
+    height: int,
+    layerCount: int,
+    slotToggle: int,
+    pendingCmdBuf: ptr,
+    pendingYTex: ptr,
+    pendingUvTex: ptr,
+    pendingPixBuf: ptr,
+    active: bool
+end.
+
+var gScaenaSelReady: bool = false
+var gScaenaClsTexDesc: ptr = 0 as ptr
+var gScaenaSelAlloc: ptr = 0 as ptr
+var gScaenaSelInit: ptr = 0 as ptr
+var gScaenaSelSetPixFmt: ptr = 0 as ptr
+var gScaenaSelSetW: ptr = 0 as ptr
+var gScaenaSelSetH: ptr = 0 as ptr
+var gScaenaSelSetUsage: ptr = 0 as ptr
+var gScaenaSelSetStorage: ptr = 0 as ptr
+var gScaenaSelNewTexIo: ptr = 0 as ptr
+var gScaenaSelCmdBuf: ptr = 0 as ptr
+var gScaenaSelEncoder: ptr = 0 as ptr
+var gScaenaSelSetPipe: ptr = 0 as ptr
+var gScaenaSelSetBuf: ptr = 0 as ptr
+var gScaenaSelSetTex: ptr = 0 as ptr
+var gScaenaSelSetBytes: ptr = 0 as ptr
+var gScaenaSelDispatch: ptr = 0 as ptr
+var gScaenaSelEndEnc: ptr = 0 as ptr
+var gScaenaSelCommit: ptr = 0 as ptr
+var gScaenaSelWait: ptr = 0 as ptr
+var gScaenaSelRelease: ptr = 0 as ptr
+
+func initScaenaGpuSelectors:
+    if gScaenaSelReady do out 0 end
+    gScaenaClsTexDesc = objc_getClass("MTLTextureDescriptor\0" as ptr)
+    gScaenaSelAlloc = sel_registerName("alloc\0" as ptr)
+    gScaenaSelInit = sel_registerName("init\0" as ptr)
+    gScaenaSelSetPixFmt = sel_registerName("setPixelFormat:\0" as ptr)
+    gScaenaSelSetW = sel_registerName("setWidth:\0" as ptr)
+    gScaenaSelSetH = sel_registerName("setHeight:\0" as ptr)
+    gScaenaSelSetUsage = sel_registerName("setUsage:\0" as ptr)
+    gScaenaSelSetStorage = sel_registerName("setStorageMode:\0" as ptr)
+    gScaenaSelNewTexIo = sel_registerName("newTextureWithDescriptor:iosurface:plane:\0" as ptr)
+    gScaenaSelCmdBuf = sel_registerName("commandBuffer\0" as ptr)
+    gScaenaSelEncoder = sel_registerName("computeCommandEncoder\0" as ptr)
+    gScaenaSelSetPipe = sel_registerName("setComputePipelineState:\0" as ptr)
+    gScaenaSelSetBuf = sel_registerName("setBuffer:offset:atIndex:\0" as ptr)
+    gScaenaSelSetTex = sel_registerName("setTexture:atIndex:\0" as ptr)
+    gScaenaSelSetBytes = sel_registerName("setBytes:length:atIndex:\0" as ptr)
+    gScaenaSelDispatch = sel_registerName("dispatchThreads:threadsPerThreadgroup:\0" as ptr)
+    gScaenaSelEndEnc = sel_registerName("endEncoding\0" as ptr)
+    gScaenaSelCommit = sel_registerName("commit\0" as ptr)
+    gScaenaSelWait = sel_registerName("waitUntilCompleted\0" as ptr)
+    gScaenaSelRelease = sel_registerName("release\0" as ptr)
+    gScaenaSelReady = true
+    out 1
+end.
+
+func scaenaGpuMslSource() -> ptr:
+    out "#include <metal_stdlib>
+using namespace metal;
+
+struct ScaenaParams {
+    int width;
+    int height;
+    int cmdCount;
+    int matrix;
+    int hasBackdrop;
+    int layerCount;
+    int pad0;
+    int pad1;
+};
+
+struct LayerMeta {
+    uint pixelOffset;
+    uint width;
+    uint height;
+    uint pad;
+};
+
+struct ScaenaCmd {
+    uint kind;
+    uint blendMode;
+    uint colorRgba;
+    uint layerIndex;
+    float p0;
+    float p1;
+    float p2;
+    float p3;
+    float p4;
+    float p5;
+    float bbMinX;
+    float bbMinY;
+    float bbMaxX;
+    float bbMaxY;
+    uint extra0;
+    uint extra1;
+};
+
+inline float4 blendPixel(float4 dst, float3 src, float effA, uint mode) {
+    if (effA <= 0.0f) return dst;
+    if (mode == 1u) {
+        return float4(min(dst.rgb + src * effA, 1.0f), min(dst.a + effA * (1.0f - dst.a), 1.0f));
+    }
+    if (mode == 0u) {
+        if (effA >= 0.9999f) return float4(src, 1.0f);
+        float outA = effA + dst.a * (1.0f - effA);
+        if (outA > 1.0e-5f) {
+            float3 outRgb = (src * effA + dst.rgb * (dst.a * (1.0f - effA))) / outA;
+            return float4(clamp(outRgb, 0.0f, 1.0f), clamp(outA, 0.0f, 1.0f));
+        }
+        return dst;
+    }
+    float3 b = src;
+    if (mode == 2u) {
+        b = 1.0f - (1.0f - dst.rgb) * (1.0f - src);
+    } else if (mode == 3u) {
+        b = dst.rgb * src;
+    }
+    float outA = effA + dst.a * (1.0f - effA);
+    float3 outRgb = dst.rgb * (1.0f - effA) + b * effA;
+    return float4(clamp(outRgb, 0.0f, 1.0f), clamp(outA, 0.0f, 1.0f));
+}
+
+inline float evalCmdCoverage(constant ScaenaCmd &c, float fx, float fy) {
+    if (c.kind == 1u) {
+        float dx = c.p2 - c.p0;
+        float dy = c.p3 - c.p1;
+        float len2 = dx * dx + dy * dy;
+        float t = (len2 > 1.0e-6f) ? clamp(((fx - c.p0) * dx + (fy - c.p1) * dy) / len2, 0.0f, 1.0f) : 0.0f;
+        float ddx = fx - (c.p0 + t * dx);
+        float ddy = fy - (c.p1 + t * dy);
+        float dist = sqrt(ddx * ddx + ddy * ddy);
+        return clamp(c.p4 * 0.5f + 0.5f - dist, 0.0f, 1.0f);
+    }
+    if (c.kind == 2u) {
+        float invRx = 1.0f / c.p2;
+        float invRy = 1.0f / c.p3;
+        float nx = (fx - c.p0) * invRx;
+        float ny = (fy - c.p1) * invRy;
+        float gx = nx * invRx;
+        float gy = ny * invRy;
+        float gLen = sqrt(gx * gx + gy * gy);
+        if (gLen <= 1.0e-6f) return 0.0f;
+        float pxDist = fabs((nx * nx + ny * ny - 1.0f) / (2.0f * gLen));
+        return clamp(c.p4 * 0.5f + 0.5f - pxDist, 0.0f, 1.0f);
+    }
+    if (c.kind == 3u) {
+        float invRx = 1.0f / c.p2;
+        float invRy = 1.0f / c.p3;
+        float nx = (fx - c.p0) * invRx;
+        float ny = (fy - c.p1) * invRy;
+        float dNorm2 = nx * nx + ny * ny;
+        float gx = nx * invRx;
+        float gy = ny * invRy;
+        float gLen = sqrt(gx * gx + gy * gy);
+        float pxDist = (gLen > 1.0e-6f) ? ((dNorm2 - 1.0f) / (2.0f * gLen)) : ((sqrt(dNorm2) - 1.0f) * min(c.p2, c.p3));
+        return clamp(0.5f - pxDist, 0.0f, 1.0f);
+    }
+    if (c.kind == 4u) {
+        float halfW = c.p2 * 0.5f;
+        float halfH = c.p3 * 0.5f;
+        float rad = clamp(c.p4, 0.0f, min(halfW, halfH));
+        float qx = fabs(fx - (c.p0 + halfW)) - (halfW - rad);
+        float qy = fabs(fy - (c.p1 + halfH)) - (halfH - rad);
+        float outDist = length(max(float2(qx, qy), 0.0f));
+        float inDist = min(max(qx, qy), 0.0f);
+        float sd = outDist + inDist - rad;
+        return clamp(0.5f - sd, 0.0f, 1.0f);
+    }
+    return 0.0f;
+}
+
+inline void applyCmdToPixel(
+    thread float4 &px,
+    constant ScaenaCmd &c,
+    device const uchar4 *layerAtlas,
+    constant LayerMeta *layerMeta,
+    int ix, int iy, int layerCount
+) {
+    float fx = float(ix) + 0.5f;
+    float fy = float(iy) + 0.5f;
+    if (c.kind == 5u) {
+        if (fx < c.bbMinX || fx >= c.bbMaxX || fy < c.bbMinY || fy >= c.bbMaxY) return;
+        int lid = int(c.layerIndex);
+        if (lid < 0 || lid >= layerCount) return;
+        LayerMeta lm = layerMeta[lid];
+        int sx = ix - int(c.p0);
+        int sy = iy - int(c.p1);
+        if (sx < 0 || sy < 0 || sx >= int(lm.width) || sy >= int(lm.height)) return;
+        uchar4 texel = layerAtlas[lm.pixelOffset + uint(sy) * lm.width + uint(sx)];
+        if (texel.a == 0u) return;
+        float effA = (float(texel.a) / 255.0f) * c.p5;
+        float3 src = float3(texel.r, texel.g, texel.b) / 255.0f;
+        px = blendPixel(px, src, effA, c.blendMode);
+        return;
+    }
+    float cov = evalCmdCoverage(c, fx, fy);
+    if (cov <= 0.0f) return;
+    float3 src = float3(float(c.colorRgba & 255u), float((c.colorRgba >> 8) & 255u), float((c.colorRgba >> 16) & 255u)) / 255.0f;
+    float srcA = float((c.colorRgba >> 24) & 255u) / 255.0f;
+    px = blendPixel(px, src, srcA * cov, c.blendMode);
+}
+
+inline uchar clampU8(int v) { return uchar(clamp(v, 0, 255)); }
+
+inline uchar calcY(int r, int g, int b, int matrix) {
+    if (matrix == 1) {
+        return clampU8((13933 * r + 46871 * g + 4732 * b + 32768) >> 16);
+    }
+    if (matrix == 2) {
+        return clampU8(((16829 * r + 33039 * g + 6416 * b + 32768) >> 16) + 16);
+    }
+    return clampU8(((11966 * r + 40254 * g + 4064 * b + 32768) >> 16) + 16);
+}
+
+inline uchar calcCb(int r, int g, int b, int matrix) {
+    if (matrix == 1) {
+        return clampU8(((-7511 * r - 25257 * g + 32768 * b + 32768) >> 16) + 128);
+    }
+    if (matrix == 2) {
+        return clampU8(((-9714 * r - 19070 * g + 28784 * b + 32768) >> 16) + 128);
+    }
+    return clampU8(((-6595 * r - 22189 * g + 28784 * b + 32768) >> 16) + 128);
+}
+
+inline uchar calcCr(int r, int g, int b, int matrix) {
+    if (matrix == 1) {
+        return clampU8(((32768 * r - 29763 * g - 3005 * b + 32768) >> 16) + 128);
+    }
+    if (matrix == 2) {
+        return clampU8(((28784 * r - 24103 * g - 4681 * b + 32768) >> 16) + 128);
+    }
+    return clampU8(((28784 * r - 26148 * g - 2636 * b + 32768) >> 16) + 128);
+}
+
+inline void shadeQuad(
+    int x, int y,
+    device const uchar4 *backdrop,
+    device const uchar4 *layerAtlas,
+    constant LayerMeta *layerMeta,
+    constant ScaenaCmd *cmds,
+    constant ScaenaParams &p,
+    thread int3 &rgb00, thread int3 &rgb10, thread int3 &rgb01, thread int3 &rgb11
+) {
+    float4 c00 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 c10 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 c01 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 c11 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    if (p.hasBackdrop != 0) {
+        int r0 = y * p.width + x;
+        int r1 = (y + 1) * p.width + x;
+        uchar4 b00 = backdrop[r0];
+        uchar4 b10 = backdrop[r0 + 1];
+        uchar4 b01 = backdrop[r1];
+        uchar4 b11 = backdrop[r1 + 1];
+        c00 = float4(b00) / 255.0f;
+        c10 = float4(b10) / 255.0f;
+        c01 = float4(b01) / 255.0f;
+        c11 = float4(b11) / 255.0f;
+    }
+
+    float qMinX = float(x);
+    float qMinY = float(y);
+    float qMaxX = float(x + 2);
+    float qMaxY = float(y + 2);
+
+    for (int i = 0; i < p.cmdCount; ++i) {
+        constant ScaenaCmd &cmd = cmds[i];
+        if (qMaxX < cmd.bbMinX || qMinX > cmd.bbMaxX || qMaxY < cmd.bbMinY || qMinY > cmd.bbMaxY) {
+            continue;
+        }
+        applyCmdToPixel(c00, cmd, layerAtlas, layerMeta, x, y, p.layerCount);
+        applyCmdToPixel(c10, cmd, layerAtlas, layerMeta, x + 1, y, p.layerCount);
+        applyCmdToPixel(c01, cmd, layerAtlas, layerMeta, x, y + 1, p.layerCount);
+        applyCmdToPixel(c11, cmd, layerAtlas, layerMeta, x + 1, y + 1, p.layerCount);
+    }
+
+    rgb00 = int3(clamp(c00.rgb * 255.0f + 0.5f, 0.0f, 255.0f));
+    rgb10 = int3(clamp(c10.rgb * 255.0f + 0.5f, 0.0f, 255.0f));
+    rgb01 = int3(clamp(c01.rgb * 255.0f + 0.5f, 0.0f, 255.0f));
+    rgb11 = int3(clamp(c11.rgb * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+inline void shadeQuadTiled(
+    int x, int y,
+    device const uchar4 *backdrop,
+    device const uchar4 *layerAtlas,
+    constant LayerMeta *layerMeta,
+    constant ScaenaCmd *cmds,
+    constant ScaenaParams &p,
+    threadgroup const ushort *tileList,
+    uint tileCount,
+    thread int3 &rgb00, thread int3 &rgb10, thread int3 &rgb01, thread int3 &rgb11
+) {
+    float4 c00 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 c10 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 c01 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 c11 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    if (p.hasBackdrop != 0) {
+        int r0 = y * p.width + x;
+        int r1 = (y + 1) * p.width + x;
+        c00 = float4(backdrop[r0]) / 255.0f;
+        c10 = float4(backdrop[r0 + 1]) / 255.0f;
+        c01 = float4(backdrop[r1]) / 255.0f;
+        c11 = float4(backdrop[r1 + 1]) / 255.0f;
+    }
+
+    float qMinX = float(x);
+    float qMinY = float(y);
+    float qMaxX = float(x + 2);
+    float qMaxY = float(y + 2);
+
+    for (uint k = 0; k < tileCount; ++k) {
+        constant ScaenaCmd &cmd = cmds[tileList[k]];
+        if (qMaxX < cmd.bbMinX || qMinX > cmd.bbMaxX || qMaxY < cmd.bbMinY || qMinY > cmd.bbMaxY) {
+            continue;
+        }
+        applyCmdToPixel(c00, cmd, layerAtlas, layerMeta, x, y, p.layerCount);
+        applyCmdToPixel(c10, cmd, layerAtlas, layerMeta, x + 1, y, p.layerCount);
+        applyCmdToPixel(c01, cmd, layerAtlas, layerMeta, x, y + 1, p.layerCount);
+        applyCmdToPixel(c11, cmd, layerAtlas, layerMeta, x + 1, y + 1, p.layerCount);
+    }
+
+    rgb00 = int3(clamp(c00.rgb * 255.0f + 0.5f, 0.0f, 255.0f));
+    rgb10 = int3(clamp(c10.rgb * 255.0f + 0.5f, 0.0f, 255.0f));
+    rgb01 = int3(clamp(c01.rgb * 255.0f + 0.5f, 0.0f, 255.0f));
+    rgb11 = int3(clamp(c11.rgb * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+kernel void scaena_render_nv12_textures(
+    device const uchar4 *backdrop [[buffer(0)]],
+    device const uchar4 *layerAtlas [[buffer(1)]],
+    constant LayerMeta *layerMeta [[buffer(2)]],
+    constant ScaenaCmd *cmds [[buffer(3)]],
+    constant ScaenaParams &p [[buffer(4)]],
+    texture2d<float, access::write> yTex [[texture(0)]],
+    texture2d<float, access::write> uvTex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uchar tileHit[1024];
+    threadgroup ushort tileList[256];
+    threadgroup uint tileCount;
+
+    float tMinX = float(tgid.x * 32u);
+    float tMinY = float(tgid.y * 32u);
+    float tMaxX = tMinX + 32.0f;
+    float tMaxY = tMinY + 32.0f;
+
+    int n = min(p.cmdCount, 1024);
+    for (int i = int(tid); i < n; i += 256) {
+        constant ScaenaCmd &c = cmds[i];
+        tileHit[i] = (tMaxX < c.bbMinX || tMinX > c.bbMaxX || tMaxY < c.bbMinY || tMinY > c.bbMaxY) ? 0u : 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint cnt = 0u;
+        for (int i = 0; i < n; ++i) {
+            if (tileHit[i] != 0u && cnt < 256u) {
+                tileList[cnt++] = ushort(i);
+            }
+        }
+        tileCount = cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int bx = int(gid.x);
+    int by = int(gid.y);
+    if (bx * 2 >= p.width || by * 2 >= p.height) return;
+    int x = bx * 2;
+    int y = by * 2;
+
+    int3 rgb00, rgb10, rgb01, rgb11;
+    shadeQuadTiled(x, y, backdrop, layerAtlas, layerMeta, cmds, p, tileList, tileCount, rgb00, rgb10, rgb01, rgb11);
+
+    uchar y00 = calcY(rgb00.x, rgb00.y, rgb00.z, p.matrix);
+    uchar y10 = calcY(rgb10.x, rgb10.y, rgb10.z, p.matrix);
+    uchar y01 = calcY(rgb01.x, rgb01.y, rgb01.z, p.matrix);
+    uchar y11 = calcY(rgb11.x, rgb11.y, rgb11.z, p.matrix);
+
+    yTex.write(float4(float(y00) / 255.0f, 0.0f, 0.0f, 1.0f), uint2(x, y));
+    yTex.write(float4(float(y10) / 255.0f, 0.0f, 0.0f, 1.0f), uint2(x + 1, y));
+    yTex.write(float4(float(y01) / 255.0f, 0.0f, 0.0f, 1.0f), uint2(x, y + 1));
+    yTex.write(float4(float(y11) / 255.0f, 0.0f, 0.0f, 1.0f), uint2(x + 1, y + 1));
+
+    int avgR = (rgb00.x + rgb10.x + rgb01.x + rgb11.x + 2) >> 2;
+    int avgG = (rgb00.y + rgb10.y + rgb01.y + rgb11.y + 2) >> 2;
+    int avgB = (rgb00.z + rgb10.z + rgb01.z + rgb11.z + 2) >> 2;
+    uchar cb = calcCb(avgR, avgG, avgB, p.matrix);
+    uchar cr = calcCr(avgR, avgG, avgB, p.matrix);
+    uvTex.write(float4(float(cb) / 255.0f, float(cr) / 255.0f, 0.0f, 1.0f), uint2(bx, by));
+}
+
+kernel void scaena_render_nv12_buffers(
+    device const uchar4 *backdrop [[buffer(0)]],
+    device const uchar4 *layerAtlas [[buffer(1)]],
+    constant LayerMeta *layerMeta [[buffer(2)]],
+    constant ScaenaCmd *cmds [[buffer(3)]],
+    constant ScaenaParams &p [[buffer(4)]],
+    device uchar *yOut [[buffer(5)]],
+    device uchar *uvOut [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int bx = int(gid.x);
+    int by = int(gid.y);
+    if (bx * 2 >= p.width || by * 2 >= p.height) return;
+    int x = bx * 2;
+    int y = by * 2;
+
+    int3 rgb00, rgb10, rgb01, rgb11;
+    shadeQuad(x, y, backdrop, layerAtlas, layerMeta, cmds, p, rgb00, rgb10, rgb01, rgb11);
+
+    yOut[y * p.width + x] = calcY(rgb00.x, rgb00.y, rgb00.z, p.matrix);
+    yOut[y * p.width + x + 1] = calcY(rgb10.x, rgb10.y, rgb10.z, p.matrix);
+    yOut[(y + 1) * p.width + x] = calcY(rgb01.x, rgb01.y, rgb01.z, p.matrix);
+    yOut[(y + 1) * p.width + x + 1] = calcY(rgb11.x, rgb11.y, rgb11.z, p.matrix);
+
+    int avgR = (rgb00.x + rgb10.x + rgb01.x + rgb11.x + 2) >> 2;
+    int avgG = (rgb00.y + rgb10.y + rgb01.y + rgb11.y + 2) >> 2;
+    int avgB = (rgb00.z + rgb10.z + rgb01.z + rgb11.z + 2) >> 2;
+    int uvOff = by * p.width + bx * 2;
+    uvOut[uvOff] = calcCb(avgR, avgG, avgB, p.matrix);
+    uvOut[uvOff + 1] = calcCr(avgR, avgG, avgB, p.matrix);
+}
+\0" as ptr
+end.
+
+func scaenaEmptyMetalBuf() -> MetalBuffer:
+    out MetalBuffer(buf_ptr: 0 as ptr, data_ptr: 0 as ptr, size: 0)
+end.
+
+func scaenaGpuIsAvailable() -> bool:
+    out metal_is_available()
+end.
+
+func scaenaCreateTexDesc(pixelFormat: int, width: int, height: int) -> ptr:
+    let raw = objc_msgSend(gScaenaClsTexDesc, gScaenaSelAlloc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let desc = objc_msgSend(raw, gScaenaSelInit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    if desc == (0 as ptr) do out 0 as ptr end
+    objc_msgSend(desc, gScaenaSelSetPixFmt, pixelFormat as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(desc, gScaenaSelSetW, width as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(desc, gScaenaSelSetH, height as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    # MTLTextureUsageShaderWrite = 2, MTLStorageModeShared = 0
+    objc_msgSend(desc, gScaenaSelSetUsage, 2 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(desc, gScaenaSelSetStorage, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    out desc
+end.
+
+func scaenaGpuInit(width: int, height: int) -> ScaenaGpuContext:
+    let emptyDev = MetalDevice(device_ptr: 0 as ptr, queue_ptr: 0 as ptr, name: "")
+    let emptyPipe = MetalPipeline(pipeline_ptr: 0 as ptr, name: "")
+    let eb = scaenaEmptyMetalBuf()
+    if !metal_is_available() || width <= 0 || height <= 0 || (width bit_and 1) != 0 || (height bit_and 1) != 0 do
+        out ScaenaGpuContext(
+            device: emptyDev, libraryPtr: 0 as ptr, pipeIoSurface: emptyPipe, pipeLinearNv12: emptyPipe,
+            backdropBuf: eb, layerAtlasBuf: eb, layerMetaBuf: eb, cmdBuf0: eb, cmdBuf1: eb,
+            outYBuf: eb, outUvBuf: eb, descY: 0 as ptr, descUv: 0 as ptr,
+            width: 0, height: 0, layerCount: 0, slotToggle: 0,
+            pendingCmdBuf: 0 as ptr, pendingYTex: 0 as ptr, pendingUvTex: 0 as ptr, pendingPixBuf: 0 as ptr,
+            active: false
+        )
+    end
+    initScaenaGpuSelectors()
+    let devPtr = metal_init()
+    let dev = MetalDevice(device_ptr: devPtr.device_ptr, queue_ptr: devPtr.queue_ptr, name: devPtr.name)
+    if dev.device_ptr == (0 as ptr) || dev.queue_ptr == (0 as ptr) do
+        out ScaenaGpuContext(
+            device: emptyDev, libraryPtr: 0 as ptr, pipeIoSurface: emptyPipe, pipeLinearNv12: emptyPipe,
+            backdropBuf: eb, layerAtlasBuf: eb, layerMetaBuf: eb, cmdBuf0: eb, cmdBuf1: eb,
+            outYBuf: eb, outUvBuf: eb, descY: 0 as ptr, descUv: 0 as ptr,
+            width: 0, height: 0, layerCount: 0, slotToggle: 0,
+            pendingCmdBuf: 0 as ptr, pendingYTex: 0 as ptr, pendingUvTex: 0 as ptr, pendingPixBuf: 0 as ptr,
+            active: false
+        )
+    end
+    let libPtr = metal_compile_library(dev, scaenaGpuMslSource())
+    if libPtr == (0 as ptr) do
+        out ScaenaGpuContext(
+            device: dev, libraryPtr: 0 as ptr, pipeIoSurface: emptyPipe, pipeLinearNv12: emptyPipe,
+            backdropBuf: eb, layerAtlasBuf: eb, layerMetaBuf: eb, cmdBuf0: eb, cmdBuf1: eb,
+            outYBuf: eb, outUvBuf: eb, descY: 0 as ptr, descUv: 0 as ptr,
+            width: 0, height: 0, layerCount: 0, slotToggle: 0,
+            pendingCmdBuf: 0 as ptr, pendingYTex: 0 as ptr, pendingUvTex: 0 as ptr, pendingPixBuf: 0 as ptr,
+            active: false
+        )
+    end
+    let pIo = metal_create_pipeline(dev, libPtr, "scaena_render_nv12_textures\0" as ptr)
+    let pLin = metal_create_pipeline(dev, libPtr, "scaena_render_nv12_buffers\0" as ptr)
+    let ok = pIo.pipeline_ptr != (0 as ptr) & pLin.pipeline_ptr != (0 as ptr)
+
+    let bgBuf = metal_alloc_buffer(dev, width * height * 4)
+    let lMeta = metal_alloc_buffer(dev, SCAENA_MAX_LAYERS * 16)
+    let lAtlas = metal_alloc_buffer(dev, 64)
+    let c0 = metal_alloc_buffer(dev, SCAENA_GPU_CMD_BUF_BYTES)
+    let c1 = metal_alloc_buffer(dev, SCAENA_GPU_CMD_BUF_BYTES)
+    let yBuf = metal_alloc_buffer(dev, width * height)
+    let uvBuf = metal_alloc_buffer(dev, width * (height / 2))
+    # MTLPixelFormatR8Unorm = 10, MTLPixelFormatRG8Unorm = 30
+    let dY = scaenaCreateTexDesc(10, width, height)
+    let dUv = scaenaCreateTexDesc(30, width / 2, height / 2)
+
+    out ScaenaGpuContext(
+        device: dev,
+        libraryPtr: libPtr,
+        pipeIoSurface: pIo,
+        pipeLinearNv12: pLin,
+        backdropBuf: bgBuf,
+        layerAtlasBuf: lAtlas,
+        layerMetaBuf: lMeta,
+        cmdBuf0: c0,
+        cmdBuf1: c1,
+        outYBuf: yBuf,
+        outUvBuf: uvBuf,
+        descY: dY,
+        descUv: dUv,
+        width: width,
+        height: height,
+        layerCount: 0,
+        slotToggle: 0,
+        pendingCmdBuf: 0 as ptr,
+        pendingYTex: 0 as ptr,
+        pendingUvTex: 0 as ptr,
+        pendingPixBuf: 0 as ptr,
+        active: ok
+    )
+end.
+
+func scaenaGpuUploadSceneAssets(ref context: ScaenaGpuContext, scene: &ScaenaScene) -> bool:
+    if !context.active || !scaenaIsOk(scene) do out false end
+    if scene.width != context.width || scene.height != context.height do out false end
+    if scene.hasBackdrop do
+        memcpy(context.backdropBuf.data_ptr, scene.backdrop.pixels, scene.backdrop.byteCount)
+    end
+    # Pack all retained layers into one contiguous GPU atlas buffer
+    var totalBytes = 0
+    var i = 0
+    when i < scene.layerCount loop
+        let lw = native_read_i64(scene.layerWidths as int, i * 8)
+        let lh = native_read_i64(scene.layerHeights as int, i * 8)
+        totalBytes = totalBytes + lw * lh * 4
+        i = i + 1
+    end
+    if totalBytes < 64 do totalBytes = 64 end
+    if context.layerAtlasBuf.buf_ptr != (0 as ptr) do
+        metal_free_buffer(context.layerAtlasBuf.buf_ptr)
+    end
+    context.layerAtlasBuf = metal_alloc_buffer(context.device, totalBytes)
+    if context.layerAtlasBuf.buf_ptr == (0 as ptr) do out false end
+
+    let atlasBase = context.layerAtlasBuf.data_ptr as int
+    let metaBase = context.layerMetaBuf.data_ptr as int
+    var byteOff = 0
+    i = 0
+    when i < scene.layerCount loop
+        let lp = native_read_i64(scene.layerPixels as int, i * 8) as ptr
+        let lw = native_read_i64(scene.layerWidths as int, i * 8)
+        let lh = native_read_i64(scene.layerHeights as int, i * 8)
+        let lBytes = lw * lh * 4
+        if lBytes > 0 & (lp as int) != 0 do
+            memcpy((atlasBase + byteOff) as ptr, lp, lBytes)
+        end
+        let mOff = metaBase + i * 16
+        scaenaWriteU32Le(mOff, 0, byteOff / 4)
+        scaenaWriteU32Le(mOff, 4, lw)
+        scaenaWriteU32Le(mOff, 8, lh)
+        scaenaWriteU32Le(mOff, 12, 0)
+        byteOff = byteOff + lBytes
+        i = i + 1
+    end
+    context.layerCount = scene.layerCount
+    out true
+end.
+
+func scaenaMatrixToInt(matrix: ColorMatrix) -> int:
+    var code = 0
+    case matrix
+        ColorMatrix.Bt709Full: code = 1
+        ColorMatrix.Bt601Limited: code = 2
+        else code = 0
+    end
+    out code
+end.
+
+func scaenaGpuFlushEncoder(ref context: ScaenaGpuContext, ref encoder: VideoEncoder) -> bool:
+    if context.pendingCmdBuf == (0 as ptr) do out true end
+    objc_msgSend(context.pendingCmdBuf, gScaenaSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    if context.pendingYTex != (0 as ptr) do objc_msgSend(context.pendingYTex, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pendingUvTex != (0 as ptr) do objc_msgSend(context.pendingUvTex, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    let pb = context.pendingPixBuf
+    context.pendingCmdBuf = 0 as ptr
+    context.pendingYTex = 0 as ptr
+    context.pendingUvTex = 0 as ptr
+    context.pendingPixBuf = 0 as ptr
+    out videoEncoderPushPixelBuffer(encoder, pb)
+end.
+
+func scaenaGpuRenderAndPushToEncoder(ref context: ScaenaGpuContext, scene: &ScaenaScene, ref encoder: VideoEncoder, matrix: ColorMatrix) -> bool:
+    if !context.active || !scaenaIsOk(scene) || !videoEncoderSupportsZeroCopy(encoder) do out false end
+    var cmdCount = scene.commandCount
+    if cmdCount > SCAENA_GPU_MAX_CMDS do cmdCount = SCAENA_GPU_MAX_CMDS end
+
+    # Select ping-pong command buffer slot (double-buffered so GPU reads slot 0 while CPU writes slot 1)
+    let useSlot1 = (context.slotToggle bit_and 1) != 0
+    context.slotToggle = context.slotToggle + 1
+    var cmdBufPtr = context.cmdBuf0.buf_ptr
+    var cmdDataPtr = context.cmdBuf0.data_ptr
+    if useSlot1 do
+        cmdBufPtr = context.cmdBuf1.buf_ptr
+        cmdDataPtr = context.cmdBuf1.data_ptr
+    end
+    if cmdCount > 0 do
+        memcpy(cmdDataPtr, scene.commandData, cmdCount * SCAENA_CMD_STRIDE)
+    end
+
+    # Acquire pooled IOSurface-backed CVPixelBuffer directly from VideoToolbox
+    let pixBuf = videoEncoderAcquirePixelBuffer(encoder)
+    if (pixBuf as int) == 0 do out false end
+    let ioSurf = videoEncoderPixelBufferIoSurface(pixBuf)
+    if (ioSurf as int) == 0 do
+        videoEncoderReleasePixelBuffer(pixBuf)
+        out false
+    end
+
+    let yTex = objc_msgSend(context.device.device_ptr, gScaenaSelNewTexIo, context.descY, ioSurf, 0 as ptr, 0 as ptr)
+    let uvTex = objc_msgSend(context.device.device_ptr, gScaenaSelNewTexIo, context.descUv, ioSurf, 1 as ptr, 0 as ptr)
+    if yTex == (0 as ptr) || uvTex == (0 as ptr) do
+        if yTex != (0 as ptr) do objc_msgSend(yTex, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+        if uvTex != (0 as ptr) do objc_msgSend(uvTex, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+        videoEncoderReleasePixelBuffer(pixBuf)
+        out false
+    end
+
+    let paramBuf = alloc(32)
+    let pBase = paramBuf as int
+    scaenaWriteU32Le(pBase, 0, context.width)
+    scaenaWriteU32Le(pBase, 4, context.height)
+    scaenaWriteU32Le(pBase, 8, cmdCount)
+    scaenaWriteU32Le(pBase, 12, scaenaMatrixToInt(matrix))
+    var hasBg = 0
+    if scene.hasBackdrop do hasBg = 1 end
+    scaenaWriteU32Le(pBase, 16, hasBg)
+    scaenaWriteU32Le(pBase, 20, context.layerCount)
+    scaenaWriteU32Le(pBase, 24, 0)
+    scaenaWriteU32Le(pBase, 28, 0)
+
+    let cmdBuf = objc_msgSend(context.device.queue_ptr, gScaenaSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let enc = objc_msgSend(cmdBuf, gScaenaSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let grid = MetalSize(width: context.width / 2, height: context.height / 2, depth: 1)
+    let group = MetalSize(width: 16, height: 16, depth: 1)
+
+    objc_msgSend(enc, gScaenaSelSetPipe, context.pipeIoSurface.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.backdropBuf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.layerAtlasBuf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.layerMetaBuf.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, cmdBufPtr, 0 as ptr, 3 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBytes, paramBuf as ptr, 32 as ptr, 4 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetTex, yTex, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetTex, uvTex, 1 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelDispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    # Non-blocking commit! GPU starts rendering frame N immediately while we flush frame N-1 to VideoToolbox.
+    objc_msgSend(cmdBuf, gScaenaSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    if context.pendingCmdBuf != (0 as ptr) do
+        if !scaenaGpuFlushEncoder(context, encoder) do
+            objc_msgSend(cmdBuf, gScaenaSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+            objc_msgSend(yTex, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+            objc_msgSend(uvTex, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+            videoEncoderReleasePixelBuffer(pixBuf)
+            out false
+        end
+    end
+
+    context.pendingCmdBuf = cmdBuf
+    context.pendingYTex = yTex
+    context.pendingUvTex = uvTex
+    context.pendingPixBuf = pixBuf
+    out true
+end.
+
+func scaenaGpuRenderNv12Buffer(ref context: ScaenaGpuContext, scene: &ScaenaScene, matrix: ColorMatrix) -> Nv12Frame:
+    if !context.active || !scaenaIsOk(scene) do out nv12FrameError(CineraError.InvalidArgument) end
+    let frame = nv12FrameCreate(context.width, context.height, matrix)
+    if !nv12FrameIsOk(frame) do out frame end
+
+    var cmdCount = scene.commandCount
+    if cmdCount > SCAENA_GPU_MAX_CMDS do cmdCount = SCAENA_GPU_MAX_CMDS end
+    if cmdCount > 0 do
+        memcpy(context.cmdBuf0.data_ptr, scene.commandData, cmdCount * SCAENA_CMD_STRIDE)
+    end
+
+    let paramBuf = alloc(32)
+    let pBase = paramBuf as int
+    scaenaWriteU32Le(pBase, 0, context.width)
+    scaenaWriteU32Le(pBase, 4, context.height)
+    scaenaWriteU32Le(pBase, 8, cmdCount)
+    scaenaWriteU32Le(pBase, 12, scaenaMatrixToInt(matrix))
+    var hasBg = 0
+    if scene.hasBackdrop do hasBg = 1 end
+    scaenaWriteU32Le(pBase, 16, hasBg)
+    scaenaWriteU32Le(pBase, 20, context.layerCount)
+    scaenaWriteU32Le(pBase, 24, 0)
+    scaenaWriteU32Le(pBase, 28, 0)
+
+    let cmdBuf = objc_msgSend(context.device.queue_ptr, gScaenaSelCmdBuf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let enc = objc_msgSend(cmdBuf, gScaenaSelEncoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let grid = MetalSize(width: context.width / 2, height: context.height / 2, depth: 1)
+    let group = MetalSize(width: 16, height: 16, depth: 1)
+
+    objc_msgSend(enc, gScaenaSelSetPipe, context.pipeLinearNv12.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.backdropBuf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.layerAtlasBuf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.layerMetaBuf.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.cmdBuf0.buf_ptr, 0 as ptr, 3 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBytes, paramBuf as ptr, 32 as ptr, 4 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.outYBuf.buf_ptr, 0 as ptr, 5 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelSetBuf, context.outUvBuf.buf_ptr, 0 as ptr, 6 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelDispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(enc, gScaenaSelEndEnc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gScaenaSelCommit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmdBuf, gScaenaSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    memcpy(frame.yPlane, context.outYBuf.data_ptr, context.width * context.height)
+    memcpy(frame.uvPlane, context.outUvBuf.data_ptr, context.width * (context.height / 2))
+    out frame
+end.
+
+func scaenaGpuShutdown(ref context: ScaenaGpuContext):
+    if !context.active do out end
+    if context.pendingCmdBuf != (0 as ptr) do
+        objc_msgSend(context.pendingCmdBuf, gScaenaSelWait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+        if context.pendingYTex != (0 as ptr) do objc_msgSend(context.pendingYTex, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+        if context.pendingUvTex != (0 as ptr) do objc_msgSend(context.pendingUvTex, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+        if context.pendingPixBuf != (0 as ptr) do videoEncoderReleasePixelBuffer(context.pendingPixBuf) end
+        context.pendingCmdBuf = 0 as ptr
+        context.pendingYTex = 0 as ptr
+        context.pendingUvTex = 0 as ptr
+        context.pendingPixBuf = 0 as ptr
+    end
+    if context.backdropBuf.buf_ptr != (0 as ptr) do metal_free_buffer(context.backdropBuf.buf_ptr) end
+    if context.layerAtlasBuf.buf_ptr != (0 as ptr) do metal_free_buffer(context.layerAtlasBuf.buf_ptr) end
+    if context.layerMetaBuf.buf_ptr != (0 as ptr) do metal_free_buffer(context.layerMetaBuf.buf_ptr) end
+    if context.cmdBuf0.buf_ptr != (0 as ptr) do metal_free_buffer(context.cmdBuf0.buf_ptr) end
+    if context.cmdBuf1.buf_ptr != (0 as ptr) do metal_free_buffer(context.cmdBuf1.buf_ptr) end
+    if context.outYBuf.buf_ptr != (0 as ptr) do metal_free_buffer(context.outYBuf.buf_ptr) end
+    if context.outUvBuf.buf_ptr != (0 as ptr) do metal_free_buffer(context.outUvBuf.buf_ptr) end
+    if context.descY != (0 as ptr) do objc_msgSend(context.descY, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.descUv != (0 as ptr) do objc_msgSend(context.descUv, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pipeIoSurface.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeIoSurface.pipeline_ptr, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.pipeLinearNv12.pipeline_ptr != (0 as ptr) do objc_msgSend(context.pipeLinearNv12.pipeline_ptr, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    if context.libraryPtr != (0 as ptr) do objc_msgSend(context.libraryPtr, gScaenaSelRelease, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr) end
+    context.active = false
+end.
+
+export ScaenaGpuContext
+export scaenaGpuIsAvailable, scaenaGpuInit, scaenaGpuUploadSceneAssets
+export scaenaGpuRenderAndPushToEncoder, scaenaGpuFlushEncoder
+export scaenaGpuRenderNv12Buffer, scaenaGpuShutdown

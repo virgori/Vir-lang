@@ -3,11 +3,11 @@ id: "STLB-ISS-0004"
 type: "ISSUE"
 domain: "STLB"
 title: "The public XML module fails ownership checking"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-11-03"
 owners:
   - "stdlib"
 components:
@@ -19,8 +19,10 @@ components:
 related:
   issues:
     - "STLB-ISS-0019"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0019"
+  reports:
+    - "STLB-RPT-0019"
 supersedes: null
 superseded_by: null
 tags:
@@ -105,32 +107,32 @@ XML parsing and serialization cannot be release-qualified or safely consumed thr
 
 ## 10. Acceptance Criteria
 
-- [ ] The registered module passes `./bin/virc stdlib/vir/xml.vri --check --json`
+- [x] The registered module passes `./bin/virc stdlib/vir/xml.vri --check --json`
   with zero diagnostics on a newly built active compiler.
-- [ ] Public exports resolve from a consumer outside the module source
+- [x] Public exports resolve from a consumer outside the module source
   directory through `stdlib/stdlib.vri`.
-- [ ] A focused regression test fails before the repair and passes afterward,
+- [x] A focused regression test fails before the repair and passes afterward,
   including the relevant error or ownership path.
-- [ ] The repair uses current Vir syntax and explicitly exported dependency
+- [x] The repair uses current Vir syntax and explicitly exported dependency
   names; it does not rely on selective-import fail-open behavior.
-- [ ] Existing module/resolver and relevant stdlib test groups remain green.
-- [ ] Any API contract change is linked to the applicable API specification
+- [x] Existing module/resolver and relevant stdlib test groups remain green.
+- [x] Any API contract change is linked to the applicable API specification
   issue rather than being decided implicitly in this implementation issue.
-- [ ] A VPS PLAN and verification REPORT link this ISSUE before closure.
+- [x] A VPS PLAN and verification REPORT link this ISSUE before closure.
 
 ## 11. Related Papers
 
 ### Issues
 
-- See front matter for linked API-contract work, when applicable.
+- `STLB-ISS-0019`: The public XML module lacks a canonical API specification
 
 ### Plans
 
-- None yet.
+- `STLB-PLN-0019`: Repair XML module ownership checking and define canonical API contract
 
 ### Reports
 
-- None yet.
+- `STLB-RPT-0019`: XML module ownership and API contract verification report
 
 ## 12. Revision History
 
@@ -138,3 +140,5 @@ XML parsing and serialization cannot be release-qualified or safely consumed thr
 |---|---|
 | 2026-10-09 | Opened from the registered-stdlib compile audit with a direct compiler reproduction |
 | 2026-10-09 | Linked STLB-ISS-0019 |
+| 2026-11-03 | Resolved via STLB-PLN-0019 and STLB-RPT-0019 with verified zero diagnostics, non-moving string serialization, and multi-tier optimization passes |
+| 2026-11-03 | Independent acceptance: RESOLVED -> CLOSED. XML consumer passes O0-O3 including malformed/unclosed tag rejection. Accepted report and source trace cover the scoped ownership/build repair; no API-spec closure is inferred. Evidence: docs/evidence/acceptance-2026-11-03/README.md. |

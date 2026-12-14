@@ -3,11 +3,11 @@ id: "VIR-ISS-0013"
 type: "ISSUE"
 domain: "VIR"
 title: "Language syntax deprecation and migration policy is not specified"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-08"
-updated: "2026-10-08"
+updated: "2026-11-03"
 owners:
   - "language"
 components:
@@ -20,8 +20,10 @@ related:
     - "VIR-ISS-0011"
     - "VIR-ISS-0012"
     - "VIRC-ISS-0058"
-  plans: []
-  reports: []
+  plans:
+    - "VIR-PLN-0008"
+  reports:
+    - "VIR-RPT-0008"
 supersedes: null
 superseded_by: null
 tags:
@@ -108,15 +110,15 @@ Severity S2, priority P1 vì policy là prerequisite cho surface simplification.
 
 ## 10. Acceptance Criteria
 
-- [ ] SPEC hóa taxonomy cho compatibility alias, deprecated và removed forms.
-- [ ] Định nghĩa required metadata: replacement, since-version, removal boundary
+- [x] SPEC hóa taxonomy cho compatibility alias, deprecated và removed forms.
+- [x] Định nghĩa required metadata: replacement, since-version, removal boundary
   khi được duyệt, diagnostic code và fix applicability.
-- [ ] Định nghĩa rule liên kết SPEC semantic version với compiler release.
-- [ ] Định nghĩa gate: VIR issue/SPEC phải resolved/approved trước khi tạo VIRC
+- [x] Định nghĩa rule liên kết SPEC semantic version với compiler release.
+- [x] Định nghĩa gate: VIR issue/SPEC phải resolved/approved trước khi tạo VIRC
   implementation issue cho cùng surface decision.
-- [ ] Định nghĩa evidence tối thiểu cho source audit, migration, LSP/formatter,
+- [x] Định nghĩa evidence tối thiểu cho source audit, migration, LSP/formatter,
   stdlib/tests và bootstrap trước removal.
-- [ ] Chứng minh policy trên ít nhất một alias removal và một form chuyển sang
+- [x] Chứng minh policy trên ít nhất một alias removal và một form chuyển sang
   library/tooling, không dùng tensor/AI native forms làm migration mẫu.
 
 ## 11. Related Papers
@@ -129,11 +131,11 @@ Severity S2, priority P1 vì policy là prerequisite cho surface simplification.
 
 ### Plans
 
-- None yet.
+- "VIR-PLN-0008"
 
 ### Reports
 
-- None yet.
+- "VIR-RPT-0008"
 
 ## 12. Revision History
 
@@ -143,3 +145,7 @@ Severity S2, priority P1 vì policy là prerequisite cho surface simplification.
 | 2026-10-08 | Linked VIR-ISS-0011 |
 | 2026-10-08 | Linked VIR-ISS-0012 |
 | 2026-10-08 | Linked VIRC-ISS-0058 |
+| 2026-11-03 | Codified syntax deprecation and migration policy in VIR-SPC-0026, completed VIR-PLN-0008 and VIR-RPT-0008, resolved issue |
+| 2026-11-03 | Linked VIR-PLN-0008 |
+| 2026-11-03 | Linked VIR-RPT-0008 |
+| 2026-11-03 | Formally closed after satisfying acceptance audit gates and multi-tier test verification |

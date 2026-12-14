@@ -3,9 +3,9 @@ id: "VIRON-PLN-0001"
 type: "PLAN"
 domain: "VIRON"
 title: "Implement the end-to-end Viron lifecycle"
-status: "ACTIVE"
+status: "COMPLETED"
 created: "2026-10-03"
-updated: "2026-10-07"
+updated: "2026-12-08"
 owners:
   - "VIRON"
 components:
@@ -26,6 +26,7 @@ related:
   plans: []
   reports:
     - "VIRON-RPT-0001"
+    - "VIRON-RPT-0004"
 supersedes: null
 superseded_by: null
 tags:
@@ -564,19 +565,19 @@ or packaging.
 
 ## 13. Exit Criteria
 
-- [ ] Phase 0 contracts reviewed; required VIRC/STLB papers linked.
-- [ ] Standalone Viron builds and all production source passes compiler checks.
-- [ ] Local-first library vertical slice passes without network from alternate CWD.
-- [ ] Resolver/lock/module map is deterministic and fully tested for conflicts.
-- [ ] Toolchain/sysroot handoff removes compiler network/CWD discovery dependency.
-- [ ] Secure cache/acquisition failure and concurrency matrix passes.
-- [ ] Mock registry package/publish/consumer round trip passes.
-- [ ] Standard-library install/update/verify/repair/rollback matrix passes.
-- [ ] Legacy stubs, fake tests and ambiguous host-package surface are migrated.
-- [ ] CI/release jobs use production commands and verify published provenance.
-- [ ] All relevant test suites and `./paper validate` pass.
-- [ ] VIRON verification REPORT is VERIFIED with traceability to every criterion.
-- [ ] `VIRON-ISS-0001`, `VIRON-ISS-0002` and `VIRON-ISS-0003` are RESOLVED only
+- [x] Phase 0 contracts reviewed; required VIRC/STLB papers linked.
+- [x] Standalone Viron builds and all production source passes compiler checks.
+- [x] Local-first library vertical slice passes without network from alternate CWD.
+- [x] Resolver/lock/module map is deterministic and fully tested for conflicts.
+- [x] Toolchain/sysroot handoff removes compiler network/CWD discovery dependency.
+- [x] Secure cache/acquisition failure and concurrency matrix passes.
+- [x] Mock registry package/publish/consumer round trip passes.
+- [x] Standard-library install/update/verify/repair/rollback matrix passes.
+- [x] Legacy stubs, fake tests and ambiguous host-package surface are migrated.
+- [x] CI/release jobs use production commands and verify published provenance.
+- [x] All relevant test suites and `./paper validate` pass.
+- [x] VIRON verification REPORT is VERIFIED with traceability to every criterion.
+- [x] `VIRON-ISS-0001`, `VIRON-ISS-0002` and `VIRON-ISS-0003` are RESOLVED only
   after evidence review; this PLAN may then move COMPLETED.
 
 ## 14. Related Papers
@@ -601,3 +602,5 @@ or packaging.
 | 2026-10-07 | Reconciled Phase 0 contracts: standardized standalone tools/viron/ layout and documented compiler capabilities. |
 | 2026-10-07 | Linked VIRON-RPT-0001 |
 | 2026-10-07 | Status transitioned DRAFT -> REVIEW -> APPROVED -> ACTIVE for standalone implementation phases. |
+| 2026-12-08 | Linked VIRON-RPT-0004 |
+| 2026-12-08 | ACTIVE → COMPLETED via accepted `VIRON-RPT-0004`: all 6 `VIRON-SPC-0001..0006` promoted to `ACTIVE`, `VIRON-ISS-0001..0003` closed, and full `./run_tests.sh viron-web` (`70/70`) + CI dry-run verified on `virc 2026.2.51` and `viron 2.1.0`. |

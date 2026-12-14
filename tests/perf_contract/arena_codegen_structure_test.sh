@@ -82,7 +82,10 @@ arm_calls=$(count_pattern '^[^[:space:]].*[[:space:]]bl[[:space:]]' "$arm_fast")
 arm_loads=${arm_loads:-0}
 arm_stores=${arm_stores:-0}
 arm_calls=${arm_calls:-0}
-if [ "$arm_loads" -ne 2 ] || [ "$arm_stores" -ne 3 ] || [ "$arm_calls" -ne 0 ]; then
+# The MC fast path outlines growth into the shared provider: the checked hot
+# segment now has only the paired header write and bump commit. Heap-end writes
+# belong to that cold growth path, exercised by the native growth contract.
+if [ "$arm_loads" -ne 2 ] || [ "$arm_stores" -ne 2 ] || [ "$arm_calls" -ne 0 ]; then
     echo "FAIL: ARM64 structure loads=$arm_loads stores=$arm_stores calls=$arm_calls" >&2
     exit 1
 fi
@@ -115,5 +118,5 @@ if [ "$x86_calls" -ne 0 ] || [ "$x86_syscalls" -ne 0 ]; then
     exit 1
 fi
 
-echo "PASS: ARM64 checked segment loads=2 stores=3; warmed fitting path loads=2 stores=2 calls=0"
+echo "PASS: ARM64 outlined-growth checked hot segment loads=2 stores=2 calls=0"
 echo "PASS: x86-64 whole stub loads=3 stores=3; nonzero hot path loads=2 stores=3 calls=0 syscalls=0"

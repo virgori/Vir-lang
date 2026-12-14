@@ -1,0 +1,381 @@
+# Experimental pure-Vir SQLite engine. No sqlite3 externs or subprocesses.
+include types
+import Result from result
+import alloc, free from alloc
+import Buffer, buffer_new, buffer_push_u64, buffer_free from buffer
+import SqlValue, SqlStatement, sqlCloneValue, sqlReleaseParameters, sqlPayload from sql.core
+import SqlAst from sql.syntax
+import SqContext, SqliteError, sqContext, sqFail, sqError, sqCopyBuffer from sqlite.codec
+import SqIo, sqIoOpen, sqIoClose, sqReadFd from sqlite.io
+import sqRecover, sqCommit from sqlite.pager
+import sqModelRead, sqModelWrite, sqModelFree, sqParseWithDepth, sqTokenName, sqTextEqual from sqlite.model
+import SqliteRows, SqExecution, sqExecute from sqlite.execute
+import sqRowsNew, sqRowsFree from sqlite.rows
+import str_free, str_byte_len from string.legacy
+import sql
+
+entity SqliteOptions:
+    readOnly: bool
+    maximumFileBytes: int
+    pageSize: int
+    maximumParameters: int
+    maximumSqlDepth: int
+    maximumValueBytes: int
+end.
+
+entity SqliteRunResult:
+    changes: int
+    lastInsertRowid: int
+end.
+
+entity SqConnection:
+    file: SqIo
+    image: Buffer
+    snapshot: Buffer
+    maximumBytes: int
+    transaction: bool
+    poisoned: bool
+    statements: int
+    changes: int
+    lastRowid: int
+    dirty: bool
+    newPageSize: int
+    maximumParameters: int
+    maximumSqlDepth: int
+    savepoints: Buffer
+    savepointTransaction: bool
+    maximumValueBytes: int
+end.
+
+entity SqSavepoint:
+    name: string
+    image: Buffer
+    dirty: bool
+end.
+
+entity SqliteDatabase:
+    storage: int
+
+    method prepare(text: string) -> Result of (SqliteStatement, SqliteError):
+        out sqPrepare(this.storage, text)
+    end
+    method exec(text: string) -> Result of (SqliteRunResult, SqliteError):
+        case sqPrepare(this.storage, text)
+            Result.Success(value):
+                var statement: SqliteStatement = value as SqliteStatement
+                let result = statement.run()
+                statement.free()
+                out result
+            Result.Failure(problem): out Result.Failure(problem as SqliteError)
+        end
+        out Result.Failure(SqliteError(code: 21, offset: 0, message: "invalid prepare result"))
+    end
+    method query(ref query: SqlStatement) -> Result of (SqliteRows, SqliteError):
+        case sqPrepare(this.storage, ((query.text as ptr) as int) as string)
+            Result.Success(value):
+                var statement: SqliteStatement = value as SqliteStatement
+                if statement.bindings.len != query.parameters.len do
+                    statement.free()
+                    out Result.Failure(SqliteError(code: 25, offset: 0, message: "compiled SQL parameter count mismatch"))
+                end
+                var index = 0
+                when index < query.parameters.len loop
+                    let old = native_read_i64(statement.bindings.data, index)
+                    # Replace through a temporary owned vector to retain the
+                    # same release convention as individual bind operations.
+                    var released = buffer_new(8)
+                    buffer_push_u64(released, old); sqlReleaseParameters(released)
+                    native_write_i64(statement.bindings.data, index, sqlCloneValue(native_read_i64(query.parameters.data, index)))
+                    index = index + 8
+                end
+                let result = statement.all()
+                statement.free()
+                out result
+            Result.Failure(problem): out Result.Failure(problem as SqliteError)
+        end
+        out Result.Failure(SqliteError(code: 21, offset: 0, message: "invalid prepare result"))
+    end
+    method begin() -> Result of (bool, SqliteError):
+        out sqTransaction(this.storage, 1)
+    end
+    method commit() -> Result of (bool, SqliteError):
+        out sqTransaction(this.storage, 2)
+    end
+    method rollback() -> Result of (bool, SqliteError):
+        out sqTransaction(this.storage, 3)
+    end
+    method close() -> Result of (bool, SqliteError):
+        if this.storage == 0 do out Result.Success(true) end
+        var connection = this.storage as SqConnection
+        if connection.statements != 0 do out Result.Failure(SqliteError(code: 5, offset: 0, message: "finalize SQLite statements before closing their database")) end
+        sqIoClose(connection.file); buffer_free(connection.image); buffer_free(connection.snapshot)
+        sqSavepointsClear(connection, 0)
+        buffer_free(connection.savepoints)
+        free(this.storage as ptr); this.storage = 0
+        out Result.Success(true)
+    end
+end.
+
+entity SqliteStatement:
+    database: int
+    tree: SqlAst
+    bindings: Buffer
+
+    method parameterCount() -> int:
+        out this.bindings.len / 8
+    end
+    # One-based indices; consumes value on success AND failure.
+    method bind(index: int, value: SqlValue) -> Result of (bool, SqliteError):
+        var owned = value
+        if this.database == 0 || index < 1 || index > this.bindings.len / 8 do
+            owned.free()
+            out Result.Failure(SqliteError(code: 25, offset: 0, message: "SQLite binding index out of range or statement finalized"))
+        end
+        var previous = SqlValue(storage: native_read_i64(this.bindings.data, (index - 1) * 8))
+        previous.free()
+        native_write_i64(this.bindings.data, (index - 1) * 8, owned.storage)
+        out Result.Success(true)
+    end
+    method clearBindings():
+        if this.database == 0 do out end
+        let count = this.bindings.len / 8
+        sqlReleaseParameters(this.bindings)
+        this.bindings = sqBindings(count)
+    end
+    method all() -> Result of (SqliteRows, SqliteError):
+        out sqStatementExecute(this)
+    end
+    method run() -> Result of (SqliteRunResult, SqliteError):
+        case sqStatementExecute(this)
+            Result.Success(value):
+                var rows: SqliteRows = value as SqliteRows
+                rows.free()
+                let connection = this.database as SqConnection
+                out Result.Success(SqliteRunResult(changes: connection.changes, lastInsertRowid: connection.lastRowid))
+            Result.Failure(problem): out Result.Failure(problem as SqliteError)
+        end
+        out Result.Failure(SqliteError(code: 21, offset: 0, message: "invalid execution result"))
+    end
+    method free():
+        if this.database == 0 do out end
+        var connection = this.database as SqConnection
+        connection.statements = connection.statements - 1
+        this.tree.free(); sqlReleaseParameters(this.bindings); this.database = 0
+    end
+end.
+
+func sqBindings(count: int) -> Buffer:
+    var bindings = buffer_new(64); index = 0
+    when index < count loop
+        let value = sql.null()
+        buffer_push_u64(bindings, value.storage); index = index + 1
+    end
+    out bindings
+end.
+
+func sqConnectionCheck(ref context: SqContext, address: int):
+    if address == 0 do sqFail(context, 21, 0, "SQLite database/statement is closed"); out end
+    let connection = address as SqConnection
+    if connection.poisoned do sqFail(context, 10, 0, "SQLite connection requires close and journal recovery after an I/O failure") end
+end.
+
+func sqPrepare(address: int, text: string) -> Result of (SqliteStatement, SqliteError):
+    var context = sqContext()
+    sqConnectionCheck(context, address)
+    if context.code != 0 do out Result.Failure(sqError(context)) end
+    var connection = address as SqConnection
+    var tree = sqParseWithDepth(context, text, connection.maximumSqlDepth)
+    if tree.parameterCount() > connection.maximumParameters do sqFail(context, 18, 0, "configured SQLite parameter budget exceeded") end
+    if context.code != 0 do tree.free(); out Result.Failure(sqError(context)) end
+    connection.statements = connection.statements + 1
+    let count = tree.parameterCount()
+    out Result.Success(SqliteStatement(database: address, tree: tree, bindings: sqBindings(count)))
+end.
+
+func sqStatementExecute(ref statement: SqliteStatement) -> Result of (SqliteRows, SqliteError):
+    var context = sqContext()
+    sqConnectionCheck(context, statement.database)
+    if context.code != 0 do out Result.Failure(sqError(context)) end
+    var connection = statement.database as SqConnection
+    context.maximumValueBytes = connection.maximumValueBytes
+    var bindingOffset = 0
+    when bindingOffset < statement.bindings.len loop
+        let item = sqlPayload(native_read_i64(statement.bindings.data, bindingOffset))
+        if item.tag == 3 || item.tag == 4 do
+            if str_byte_len(((item.content as ptr) as int) as string) > connection.maximumValueBytes do
+                out Result.Failure(SqliteError(code: 18, offset: 0, message: "configured SQLite value byte budget exceeded"))
+            end
+        end
+        bindingOffset = bindingOffset + 8
+    end
+    let statementKind = statement.tree.nodeKind(statement.tree.root()) as int
+    if statementKind >= 30 & statementKind <= 34 do
+        case sqSqlTransaction(statement.database, statement.tree)
+            Result.Success(_): out Result.Success(sqRowsNew())
+            Result.Failure(problem): out Result.Failure(problem as SqliteError)
+        end
+    end
+    let writing = (statement.tree.nodeKind(statement.tree.root()) as int) != 1
+    if writing & connection.file.readOnly do out Result.Failure(SqliteError(code: 8, offset: 0, message: "read-only SQLite database")) end
+    var model = sqModelRead(context, connection.image)
+    if connection.image.len == 0 do model.pageSize = connection.newPageSize end
+    if context.code != 0 do sqModelFree(model); out Result.Failure(sqError(context)) end
+    var execution = sqExecute(context, statement.tree, statement.bindings, model)
+    if writing & context.code == 0 do
+        var candidate = sqModelWrite(context, model)
+        if candidate.len > connection.maximumBytes do sqFail(context, 18, 0, "configured SQLite file-memory budget exceeded") end
+        if context.code == 0 & !connection.transaction & connection.file.fd >= 0 do
+            sqCommit(context, connection.file, connection.image, candidate, model.pageSize, -1)
+            if context.code != 0 do connection.poisoned = true end
+        end
+        if context.code == 0 do
+            buffer_free(connection.image); connection.image = candidate
+            connection.dirty = connection.transaction
+        else buffer_free(candidate) end
+    end
+    sqModelFree(model)
+    if context.code != 0 do sqRowsFree(execution.rows); out Result.Failure(sqError(context)) end
+    connection.changes = execution.changes
+    if execution.changes > 0 & (statement.tree.nodeKind(statement.tree.root()) as int) == 2 do connection.lastRowid = execution.lastRowid end
+    out Result.Success(execution.rows)
+end.
+
+func sqTransaction(address: int, operation: int) -> Result of (bool, SqliteError):
+    var context = sqContext()
+    sqConnectionCheck(context, address)
+    if context.code != 0 do out Result.Failure(sqError(context)) end
+    var connection = address as SqConnection
+    if operation == 1 do
+        if connection.transaction do out Result.Failure(SqliteError(code: 1, offset: 0, message: "SQLite transaction already active")) end
+        buffer_free(connection.snapshot); connection.snapshot = sqCopyBuffer(connection.image)
+        connection.transaction = true; connection.dirty = false
+        out Result.Success(true)
+    end
+    if !connection.transaction do out Result.Failure(SqliteError(code: 1, offset: 0, message: "no SQLite transaction is active")) end
+    if operation == 3 do
+        buffer_free(connection.image); connection.image = connection.snapshot
+        connection.snapshot = buffer_new(64)
+    else
+        if connection.dirty & connection.file.fd >= 0 do
+            var model = sqModelRead(context, connection.image)
+            if context.code == 0 do sqCommit(context, connection.file, connection.snapshot, connection.image, model.pageSize, -1) end
+            sqModelFree(model)
+            if context.code != 0 do connection.poisoned = true; out Result.Failure(sqError(context)) end
+        end
+        buffer_free(connection.snapshot); connection.snapshot = buffer_new(64)
+    end
+    sqSavepointsClear(connection, 0)
+    connection.transaction = false; connection.dirty = false; connection.savepointTransaction = false
+    out Result.Success(true)
+end.
+
+func sqSavepointsClear(ref connection: SqConnection, first: int):
+    var frames: Buffer = connection.savepoints; position = first * 8
+    when position < frames.len loop
+        let address = native_read_i64(frames.data, position)
+        var frame = address as SqSavepoint
+        str_free(frame.name); buffer_free(frame.image); free(address as ptr)
+        position = position + 8
+    end
+    frames.len = first * 8; connection.savepoints = frames
+end.
+
+func sqSqlTransaction(address: int, ref tree: SqlAst) -> Result of (bool, SqliteError):
+    let kind = tree.nodeKind(tree.root()) as int; nameNode = tree.nodeLeft(tree.root())
+    if kind == 30 do out sqTransaction(address, 1) end
+    if kind == 31 do out sqTransaction(address, 2) end
+    if kind == 32 & nameNode < 0 do out sqTransaction(address, 3) end
+    var connection = address as SqConnection
+    let name = (sqTokenName(tree, tree.nodeToken(nameNode)) as ptr) as int
+    if kind == 33 do
+        if !connection.transaction do
+            case sqTransaction(address, 1)
+                Result.Failure(problem): str_free(name as string); out Result.Failure(problem as SqliteError)
+                Result.Success(_): connection.savepointTransaction = true
+            end
+        end
+        let frameAddress = (alloc(40) as ptr) as int
+        if frameAddress == 0 do panic("sqlite: savepoint allocation failed") end
+        var frame = frameAddress as SqSavepoint
+        frame.name = name as string; frame.image = sqCopyBuffer(connection.image); frame.dirty = connection.dirty
+        buffer_push_u64(connection.savepoints, frameAddress)
+        out Result.Success(true)
+    end
+    var found = connection.savepoints.len / 8 - 1
+    when found >= 0 loop
+        let frame = native_read_i64(connection.savepoints.data, found * 8) as SqSavepoint
+        if sqTextEqual(((frame.name as ptr) as int) as string, name as string) do break end
+        found = found - 1
+    end
+    str_free(name as string)
+    if found < 0 do out Result.Failure(SqliteError(code: 1, offset: 0, message: "no such SQLite savepoint")) end
+    if kind == 34 do
+        if found == 0 & connection.savepointTransaction do out sqTransaction(address, 2) end
+        sqSavepointsClear(connection, found)
+    else
+        var frame = native_read_i64(connection.savepoints.data, found * 8) as SqSavepoint
+        buffer_free(connection.image); connection.image = sqCopyBuffer(frame.image)
+        connection.dirty = frame.dirty
+        sqSavepointsClear(connection, found + 1)
+    end
+    out Result.Success(true)
+end.
+
+func sqOpen(path: string, options: SqliteOptions, memory: bool) -> Result of (SqliteDatabase, SqliteError):
+    var context = sqContext()
+    # SQLite's string/blob representation has an external signed 32-bit length
+    # ceiling (SQLITE_MAX_LENGTH). The smaller default is explicit RAM policy.
+    if options.maximumFileBytes <= 0 || options.maximumFileBytes > 9223372036854775807 / 2 || options.maximumParameters < 0 || options.maximumSqlDepth <= 0 || options.maximumValueBytes < 0 || options.maximumValueBytes > 2147483647 || options.pageSize < 512 || options.pageSize > 65536 || (options.pageSize and (options.pageSize - 1)) != 0 do
+        out Result.Failure(SqliteError(code: 21, offset: 0, message: "invalid SQLite file budget or page size"))
+    end
+    var file = SqIo(fd: -1, path: 0 as string, readOnly: options.readOnly)
+    var image = buffer_new(64)
+    if !memory do
+        file = sqIoOpen(context, path, options.readOnly)
+        if context.code == 0 do sqRecover(context, file, options.maximumFileBytes) end
+        if context.code == 0 do buffer_free(image); image = sqReadFd(context, file.fd, options.maximumFileBytes) end
+    end
+    var model = sqModelRead(context, image)
+    if image.len == 0 & context.code == 0 do
+        model.pageSize = options.pageSize
+        # Keep a zero-byte original persistent image until first commit. Its
+        # journal must restore zero bytes if that first commit is interrupted.
+        if memory do buffer_free(image); image = sqModelWrite(context, model) end
+    end
+    sqModelFree(model)
+    if image.len > options.maximumFileBytes do sqFail(context, 18, 0, "configured SQLite file-memory budget exceeded") end
+    if context.code != 0 do sqIoClose(file); buffer_free(image); out Result.Failure(sqError(context)) end
+    let address = (alloc(192) as ptr) as int
+    if address == 0 do panic("sqlite: connection allocation failed") end
+    var connection = address as SqConnection
+    connection.file = file; connection.image = image; connection.snapshot = buffer_new(64)
+    connection.maximumBytes = options.maximumFileBytes; connection.transaction = false
+    connection.poisoned = false; connection.statements = 0; connection.changes = 0; connection.lastRowid = 0; connection.dirty = false
+    connection.newPageSize = options.pageSize
+    connection.maximumParameters = options.maximumParameters; connection.maximumSqlDepth = options.maximumSqlDepth
+    connection.savepoints = buffer_new(64); connection.savepointTransaction = false
+    connection.maximumValueBytes = options.maximumValueBytes
+    out Result.Success(SqliteDatabase(storage: address))
+end.
+
+entity SqliteNamespace:
+    method options() -> SqliteOptions:
+        out SqliteOptions(readOnly: false, maximumFileBytes: 67108864, pageSize: 4096, maximumParameters: 4096, maximumSqlDepth: 128, maximumValueBytes: 67108864)
+    end
+    method memory() -> Result of (SqliteDatabase, SqliteError):
+        out sqOpen("", this.options(), true)
+    end
+    method memoryWith(options: SqliteOptions) -> Result of (SqliteDatabase, SqliteError):
+        out sqOpen("", options, true)
+    end
+    method open(path: string) -> Result of (SqliteDatabase, SqliteError):
+        out sqOpen(path, this.options(), false)
+    end
+    method openWith(path: string, options: SqliteOptions) -> Result of (SqliteDatabase, SqliteError):
+        out sqOpen(path, options, false)
+    end
+end.
+
+var sqlite: SqliteNamespace
+export sqlite, SqliteNamespace, SqliteOptions, SqliteDatabase, SqliteStatement
+export SqliteRows, SqliteRunResult, SqliteError

@@ -1,275 +1,367 @@
 ##
- * vir/auth/oauth2.vri — OAuth 2.0 Client
- * =========================================
- * Inspired by Python: requests-oauthlib, authlib
- * Inspired by Rust: oauth2 crate
- * Inspired by RFC 6749, RFC 7636 (PKCE)
+ * vir/auth/oauth2.vri — Fail-Closed OAuth 2.0 & RFC 7636 PKCE Helpers
+ * =====================================================================
+ * Security tier: sensitive / experimental.
  *
- * OAuth 2.0 flows: Authorization Code (with PKCE),
- * Client Credentials, Resource Owner Password, Refresh Token.
+ * Security invariants:
+ *   - PKCE verifiers draw 256 bits (32 bytes -> 43-char Base64URL) directly
+ *     from `crypto.rng.fillBytes` and propagate entropy failure via
+ *     `Result.Failure` (zero silent continuation on RNG error).
+ *   - Raw entropy and SHA-256 digest scratch buffers are zeroized via
+ *     `crypto.subtle.zeroizeBytes`.
+ *   - RFC 7636 S256 challenge = BASE64URL-NOPAD(SHA256(verifier)), with
+ *     strict verifier length ([43, 128]) and unreserved-charset validation.
+ *   - Every client-controlled query/form value (`client_id`, `redirect_uri`,
+ *     `scope`, `state`, `code`, `client_secret`, `code_verifier`,
+ *     `refresh_token`, `code_challenge`, `code_challenge_method`) is
+ *     percent-encoded via RFC 3986 `encode.url_encode`, neutralizing `&`, `=`,
+ *     `%`, `#`, whitespace, and CRLF parameter/header injection.
+ *   - `oauth2_bearer_header` fails closed on empty tokens or CR/LF/whitespace.
  ##
 
 include types
-include result
-import Result, Success, Failure from result
-include option
-import Option, Some, None from option
-include string
-import String, str_new, str_byte_len, str_ptr, str_concat from string
-include vec
-import Vec, vec_new, vec_push, vec_len, vec_get from vec
-include json
-import json, JsonValue from json
-include http
-include encode
-import base64_url_encode from encode
-include crypto
-import crypto_random_bytes, sha256_hash, sha256_hex from crypto
+import alloc, free from alloc
+import Result, Success, Failure, isFailure from result
+import StringBuilder, sb_new, sb_append, sb_append_byte, sb_build, sb_free from builder
+import base64_url_encode, url_encode from encode
+import fillBytes from crypto.rng
+import sha256_digest_ptr from crypto.hash
+import zeroizeBytes from crypto.subtle
 
-# ═══════════════════════════════════════════════════════
-# OAuth2 Flow Types
-# ═══════════════════════════════════════════════════════
+const oauth2GrantAuthorizationCode: int = 0
+const oauth2GrantClientCredentials: int = 1
+const oauth2GrantRefreshToken: int = 2
+const pkceEntropyBytes: int = 32
+const pkceMinVerifierLen: int = 43
+const pkceMaxVerifierLen: int = 128
 
-enum OAuth2GrantType:
-    AuthorizationCode   = 0
-    ClientCredentials   = 1
-    ResourceOwnerPassword = 2
-    RefreshToken        = 3
+func _oaCstrLen(addr: int) -> int:
+    if addr == 0 do out 0 end
+    var n = 0
+    when native_read_u8(addr, n) != 0 loop
+        n = n + 1
+    end
+    out n
 end.
 
-# ═══════════════════════════════════════════════════════
-# Entities
-# ═══════════════════════════════════════════════════════
+func _oaAppendAddr(ref sb: StringBuilder, addr: int):
+    let n = _oaCstrLen(addr)
+    var i = 0
+    when i < n loop
+        sb_append_byte(sb, native_read_u8(addr, i))
+        i = i + 1
+    end
+end.
+
+func _oaHasControlChars(addr: int) -> bool:
+    let n = _oaCstrLen(addr)
+    var i = 0
+    when i < n loop
+        let ch = native_read_u8(addr, i)
+        if ch < 0x20 || ch == 0x7F do
+            out true
+        end
+        i = i + 1
+    end
+    out false
+end.
+
+func _oaIsPkceChar(ch: int) -> bool:
+    if ch >= 65 & ch <= 90 do out true end
+    if ch >= 97 & ch <= 122 do out true end
+    if ch >= 48 & ch <= 57 do out true end
+    if ch == 45 || ch == 46 || ch == 95 || ch == 126 do out true end
+    out false
+end.
+
+func _oaIsValidVerifierAddr(addr: int) -> bool:
+    let n = _oaCstrLen(addr)
+    if n < pkceMinVerifierLen || n > pkceMaxVerifierLen do
+        out false
+    end
+    var i = 0
+    when i < n loop
+        if !_oaIsPkceChar(native_read_u8(addr, i)) do
+            out false
+        end
+        i = i + 1
+    end
+    out true
+end.
+
+func _oaUrlEncodeAddr(addr: int) -> string:
+    var sb = sb_new()
+    _oaAppendAddr(sb, addr)
+    let copy = sb_build(sb)
+    sb_free(sb)
+    out url_encode(copy)
+end.
 
 entity OAuth2Config:
-    client_id:       string,
-        client_secret:   Option of (string),
-        auth_url:        string,
-        token_url:       string,
-        redirect_uri:    Option of (string),
-        scopes:          Vec of (string)
+    client_id: string,
+    client_secret: string,
+    auth_url: string,
+    token_url: string,
+    redirect_uri: string,
+    scopes: string
 end.
+
 entity OAuth2Token:
-    access_token:  string,
-        token_type:    string,
-        expires_in:    int;            # seconds
-    refresh_token: Option of (string),
-        scope:         Option of (string)
+    access_token: string,
+    token_type: string,
+    expires_in: int,
+    refresh_token: string,
+    scope: string
 end.
+
 entity PkceChallenge:
-    verifier:  string;    # random 43-128 char string
-    challenge: string;    # S256 hash of verifier
-    method:    string;    # "S256"
+    verifier: string,
+    challenge: string,
+    challenge_method: string
 end.
 
-# ═══════════════════════════════════════════════════════
-# Config Builder
-# ═══════════════════════════════════════════════════════
-
-func oauth2_config:
-    in  client_id: string
-        auth_url: string
-        token_url: string
-    out OAuth2Config (
-        client_id = client_id,
-        client_secret = None,
-        auth_url = auth_url,
-        token_url = token_url,
-        redirect_uri = None,
-        scopes = vec_new of (string)()
+func oauth2_config(clientId: string, authUrl: string, tokenUrl: string) -> OAuth2Config:
+    out OAuth2Config(
+        client_id: clientId,
+        client_secret: "",
+        auth_url: authUrl,
+        token_url: tokenUrl,
+        redirect_uri: "",
+        scopes: ""
     )
 end.
-func oauth2_set_secret(cfg: OAuth2Config, secret: string):
-    cfg.client_secret = Some(secret)
-end.
-func oauth2_set_redirect(cfg: OAuth2Config, uri: string):
-    cfg.redirect_uri = Some(uri)
-end.
-func oauth2_add_scope(cfg: OAuth2Config, scope: string):
-    vec_push of (string)(&cfg.scopes, scope)
-end.
-# ═══════════════════════════════════════════════════════
-# PKCE (RFC 7636) — Proof Key for Code Exchange
-# ═══════════════════════════════════════════════════════
 
-func oauth2_pkce_generate:
-    # Generate a random 32-byte verifier (43 chars base64url)
-    var random_bytes: [int; 32]
-    crypto_random_bytes(&random_bytes, 32)
-    verifier = base64_url_encode(&random_bytes, 32)
-
-    # S256: challenge = BASE64URL(SHA256(verifier))
-    hash = sha256_hash(str_ptr(verifier), str_byte_len(verifier))
-    challenge = base64_url_encode(&hash, 32)
-
-    out PkceChallenge (
-        verifier = verifier,
-        challenge = challenge,
-        method = str_new("S256")
-    )
+func oauth2_set_secret(ref cfg: OAuth2Config, secret: string):
+    cfg.client_secret = secret
 end.
+
+func oauth2_set_redirect(ref cfg: OAuth2Config, uri: string):
+    cfg.redirect_uri = uri
+end.
+
+func oauth2_add_scope(ref cfg: OAuth2Config, scope: string):
+    let
+        curAddr = (cfg.scopes as ptr) as int
+        newAddr = (scope as ptr) as int
+        newLen = _oaCstrLen(newAddr)
+    if newLen == 0 do out end
+    var sb = sb_new()
+    if _oaCstrLen(curAddr) > 0 do
+        _oaAppendAddr(sb, curAddr)
+        sb_append_byte(sb, 0x20)
+    end
+    _oaAppendAddr(sb, newAddr)
+    cfg.scopes = sb_build(sb)
+    sb_free(sb)
+end.
+
 # ═══════════════════════════════════════════════════════
-# Authorization URL (step 1 of auth code flow)
+# PKCE (RFC 7636) — S256 Challenge & CSPRNG Verifier
 # ═══════════════════════════════════════════════════════
 
-## Build the authorization URL for the user to visit.
-func oauth2_auth_url:
-    in  cfg: OAuth2Config
-        state: string
-        pkce: Option of (PkceChallenge)
-    url = str_concat(cfg.auth_url, str_new("?response_type=code"))
-    url = str_concat(url, str_concat(str_new("&client_id="), cfg.client_id))
+func oauth2_pkce_from_verifier(verifier: string) -> Result of (PkceChallenge, string):
+    let
+        vAddr = (verifier as ptr) as int
+        vLen = _oaCstrLen(vAddr)
+    if !_oaIsValidVerifierAddr(vAddr) do
+        out Failure("oauth2: invalid RFC 7636 PKCE code_verifier")
+    end
+    let digest = sha256_digest_ptr(vAddr as ptr, vLen)
+    let challenge = base64_url_encode(digest, 32)
+    zeroizeBytes(digest, 32)
+    free(digest)
+    var sb = sb_new()
+    _oaAppendAddr(sb, vAddr)
+    let ownedVerifier = sb_build(sb)
+    sb_free(sb)
+    out Success(PkceChallenge(
+        verifier: ownedVerifier,
+        challenge: challenge,
+        challenge_method: "S256"
+    ))
+end.
 
-    if is_some(cfg.redirect_uri) do
-        url = str_concat(url, str_concat(str_new("&redirect_uri="), unwrap(cfg.redirect_uri)))
+func oauth2_pkce_generate() -> Result of (PkceChallenge, string):
+    let raw = alloc(pkceEntropyBytes)
+    if raw == null do
+        out Failure("oauth2: failed to allocate PKCE entropy buffer")
+    end
+    let res = fillBytes(raw, pkceEntropyBytes)
+    if isFailure(res) do
+        zeroizeBytes(raw, pkceEntropyBytes)
+        free(raw)
+        out Failure("oauth2: RNG entropy failure during PKCE generation")
+    end
+    let verifier = base64_url_encode(raw, pkceEntropyBytes)
+    zeroizeBytes(raw, pkceEntropyBytes)
+    free(raw)
+    out oauth2_pkce_from_verifier(verifier)
+end.
+
+# ═══════════════════════════════════════════════════════
+# Authorization URL & Form Body Builders (RFC 3986 encoded)
+# ═══════════════════════════════════════════════════════
+
+func oauth2_auth_url(cfg: &OAuth2Config, state: string, pkce: &PkceChallenge, usePkce: bool) -> Result of (string, string):
+    let
+        authAddr = (cfg.auth_url as ptr) as int
+        clientAddr = (cfg.client_id as ptr) as int
+        redirectAddr = (cfg.redirect_uri as ptr) as int
+        scopesAddr = (cfg.scopes as ptr) as int
+        stateAddr = (state as ptr) as int
+    if _oaCstrLen(authAddr) == 0 || _oaHasControlChars(authAddr) do
+        out Failure("oauth2: invalid authorization URL")
+    end
+    if _oaCstrLen(clientAddr) == 0 do
+        out Failure("oauth2: client_id required")
+    end
+    if _oaCstrLen(stateAddr) == 0 do
+        out Failure("oauth2: non-empty CSRF state required")
     end
 
-    # Scopes
-    if vec_len of (string)(cfg.scopes) > 0 do
-        scope_str = str_new("")
-        i = 0
-        when i < vec_len of (string)(cfg.scopes) loop
-            if i > 0 do scope_str = str_concat(scope_str, str_new(" ")) end
-            scope_str = str_concat(scope_str, vec_get of (string)(cfg.scopes, i))
-            i = i + 1
+    var sb = sb_new()
+    _oaAppendAddr(sb, authAddr)
+    sb_append(sb, "?response_type=code&client_id=")
+    sb_append(sb, _oaUrlEncodeAddr(clientAddr))
+
+    if _oaCstrLen(redirectAddr) > 0 do
+        sb_append(sb, "&redirect_uri=")
+        sb_append(sb, _oaUrlEncodeAddr(redirectAddr))
+    end
+    if _oaCstrLen(scopesAddr) > 0 do
+        sb_append(sb, "&scope=")
+        sb_append(sb, _oaUrlEncodeAddr(scopesAddr))
+    end
+    sb_append(sb, "&state=")
+    sb_append(sb, _oaUrlEncodeAddr(stateAddr))
+
+    if usePkce do
+        let
+            chAddr = (pkce.challenge as ptr) as int
+            methAddr = (pkce.challenge_method as ptr) as int
+        if _oaCstrLen(chAddr) == 0 || _oaCstrLen(methAddr) == 0 do
+            sb_free(sb)
+            out Failure("oauth2: PKCE challenge and method required")
         end
-        url = str_concat(url, str_concat(str_new("&scope="), scope_str))
+        sb_append(sb, "&code_challenge=")
+        sb_append(sb, _oaUrlEncodeAddr(chAddr))
+        sb_append(sb, "&code_challenge_method=")
+        sb_append(sb, _oaUrlEncodeAddr(methAddr))
     end
 
-    url = str_concat(url, str_concat(str_new("&state="), state))
-
-    # PKCE
-    if is_some(pkce) do
-        p = unwrap(pkce)
-        url = str_concat(url, str_concat(str_new("&code_challenge="), p.challenge))
-        url = str_concat(url, str_concat(str_new("&code_challenge_method="), p.method))
-    end
-
-    out url
+    let url = sb_build(sb)
+    sb_free(sb)
+    out Success(url)
 end.
-# ═══════════════════════════════════════════════════════
-# Token Exchange
-# ═══════════════════════════════════════════════════════
 
-## Exchange authorization code for tokens (step 2).
-func oauth2_exchange_code:
-    in  cfg: OAuth2Config
-        code: string
-        pkce_verifier: Option of (string)
-    body = str_concat(str_new("grant_type=authorization_code&code="), code)
-    body = str_concat(body, str_concat(str_new("&client_id="), cfg.client_id))
-
-    if is_some(cfg.client_secret) do
-        body = str_concat(body, str_concat(str_new("&client_secret="), unwrap(cfg.client_secret)))
+func oauth2_build_code_exchange_body(cfg: &OAuth2Config, code: string, pkceVerifier: string) -> Result of (string, string):
+    let
+        codeAddr = (code as ptr) as int
+        clientAddr = (cfg.client_id as ptr) as int
+        secretAddr = (cfg.client_secret as ptr) as int
+        redirectAddr = (cfg.redirect_uri as ptr) as int
+        verifierAddr = (pkceVerifier as ptr) as int
+    if _oaCstrLen(codeAddr) == 0 || _oaCstrLen(clientAddr) == 0 do
+        out Failure("oauth2: authorization code and client_id required")
     end
-    if is_some(cfg.redirect_uri) do
-        body = str_concat(body, str_concat(str_new("&redirect_uri="), unwrap(cfg.redirect_uri)))
+    var sb = sb_new()
+    sb_append(sb, "grant_type=authorization_code&code=")
+    sb_append(sb, _oaUrlEncodeAddr(codeAddr))
+    sb_append(sb, "&client_id=")
+    sb_append(sb, _oaUrlEncodeAddr(clientAddr))
+    if _oaCstrLen(secretAddr) > 0 do
+        sb_append(sb, "&client_secret=")
+        sb_append(sb, _oaUrlEncodeAddr(secretAddr))
     end
-    if is_some(pkce_verifier) do
-        body = str_concat(body, str_concat(str_new("&code_verifier="), unwrap(pkce_verifier)))
+    if _oaCstrLen(redirectAddr) > 0 do
+        sb_append(sb, "&redirect_uri=")
+        sb_append(sb, _oaUrlEncodeAddr(redirectAddr))
     end
-
-    out _oauth2_token_request(cfg.token_url, body)
-end.
-## Client Credentials flow (machine-to-machine).
-func oauth2_client_credentials(cfg: OAuth2Config):
-    if is_none(cfg.client_secret) do
-        out Failure(str_new("OAuth2: client_secret required for client_credentials"))
-    end
-    body = str_concat(str_new("grant_type=client_credentials&client_id="), cfg.client_id)
-    body = str_concat(body, str_concat(str_new("&client_secret="), unwrap(cfg.client_secret)))
-
-    if vec_len of (string)(cfg.scopes) > 0 do
-        scope_str = str_new("")
-        i = 0
-        when i < vec_len of (string)(cfg.scopes) loop
-            if i > 0 do scope_str = str_concat(scope_str, str_new(" ")) end
-            scope_str = str_concat(scope_str, vec_get of (string)(cfg.scopes, i))
-            i = i + 1
+    if _oaCstrLen(verifierAddr) > 0 do
+        if !_oaIsValidVerifierAddr(verifierAddr) do
+            sb_free(sb)
+            out Failure("oauth2: invalid PKCE code_verifier")
         end
-        body = str_concat(body, str_concat(str_new("&scope="), scope_str))
+        sb_append(sb, "&code_verifier=")
+        sb_append(sb, _oaUrlEncodeAddr(verifierAddr))
     end
-
-    out _oauth2_token_request(cfg.token_url, body)
+    let body = sb_build(sb)
+    sb_free(sb)
+    out Success(body)
 end.
-## Refresh token flow.
-func oauth2_refresh(cfg: OAuth2Config, refresh_token: string):
-    body = str_concat(str_new("grant_type=refresh_token&refresh_token="), refresh_token)
-    body = str_concat(body, str_concat(str_new("&client_id="), cfg.client_id))
-    if is_some(cfg.client_secret) do
-        body = str_concat(body, str_concat(str_new("&client_secret="), unwrap(cfg.client_secret)))
+
+func oauth2_build_client_credentials_body(cfg: &OAuth2Config) -> Result of (string, string):
+    let
+        clientAddr = (cfg.client_id as ptr) as int
+        secretAddr = (cfg.client_secret as ptr) as int
+        scopesAddr = (cfg.scopes as ptr) as int
+    if _oaCstrLen(clientAddr) == 0 || _oaCstrLen(secretAddr) == 0 do
+        out Failure("oauth2: client_id and client_secret required for client_credentials")
     end
-    out _oauth2_token_request(cfg.token_url, body)
-end.
-# ═══════════════════════════════════════════════════════
-# Internal token request
-# ═══════════════════════════════════════════════════════
-
-func _oauth2_token_request(token_url: string, body: string):
-    case http.post(token_url, body, str_new("application/x-www-form-urlencoded"))
-        Success(resp):
-            if http.status(resp) != 200 do
-                out Failure(str_new("OAuth2: token request failed"))
-            end
-            json_r = json.read(resp.body)
-            if isFailure(json_r) do
-                out Failure(str_new("OAuth2: invalid JSON response"))
-            end
-            doc = unwrap_ok(json_r)
-
-            let opt_access = json.get(doc, "access_token")
-            var access = ""
-            case opt_access
-                Some(v):
-                    case json.as_string(v)
-                        Some(s): access = s
-                        None: access = ""
-                    end
-                None: access = ""
-            end
-            let opt_ttype = json.get(doc, "token_type")
-            var ttype = ""
-            case opt_ttype
-                Some(v):
-                    case json.as_string(v)
-                        Some(s): ttype = s
-                        None: ttype = ""
-                    end
-                None: ttype = ""
-            end
-            let opt_expires = json.get(doc, "expires_in")
-            var expires = 0
-            case opt_expires
-                Some(v):
-                    case json.as_int(v)
-                        Some(n): expires = n
-                        None: expires = 0
-                    end
-                None: expires = 0
-            end
-
-            refresh = None
-            let refresh_node = json.get(doc, "refresh_token")
-            case refresh_node
-                Some(v): refresh = json.as_string(v)
-                None: refresh = None
-            end
-
-            out Success(OAuth2Token (
-                access_token = access,
-                token_type = ttype,
-                expires_in = float_to_int(expires),
-                refresh_token = refresh,
-                scope = None
-            ))
-        Failure(_):
-            out Failure(str_new("OAuth2: token request failed"))
+    var sb = sb_new()
+    sb_append(sb, "grant_type=client_credentials&client_id=")
+    sb_append(sb, _oaUrlEncodeAddr(clientAddr))
+    sb_append(sb, "&client_secret=")
+    sb_append(sb, _oaUrlEncodeAddr(secretAddr))
+    if _oaCstrLen(scopesAddr) > 0 do
+        sb_append(sb, "&scope=")
+        sb_append(sb, _oaUrlEncodeAddr(scopesAddr))
     end
+    let body = sb_build(sb)
+    sb_free(sb)
+    out Success(body)
 end.
-# ═══════════════════════════════════════════════════════
-# Helper: Add Bearer token to request
-# ═══════════════════════════════════════════════════════
 
-func oauth2_bearer_header(token: OAuth2Token):
-    out str_concat(str_new("Bearer "), token.access_token)
+func oauth2_build_refresh_body(cfg: &OAuth2Config, refreshToken: string) -> Result of (string, string):
+    let
+        refreshAddr = (refreshToken as ptr) as int
+        clientAddr = (cfg.client_id as ptr) as int
+        secretAddr = (cfg.client_secret as ptr) as int
+    if _oaCstrLen(refreshAddr) == 0 || _oaCstrLen(clientAddr) == 0 do
+        out Failure("oauth2: refresh_token and client_id required")
+    end
+    var sb = sb_new()
+    sb_append(sb, "grant_type=refresh_token&refresh_token=")
+    sb_append(sb, _oaUrlEncodeAddr(refreshAddr))
+    sb_append(sb, "&client_id=")
+    sb_append(sb, _oaUrlEncodeAddr(clientAddr))
+    if _oaCstrLen(secretAddr) > 0 do
+        sb_append(sb, "&client_secret=")
+        sb_append(sb, _oaUrlEncodeAddr(secretAddr))
+    end
+    let body = sb_build(sb)
+    sb_free(sb)
+    out Success(body)
 end.
+
+func oauth2_bearer_header(token: &OAuth2Token) -> Result of (string, string):
+    let
+        tokAddr = (token.access_token as ptr) as int
+        n = _oaCstrLen(tokAddr)
+    if n == 0 do
+        out Failure("oauth2: empty access_token")
+    end
+    var i = 0
+    when i < n loop
+        let ch = native_read_u8(tokAddr, i)
+        if ch <= 0x20 || ch >= 0x7F do
+            out Failure("oauth2: illegal control/whitespace character in access_token")
+        end
+        i = i + 1
+    end
+    var sb = sb_new()
+    sb_append(sb, "Bearer ")
+    _oaAppendAddr(sb, tokAddr)
+    let hdr = sb_build(sb)
+    sb_free(sb)
+    out Success(hdr)
+end.
+
+export oauth2GrantAuthorizationCode, oauth2GrantClientCredentials, oauth2GrantRefreshToken
+export pkceEntropyBytes, pkceMinVerifierLen, pkceMaxVerifierLen
+export OAuth2Config, OAuth2Token, PkceChallenge
+export oauth2_config, oauth2_set_secret, oauth2_set_redirect, oauth2_add_scope
+export oauth2_pkce_from_verifier, oauth2_pkce_generate
+export oauth2_auth_url, oauth2_build_code_exchange_body
+export oauth2_build_client_credentials_body, oauth2_build_refresh_body
+export oauth2_bearer_header

@@ -10,15 +10,34 @@ include rt_string_rt
 include symbol_table
 include scope_tree
 include rt_alloc
-import g_active_source_manager, sm_file_from_line, sm_get_file_path, sm_get_span from source_manager
+import g_active_source_manager, sm_file_from_line, sm_get_file_path, sm_get_span, SourceSpan from source_manager
+
+entity ImportModuleIdentity:
+    path:        int,
+    module_name: i64
+end.
+
+entity ImportIncludeEdge:
+    parent_path:   int,
+    included_path: int
+end.
+
+entity ImportVisibilityBinding:
+    local_name:    i64,
+    provider_path: int,
+    importer_path: int
+end.
 
 const PASS3_GLOBAL_BUCKETS: int = 4096
 const PASS3_GLOBAL_BUCKET_MASK: int = 4095
 var g_pass3_global_heads: i64 = 0
 var g_pass3_global_next: i64 = 0
+var g_pass3_suffix_heads: i64 = 0
+var g_pass3_suffix_next: i64 = 0
 var g_pass3_global_indexed_count: i64 = 0
 var g_pass3_import_aliases: i64 = 0
 var g_pass3_import_targets: i64 = 0
+var g_pass3_default_depth: int = 0
 var g_import_visibility_modules: i64 = 0
 var g_import_visibility_bindings: i64 = 0
 var g_import_visibility_include_edges: i64 = 0
@@ -33,7 +52,164 @@ var g_consumer_deps_files: i64 = 0
 var g_consumer_deps_modules: i64 = 0
 var g_consumer_deps_kinds: i64 = 0
 var g_consumer_deps_lines: i64 = 0
+var g_imported_modules: i64 = 0
+var g_provider_key_keys: i64 = 0
+var g_provider_key_mods: i64 = 0
+var g_sel_imp_importers: i64 = 0
+var g_sel_imp_locals: i64 = 0
+var g_sel_imp_targets: i64 = 0
+var g_inc_mod_consumers: i64 = 0
+var g_inc_mod_targets: i64 = 0
+# VIRC-ISS-0147: hash indexes over the linear tables above. Each holds
+# NAMES_IDX_BUCKETS slots; a slot is 0 or a vec of row indices in insertion
+# order, so bucket iteration preserves the original first-match semantics.
+const NAMES_IDX_BUCKETS: int = 1024
+const NAMES_PAIR_BUCKETS: int = 4096
+var g_inc_idx: i64 = 0
+var g_inc_target_idx: i64 = 0
+var g_inc_pair_idx: i64 = 0
+var g_sel_idx: i64 = 0
+var g_consumer_deps_idx: i64 = 0
+var g_import_vis_pub_idx: i64 = 0
+var g_import_vis_id_idx: i64 = 0
 var g_pass3_cur_module: string = ""
+
+func names_hash_str(key: &string) -> int:
+    let s = key as int
+    let n = fat_str_len(s)
+    var h = 5381
+    var i = 0
+    when i < n loop
+        h = ((h * 33) + fat_str_byte_at(s, i)) and 1073741823
+        i = i + 1
+    end
+    out h and (NAMES_IDX_BUCKETS - 1)
+end.
+
+func names_hash_pair(a: &string, b: &string) -> int:
+    let sa = a as int
+    let na = fat_str_len(sa)
+    var h = 5381
+    var i = 0
+    when i < na loop
+        h = ((h * 33) + fat_str_byte_at(sa, i)) and 1073741823
+        i = i + 1
+    end
+    h = ((h * 33) + 1) and 1073741823
+    let sb = b as int
+    let nb = fat_str_len(sb)
+    i = 0
+    when i < nb loop
+        h = ((h * 33) + fat_str_byte_at(sb, i)) and 1073741823
+        i = i + 1
+    end
+    out h and (NAMES_PAIR_BUCKETS - 1)
+end.
+
+func names_hash_pair_prefix(a: &string, full_b: i64, b_prefix_len: int) -> int:
+    let sa = a as int
+    let na = fat_str_len(sa)
+    var h = 5381
+    var i = 0
+    when i < na loop
+        h = ((h * 33) + fat_str_byte_at(sa, i)) and 1073741823
+        i = i + 1
+    end
+    h = ((h * 33) + 1) and 1073741823
+    i = 0
+    if fat_str_is_header(full_b) == 1 do
+        let bdata = fat_str_data(full_b)
+        when i < b_prefix_len loop
+            h = ((h * 33) + native_read_u8(bdata, i)) and 1073741823
+            i = i + 1
+        end
+    else
+        when i < b_prefix_len loop
+            h = ((h * 33) + fat_str_byte_at(full_b, i)) and 1073741823
+            i = i + 1
+        end
+    end
+    out h and (NAMES_PAIR_BUCKETS - 1)
+end.
+
+func names_fat_eq_prefix(a: &string, full_b: i64, b_prefix_len: int) -> int:
+    let sa = a as int
+    if fat_str_len(sa) != b_prefix_len do out 0 end
+    var i = 0
+    if fat_str_is_header(sa) == 1 & fat_str_is_header(full_b) == 1 do
+        let adata = fat_str_data(sa)
+        let bdata = fat_str_data(full_b)
+        when i < b_prefix_len loop
+            if native_read_u8(adata, i) != native_read_u8(bdata, i) do out 0 end
+            i = i + 1
+        end
+        out 1
+    end
+    when i < b_prefix_len loop
+        if fat_str_byte_at(sa, i) != fat_str_byte_at(full_b, i) do out 0 end
+        i = i + 1
+    end
+    out 1
+end.
+
+func names_hash_cstr(cstr: int) -> int:
+    if cstr == 0 do out 0 end
+    var h = 5381
+    var i = 0
+    var b = native_read_u8(cstr, 0)
+    when b != 0 loop
+        h = ((h * 33) + b) and 1073741823
+        i = i + 1
+        b = native_read_u8(cstr, i)
+    end
+    out h and (NAMES_IDX_BUCKETS - 1)
+end.
+
+func names_pair_idx_new() -> i64:
+    var b = vec_new_cap_rt(NAMES_PAIR_BUCKETS)
+    var i = 0
+    when i < NAMES_PAIR_BUCKETS loop
+        b = vec_push_rt(b, 0)
+        i = i + 1
+    end
+    out b
+end.
+
+func names_pair_idx_add(idx: i64, a: &string, b: &string, row: int):
+    let h = names_hash_pair(a, b)
+    var bucket = vec_get_rt(idx, h)
+    if bucket == 0 do bucket = vec_new_rt() end
+    bucket = vec_push_rt(bucket, row)
+    vec_set_rt(idx, h, bucket)
+end.
+
+func names_pair_idx_bucket(idx: i64, a: &string, b: &string) -> i64:
+    if idx == 0 do out 0 end
+    out vec_get_rt(idx, names_hash_pair(a, b))
+end.
+
+func names_idx_new() -> i64:
+    var b = vec_new_rt()
+    var i = 0
+    when i < NAMES_IDX_BUCKETS loop
+        b = vec_push_rt(b, 0)
+        i = i + 1
+    end
+    out b
+end.
+
+func names_idx_add(idx: i64, key: &string, row: int):
+    let h = names_hash_str(key)
+    var bucket = vec_get_rt(idx, h)
+    if bucket == 0 do bucket = vec_new_rt() end
+    bucket = vec_push_rt(bucket, row)
+    vec_set_rt(idx, h, bucket)
+end.
+
+func names_idx_bucket(idx: i64, key: &string) -> i64:
+    if idx == 0 do out 0 end
+    out vec_get_rt(idx, names_hash_str(key))
+end.
 
 func module_alias_reset():
     g_module_aliases_from = vec_new_rt()
@@ -44,10 +220,297 @@ func module_alias_reset():
     g_consumer_deps_modules = vec_new_rt()
     g_consumer_deps_kinds = vec_new_rt()
     g_consumer_deps_lines = vec_new_rt()
+    g_imported_modules = vec_new_rt()
+    g_provider_key_keys = vec_new_rt()
+    g_provider_key_mods = vec_new_rt()
+    g_sel_imp_importers = vec_new_rt()
+    g_sel_imp_locals = vec_new_rt()
+    g_sel_imp_targets = vec_new_rt()
+    g_inc_mod_consumers = vec_new_rt()
+    g_inc_mod_targets = vec_new_rt()
+    g_inc_idx = names_idx_new()
+    g_inc_target_idx = names_idx_new()
+    g_inc_pair_idx = names_pair_idx_new()
+    g_sel_idx = names_idx_new()
+    g_consumer_deps_idx = names_idx_new()
+end.
+
+func is_isolated_module(name: &string) -> int:
+    let s = name as int
+    if s == 0 do out 0 end
+    let slen = fat_str_len(s)
+    if slen == 0 do out 0 end
+    if slen == 4 & fat_str_byte_at(s, 0) == 114 & fat_str_byte_at(s, 1) == 111 & fat_str_byte_at(s, 2) == 111 & fat_str_byte_at(s, 3) == 116 do
+        out 0
+    end
+    out 1
+end.
+
+func normalize_module_scope(name: &string) -> string:
+    if is_isolated_module(name) == 0 do
+        out fat_str_new("root")
+    end
+    out name as string
+end.
+
+func module_mark_imported(mod_name: &string):
+    if fat_str_len(mod_name) == 0 do out end
+    if g_imported_modules == 0 do
+        g_imported_modules = vec_new_rt()
+    end
+    var i = 0
+    let n = vec_len_rt(g_imported_modules)
+    when i < n loop
+        let m = vec_get_rt(g_imported_modules, i) as string
+        if fat_str_eq(m, mod_name) == 1 do out end
+        i = i + 1
+    end
+    g_imported_modules = vec_push_rt(g_imported_modules, mod_name as i64)
+end.
+
+func module_is_imported(mod_name: &string) -> int:
+    if g_imported_modules == 0 || fat_str_len(mod_name) == 0 do out 0 end
+    var i = 0
+    let n = vec_len_rt(g_imported_modules)
+    when i < n loop
+        let m = vec_get_rt(g_imported_modules, i) as string
+        if fat_str_eq(m, mod_name) == 1 do out 1 end
+        i = i + 1
+    end
+    out 0
+end.
+
+func module_provider_mod_register(key: &string, mod_name: &string):
+    if fat_str_len(key) == 0 || fat_str_len(mod_name) == 0 do out end
+    if g_provider_key_keys == 0 do
+        g_provider_key_keys = vec_new_rt()
+        g_provider_key_mods = vec_new_rt()
+    end
+    var i = 0
+    let n = vec_len_rt(g_provider_key_keys)
+    when i < n loop
+        let k = vec_get_rt(g_provider_key_keys, i) as string
+        if fat_str_eq(k, key) == 1 do
+            vec_set_rt(g_provider_key_mods, i, mod_name as i64)
+            out
+        end
+        i = i + 1
+    end
+    g_provider_key_keys = vec_push_rt(g_provider_key_keys, key as i64)
+    g_provider_key_mods = vec_push_rt(g_provider_key_mods, mod_name as i64)
+end.
+
+func module_provider_mod_lookup(key: &string) -> string:
+    if g_provider_key_keys == 0 || fat_str_len(key) == 0 do out fat_str_new("") end
+    var i = 0
+    let n = vec_len_rt(g_provider_key_keys)
+    when i < n loop
+        let k = vec_get_rt(g_provider_key_keys, i) as string
+        if fat_str_eq(k, key) == 1 do
+            out vec_get_rt(g_provider_key_mods, i) as string
+        end
+        i = i + 1
+    end
+    out fat_str_new("")
+end.
+
+func selective_import_register(importer_mod: &string, local_name: &string, target_mod: &string, target_name: &string):
+    if fat_str_len(local_name) == 0 || fat_str_len(target_name) == 0 do out end
+    let imp_scope = normalize_module_scope(importer_mod as string)
+    var target_qual = target_name as string
+    if is_isolated_module(target_mod as string) == 1 do
+        target_qual = fat_str_concat(fat_str_concat(target_mod as string, fat_str_new(".")), target_name as string)
+    end
+    if g_sel_imp_importers == 0 do
+        g_sel_imp_importers = vec_new_rt()
+        g_sel_imp_locals = vec_new_rt()
+        g_sel_imp_targets = vec_new_rt()
+    end
+    if g_sel_idx == 0 do g_sel_idx = names_idx_new() end
+    let sel_bucket = names_idx_bucket(g_sel_idx, local_name)
+    var i = 0
+    var n = 0
+    if sel_bucket != 0 do n = vec_len_rt(sel_bucket) end
+    when i < n loop
+        let row = vec_get_rt(sel_bucket, i) as int
+        let im = vec_get_rt(g_sel_imp_importers, row) as string
+        let ln = vec_get_rt(g_sel_imp_locals, row) as string
+        if fat_str_eq(im, imp_scope) == 1 & fat_str_eq(ln, local_name) == 1 do
+            vec_set_rt(g_sel_imp_targets, row, target_qual as i64)
+            out
+        end
+        i = i + 1
+    end
+    names_idx_add(g_sel_idx, local_name, vec_len_rt(g_sel_imp_importers))
+    g_sel_imp_importers = vec_push_rt(g_sel_imp_importers, imp_scope as i64)
+    g_sel_imp_locals = vec_push_rt(g_sel_imp_locals, local_name as i64)
+    g_sel_imp_targets = vec_push_rt(g_sel_imp_targets, target_qual as i64)
+end.
+
+func selective_import_resolve(importer_mod: &string, local_name: &string) -> string:
+    if g_sel_imp_importers == 0 || fat_str_len(local_name) == 0 do out fat_str_new("") end
+    let sel_bucket = names_idx_bucket(g_sel_idx, local_name)
+    if sel_bucket == 0 do out fat_str_new("") end
+    let imp_scope = normalize_module_scope(importer_mod as string)
+    var i = 0
+    let n = vec_len_rt(sel_bucket)
+    when i < n loop
+        let row = vec_get_rt(sel_bucket, i) as int
+        let im = vec_get_rt(g_sel_imp_importers, row) as string
+        let ln = vec_get_rt(g_sel_imp_locals, row) as string
+        if fat_str_eq(im, imp_scope) == 1 & fat_str_eq(ln, local_name) == 1 do
+            out vec_get_rt(g_sel_imp_targets, row) as string
+        end
+        i = i + 1
+    end
+    out fat_str_new("")
+end.
+
+func include_module_link_direct(cons_scope: &string, target_mod: &string):
+    if fat_str_eq(cons_scope, target_mod) == 1 do out end
+    if g_inc_mod_consumers == 0 do
+        g_inc_mod_consumers = vec_new_rt()
+        g_inc_mod_targets = vec_new_rt()
+    end
+    if g_inc_idx == 0 do g_inc_idx = names_idx_new() end
+    if g_inc_target_idx == 0 do g_inc_target_idx = names_idx_new() end
+    if g_inc_pair_idx == 0 do g_inc_pair_idx = names_pair_idx_new() end
+    let dup_bucket = names_pair_idx_bucket(g_inc_pair_idx, cons_scope, target_mod)
+    var i = 0
+    var n = 0
+    if dup_bucket != 0 do n = vec_len_rt(dup_bucket) end
+    when i < n loop
+        let row = vec_get_rt(dup_bucket, i) as int
+        let cm = vec_get_rt(g_inc_mod_consumers, row) as string
+        let tm = vec_get_rt(g_inc_mod_targets, row) as string
+        if fat_str_eq(cm, cons_scope) == 1 & fat_str_eq(tm, target_mod) == 1 do
+            out
+        end
+        i = i + 1
+    end
+    let new_row = vec_len_rt(g_inc_mod_consumers)
+    names_idx_add(g_inc_idx, cons_scope, new_row)
+    names_idx_add(g_inc_target_idx, target_mod, new_row)
+    names_pair_idx_add(g_inc_pair_idx, cons_scope, target_mod, new_row)
+    g_inc_mod_consumers = vec_push_rt(g_inc_mod_consumers, cons_scope as i64)
+    g_inc_mod_targets = vec_push_rt(g_inc_mod_targets, target_mod as i64)
+end.
+
+func include_module_link(consumer_mod: &string, target_mod: &string):
+    if is_isolated_module(target_mod as string) == 0 do out end
+    let cons_scope = normalize_module_scope(consumer_mod as string)
+    if fat_str_eq(cons_scope, target_mod) == 1 do out end
+    if include_module_visible_in(cons_scope, target_mod) == 1 do out end
+    include_module_link_direct(cons_scope, target_mod)
+    # Transitive closure strictly across `include` edges (never across `import`),
+    # indexed by g_inc_target_idx (parents of cons_scope) and g_inc_idx (targets of target_mod).
+    arena:
+        var parents = avec_new_rt()
+        let pbk = names_idx_bucket(g_inc_target_idx, cons_scope)
+        let pbn = include_module_bucket_count(pbk)
+        var pi = 0
+        when pi < pbn loop
+            let row = vec_get_rt(pbk, pi) as int
+            if fat_str_eq(vec_get_rt(g_inc_mod_targets, row) as string, cons_scope) == 1 do
+                parents = vec_push_rt(parents, vec_get_rt(g_inc_mod_consumers, row))
+            end
+            pi = pi + 1
+        end
+        var children = avec_new_rt()
+        let cbk = names_idx_bucket(g_inc_idx, target_mod)
+        let cbn = include_module_bucket_count(cbk)
+        var ci = 0
+        when ci < cbn loop
+            let row = vec_get_rt(cbk, ci) as int
+            if fat_str_eq(vec_get_rt(g_inc_mod_consumers, row) as string, target_mod) == 1 do
+                let tm = vec_get_rt(g_inc_mod_targets, row) as string
+                children = vec_push_rt(children, tm as i64)
+                include_module_link_direct(cons_scope, tm)
+            end
+            ci = ci + 1
+        end
+        let np = vec_len_rt(parents)
+        let nc = vec_len_rt(children)
+        var j = 0
+        when j < np loop
+            let cm2 = vec_get_rt(parents, j) as string
+            include_module_link_direct(cm2, target_mod)
+            var k = 0
+            when k < nc loop
+                let tm3 = vec_get_rt(children, k) as string
+                include_module_link_direct(cm2, tm3)
+                k = k + 1
+            end
+            j = j + 1
+        end
+    end
+end.
+
+func include_module_visible_in_prefix(consumer_mod: &string, full_str: i64, prefix_len: int) -> int:
+    if g_inc_mod_consumers == 0 || g_inc_pair_idx == 0 || prefix_len <= 0 do out 0 end
+    let cons_scope = normalize_module_scope(consumer_mod as string)
+    let h = names_hash_pair_prefix(cons_scope, full_str, prefix_len)
+    let vis_bucket = vec_get_rt(g_inc_pair_idx, h)
+    var i = 0
+    let n = include_module_bucket_count(vis_bucket)
+    when i < n loop
+        let row = vec_get_rt(vis_bucket, i) as int
+        let cm = vec_get_rt(g_inc_mod_consumers, row) as string
+        let tm = vec_get_rt(g_inc_mod_targets, row) as string
+        if fat_str_eq(cm, cons_scope) == 1 & names_fat_eq_prefix(tm, full_str, prefix_len) == 1 do
+            out 1
+        end
+        i = i + 1
+    end
+    out 0
+end.
+
+func include_module_visible_in(consumer_mod: &string, target_mod: &string) -> int:
+    if g_inc_mod_consumers == 0 || fat_str_len(target_mod) == 0 do out 0 end
+    let cons_scope = normalize_module_scope(consumer_mod as string)
+    let vis_bucket = names_pair_idx_bucket(g_inc_pair_idx, cons_scope, target_mod)
+    var i = 0
+    let n = include_module_bucket_count(vis_bucket)
+    when i < n loop
+        let row = vec_get_rt(vis_bucket, i) as int
+        let cm = vec_get_rt(g_inc_mod_consumers, row) as string
+        let tm = vec_get_rt(g_inc_mod_targets, row) as string
+        if fat_str_eq(cm, cons_scope) == 1 & fat_str_eq(tm, target_mod) == 1 do
+            out 1
+        end
+        i = i + 1
+    end
+    out 0
+end.
+
+# Rows of the include table whose consumer hashes with `scope`; callers still
+# confirm `fat_str_eq(consumer(row), scope)` to reject hash collisions.
+func include_module_consumer_bucket(scope: &string) -> i64:
+    out names_idx_bucket(g_inc_idx, scope)
+end.
+
+func include_module_bucket_count(bucket: i64) -> int:
+    if bucket == 0 do out 0 end
+    out vec_len_rt(bucket)
+end.
+
+func include_module_visible_count() -> int:
+    if g_inc_mod_consumers == 0 do out 0 end
+    out vec_len_rt(g_inc_mod_consumers)
+end.
+
+func include_module_visible_consumer(idx: int) -> string:
+    if g_inc_mod_consumers == 0 || idx < 0 || idx >= vec_len_rt(g_inc_mod_consumers) do out fat_str_new("") end
+    out vec_get_rt(g_inc_mod_consumers, idx) as string
+end.
+
+func include_module_visible_target(idx: int) -> string:
+    if g_inc_mod_targets == 0 || idx < 0 || idx >= vec_len_rt(g_inc_mod_targets) do out fat_str_new("") end
+    out vec_get_rt(g_inc_mod_targets, idx) as string
 end.
 
 func module_alias_register(alias: &string, target: &string):
-    if fat_str_len(alias) == 0 or fat_str_len(target) == 0 do out end
+    if fat_str_len(alias) == 0 || fat_str_len(target) == 0 do out end
     if g_module_aliases_from == 0 do
         g_module_aliases_from = vec_new_rt()
         g_module_aliases_to = vec_new_rt()
@@ -67,7 +530,7 @@ func module_alias_register(alias: &string, target: &string):
 end.
 
 func module_alias_resolve(name: &string) -> string:
-    if g_module_aliases_from == 0 or fat_str_len(name) == 0 do out name end
+    if g_module_aliases_from == 0 || fat_str_len(name) == 0 do out name end
     var i = 0
     let n = vec_len_rt(g_module_aliases_from)
     when i < n loop
@@ -88,7 +551,7 @@ func is_module_namespace(name: &string) -> int:
         when i < n loop
             let al = vec_get_rt(g_module_aliases_from, i) as string
             let tg = vec_get_rt(g_module_aliases_to, i) as string
-            if fat_str_eq(al, name) == 1 or fat_str_eq(tg, name) == 1 do
+            if fat_str_eq(al, name) == 1 || fat_str_eq(tg, name) == 1 do
                 out 1
             end
             i = i + 1
@@ -98,7 +561,7 @@ func is_module_namespace(name: &string) -> int:
 end.
 
 func import_module_register_export(mod_name: &string, sym_name: &string):
-    if fat_str_len(mod_name) == 0 or fat_str_len(sym_name) == 0 do out end
+    if fat_str_len(mod_name) == 0 || fat_str_len(sym_name) == 0 do out end
     if g_module_exports_modules == 0 do
         g_module_exports_modules = vec_new_rt()
         g_module_exports_symbols = vec_new_rt()
@@ -108,7 +571,7 @@ func import_module_register_export(mod_name: &string, sym_name: &string):
     when i < n loop
         let m = vec_get_rt(g_module_exports_modules, i) as string
         let s = vec_get_rt(g_module_exports_symbols, i) as string
-        if fat_str_eq(m, mod_name) == 1 and fat_str_eq(s, sym_name) == 1 do
+        if fat_str_eq(m, mod_name) == 1 & fat_str_eq(s, sym_name) == 1 do
             out
         end
         i = i + 1
@@ -118,7 +581,7 @@ func import_module_register_export(mod_name: &string, sym_name: &string):
 end.
 
 func import_module_is_exported(mod_name: &string, sym_name: &string) -> int:
-    if g_module_exports_modules == 0 or fat_str_len(mod_name) == 0 or fat_str_len(sym_name) == 0 do
+    if g_module_exports_modules == 0 || fat_str_len(mod_name) == 0 || fat_str_len(sym_name) == 0 do
         out 0
     end
     var i = 0
@@ -126,7 +589,7 @@ func import_module_is_exported(mod_name: &string, sym_name: &string) -> int:
     when i < n loop
         let m = vec_get_rt(g_module_exports_modules, i) as string
         let s = vec_get_rt(g_module_exports_symbols, i) as string
-        if fat_str_eq(m, mod_name) == 1 and fat_str_eq(s, sym_name) == 1 do
+        if fat_str_eq(m, mod_name) == 1 & fat_str_eq(s, sym_name) == 1 do
             out 1
         end
         i = i + 1
@@ -140,14 +603,14 @@ func import_module_export_count() -> int:
 end.
 
 func import_module_export_module(index: int) -> string:
-    if g_module_exports_modules == 0 or index < 0 or index >= vec_len_rt(g_module_exports_modules) do
+    if g_module_exports_modules == 0 || index < 0 || index >= vec_len_rt(g_module_exports_modules) do
         out fat_str_new("")
     end
     out vec_get_rt(g_module_exports_modules, index) as string
 end.
 
 func import_module_export_symbol(index: int) -> string:
-    if g_module_exports_symbols == 0 or index < 0 or index >= vec_len_rt(g_module_exports_symbols) do
+    if g_module_exports_symbols == 0 || index < 0 || index >= vec_len_rt(g_module_exports_symbols) do
         out fat_str_new("")
     end
     out vec_get_rt(g_module_exports_symbols, index) as string
@@ -155,31 +618,42 @@ end.
 
 func consumer_dependency_check_and_register(cur_file: int, mod_id: &string, dep_kind: int, line_no: int) -> int:
     # dep_kind: 1 = include, 2 = import
-    if cur_file == 0 or fat_str_len(mod_id) == 0 do out 0 end
+    if cur_file == 0 || fat_str_len(mod_id) == 0 do out 0 end
     if g_consumer_deps_files == 0 do
         g_consumer_deps_files = vec_new_rt()
         g_consumer_deps_modules = vec_new_rt()
         g_consumer_deps_kinds = vec_new_rt()
         g_consumer_deps_lines = vec_new_rt()
     end
+    if g_consumer_deps_idx == 0 do
+        g_consumer_deps_idx = names_idx_new()
+    end
+    let h = (names_hash_cstr(cur_file) * 31 + names_hash_str(mod_id)) and (NAMES_IDX_BUCKETS - 1)
+    let bucket = vec_get_rt(g_consumer_deps_idx, h)
+    let bn = include_module_bucket_count(bucket)
     var i = 0
-    let n = vec_len_rt(g_consumer_deps_files)
-    when i < n loop
-        let f = vec_get_rt(g_consumer_deps_files, i) as int
-        let m = vec_get_rt(g_consumer_deps_modules, i) as string
-        let k = vec_get_rt(g_consumer_deps_kinds, i) as int
-        if rt_streq(f, cur_file) == 1 and fat_str_eq(m, mod_id) == 1 do
+    when i < bn loop
+        let row = vec_get_rt(bucket, i) as int
+        let f = vec_get_rt(g_consumer_deps_files, row) as int
+        let m = vec_get_rt(g_consumer_deps_modules, row) as string
+        let k = vec_get_rt(g_consumer_deps_kinds, row) as int
+        if rt_streq(f, cur_file) == 1 & fat_str_eq(m, mod_id) == 1 do
             if k != dep_kind do
-                let prev_line = vec_get_rt(g_consumer_deps_lines, i) as int
-                out prev_line
+                out vec_get_rt(g_consumer_deps_lines, row) as int
             end
+            out 0
         end
         i = i + 1
     end
+    let new_row = vec_len_rt(g_consumer_deps_files)
     g_consumer_deps_files = vec_push_rt(g_consumer_deps_files, cur_file as i64)
     g_consumer_deps_modules = vec_push_rt(g_consumer_deps_modules, mod_id as i64)
     g_consumer_deps_kinds = vec_push_rt(g_consumer_deps_kinds, dep_kind as i64)
     g_consumer_deps_lines = vec_push_rt(g_consumer_deps_lines, line_no as i64)
+    var nb = bucket
+    if nb == 0 do nb = vec_new_rt() end
+    nb = vec_push_rt(nb, new_row)
+    vec_set_rt(g_consumer_deps_idx, h, nb)
     out 0
 end.
 
@@ -192,38 +666,50 @@ func import_visibility_reset():
     g_import_visibility_include_edges = vec_new_rt()
     g_import_visibility_public_includes = vec_new_rt()
     g_import_visibility_module_identities = vec_new_rt()
+    g_import_vis_pub_idx = names_idx_new()
+    g_import_vis_id_idx = names_idx_new()
     module_alias_reset()
     g_consumer_deps_files = vec_new_rt()
     g_consumer_deps_modules = vec_new_rt()
     g_consumer_deps_kinds = vec_new_rt()
     g_consumer_deps_lines = vec_new_rt()
+    g_consumer_deps_idx = names_idx_new()
 end.
 
 func import_visibility_register_module_identity(path: int, module_name: &string):
-    if path == 0 or fat_str_len(module_name) == 0 do out end
+    if path == 0 || fat_str_len(module_name) == 0 do out end
     if g_import_visibility_module_identities == 0 do
         g_import_visibility_module_identities = vec_new_rt()
     end
+    if g_import_vis_id_idx == 0 do g_import_vis_id_idx = names_idx_new() end
+    let h = names_hash_cstr(path)
+    var bucket = vec_get_rt(g_import_vis_id_idx, h)
+    let bn = include_module_bucket_count(bucket)
     var i = 0
-    when i < vec_len_rt(g_import_visibility_module_identities) loop
-        let identity = vec_get_rt(g_import_visibility_module_identities, i)
-        if rt_streq(native_read_i64(identity, 0), path) == 1 do out end
+    when i < bn loop
+        let row = vec_get_rt(bucket, i) as int
+        let identity = vec_get_rt(g_import_visibility_module_identities, row) as ImportModuleIdentity
+        if rt_streq(identity.path, path) == 1 do out end
         i = i + 1
     end
-    let identity = vir_alloc(16)
-    native_write_i64(identity, 0, path)
-    native_write_i64(identity, 8, module_name as i64)
-    g_import_visibility_module_identities = vec_push_rt(g_import_visibility_module_identities, identity)
+    var identity = vir_alloc(16) as ImportModuleIdentity
+    identity.path = path
+    identity.module_name = module_name as i64
+    let new_row = vec_len_rt(g_import_visibility_module_identities)
+    g_import_visibility_module_identities = vec_push_rt(g_import_visibility_module_identities, identity as int)
+    if bucket == 0 do bucket = vec_new_rt() end
+    bucket = vec_push_rt(bucket, new_row)
+    vec_set_rt(g_import_vis_id_idx, h, bucket)
 end.
 
 func import_visibility_has_public_equivalent(path: int):
-    if path == 0 or g_import_visibility_module_identities == 0 do out 0 end
+    if path == 0 || g_import_visibility_module_identities == 0 do out 0 end
     var module_name = 0 as string
     var i = 0
     when i < vec_len_rt(g_import_visibility_module_identities) loop
-        let identity = vec_get_rt(g_import_visibility_module_identities, i)
-        if rt_streq(native_read_i64(identity, 0), path) == 1 do
-            module_name = native_read_i64(identity, 8) as string
+        let identity = vec_get_rt(g_import_visibility_module_identities, i) as ImportModuleIdentity
+        if rt_streq(identity.path, path) == 1 do
+            module_name = identity.module_name as string
             i = vec_len_rt(g_import_visibility_module_identities)
         else
             i = i + 1
@@ -232,10 +718,10 @@ func import_visibility_has_public_equivalent(path: int):
     if fat_str_len(module_name) == 0 do out 0 end
     i = 0
     when i < vec_len_rt(g_import_visibility_module_identities) loop
-        let identity = vec_get_rt(g_import_visibility_module_identities, i)
-        let candidate_path = native_read_i64(identity, 0)
-        let candidate_name = native_read_i64(identity, 8) as string
-        if import_visibility_is_public_include(candidate_path) == 1 and fat_str_eq(candidate_name, module_name) == 1 do
+        let identity = vec_get_rt(g_import_visibility_module_identities, i) as ImportModuleIdentity
+        let candidate_path = identity.path
+        let candidate_name = identity.module_name as string
+        if import_visibility_is_public_include(candidate_path) == 1 & fat_str_eq(candidate_name, module_name) == 1 do
             out 1
         end
         i = i + 1
@@ -259,7 +745,7 @@ func import_visibility_register_module(provider_path: int):
 end.
 
 func import_visibility_is_restricted_path(path: int):
-    if path == 0 or g_import_visibility_modules == 0 do out 0 end
+    if path == 0 || g_import_visibility_modules == 0 do out 0 end
     var i = 0
     when i < vec_len_rt(g_import_visibility_modules) loop
         if rt_streq(vec_get_rt(g_import_visibility_modules, i), path) == 1 do out 1 end
@@ -269,7 +755,19 @@ func import_visibility_is_restricted_path(path: int):
 end.
 
 func import_visibility_is_public_include(path: int):
-    if path == 0 or g_import_visibility_public_includes == 0 do out 0 end
+    if path == 0 || g_import_visibility_public_includes == 0 do out 0 end
+    if g_import_vis_pub_idx != 0 do
+        let h = names_hash_cstr(path)
+        let bucket = vec_get_rt(g_import_vis_pub_idx, h)
+        let bn = include_module_bucket_count(bucket)
+        var i = 0
+        when i < bn loop
+            let row = vec_get_rt(bucket, i) as int
+            if rt_streq(vec_get_rt(g_import_visibility_public_includes, row), path) == 1 do out 1 end
+            i = i + 1
+        end
+        out 0
+    end
     var i = 0
     when i < vec_len_rt(g_import_visibility_public_includes) loop
         if rt_streq(vec_get_rt(g_import_visibility_public_includes, i), path) == 1 do out 1 end
@@ -279,15 +777,22 @@ func import_visibility_is_public_include(path: int):
 end.
 
 func import_visibility_register_public_include(path: int):
-    if path == 0 or import_visibility_is_public_include(path) == 1 do out end
+    if path == 0 || import_visibility_is_public_include(path) == 1 do out end
     if g_import_visibility_public_includes == 0 do
         g_import_visibility_public_includes = vec_new_rt()
     end
+    if g_import_vis_pub_idx == 0 do g_import_vis_pub_idx = names_idx_new() end
+    let new_row = vec_len_rt(g_import_visibility_public_includes)
     g_import_visibility_public_includes = vec_push_rt(g_import_visibility_public_includes, path)
+    let h = names_hash_cstr(path)
+    var bucket = vec_get_rt(g_import_vis_pub_idx, h)
+    if bucket == 0 do bucket = vec_new_rt() end
+    bucket = vec_push_rt(bucket, new_row)
+    vec_set_rt(g_import_vis_pub_idx, h, bucket)
 end.
 
 func import_visibility_register_include(parent_path: int, included_path: int):
-    if parent_path == 0 or included_path == 0 do out end
+    if parent_path == 0 || included_path == 0 do out end
     if import_visibility_is_restricted_path(parent_path) == 0 do
         import_visibility_register_public_include(included_path)
         out
@@ -300,32 +805,32 @@ func import_visibility_register_include(parent_path: int, included_path: int):
     end
     var i = 0
     when i < vec_len_rt(g_import_visibility_include_edges) loop
-        let edge = vec_get_rt(g_import_visibility_include_edges, i)
-        if rt_streq(native_read_i64(edge, 0), parent_path) == 1 and rt_streq(native_read_i64(edge, 8), included_path) == 1 do
+        let edge = vec_get_rt(g_import_visibility_include_edges, i) as ImportIncludeEdge
+        if rt_streq(edge.parent_path, parent_path) == 1 & rt_streq(edge.included_path, included_path) == 1 do
             out
         end
         i = i + 1
     end
-    let edge = vir_alloc(16)
-    native_write_i64(edge, 0, parent_path)
-    native_write_i64(edge, 8, included_path)
-    g_import_visibility_include_edges = vec_push_rt(g_import_visibility_include_edges, edge)
+    var edge = vir_alloc(16) as ImportIncludeEdge
+    edge.parent_path = parent_path
+    edge.included_path = included_path
+    g_import_visibility_include_edges = vec_push_rt(g_import_visibility_include_edges, edge as int)
 end.
 
 func import_visibility_register_binding(local_name: &string, provider_path: int, importer_path: int):
-    if fat_str_len(local_name) == 0 or provider_path == 0 or importer_path == 0 do out end
+    if fat_str_len(local_name) == 0 || provider_path == 0 || importer_path == 0 do out end
     if g_import_visibility_bindings == 0 do
         g_import_visibility_bindings = vec_new_rt()
     end
-    let binding = vir_alloc(24)
-    native_write_i64(binding, 0, local_name as i64)
-    native_write_i64(binding, 8, provider_path)
-    native_write_i64(binding, 16, importer_path)
-    g_import_visibility_bindings = vec_push_rt(g_import_visibility_bindings, binding)
+    var binding = vir_alloc(24) as ImportVisibilityBinding
+    binding.local_name = local_name as i64
+    binding.provider_path = provider_path
+    binding.importer_path = importer_path
+    g_import_visibility_bindings = vec_push_rt(g_import_visibility_bindings, binding as int)
 end.
 
 func import_visibility_allows(local_name: &string, use_path: int, declaration_path: int):
-    if use_path == 0 or declaration_path == 0 do out 1 end
+    if use_path == 0 || declaration_path == 0 do out 1 end
     if rt_streq(use_path, declaration_path) == 1 do out 1 end
     if import_visibility_is_public_include(declaration_path) == 1 do out 1 end
     if g_import_visibility_modules == 0 do out 1 end
@@ -346,23 +851,17 @@ func import_visibility_allows(local_name: &string, use_path: int, declaration_pa
     # include, the coalesced symbol retains that public visibility even when
     # its final source span happens to point at a selectively imported copy.
     if import_visibility_has_public_equivalent(declaration_path) == 1 do out 1 end
-    # All sources retained to implement one selective import form a private
-    # implementation closure.  Siblings in that closure may cooperate, while
-    # the root consumer still sees only its explicit import bindings.
+    # Only declarations inside the same restricted provider closure or explicitly
+    # bound via selective import are visible; included consumer fragments must
+    # NOT bypass import boundaries into transitive/private provider symbols.
     if import_visibility_is_restricted_path(use_path) == 1 do out 1 end
-    # A textual include is part of the consumer's implementation closure too.
-    # Keep its internal references valid when a later selective import brings
-    # in a same-identity module and pass 2 coalesces the duplicate symbols.
-    # The root source is deliberately not in this set, so it remains limited
-    # to the bindings explicitly named by the import statement.
-    if import_visibility_is_public_include(use_path) == 1 do out 1 end
     if g_import_visibility_bindings == 0 do out 0 end
 
     i = 0
     when i < vec_len_rt(g_import_visibility_bindings) loop
-        let binding = vec_get_rt(g_import_visibility_bindings, i)
-        let binding_name = native_read_i64(binding, 0) as string
-        if fat_str_eq(binding_name, local_name) == 1 and rt_streq(native_read_i64(binding, 8), declaration_path) == 1 and rt_streq(native_read_i64(binding, 16), use_path) == 1 do
+        let binding = vec_get_rt(g_import_visibility_bindings, i) as ImportVisibilityBinding
+        let binding_name = binding.local_name as string
+        if fat_str_eq(binding_name, local_name) == 1 & rt_streq(binding.provider_path, declaration_path) == 1 & rt_streq(binding.importer_path, use_path) == 1 do
             out 1
         end
         i = i + 1
@@ -370,8 +869,8 @@ func import_visibility_allows(local_name: &string, use_path: int, declaration_pa
     if g_import_visibility_include_edges != 0 do
         i = 0
         when i < vec_len_rt(g_import_visibility_include_edges) loop
-            let edge = vec_get_rt(g_import_visibility_include_edges, i)
-            if rt_streq(native_read_i64(edge, 0), use_path) == 1 and rt_streq(native_read_i64(edge, 8), declaration_path) == 1 do
+            let edge = vec_get_rt(g_import_visibility_include_edges, i) as ImportIncludeEdge
+            if rt_streq(edge.parent_path, use_path) == 1 & rt_streq(edge.included_path, declaration_path) == 1 do
                 out 1
             end
             i = i + 1
@@ -384,7 +883,7 @@ func import_visibility_name_matches(candidate_name: &string, local_name: &string
     if fat_str_eq(candidate_name, local_name) == 1 do out 1 end
     let candidate_len = fat_str_len(candidate_name)
     let local_len = fat_str_len(local_name)
-    if local_len <= 0 or candidate_len <= local_len + 1 do out 0 end
+    if local_len <= 0 || candidate_len <= local_len + 1 do out 0 end
     let suffix_start = candidate_len - local_len
     if fat_str_byte_at(candidate_name as int, suffix_start - 1) != 46 do out 0 end
     var i = 0
@@ -397,27 +896,63 @@ func import_visibility_name_matches(candidate_name: &string, local_name: &string
     out 1
 end.
 
+func selective_import_matches_symbol(sel_allowed: &string, sym_name: &string) -> int:
+    if fat_str_len(sel_allowed) == 0 || fat_str_len(sym_name) == 0 do out 0 end
+    if fat_str_eq(sym_name, sel_allowed) == 1 do out 1 end
+    let sel_len = fat_str_len(sel_allowed)
+    var sel_dot = -1
+    var sdi = 0
+    when sdi < sel_len loop
+        if fat_str_byte_at(sel_allowed as int, sdi) == 46 do
+            sel_dot = sdi
+        end
+        sdi = sdi + 1
+    end
+    if sel_dot > 0 & sel_dot + 1 < sel_len do
+        let sel_mod = fat_str_slice(sel_allowed, 0, sel_dot)
+        let sel_sym = fat_str_slice(sel_allowed, sel_dot + 1, sel_len - (sel_dot + 1))
+        let inc_n = include_module_visible_count()
+        var sii = 0
+        when sii < inc_n loop
+            if fat_str_eq(include_module_visible_consumer(sii), sel_mod) == 1 do
+                let sub_t = include_module_visible_target(sii)
+                let sub_qual = fat_str_concat(fat_str_concat(sub_t, fat_str_new(".")), sel_sym)
+                if fat_str_eq(sym_name, sub_qual) == 1 do out 1 end
+            end
+            sii = sii + 1
+        end
+    end
+    out 0
+end.
+
 func import_visibility_filter_symbol(ref symbols: SymbolTable, symbol_id: int, local_name: &string, use_span_id: int, use_line: int):
-    if symbol_id < 0 or g_active_source_manager == 0 do out symbol_id end
+    if symbol_id < 0 || g_active_source_manager == 0 do out symbol_id end
+    let sel_allowed = selective_import_resolve(g_pass3_cur_module, local_name)
+    if fat_str_len(sel_allowed) > 0 do
+        let sym_sel = vec_get_rt(symbols.symbols, symbol_id) as SymbolNode
+        if selective_import_matches_symbol(sel_allowed, sym_sel.name_id as string) == 1 do
+            out symbol_id
+        end
+    end
     var use_file_id = -1
     if use_span_id > 0 do
         let use_span = sm_get_span(g_active_source_manager, use_span_id)
-        if use_span != 0 do use_file_id = native_read_i64(use_span, 0) end
+        if use_span != 0 do use_file_id = (use_span as SourceSpan).file_id end
     end
-    if use_file_id < 0 and use_line > 0 do
+    if use_file_id < 0 & use_line > 0 do
         use_file_id = sm_file_from_line(g_active_source_manager, use_line)
     end
     if use_file_id < 0 do out symbol_id end
-    let symbols_vec = native_read_i64(symbols as i64, 0)
-    let symbol = vec_get_rt(symbols_vec, symbol_id)
-    let declaration_ast = native_read_i64(symbol as i64, 32)
+    let symbols_vec = symbols.symbols
+    let symbol = vec_get_rt(symbols_vec, symbol_id) as SymbolNode
+    let declaration_ast = symbol.ast_id
     if declaration_ast == 0 do out symbol_id end
-    let declaration_span_id = native_read_i64(declaration_ast, 72)
+    let declaration_span_id = (declaration_ast as AstNode).span_id
     if declaration_span_id <= 0 do out symbol_id end
     let declaration_span = sm_get_span(g_active_source_manager, declaration_span_id)
     if declaration_span == 0 do out symbol_id end
     let use_path = sm_get_file_path(g_active_source_manager, use_file_id)
-    let declaration_path = sm_get_file_path(g_active_source_manager, native_read_i64(declaration_span, 0))
+    let declaration_path = sm_get_file_path(g_active_source_manager, (declaration_span as SourceSpan).file_id)
     if import_visibility_allows(local_name, use_path, declaration_path) == 0 do
         # Flattening may leave same-named declarations from different physical
         # modules in the global symbol list.  If the hash lookup selected a
@@ -426,16 +961,16 @@ func import_visibility_filter_symbol(ref symbols: SymbolTable, symbol_id: int, l
         var allowed_candidate_id = -1
         var candidate_id = 0
         when candidate_id < vec_len_rt(symbols_vec) loop
-            let candidate = vec_get_rt(symbols_vec, candidate_id)
-            let candidate_name = native_read_i64(candidate as i64, 8) as string
+            let candidate = vec_get_rt(symbols_vec, candidate_id) as SymbolNode
+            let candidate_name = candidate.name_id as string
             if import_visibility_name_matches(candidate_name, local_name) == 1 do
-                let candidate_ast = native_read_i64(candidate as i64, 32)
+                let candidate_ast = candidate.ast_id
                 if candidate_ast != 0 do
-                    let candidate_span_id = native_read_i64(candidate_ast, 72)
+                    let candidate_span_id = (candidate_ast as AstNode).span_id
                     if candidate_span_id > 0 do
                         let candidate_span = sm_get_span(g_active_source_manager, candidate_span_id)
                         if candidate_span != 0 do
-                            let candidate_path = sm_get_file_path(g_active_source_manager, native_read_i64(candidate_span, 0))
+                            let candidate_path = sm_get_file_path(g_active_source_manager, (candidate_span as SourceSpan).file_id)
                             if import_visibility_allows(local_name, use_path, candidate_path) == 1 do
                                 if rt_streq(use_path, candidate_path) == 1 do out candidate_id end
                                 if allowed_candidate_id < 0 do allowed_candidate_id = candidate_id end
@@ -453,7 +988,7 @@ func import_visibility_filter_symbol(ref symbols: SymbolTable, symbol_id: int, l
 end.
 
 func pass3_resolve_import_alias(name: &string):
-    if g_pass3_import_aliases == 0 or fat_str_len(name) == 0 do out name end
+    if g_pass3_import_aliases == 0 || fat_str_len(name) == 0 do out name end
     var i = 0
     let n = vec_len_rt(g_pass3_import_aliases)
     when i < n loop
@@ -466,62 +1001,96 @@ func pass3_resolve_import_alias(name: &string):
     out name
 end.
 
+func pass3_bytes_bucket(data: i64, start: int, n: int) -> int:
+    if n <= 0 || data == 0 do
+        out 0
+    end
+    var h = n and PASS3_GLOBAL_BUCKET_MASK
+    var i = 0
+    when i < n loop
+        h = (h * 131 + native_read_u8(data, start + i)) and PASS3_GLOBAL_BUCKET_MASK
+        i = i + 1
+    end
+    out h
+end.
+
 func pass3_name_bucket(name: &string):
-    n = fat_str_len(name)
+    let s = name as i64
+    let n = fat_str_len(s)
     if n <= 0 do
         out 0
     end
-    h = n and PASS3_GLOBAL_BUCKET_MASK
+    if fat_str_is_header(s) == 1 do
+        out pass3_bytes_bucket(fat_str_data(s), 0, n)
+    end
+    var h = n and PASS3_GLOBAL_BUCKET_MASK
     var i = 0
     when i < n loop
-        h = (h * 131 + fat_str_byte_at(name as int, i)) and PASS3_GLOBAL_BUCKET_MASK
+        h = (h * 131 + fat_str_byte_at(s, i)) and PASS3_GLOBAL_BUCKET_MASK
         i = i + 1
     end
     out h
 end.
 
 func pass3_build_global_index(ref symbols: SymbolTable, ref scopes: ScopeTree):
-    if g_pass3_global_heads == 0 do
-        g_pass3_global_heads = vir_alloc(PASS3_GLOBAL_BUCKETS * 8)
-    end
+    g_pass3_global_heads = avec_new_zeroed_rt(PASS3_GLOBAL_BUCKETS)
+    g_pass3_suffix_heads = avec_new_zeroed_rt(PASS3_GLOBAL_BUCKETS)
 
-    var i = 0
-    when i < PASS3_GLOBAL_BUCKETS loop
-        native_write_i64(g_pass3_global_heads, i * 8, 0)
-        i = i + 1
-    end
-
-    scopes_vec = native_read_i64(scopes as i64, 0)
-    global_scope = vec_get_rt(scopes_vec, 0)
-    global_syms = native_read_i64(global_scope as i64, 16)
+    scopes_vec = scopes.scopes
+    global_scope = vec_get_rt(scopes_vec, 0) as ScopeNode
+    global_syms = global_scope.symbols
     count = vec_len_rt(global_syms)
-    # semantic_run invokes pass 3 once.  Allocate the exact chain array for
-    # that snapshot; symbols added later use the small linear tail fallback.
+    # semantic_run invokes pass 3 once inside its arena:.
     if count > 0 do
-        g_pass3_global_next = vir_alloc(count * 8)
+        g_pass3_global_next = avec_new_zeroed_rt(count)
+        g_pass3_suffix_next = avec_new_zeroed_rt(count)
     else
         g_pass3_global_next = 0
+        g_pass3_suffix_next = 0
     end
     g_pass3_global_indexed_count = count
 
-    syms_vec = native_read_i64(symbols as i64, 0)
-    i = 0
+    syms_vec = symbols.symbols
+    var i = 0
     when i < count loop
         sym_id = vec_get_rt(global_syms, i)
-        sym = vec_get_rt(syms_vec, sym_id)
-        sym_name = native_read_i64(sym as i64, 8) as string
+        sym = vec_get_rt(syms_vec, sym_id) as SymbolNode
+        sym_name = sym.name_id as string
         bucket = pass3_name_bucket(sym_name)
-        head = native_read_i64(g_pass3_global_heads, bucket * 8)
-        native_write_i64(g_pass3_global_next, i * 8, head)
-        native_write_i64(g_pass3_global_heads, bucket * 8, i + 1)
+        head = vec_get_rt(g_pass3_global_heads, bucket)
+        vec_set_rt(g_pass3_global_next, i, head)
+        vec_set_rt(g_pass3_global_heads, bucket, i + 1)
+
+        if sym.kind != SymbolKind.Module & sym.name_id != 0 do
+            let s_len = fat_str_len(sym.name_id)
+            let s_cstr = fat_str_data(sym.name_id)
+            if s_len > 2 & s_cstr != 0 do
+                var last_dot = 0 - 1
+                var di = s_len - 1
+                when di >= 1 loop
+                    if native_read_u8(s_cstr, di) == 46 do
+                        last_dot = di
+                        di = 0
+                    else
+                        di = di - 1
+                    end
+                end
+                if last_dot > 0 & last_dot + 1 < s_len do
+                    let suf_bucket = pass3_bytes_bucket(s_cstr, last_dot + 1, s_len - last_dot - 1)
+                    let suf_head = vec_get_rt(g_pass3_suffix_heads, suf_bucket)
+                    vec_set_rt(g_pass3_suffix_next, i, suf_head)
+                    vec_set_rt(g_pass3_suffix_heads, suf_bucket, i + 1)
+                end
+            end
+        end
         i = i + 1
     end
 end.
 
 func is_builtin_method_name(name: i64):
     if name == 0 do out 0 end
-    if fat_cstr_eq(name, "send") or fat_cstr_eq(name, "recv") or fat_cstr_eq(name, "push") or fat_cstr_eq(name, "pop") or fat_cstr_eq(name, "len") do out 1 end
-    if rt_streq(name as int, "send") or rt_streq(name as int, "recv") or rt_streq(name as int, "push") or rt_streq(name as int, "pop") or rt_streq(name as int, "len") do out 1 end
+    if fat_cstr_eq(name, "send") || fat_cstr_eq(name, "recv") || fat_cstr_eq(name, "push") || fat_cstr_eq(name, "pop") || fat_cstr_eq(name, "len") do out 1 end
+    if rt_streq(name as int, "send") || rt_streq(name as int, "recv") || rt_streq(name as int, "push") || rt_streq(name as int, "pop") || rt_streq(name as int, "len") do out 1 end
     out 0
 end.
 
@@ -532,32 +1101,18 @@ func pass3_is_soft_call_name(name: &string):
     nm = name as i64
     if fat_str_len(name) >= 7 do
         let nm_int = name as int
-        if fat_str_byte_at(nm_int, 0) == 110 and fat_str_byte_at(nm_int, 1) == 97 and fat_str_byte_at(nm_int, 2) == 116 and fat_str_byte_at(nm_int, 3) == 105 and fat_str_byte_at(nm_int, 4) == 118 and fat_str_byte_at(nm_int, 5) == 101 and fat_str_byte_at(nm_int, 6) == 95 do
+        if fat_str_byte_at(nm_int, 0) == 110 & fat_str_byte_at(nm_int, 1) == 97 & fat_str_byte_at(nm_int, 2) == 116 & fat_str_byte_at(nm_int, 3) == 105 & fat_str_byte_at(nm_int, 4) == 118 & fat_str_byte_at(nm_int, 5) == 101 & fat_str_byte_at(nm_int, 6) == 95 do
             out 1
         end
     end
-    if fat_cstr_eq(nm, "panic") or fat_cstr_eq(nm, "free") or fat_cstr_eq(nm, "realloc") or fat_cstr_eq(nm, "size_of") or fat_cstr_eq(nm, "alloc") or fat_cstr_eq(nm, "min") or fat_cstr_eq(nm, "max") or fat_cstr_eq(nm, "to_string") or fat_cstr_eq(nm, "utf8_decode_char") or fat_cstr_eq(nm, "vec_set_at") or fat_cstr_eq(nm, "str_from_i64") or fat_cstr_eq(nm, "codebuf_get_data") or fat_cstr_eq(nm, "read_u32") or fat_cstr_eq(nm, "patch_u32") or fat_cstr_eq(nm, "patch_i32") or fat_cstr_eq(nm, "eprintln") or fat_cstr_eq(nm, "read") or fat_cstr_eq(nm, "write") or fat_cstr_eq(nm, "_next_pow2") or fat_cstr_eq(nm, "alloc_zeroed") or fat_cstr_eq(nm, "float_to_bits") or fat_cstr_eq(nm, "wf_emit_sleb128") or fat_cstr_eq(nm, "map_set") or fat_cstr_eq(nm, "write_bytes_to_file") or fat_cstr_eq(nm, "flux") or fat_cstr_eq(nm, "flux_splat") or fat_cstr_eq(nm, "flux_dot") or fat_cstr_eq(nm, "flux_norm") do
+    if fat_cstr_eq(nm, "panic") || fat_cstr_eq(nm, "free") || fat_cstr_eq(nm, "realloc") || fat_cstr_eq(nm, "size_of") || fat_cstr_eq(nm, "alloc") || fat_cstr_eq(nm, "min") || fat_cstr_eq(nm, "max") || fat_cstr_eq(nm, "to_string") || fat_cstr_eq(nm, "utf8_decode_char") || fat_cstr_eq(nm, "vec_set_at") || fat_cstr_eq(nm, "str_from_i64") || fat_cstr_eq(nm, "codebuf_get_data") || fat_cstr_eq(nm, "read_u32") || fat_cstr_eq(nm, "patch_u32") || fat_cstr_eq(nm, "patch_i32") || fat_cstr_eq(nm, "eprintln") || fat_cstr_eq(nm, "read") || fat_cstr_eq(nm, "write") || fat_cstr_eq(nm, "_next_pow2") || fat_cstr_eq(nm, "alloc_zeroed") || fat_cstr_eq(nm, "float_to_bits") || fat_cstr_eq(nm, "wf_emit_sleb128") || fat_cstr_eq(nm, "map_set") || fat_cstr_eq(nm, "write_bytes_to_file") || fat_cstr_eq(nm, "flux") || fat_cstr_eq(nm, "flux_splat") || fat_cstr_eq(nm, "flux_dot") || fat_cstr_eq(nm, "flux_norm") do
         out 1
     end
     out 0
 end.
 
-func is_user_module(name: string) -> int:
-    let s = name as int
-    if s == 0 do out 0 end
-    let slen = fat_str_len(s)
-    if slen == 0 do out 0 end
-    if slen == 4 and fat_str_byte_at(s, 0) == 114 and fat_str_byte_at(s, 1) == 111 and fat_str_byte_at(s, 2) == 111 and fat_str_byte_at(s, 3) == 116 do
-        out 0
-    end
-    if slen >= 4 and fat_str_byte_at(s, 0) == 118 and fat_str_byte_at(s, 1) == 105 and fat_str_byte_at(s, 2) == 114 and fat_str_byte_at(s, 3) == 46 do
-        out 0
-    end
-    out 1
-end.
-
 export PASS3_GLOBAL_BUCKETS, PASS3_GLOBAL_BUCKET_MASK
-export g_pass3_global_heads, g_pass3_global_next, g_pass3_global_indexed_count
+export g_pass3_global_heads, g_pass3_global_next, g_pass3_suffix_heads, g_pass3_suffix_next, g_pass3_global_indexed_count
 export g_pass3_import_aliases, g_pass3_import_targets
 export pass3_resolve_import_alias, pass3_name_bucket, pass3_build_global_index
 export is_builtin_method_name, pass3_is_soft_call_name
@@ -569,4 +1124,8 @@ export import_visibility_allows, import_visibility_filter_symbol
 export module_alias_reset, module_alias_register, module_alias_resolve, is_module_namespace
 export import_module_register_export, import_module_is_exported, consumer_dependency_check_and_register
 export import_module_export_count, import_module_export_module, import_module_export_symbol
-export g_pass3_cur_module, is_user_module
+export g_pass3_cur_module, is_isolated_module, normalize_module_scope
+export module_mark_imported, module_is_imported, module_provider_mod_register, module_provider_mod_lookup
+export selective_import_register, selective_import_resolve
+export include_module_link, include_module_visible_in, include_module_visible_in_prefix, include_module_visible_count
+export include_module_visible_consumer, include_module_consumer_bucket, include_module_bucket_count, include_module_visible_target

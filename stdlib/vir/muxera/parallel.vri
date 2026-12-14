@@ -1,0 +1,274 @@
+##
+ * stdlib/vir/muxera/parallel.vri — VIR-SPC-0028 Parallel Muxera DSP & FLAC APIs
+ * ==============================================================================
+ * Opt-in multi-threaded polyphase Kaiser resampling, zero-phase biquad EQ,
+ * and block-parallel RFC 9639 FLAC encoding bound explicitly to `AudioExecutor`.
+ ##
+module vir.muxera.parallel
+
+include audio.math
+include audio.model
+include audio.resample
+include audio.parallel
+include muxera.model
+include muxera.resample
+include muxera.filter
+include muxera.flacbit
+include muxera.flac
+include muxera.fileio
+
+func resampleAudioParallel:
+    ref exec: AudioExecutor
+    in  buf: &AudioBuffer
+        cfg: &ResampleConfig
+    if !audioBufferIsValid(buf) || buf.frameCount <= 0 || cfg.targetSampleRate <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if buf.sampleRate == cfg.targetSampleRate do
+        out audioBufferClone(buf)
+    end
+    let targetFrames = resampledFrameCount(buf.frameCount, buf.sampleRate, cfg.targetSampleRate)
+    if targetFrames <= 0 do
+        out audioBufferCreate(0, 0, 0)
+    end
+    out polyphaseResampleParallel(exec, buf, targetFrames, cfg.targetSampleRate, cfg.halfTaps, cfg.kaiserBeta, cfg.cutoffRatio)
+end.
+
+entity BiquadChannelCtx:
+    srcSamples: ptr,
+    dstSamples: ptr,
+    tmpBufs: ptr,
+    nFrames: int,
+    sStride: int,
+    dStride: int,
+    b0: float,
+    b1: float,
+    b2: float,
+    a1: float,
+    a2: float
+end.
+
+func biquadZeroPhaseChannelWorker:
+    in  startCh: int
+        endCh: int
+        workerId: int
+        rawCtx: int
+    let ctx = rawCtx as BiquadChannelCtx
+    let srcArr = ctx.srcSamples
+    let dstArr = ctx.dstSamples
+    let tmpAll = ctx.tmpBufs
+    let n = ctx.nFrames
+    let sStride = ctx.sStride
+    let dStride = ctx.dStride
+    let b0 = ctx.b0
+    let b1 = ctx.b1
+    let b2 = ctx.b2
+    let a1 = ctx.a1
+    let a2 = ctx.a2
+
+    var ch = startCh
+    when ch < endCh loop
+        let sBase = ch * sStride
+        let dBase = ch * dStride
+        let tBase = ch * n
+        var z1 = 0.0
+        var z2 = 0.0
+        var f = 0
+        when f < n loop
+            let x: float = srcArr[sBase + f]
+            let y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            tmpAll[tBase + f] = y
+            f = f + 1
+        end
+        z1 = 0.0
+        z2 = 0.0
+        var r = n - 1
+        when r >= 0 loop
+            let x2: float = tmpAll[tBase + r]
+            let y2 = b0 * x2 + z1
+            z1 = b1 * x2 - a1 * y2 + z2
+            z2 = b2 * x2 - a2 * y2
+            dstArr[dBase + r] = y2
+            r = r - 1
+        end
+        ch = ch + 1
+    end
+    out 0
+end.
+
+func applyBiquadZeroPhaseParallel:
+    ref exec: AudioExecutor
+    in  buf: &AudioBuffer
+        coeffs: &BiquadCoeffs
+    if !audioBufferIsValid(buf) || !coeffs.valid do
+        out audioBufferCreate(0, 0, 0)
+    end
+    if !audioExecutorIsParallel(exec) || buf.channels < 2 || buf.frameCount < 4096 do
+        out applyBiquadZeroPhase(buf, coeffs)
+    end
+    let dst = audioBufferCreate(buf.channels, buf.frameCount, buf.sampleRate)
+    let n = buf.frameCount
+    arena:
+        let tmpAll = allocFloatArray(buf.channels * n)
+        let ctx = BiquadChannelCtx(
+            srcSamples: buf.samples,
+            dstSamples: dst.samples,
+            tmpBufs: tmpAll,
+            nFrames: n,
+            sStride: buf.frameStride,
+            dStride: dst.frameStride,
+            b0: coeffs.b0,
+            b1: coeffs.b1,
+            b2: coeffs.b2,
+            a1: coeffs.a1,
+            a2: coeffs.a2
+        )
+        audioParallelFor(exec, buf.channels, biquadZeroPhaseChannelWorker as int, ctx as int)
+    end
+    out dst
+end.
+
+entity FlacParallelCtx:
+    audioAddr: int,
+    bps: int,
+    blockSize: int,
+    totalFrames: int,
+    perFrameCap: int,
+    scratchBase: ptr,
+    frameLens: ptr
+end.
+
+func flacParallelWorker:
+    in  startFrame: int
+        endFrame: int
+        workerId: int
+        rawCtx: int
+    let ctx = rawCtx as FlacParallelCtx
+    let audio = ctx.audioAddr as AudioBuffer
+    let bps = ctx.bps
+    let blockSize = ctx.blockSize
+    let totalFrames = ctx.totalFrames
+    let perFrameCap = ctx.perFrameCap
+    let scratchAddr = ctx.scratchBase as int
+    let frameLens = ctx.frameLens
+
+    var f = startFrame
+    when f < endFrame loop
+        let sampleOffset = f * blockSize
+        var curBlock = blockSize
+        if sampleOffset + curBlock > totalFrames do
+            curBlock = totalFrames - sampleOffset
+        end
+        let fPtr = (scratchAddr + f * perFrameCap) as ptr
+        let fBuf = ByteBuffer(data: fPtr, length: perFrameCap, capacity: perFrameCap)
+        let written = flacEncodeFrameInto(audio, bps, f, sampleOffset, curBlock, fBuf)
+        frameLens[f] = written
+        f = f + 1
+    end
+    out 0
+end.
+
+func flacEncodeParallel:
+    ref exec: AudioExecutor
+    in  audio: &AudioBuffer
+        bitsPerSample: int
+    if !audioBufferIsValid(audio) || audio.frameCount <= 0 || audio.channels <= 0 || audio.channels > 8 do
+        out byteBufferCreate(0)
+    end
+    var bps = bitsPerSample
+    if bps != 8 & bps != 16 & bps != 24 do bps = 16 end
+    var blockSize = 1024
+    if audio.frameCount < blockSize do blockSize = audio.frameCount end
+    let numFrames = (audio.frameCount + blockSize - 1) / blockSize
+    if !audioExecutorIsParallel(exec) || numFrames < 8 do
+        out flacEncode(audio, bps)
+    end
+
+    let bytesPerSample = bps / 8
+    var minBlock = blockSize
+    if minBlock < 16 do minBlock = 16 end
+    var maxBlock = blockSize
+    if maxBlock < 16 do maxBlock = 16 end
+    let perFrameCap = 64 + audio.channels * (16 + blockSize * bytesPerSample)
+    let maxOutBytes = 64 + numFrames * perFrameCap
+    var outBw = bitWriterCreate(maxOutBytes)
+
+    # 1. "fLaC" magic + STREAMINFO metadata block (42 bytes)
+    bitWriterWriteBits(outBw, 102, 8)
+    bitWriterWriteBits(outBw, 76, 8)
+    bitWriterWriteBits(outBw, 97, 8)
+    bitWriterWriteBits(outBw, 67, 8)
+    bitWriterWriteBits(outBw, 128, 8)
+    bitWriterWriteBits(outBw, 34, 24)
+    bitWriterWriteBits(outBw, minBlock, 16)
+    bitWriterWriteBits(outBw, maxBlock, 16)
+    bitWriterWriteBits(outBw, 0, 24)
+    bitWriterWriteBits(outBw, 0, 24)
+    bitWriterWriteBits(outBw, audio.sampleRate, 20)
+    bitWriterWriteBits(outBw, audio.channels - 1, 3)
+    bitWriterWriteBits(outBw, bps - 1, 5)
+    bitWriterWriteBits(outBw, (audio.frameCount shr 32) bit_and 15, 4)
+    bitWriterWriteBits(outBw, audio.frameCount bit_and 4294967295, 32)
+    var md5Idx = 0
+    when md5Idx < 16 loop
+        bitWriterWriteBits(outBw, 0, 8)
+        md5Idx = md5Idx + 1
+    end
+
+    var outPos = outBw.bytePos
+    arena:
+        let scratch = alloc(numFrames * perFrameCap) as ptr
+        let frameLens = allocIntArray(numFrames)
+        let ctx = FlacParallelCtx(
+            audioAddr: audio as int,
+            bps: bps,
+            blockSize: blockSize,
+            totalFrames: audio.frameCount,
+            perFrameCap: perFrameCap,
+            scratchBase: scratch,
+            frameLens: frameLens
+        )
+        audioParallelFor(exec, numFrames, flacParallelWorker as int, ctx as int)
+
+        let dstAddr = outBw.buf.data as int
+        let srcBase = scratch as int
+        var f = 0
+        when f < numFrames loop
+            let fLen: int = frameLens[f]
+            let fSrc = srcBase + f * perFrameCap
+            let words = fLen / 8
+            var w = 0
+            when w < words loop
+                native_write_i64(dstAddr + outPos, w * 8, native_read_i64(fSrc, w * 8))
+                w = w + 1
+            end
+            var rem = words * 8
+            when rem < fLen loop
+                native_write_u8(dstAddr + outPos, rem, native_read_u8(fSrc, rem))
+                rem = rem + 1
+            end
+            outPos = outPos + fLen
+            f = f + 1
+        end
+    end
+    out ByteBuffer(data: outBw.buf.data, length: outPos, capacity: outBw.buf.capacity)
+end.
+
+func saveFlacFileParallel:
+    ref exec: AudioExecutor
+    in  path: &string
+        audio: &AudioBuffer
+        bitsPerSample: int
+    var ok = false
+    arena:
+        let raw = flacEncodeParallel(exec, audio, bitsPerSample)
+        if raw.length > 0 do
+            ok = writeFileBytes(path, raw)
+        end
+    end
+    out ok
+end.
+
+export resampleAudioParallel, applyBiquadZeroPhaseParallel, flacEncodeParallel, saveFlacFileParallel

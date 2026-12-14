@@ -1,0 +1,102 @@
+# EXPECT_START
+# PASS SQLite index leaf interior promotion overflow and file roundtrip
+# EXPECT_END
+include types
+import sql
+import Buffer, buffer_new, buffer_push, buffer_push_u64, buffer_write_bytes, buffer_free from buffer
+import SqlValue, sqlReleaseParameters from sql.core
+import sqContext, sqEncodeRecord, sqDecodeRecord, sqReadBE, sqWriteBE from sqlite.codec
+import SqRecord, sqRecordNew, sqRecordsFree, sqView from sqlite.btree
+import sqImageNew, sqAllocatePage, sqBuildTable, sqHeader from sqlite.writer
+import sqBuildIndex, sqIndexRead from sqlite.index
+import sqIoOpen, sqIoClose, sqWriteFd, sqReadFd, sqTruncate, sqSync from sqlite.io
+import sqliteTestPath, sqliteTestEnv from sqlitetest.support
+import i64_to_str, str_from_bytes, str_byte_len, str_free, str_eq from string.legacy
+
+func indexSchema -> int:
+    in kind: string; name: string; root: int; definition: string; rowid: int
+    var context = sqContext(); fields = buffer_new(64)
+    let a = sql.text(kind); b = sql.text(name); c = sql.text("items"); d = sql.integer(root); e = sql.text(definition)
+    buffer_push_u64(fields, a.storage); buffer_push_u64(fields, b.storage); buffer_push_u64(fields, c.storage)
+    buffer_push_u64(fields, d.storage); buffer_push_u64(fields, e.storage)
+    var payload = sqEncodeRecord(context, fields)
+    sqlReleaseParameters(fields)
+    out sqRecordNew(rowid, payload)
+end.
+
+func main:
+    let path = (sqliteTestPath("vir-sqlite-index.db") as ptr) as int
+        mode = (sqliteTestEnv("VIR_SQLITE_INDEX_READ") as ptr) as int
+    var context = sqContext()
+    var image: Buffer = sqImageNew(512)
+    if !str_eq(mode as string, "existing") do
+        let tableRoot = sqAllocatePage(image, 512); indexRoot = sqAllocatePage(image, 512)
+        var records: Buffer = buffer_new(64); keys: Buffer = buffer_new(64); id: int = 1
+        when id <= 2000 loop
+            let number = (i64_to_str(id) as ptr) as int; numberSize = str_byte_len(number as string)
+            var content = buffer_new(64); padding = numberSize
+            when padding < 8 loop buffer_push(content, 48); padding = padding + 1 end
+            buffer_write_bytes(content, number as ptr, numberSize); str_free(number as string)
+            if id mod 17 == 0 do
+                var offset = 0
+                when offset < 10000 loop buffer_push(content, 65); offset = offset + 1 end
+            end
+            let text = (str_from_bytes(content.data, content.len) as ptr) as int
+            var fields: Buffer = buffer_new(16)
+            let alias = sql.null(); value = sql.text(text as string)
+            buffer_push_u64(fields, alias.storage); buffer_push_u64(fields, value.storage)
+            var payload = sqEncodeRecord(context, fields)
+            sqlReleaseParameters(fields); buffer_push_u64(records, sqRecordNew(id, payload))
+            fields = buffer_new(16)
+            let indexed = sql.text(text as string); key = sql.integer(id)
+            buffer_push_u64(fields, indexed.storage); buffer_push_u64(fields, key.storage)
+            payload = sqEncodeRecord(context, fields)
+            sqlReleaseParameters(fields); buffer_push_u64(keys, sqRecordNew(0, payload))
+            str_free(text as string); buffer_free(content); id = id + 1
+        end
+        sqBuildTable(context, image, records, 512, tableRoot)
+        sqBuildIndex(context, image, keys, 512, indexRoot)
+        sqRecordsFree(records); sqRecordsFree(keys)
+        var schema = buffer_new(16)
+        buffer_push_u64(schema, indexSchema("table", "items", tableRoot, "CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT NOT NULL)", 1))
+        buffer_push_u64(schema, indexSchema("index", "idx_value", indexRoot, "CREATE INDEX idx_value ON items(value)", 2))
+        sqBuildTable(context, image, schema, 512, 1); sqRecordsFree(schema)
+        sqHeader(image, 512, 1, 1, 0, 0)
+        var output = sqIoOpen(context, path as string, false)
+        sqWriteFd(context, output.fd, image.data as int, image.len, 0); sqTruncate(context, output.fd, image.len)
+        sqSync(context, output.fd); sqIoClose(output)
+    else
+        buffer_free(image)
+        var input = sqIoOpen(context, path as string, true)
+        image = sqReadFd(context, input.fd, 67108864); sqIoClose(input)
+    end
+    var file = sqView(context, image)
+    var recovered = sqIndexRead(context, file, 3)
+    if context.code != 0 || recovered.len != 16000 do print(context.message); print(context.offset); print(recovered.len); panic("index roundtrip") end
+    var position = 0
+    when position < recovered.len loop
+        var entry = native_read_i64(recovered.data, position) as SqRecord
+        var fields = sqDecodeRecord(context, entry.payload.data as int, entry.payload.len)
+        var value: SqlValue = SqlValue(storage: native_read_i64(fields.data, 0)); key: SqlValue = SqlValue(storage: native_read_i64(fields.data, 8))
+        let text = (value.asText() as ptr) as int; id = position / 8 + 1
+        var expected = 8
+        if id mod 17 == 0 do expected = 10008 end
+        if key.asInt() != id || str_byte_len(text as string) != expected do panic("index interior/leaf record order") end
+        str_free(text as string); sqlReleaseParameters(fields); position = position + 8
+    end
+    if context.code != 0 do panic("index record decoding") end
+    sqRecordsFree(recovered)
+    let rootBase = 1024; originalKind = native_read_u8(image.data, rootBase)
+    native_write_u8(image.data, rootBase, 0)
+    var badContext = sqContext(); badRows = sqIndexRead(badContext, file, 3)
+    if badContext.code != 11 || badRows.len != 0 do panic("invalid index page kind accepted") end
+    sqRecordsFree(badRows); native_write_u8(image.data, rootBase, originalKind)
+    if originalKind != 2 do panic("index fixture did not exercise interior pages") end
+    let child = sqReadBE(context, image.data as int, image.len, rootBase + 8, 4)
+    sqWriteBE(image.data as int, rootBase + 8, 4, 3)
+    badContext = sqContext(); badRows = sqIndexRead(badContext, file, 3)
+    if badContext.code != 11 || badRows.len != 0 do panic("cyclic index child accepted") end
+    sqRecordsFree(badRows); sqWriteBE(image.data as int, rootBase + 8, 4, child)
+    buffer_free(image); str_free(path as string); str_free(mode as string)
+    print("PASS SQLite index leaf interior promotion overflow and file roundtrip")
+end.

@@ -3,11 +3,11 @@ id: "VIR-ISS-0015"
 type: "ISSUE"
 domain: "VIR"
 title: "Trailing default arguments are not specified or implemented"
-status: "TRIAGED"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-09"
-updated: "2026-10-09"
+updated: "2026-12-07"
 owners:
   - "language"
   - "compiler"
@@ -21,8 +21,18 @@ related:
   issues:
     - "VIR-ISS-0016"
     - "VIRC-ISS-0062"
-  plans: []
-  reports: []
+    - "VIRC-ISS-0133"
+  plans:
+    - "VIR-PLN-0012"
+    - "VIR-PLN-0015"
+    - "VIR-PLN-0016"
+    - "VIRC-PLN-0115"
+  reports:
+    - "VIR-RPT-0012"
+    - "VIR-RPT-0015"
+    - "VIR-RPT-0016"
+    - "VIR-RPT-0017"
+    - "VIRC-RPT-0133"
 supersedes: null
 superseded_by: null
 tags:
@@ -33,6 +43,12 @@ tags:
 ---
 
 # VIR-ISS-0015 — Trailing default arguments are not specified or implemented
+
+> Correction 2026-11-12: prior closure withdrawn; CLOSED → REOPENED → TRIAGED
+> after review. Original investigation text below is historical. The current
+> normative decision/disposition is recorded after Revision History, and the
+> acceptance criteria below distinguish completed specification from pending code.
+| 2026-11-20 | Began canonical implementation and registered native closure regressions under VIR-PLN-0016; acceptance and closure remain pending current compiler/runtime verification. |
 
 ## 1. Summary
 
@@ -191,18 +207,36 @@ compiler implementation và verification vẫn là work chưa hoàn thành.
 
 ## 11. Acceptance Criteria
 
+### Current contract-only acceptance (user scope correction 2026-12-03)
+
+Người dùng xác nhận VIR-ISS là hợp đồng ngôn ngữ; hiện không triển khai code.
+Các implementation checklists lịch sử bên dưới được giữ nguyên và chuyển sang
+VIRC owners, không còn là điều kiện đóng contract record này. Không đánh dấu
+implementation đã xong bằng language closure.
+
+- [x] Có active normative contract hoặc explicit compiler-only handoff:
+  VIR-SPC-0017/0018 §14.1.1: explicit trailing defaults, scope/evaluation/ownership/effects/generic/import/indirect ABI; compiler residual tại VIRC-ISS-0133.
+- [x] Residual compiler/runtime/tooling obligations được giữ OPEN tại
+  VIRC-ISS-0133, phối hợp VIRC-ISS-0121/0105/0106 theo phạm vi, cùng
+  VIRC-PLN-0113 DRAFT; không bỏ historical criteria.
+- [x] VIR-RPT-0017 ACCEPTED xác nhận contract-only disposition, document
+  consistency và VPS gates; không chứng nhận compiler implementation.
+
+### Historical criteria / implementation handoff inventory
+
 - [x] Chốt explicit declaration expression là nguồn duy nhất của default
   argument.
 - [x] Loại trừ type-derived defaults, implicit zero/null initialization và
   `Default` trait khỏi feature này.
 - [x] Chốt trailing-only parameters và một callable identity, không overload.
-- [ ] Active English/Vietnamese specs define declaration grammar for trailing
+- [x] Active English/Vietnamese specs define declaration grammar for trailing
   default parameters and reject a required parameter after a defaulted one.
-- [ ] Specs define resolution scope, type checking, evaluation order/time,
+- [x] Specs define resolution scope, type checking, evaluation order/time,
   ownership, side effects, and error propagation for default expressions.
-- [ ] Ordinary calls, entity methods, callable fields, and free-function UFCS
-  share one deterministic omitted-argument rule.
-- [ ] Function identity, function values, ABI arity, and diagnostics are defined
+- [x] Named ordinary calls, entity methods and free-function UFCS share one
+  declaration-default rule; structural function values/callable fields require
+  full arity because their types carry no default metadata (2026-11-12 decision).
+- [x] Function identity, function values, ABI arity, and diagnostics are defined
   without introducing general overload resolution.
 - [ ] Parser, AST/HIR/MIR, self-hosted compiler, and bootstrap path implement the
   approved contract.
@@ -210,24 +244,74 @@ compiler implementation và verification vẫn là work chưa hoàn thành.
   illegal non-trailing defaults; type mismatch; ownership/effect failures; and
   UFCS receiver handling.
 
+- [ ] Declaration-scope shadowing, ordered once-only effects/errors, forbidden
+  formal-parameter defaults, imported metadata, indirect full arity and generic
+  substitution have executed positive/negative and O0–O3 target coverage.
+
 ## 12. Related Papers
 
 ### Issues
 
 - `VIR-ISS-0016` — contextual typed operation selectors.
+- `VIRC-ISS-0062` — compiler trailing default argument implementation.
 
 ### Plans
 
-- None yet.
+- `VIR-PLN-0012` — trailing default argument specification plan.
+- `VIRC-PLN-0076` — trailing default argument compiler plan.
 
 ### Reports
 
-- None yet.
+- `VIR-RPT-0012` — trailing default argument specification report.
+- `VIRC-RPT-0091` — trailing default argument compiler verification report.
 
 ## 13. Revision History
 
 | Date | Change |
 |---|---|
+| 2026-12-07 | Retrospective audit via VIRC-RPT-0133: CONFIRMED_CONTRACT_CLOSED only: current normative text and open compiler handoff checked; no implementation completion claim. Exact test registration, evidence and limits: docs/evidence/acceptance-2026-12-07/closure-audit/dispositions.tsv (VIR-ISS-0015). |
+| 2026-11-11 | Formalized §14.1.1 in English and Vietnamese specifications and closed VIR-ISS-0015 |
 | 2026-10-09 | Locked explicit-declaration-only defaults; rejected type-derived defaults and moved OPEN → TRIAGED |
 | 2026-10-09 | Opened for Vec `remove(index, operation = preserve)` without overloads |
 | 2026-10-09 | Vec dependency withdrawn after choosing separate `remove` and `swapRemove`; issue remains as an independent language feature |
+| 2026-11-12 | Linked VIR-PLN-0015 |
+| 2026-11-12 | Linked VIR-RPT-0015 |
+| 2026-11-12 | Withdrew prior closure after independent audit; REOPENED → TRIAGED; adopted corrected normative contract and reset unsupported implementation/evidence criteria under VIR-PLN-0015 |
+
+| 2026-11-20 | Linked VIR-PLN-0016 |
+| 2026-11-21 | Linked VIR-RPT-0016 |
+| 2026-12-03 | Linked VIR-RPT-0017 |
+| 2026-12-03 | Linked VIRC-ISS-0133 |
+| 2026-12-03 | User-directed scope correction: VERIFYING contract-only disposition; preserve historical implementation checklists and hand off to open VIRC-ISS-0133 / existing owners under VIRC-PLN-0113; no code or implementation closure claimed. |
+
+| 2026-12-03 | RESOLVED: accepted VIR-RPT-0017 verifies current normative contract or compiler-only handoff; document/VPS gates pass; historical implementation criteria remain open under VIRC owners. |
+
+| 2026-12-03 | RESOLVED → CLOSED for the language-contract record only; VIRC-ISS-0133/0121/0105/0106 and their implementation obligations are not closed or certified by this disposition. |
+
+| 2026-12-07 | Linked VIRC-PLN-0115 |
+| 2026-12-07 | Linked VIRC-RPT-0133 |
+## 14. Current Correction and Disposition (2026-11-12)
+
+The corrected contract is VIR-SPC-0017/0018 §14.1.1 (v3.8.0).
+Names bind at the declaration; needed defaults evaluate once per call after
+explicit arguments, in parameter order, with normal ownership/effects/errors.
+Formal value parameters and implicit this are excluded from default scope in
+this revision. Generic defaults do not infer otherwise unresolved parameters.
+
+Named functions/methods/free-UFCS calls use declaration metadata. Structural
+function values and callable fields require full arity: defaults are not in
+their structural type or ABI. The earlier acceptance wording that required
+callable fields to inherit declaration defaults is explicitly corrected for
+this representation reason, not to make a failing test pass.
+
+CONFIRMED: the declaration-scope probe in the 2026-11-12 audit prints 99 instead
+of the declaration-bound 7 on the audited compiler. Literal/default-arity
+success is retained as narrow evidence. Implementation, ownership/effect,
+imported metadata, indirect arity and O0–O3/target conformance remain pending.
+Historical VIRC-ISS-0062 does not establish those broader requirements.
+The specification correction is complete; the combined language/compiler
+acceptance is not, so the issue is TRIAGED rather than CLOSED.
+
+Evidence: `docs/evidence/acceptance-2026-11-12/vir-contract-correction/`;
+prior audit: `docs/evidence/acceptance-2026-11-12/closed-issue-audit/AUDIT.md`.
+Current plan/report: VIR-PLN-0015 and VIR-RPT-0015.

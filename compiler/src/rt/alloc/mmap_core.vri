@@ -27,7 +27,7 @@ const MAX_ALLOC_SIZE:        1073741824;   # 1GB: maximum permissible allocation
 func vm_alloc(size: int, prot: int):
     let plat = sys_platform()
     var map_anon = 0x1000;  # macOS MAP_ANON
-    if plat == Platform.Linux_ARM64 or plat == Platform.Linux_x86_64 or plat == Platform.Linux_RISCV64 do
+    if plat == Platform.Linux_ARM64 || plat == Platform.Linux_x86_64 || plat == Platform.Linux_RISCV64 do
         map_anon = 0x0020;  # Linux MAP_ANONYMOUS
     end
     out sys_mmap(0, size, prot, 0x02 bit_or map_anon, -1, 0)
@@ -39,9 +39,9 @@ end.
 
 func rt_page_size() -> int:
     let plat = sys_platform()
-    if plat == Platform.Linux_x86_64 do
+    if plat == Platform.Linux_x86_64 || plat == Platform.Windows_x86_64 || plat == Platform.Windows_ARM64 do
         out 4096
-    eif plat == Platform.Linux_ARM64 or plat == Platform.Linux_RISCV64 do
+    eif plat == Platform.Linux_ARM64 || plat == Platform.Linux_RISCV64 do
         out 65536
     else
         out 16384
@@ -95,12 +95,12 @@ func arena_new(size: int):
 end.
 
 func arena_alloc(arena: Arena, size: int):
-    if size <= 0 or arena.offset < 0 or size > MAX_ALLOC_SIZE do
+    if size <= 0 || arena.offset < 0 || size > MAX_ALLOC_SIZE do
         out 0
     end
     # Align to ALIGNMENT boundary
     let aligned = (size + ALIGNMENT - 1) bit_and __not(ALIGNMENT - 1)
-    if aligned < size or arena.offset > 9223372036854775807 - aligned or arena.offset + aligned > arena.capacity do
+    if aligned < size || arena.offset > 9223372036854775807 - aligned || arena.offset + aligned > arena.capacity do
         out 0   # out of space / overflow
     end
 
@@ -120,4 +120,102 @@ func arena_destroy(arena: Arena):
     end
 end.
 
-export PAGE_SIZE, MIN_ARENA_SIZE, BLOCK_HEADER, MIN_BLOCK_SIZE, ALIGNMENT, MAX_ALLOC_SIZE, vm_alloc, vm_free, rt_page_size, page_alloc, page_free, Arena, arena_new, arena_alloc, arena_reset, arena_destroy
+# ═══════════════════════════════════════════════════════
+# Arena Block Provenance Validation
+# ═══════════════════════════════════════════════════════
+
+func rt_ptr_in_bump_arena(p: int) -> int:
+    if p <= 0 do out 0 end
+    let arena_base = native_runtime_header()
+    if arena_base <= 0 do out 0 end
+    var arena_start = arena_base + 32768
+    let plat = sys_platform()
+    if plat == Platform.Windows_x86_64 || plat == Platform.Windows_ARM64 do
+        arena_start = arena_base + 65536
+    end
+    let arena_curr = native_read_i64(arena_base, 0)
+    if p >= arena_start & p < arena_curr do
+        out 1
+    end
+    out 0
+end.
+
+func rt_is_arena_block(block: int) -> int:
+    if block <= 0 || (block bit_and (ALIGNMENT - 1)) != 0 do
+        out 0
+    end
+    let arena_base = native_runtime_header()
+    if arena_base <= 0 do
+        out 0
+    end
+    var arena_start = arena_base + 32768
+    let plat = sys_platform()
+    if plat == Platform.Windows_x86_64 || plat == Platform.Windows_ARM64 do
+        arena_start = arena_base + 65536
+    end
+    let arena_curr = native_read_i64(arena_base, 0)
+    if block < arena_start || block >= arena_curr do
+        out 0
+    end
+    # O(1) header + alignment + range + next-block continuity validation.
+    let arena_flag = native_read_i64(block, 8)
+    var arena_total_sz = 0
+    if arena_flag == 1 do
+        arena_total_sz = native_read_i64(block, 0)
+    eif arena_flag == 0 - 1 do
+        arena_total_sz = native_read_i64(block, 16)
+    else
+        out 0
+    end
+    if arena_total_sz < BLOCK_HEADER || arena_total_sz > MAX_ALLOC_SIZE + BLOCK_HEADER do
+        out 0
+    end
+    if (arena_total_sz bit_and (ALIGNMENT - 1)) != 0 do
+        out 0
+    end
+    let next_blk = block + arena_total_sz
+    if next_blk > arena_curr do
+        out 0
+    end
+    if next_blk < arena_curr do
+        let next_flag = native_read_i64(next_blk, 8)
+        var next_sz = 0
+        if next_flag == 1 do
+            next_sz = native_read_i64(next_blk, 0)
+        eif next_flag == 0 - 1 do
+            next_sz = native_read_i64(next_blk, 16)
+        else
+            out 0
+        end
+        if next_sz < BLOCK_HEADER || (next_sz bit_and (ALIGNMENT - 1)) != 0 || next_blk + next_sz > arena_curr do
+            out 0
+        end
+    end
+    out 1
+end.
+
+func rt_bump_curr() -> int:
+    let arena_base = native_runtime_header()
+    if arena_base <= 0 do out 0 end
+    out native_read_i64(arena_base, 0)
+end.
+
+func rt_bump_reclaim_os_pages(prev_hwm: int) -> int:
+    let cur = rt_bump_curr()
+    if cur <= 0 || prev_hwm <= cur + 262144 do out 0 end
+    let ps = rt_page_size()
+    let start_p = ((cur + ps - 1) / ps) * ps
+    let end_p = (prev_hwm / ps) * ps
+    if end_p <= start_p do out 0 end
+    let plat = sys_platform()
+    if plat == Platform.MacOS_ARM64 || plat == Platform.MacOS_x86_64 do
+        # MADV_FREE_REUSABLE (7): immediately returns pages to OS physical footprint while keeping mapping.
+        out sys_madvise(start_p, end_p - start_p, 7)
+    eif plat == Platform.Linux_ARM64 || plat == Platform.Linux_x86_64 || plat == Platform.Linux_RISCV64 do
+        # MADV_DONTNEED (4): releases physical anonymous pages back to Linux kernel.
+        out sys_madvise(start_p, end_p - start_p, 4)
+    end
+    out 0
+end.
+
+export PAGE_SIZE, MIN_ARENA_SIZE, BLOCK_HEADER, MIN_BLOCK_SIZE, ALIGNMENT, MAX_ALLOC_SIZE, vm_alloc, vm_free, rt_page_size, page_alloc, page_free, Arena, arena_new, arena_alloc, arena_reset, arena_destroy, rt_ptr_in_bump_arena, rt_is_arena_block, rt_bump_curr, rt_bump_reclaim_os_pages
