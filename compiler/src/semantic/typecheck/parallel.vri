@@ -1,0 +1,514 @@
+##
+ * compiler/src/semantic/typecheck/parallel.vri — Parallel Pass 6 Type Checking
+ * =============================================================================
+ * VIRC-ISS-0155 / VIRC-PLN-0135: POSIX COW sys_fork + MAP_SHARED parallel
+ * per-function type checking with strict deterministic replay of interned types,
+ * sem_facts deltas, AST field diffs, and diagnostics in chunk order 0..C-1.
+ ##
+
+include typecheck_context
+include ide_facts
+include sem_facts
+include sem_types_intern
+import sys_platform, Platform, sys_fork, sys_wait4, sys_getpid, sys_mmap, sys_munmap, sys_exit from rt_syscall
+import vir_alloc, alloc from rt_alloc
+
+const PASS6_PAR_CHUNK_CAP: int = 2097152
+const PASS6_PAR_MAX_CHUNKS: int = 32
+
+var g_pass6_parallel_jobs: int = 0
+
+func pass6_set_jobs(jobs: int):
+    g_pass6_parallel_jobs = jobs
+end.
+
+func pass6ParPlatformSupported() -> int:
+    let plat = sys_platform()
+    if plat == Platform.MacOS_ARM64 || plat == Platform.Linux_ARM64 ||
+       plat == Platform.Linux_x86_64 || plat == Platform.Linux_RISCV64 do
+        out 1
+    end
+    out 0
+end.
+
+func pass6ParShmFlags() -> int:
+    if sys_platform() == Platform.MacOS_ARM64 do
+        out 0x1001
+    end
+    out 0x21
+end.
+
+func pass6ParWorkerCount(fn_count: int) -> int:
+    if pass6ParPlatformSupported() == 0 do out 1 end
+    if g_pass6_parallel_jobs == 1 do out 1 end
+    if g_ideFactsEnabled == 1 do out 1 end
+    if fn_count < 128 do out 1 end
+    var jobs = g_pass6_parallel_jobs
+    if jobs <= 0 do jobs = 4 end
+    if jobs > 16 do jobs = 16 end
+    let max_by_fn = fn_count / 32
+    if jobs > max_by_fn do jobs = max_by_fn end
+    if jobs < 1 do jobs = 1 end
+    out jobs
+end.
+
+func pass6ParChunkCount(fn_count: int, workers: int) -> int:
+    var c = workers * 4
+    if c < 16 do c = 16 end
+    if c > PASS6_PAR_MAX_CHUNKS do c = PASS6_PAR_MAX_CHUNKS end
+    let max_by_fn = fn_count / 16
+    if c > max_by_fn do c = max_by_fn end
+    if c < workers do c = workers end
+    out c
+end.
+
+func pass6ParWriteStr(shm: int, cur: int, cap: int, s: &string) -> int:
+    var slen = 0
+    if (s as i64) != 0 do slen = fat_str_len(s) end
+    let aligned = (slen + 7) bit_and (0 - 8)
+    if cur + 8 + aligned > cap do out 0 - 1 end
+    native_write_i64(shm, cur, slen)
+    let next_c = cur + 8
+    if slen > 0 do
+        var bi = 0
+        when bi < slen loop
+            native_write_u8(shm + next_c, bi, fat_str_byte_at(s, bi))
+            bi = bi + 1
+        end
+    end
+    out next_c + aligned
+end.
+
+func pass6ParReadStr(shm: int, cur: int) -> (string, int):
+    let
+        slen = native_read_i64(shm, cur)
+        next_c = cur + 8
+    if slen <= 0 do
+        out (pass6_empty_str(), next_c)
+    end
+    let buf = vir_alloc(slen + 1)
+    rt_memcpy(buf, shm + next_c, slen)
+    native_write_u8(buf, slen, 0)
+    let aligned = (slen + 7) bit_and (0 - 8)
+    out (str_from_cstr(buf) as string, next_c + aligned)
+end.
+
+# Snapshot AST fields that Pass 6 may mutate across a function subtree.
+func pass6ParSnapshotSubtree(node: &AstNode, snap: i64):
+    if (node as i64) == 0 do out end
+    vec_set_rt(snap, 0, vec_push_rt(vec_get_rt(snap, 0), node as i64))
+    vec_set_rt(snap, 1, vec_push_rt(vec_get_rt(snap, 1), node.node_type as i64))
+    vec_set_rt(snap, 2, vec_push_rt(vec_get_rt(snap, 2), node.op as i64))
+    vec_set_rt(snap, 3, vec_push_rt(vec_get_rt(snap, 3), node.int_val))
+    vec_set_rt(snap, 4, vec_push_rt(vec_get_rt(snap, 4), node.builtin_id as i64))
+    vec_set_rt(snap, 5, vec_push_rt(vec_get_rt(snap, 5), node.name as i64))
+    vec_set_rt(snap, 6, vec_push_rt(vec_get_rt(snap, 6), node.name2 as i64))
+    let nc = vec_len_rt(node.children)
+    var i = 0
+    when i < nc loop
+        pass6ParSnapshotSubtree(vec_get_rt(node.children, i) as AstNode, snap)
+        i = i + 1
+    end
+end.
+
+func pass6ParSerializeChunk(shm: int, cap: int, base_types: i64, snap: i64, w_diag: &DiagnosticEngine) -> int:
+    # Header (48 bytes): [status, n_types, n_nodes, n_binds, n_diffs, n_diags]
+    var cur = 48
+
+    # Section 1: Newly interned types in worker
+    let
+        cur_types = sem_facts_type_count()
+        n_types = cur_types - base_types
+    var ti = base_types
+    when ti < cur_types loop
+        if cur + 8 > cap do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        native_write_i64(shm, cur, sem_type_kind(ti) as i64)
+        cur = cur + 8
+        cur = pass6ParWriteStr(shm, cur, cap, sem_type_name(ti))
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        ti = ti + 1
+    end
+
+    # Section 2: sem_facts node deltas
+    let n_nodes = vec_len_rt(g_sem_delta_n_keys)
+    if cur + n_nodes * 32 > cap do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+    var ni = 0
+    when ni < n_nodes loop
+        native_write_i64(shm, cur, vec_get_rt(g_sem_delta_n_keys, ni))
+        native_write_i64(shm, cur + 8, vec_get_rt(g_sem_delta_n_tids, ni))
+        native_write_i64(shm, cur + 16, vec_get_rt(g_sem_delta_n_ops, ni))
+        native_write_i64(shm, cur + 24, vec_get_rt(g_sem_delta_n_aux, ni))
+        cur = cur + 32
+        ni = ni + 1
+    end
+
+    # Section 3: sem_facts binding deltas
+    let n_binds = vec_len_rt(g_sem_delta_b_decls)
+    if cur + n_binds * 16 > cap do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+    var bi = 0
+    when bi < n_binds loop
+        native_write_i64(shm, cur, vec_get_rt(g_sem_delta_b_decls, bi))
+        native_write_i64(shm, cur + 8, vec_get_rt(g_sem_delta_b_tids, bi))
+        cur = cur + 16
+        bi = bi + 1
+    end
+
+    # Section 4: Diffed AST node fields
+    let
+        s_nodes = vec_get_rt(snap, 0)
+        s_nt = vec_get_rt(snap, 1)
+        s_op = vec_get_rt(snap, 2)
+        s_iv = vec_get_rt(snap, 3)
+        s_bid = vec_get_rt(snap, 4)
+        s_name = vec_get_rt(snap, 5)
+        s_name2 = vec_get_rt(snap, 6)
+        n_snap = vec_len_rt(s_nodes)
+    var
+        n_diffs = 0
+        si = 0
+    when si < n_snap loop
+        let nd = vec_get_rt(s_nodes, si) as AstNode
+        var mask = 0
+        if (nd.node_type as i64) != vec_get_rt(s_nt, si) do mask = mask or 1 end
+        if (nd.op as i64) != vec_get_rt(s_op, si) do mask = mask or 2 end
+        if nd.int_val != vec_get_rt(s_iv, si) do mask = mask or 4 end
+        if (nd.builtin_id as i64) != vec_get_rt(s_bid, si) do mask = mask or 8 end
+        if (nd.name as i64) != vec_get_rt(s_name, si) do mask = mask or 16 end
+        if (nd.name2 as i64) != vec_get_rt(s_name2, si) do mask = mask or 32 end
+        if mask != 0 do
+            if cur + 48 > cap do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+            native_write_i64(shm, cur, nd as i64)
+            native_write_i64(shm, cur + 8, mask)
+            cur = cur + 16
+            if (mask and 1) != 0 do native_write_i64(shm, cur, nd.node_type as i64); cur = cur + 8 end
+            if (mask and 2) != 0 do native_write_i64(shm, cur, nd.op as i64); cur = cur + 8 end
+            if (mask and 4) != 0 do native_write_i64(shm, cur, nd.int_val); cur = cur + 8 end
+            if (mask and 8) != 0 do native_write_i64(shm, cur, nd.builtin_id as i64); cur = cur + 8 end
+            if (mask and 16) != 0 do
+                cur = pass6ParWriteStr(shm, cur, cap, nd.name)
+                if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+            end
+            if (mask and 32) != 0 do
+                cur = pass6ParWriteStr(shm, cur, cap, nd.name2)
+                if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+            end
+            n_diffs = n_diffs + 1
+        end
+        si = si + 1
+    end
+
+    # Section 5: Diagnostics (all 16 fields)
+    let n_diags = vec_len_rt(w_diag.diagnostics)
+    var di = 0
+    when di < n_diags loop
+        if cur + 72 > cap do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        let d = vec_get_rt(w_diag.diagnostics, di) as Diagnostic
+        native_write_i64(shm, cur, d.level as i64)
+        native_write_i64(shm, cur + 8, d.message)
+        native_write_i64(shm, cur + 16, d.line)
+        native_write_i64(shm, cur + 24, d.col)
+        native_write_i64(shm, cur + 32, d.secondary_line)
+        native_write_i64(shm, cur + 40, d.secondary_col)
+        native_write_i64(shm, cur + 48, d.file_id)
+        native_write_i64(shm, cur + 56, d.span_id)
+        native_write_i64(shm, cur + 64, d.secondary_file_id)
+        cur = cur + 72
+        cur = pass6ParWriteStr(shm, cur, cap, d.extra)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        cur = pass6ParWriteStr(shm, cur, cap, d.secondary_note)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        cur = pass6ParWriteStr(shm, cur, cap, d.func_context)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        cur = pass6ParWriteStr(shm, cur, cap, d.expected_type)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        cur = pass6ParWriteStr(shm, cur, cap, d.actual_type)
+        if cur < 0 do native_write_i64(shm, 0, 0 - 1); out 0 - 1 end
+        di = di + 1
+    end
+
+    native_write_i64(shm, 0, 0)
+    native_write_i64(shm, 8, n_types)
+    native_write_i64(shm, 16, n_nodes)
+    native_write_i64(shm, 24, n_binds)
+    native_write_i64(shm, 32, n_diffs)
+    native_write_i64(shm, 40, n_diags)
+    out cur
+end.
+
+func pass6ParRemapTid(tid: i64, base_types: i64, remap: i64, n_types: i64) -> i64:
+    if tid < base_types do out tid end
+    let idx = tid - base_types
+    if idx >= 0 & idx < n_types do
+        out vec_get_rt(remap, idx)
+    end
+    out tid
+end.
+
+func pass6ParReplayChunk(shm: int, base_types: i64, diag: &DiagnosticEngine) -> int:
+    let status = native_read_i64(shm, 0)
+    if status != 0 do out 0 - 1 end
+    let
+        n_types = native_read_i64(shm, 8)
+        n_nodes = native_read_i64(shm, 16)
+        n_binds = native_read_i64(shm, 24)
+        n_diffs = native_read_i64(shm, 32)
+        n_diags = native_read_i64(shm, 40)
+    var cur = 48
+
+    # Section 1: Re-intern worker types into parent registry
+    var remap = avec_new_zeroed_rt(n_types)
+    var ti = 0
+    when ti < n_types loop
+        let kind = native_read_i64(shm, cur) as TypeKind
+        cur = cur + 8
+        let (tname, c1) = pass6ParReadStr(shm, cur)
+        cur = c1
+        let ptid = sem_type_intern_str(tname, kind)
+        vec_set_rt(remap, ti, ptid)
+        ti = ti + 1
+    end
+
+    # Section 2: Replay sem_facts node updates
+    var ni = 0
+    when ni < n_nodes loop
+        let
+            nd = native_read_i64(shm, cur) as AstNode
+            rtid = pass6ParRemapTid(native_read_i64(shm, cur + 8), base_types, remap, n_types)
+            opm = native_read_i64(shm, cur + 16) as int
+            raux = pass6ParRemapTid(native_read_i64(shm, cur + 24), base_types, remap, n_types)
+        sem_node_set_full(nd, rtid, opm, raux)
+        cur = cur + 32
+        ni = ni + 1
+    end
+
+    # Section 3: Replay sem_facts binding updates
+    var bi = 0
+    when bi < n_binds loop
+        let
+            decl = native_read_i64(shm, cur) as AstNode
+            rtid = pass6ParRemapTid(native_read_i64(shm, cur + 8), base_types, remap, n_types)
+        sem_binding_set(decl, rtid)
+        cur = cur + 16
+        bi = bi + 1
+    end
+
+    # Section 4: Replay AST diffs
+    var si = 0
+    when si < n_diffs loop
+        let
+            nd = native_read_i64(shm, cur) as AstNode
+            mask = native_read_i64(shm, cur + 8)
+        cur = cur + 16
+        if (mask and 1) != 0 do nd.node_type = native_read_i64(shm, cur) as AstType; cur = cur + 8 end
+        if (mask and 2) != 0 do nd.op = native_read_i64(shm, cur) as OpType; cur = cur + 8 end
+        if (mask and 4) != 0 do nd.int_val = native_read_i64(shm, cur); cur = cur + 8 end
+        if (mask and 8) != 0 do nd.builtin_id = native_read_i64(shm, cur) as int; cur = cur + 8 end
+        if (mask and 16) != 0 do
+            let (nm, c1) = pass6ParReadStr(shm, cur)
+            nd.name = nm
+            cur = c1
+        end
+        if (mask and 32) != 0 do
+            let (nm2, c2) = pass6ParReadStr(shm, cur)
+            nd.name2 = nm2
+            cur = c2
+        end
+        # Reconstruct parent-owned TensorDesc pointers if a tensor descriptor was attached.
+        if (mask and 8) != 0 do
+            if nd.node_type == AstType.CastExpr & is_tensor_type_str(nd.name) do
+                nd.builtin_id = tdesc_from_annotation(nd.name as int)
+            eif fat_str_len(nd.name2) > 0 & is_tensor_type_str(nd.name2) do
+                nd.builtin_id = tdesc_from_annotation(nd.name2 as int)
+            end
+        end
+        if (mask and 2) != 0 & nd.node_type == AstType.FuncDef do
+            if fat_str_len(nd.name2) > 0 & is_tensor_type_str(nd.name2) do
+                nd.op = tdesc_from_annotation(nd.name2 as int) as OpType
+            end
+        end
+        si = si + 1
+    end
+
+    # Section 5: Replay diagnostics
+    var eng = (diag as i64) as DiagnosticEngine
+    var di = 0
+    when di < n_diags loop
+        let
+            lvl = native_read_i64(shm, cur) as DiagnosticLevel
+            msg = native_read_i64(shm, cur + 8)
+            ln = native_read_i64(shm, cur + 16)
+            cl = native_read_i64(shm, cur + 24)
+            s_ln = native_read_i64(shm, cur + 32)
+            s_cl = native_read_i64(shm, cur + 40)
+            fid = native_read_i64(shm, cur + 48)
+            sid = native_read_i64(shm, cur + 56)
+            sfid = native_read_i64(shm, cur + 64)
+        cur = cur + 72
+        let (extra_s, c1) = pass6ParReadStr(shm, cur)
+        let (snote_s, c2) = pass6ParReadStr(shm, c1)
+        let (fctx_s, c3) = pass6ParReadStr(shm, c2)
+        let (exp_s, c4) = pass6ParReadStr(shm, c3)
+        let (act_s, c5) = pass6ParReadStr(shm, c4)
+        cur = c5
+        var cur_file = 0
+        var sec_file = 0
+        if g_active_source_manager != 0 do
+            cur_file = sm_get_file_path(g_active_source_manager, fid)
+            if cur_file == 0 do cur_file = sm_get_file_path(g_active_source_manager, 0) end
+            if s_ln > 0 do
+                sec_file = sm_get_file_path(g_active_source_manager, sfid)
+            end
+            if sec_file == 0 do sec_file = cur_file end
+        end
+        let d = diagnostic_new_tlsf(
+            lvl, msg, ln, cl, extra_s,
+            s_ln, s_cl, snote_s,
+            fid, sid, cur_file,
+            sfid, sec_file, fctx_s, exp_s, act_s
+        )
+        eng.diagnostics = vec_push_rt(eng.diagnostics, d)
+        if lvl == DiagnosticLevel.Error do
+            eng.error_count = eng.error_count + 1
+        end
+        di = di + 1
+    end
+    out 0
+end.
+
+func pass6RunParallelFuncs(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &DiagnosticEngine, fn_nodes: i64, fn_mods: i64):
+    let
+        fn_count = vec_len_rt(fn_nodes)
+        workers = pass6ParWorkerCount(fn_count)
+    if workers <= 1 do
+        var i = 0
+        when i < fn_count loop
+            g_pass6_cur_module = vec_get_rt(fn_mods, i) as string
+            pass6_walk(symbols, scopes, diag, vec_get_rt(fn_nodes, i) as AstNode)
+            i = i + 1
+        end
+        out
+    end
+
+    let
+        n_chunks = pass6ParChunkCount(fn_count, workers)
+        shm_bytes = 64 + n_chunks * PASS6_PAR_CHUNK_CAP
+        shm = sys_mmap(0, shm_bytes, 3, pass6ParShmFlags(), 0 - 1, 0)
+    if shm <= 0 || shm == 0 - 1 do
+        var i = 0
+        when i < fn_count loop
+            g_pass6_cur_module = vec_get_rt(fn_mods, i) as string
+            pass6_walk(symbols, scopes, diag, vec_get_rt(fn_nodes, i) as AstNode)
+            i = i + 1
+        end
+        out
+    end
+
+    let
+        base_types = sem_facts_type_count()
+        per = (fn_count + n_chunks - 1) / n_chunks
+    native_write_i64(shm, 0, 0)
+
+    var pids = avec_new_zeroed_rt(workers)
+    let parent_pid = sys_getpid()
+    var fork_err = 0
+    var w = 0
+    when w < workers & fork_err == 0 loop
+        let child_pid = sys_fork()
+        if sys_getpid() != parent_pid do
+            var done = 0
+            when done == 0 loop
+                let cid = atomic_add64(shm, 1) as int
+                if cid >= n_chunks do
+                    done = 1
+                else
+                    let start = cid * per
+                    var stop = start + per
+                    if stop > fn_count do stop = fn_count end
+                    let c_shm = shm + 64 + cid * PASS6_PAR_CHUNK_CAP
+                    if start >= stop do
+                        native_write_i64(c_shm, 0, 0)
+                        native_write_i64(c_shm, 8, 0)
+                        native_write_i64(c_shm, 16, 0)
+                        native_write_i64(c_shm, 24, 0)
+                        native_write_i64(c_shm, 32, 0)
+                        native_write_i64(c_shm, 40, 0)
+                    else
+                        var w_diag = diagnostic_engine_new()
+                        g_pass6_diag = w_diag as i64
+                        let snap = avec_new_zeroed_rt(7)
+                        vec_set_rt(snap, 0, avec_new_rt())
+                        vec_set_rt(snap, 1, avec_new_rt())
+                        vec_set_rt(snap, 2, avec_new_rt())
+                        vec_set_rt(snap, 3, avec_new_rt())
+                        vec_set_rt(snap, 4, avec_new_rt())
+                        vec_set_rt(snap, 5, avec_new_rt())
+                        vec_set_rt(snap, 6, avec_new_rt())
+                        var fi = start
+                        when fi < stop loop
+                            pass6ParSnapshotSubtree(vec_get_rt(fn_nodes, fi) as AstNode, snap)
+                            fi = fi + 1
+                        end
+                        sem_facts_delta_begin()
+                        fi = start
+                        when fi < stop loop
+                            g_pass6_cur_module = vec_get_rt(fn_mods, fi) as string
+                            pass6_walk(symbols, scopes, w_diag, vec_get_rt(fn_nodes, fi) as AstNode)
+                            fi = fi + 1
+                        end
+                        pass6ParSerializeChunk(c_shm, PASS6_PAR_CHUNK_CAP, base_types, snap, w_diag)
+                        sem_facts_delta_end()
+                    end
+                end
+            end
+            sys_exit(0)
+        end
+        if child_pid <= 0 do
+            fork_err = 1
+        else
+            vec_set_rt(pids, w, child_pid)
+        end
+        w = w + 1
+    end
+
+    let st_buf = alloc(8)
+    var worker_ok = 1
+    if fork_err != 0 do worker_ok = 0 end
+    w = 0
+    when w < workers loop
+        let wait_pid = vec_get_rt(pids, w)
+        if wait_pid > 0 do
+            native_write_i64(st_buf, 0, 0)
+            let _wr = sys_wait4(wait_pid, st_buf, 0)
+            let raw_st = native_read_i64(st_buf, 0) bit_and 0xFFFF
+            if raw_st != 0 do worker_ok = 0 end
+        end
+        w = w + 1
+    end
+
+    # Deterministic parent replay in strict chunk order 0..n_chunks-1.
+    var rcid = 0
+    when rcid < n_chunks loop
+        let c_shm = shm + 64 + rcid * PASS6_PAR_CHUNK_CAP
+        var rc = 1
+        if worker_ok == 1 do
+            rc = pass6ParReplayChunk(c_shm, base_types, diag)
+        end
+        if rc != 0 do
+            # Overflow or worker failure fallback: re-run this chunk serially in parent (zero hard limits).
+            let start = rcid * per
+            var stop = start + per
+            if stop > fn_count do stop = fn_count end
+            var fi = start
+            when fi < stop loop
+                g_pass6_cur_module = vec_get_rt(fn_mods, fi) as string
+                pass6_walk(symbols, scopes, diag, vec_get_rt(fn_nodes, fi) as AstNode)
+                fi = fi + 1
+            end
+        end
+        rcid = rcid + 1
+    end
+
+    sys_munmap(shm, shm_bytes)
+end.
+
+export pass6_set_jobs, pass6RunParallelFuncs

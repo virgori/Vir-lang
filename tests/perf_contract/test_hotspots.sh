@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bounded native regressions for VIRC-ISS-0138, VIRC-ISS-0139,
 # VIRC-ISS-0140, VIRC-ISS-0141, VIRC-ISS-0142, VIRC-ISS-0143,
-# VIRC-ISS-0144, VIRC-ISS-0145 and VIRC-ISS-0041.
+# VIRC-ISS-0144, VIRC-ISS-0145, VIRC-ISS-0155 and VIRC-ISS-0041.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -158,3 +158,65 @@ awk '
     END { exit !(selected && guarded && !speculative) }
 ' "$work/arm64.s"
 printf '%s\n' 'PASS VIRC-ISS-0041 ARM64 CSEL applied only to the pure diamond'
+
+# VIRC-ISS-0155: Parallel Semantic Pass 6 deterministic -j 1 vs -j 4 parity
+# (>= 160 top-level functions activates POSIX COW parallel Pass 6).
+perl -e '
+print "enum P6Mode:\n    Alpha\n    Beta\nend.\n\n";
+print "func p6UseMode(m: P6Mode) -> int:\n    if m == P6Mode.Alpha do out 1 end\n    out 2\nend.\n\n";
+for my $i (0..159) {
+    my $m = ($i % 2 == 0) ? "P6Mode.Alpha" : "P6Mode.Beta";
+    print "func p6Fn$i(x: int, y: int) -> int:\n";
+    print "    var acc: int = x + y + $i\n";
+    print "    if (x > 0) & (y >= 0) do\n";
+    print "        acc = acc + p6UseMode($m)\n";
+    print "    end\n";
+    print "    out acc\n";
+    print "end.\n\n";
+}
+print "func main():\n    var total: int = 0\n";
+for my $i (0..159) {
+    print "    total = total + p6Fn$i(1, 2)\n";
+}
+print "    if total == 13440 do\n        print(\"PASS6_PARALLEL_PARITY_OK\")\n    else\n        print(total)\n    end\nend.\n";
+' > "$work/pass6_par_parity.vri"
+perl -e 'alarm 10; exec @ARGV' "$compiler" --sysroot "$root" -O2 -j 1 \
+    "$work/pass6_par_parity.vri" -o "$work/pass6_j1" > "$work/compile.log" 2>&1 || {
+    cat "$work/compile.log"
+    exit 1
+}
+perl -e 'alarm 10; exec @ARGV' "$compiler" --sysroot "$root" -O2 -j 4 \
+    "$work/pass6_par_parity.vri" -o "$work/pass6_j4" > "$work/compile.log" 2>&1 || {
+    cat "$work/compile.log"
+    exit 1
+}
+cmp -s "$work/pass6_j1" "$work/pass6_j4"
+result=$(perl -e 'alarm 3; exec @ARGV' "$work/pass6_j4")
+test "$result" = PASS6_PARALLEL_PARITY_OK
+
+perl -e '
+for my $i (0..159) {
+    print "func p6Err$i(x: int) -> int:\n";
+    if ($i == 5 || $i == 80 || $i == 155) {
+        print "    var bad: int = \"oops_$i\"\n";
+    }
+    print "    out x + $i\n";
+    print "end.\n\n";
+}
+print "func main():\n    let _v = p6Err0(1)\nend.\n";
+' > "$work/pass6_par_diag.vri"
+if perl -e 'alarm 10; exec @ARGV' "$compiler" --sysroot "$root" --check -j 1 \
+    "$work/pass6_par_diag.vri" > "$work/pass6_diag_j1.json"; then
+    echo 'FAIL: pass6_par_diag unexpectedly succeeded at -j 1'
+    exit 1
+fi
+if perl -e 'alarm 10; exec @ARGV' "$compiler" --sysroot "$root" --check -j 4 \
+    "$work/pass6_par_diag.vri" > "$work/pass6_diag_j4.json"; then
+    echo 'FAIL: pass6_par_diag unexpectedly succeeded at -j 4'
+    exit 1
+fi
+jq -S '{success, error_count, warning_count, diagnostics}' "$work/pass6_diag_j1.json" > "$work/pass6_diag_j1.norm"
+jq -S '{success, error_count, warning_count, diagnostics}' "$work/pass6_diag_j4.json" > "$work/pass6_diag_j4.norm"
+cmp -s "$work/pass6_diag_j1.norm" "$work/pass6_diag_j4.norm"
+jq -e '(.success | not) and ([.diagnostics[] | select(.code == "E3007")] | length) == 3' "$work/pass6_diag_j4.json" > /dev/null
+printf '%s\n' 'PASS VIRC-ISS-0155 parallel Pass 6 bit-exact -j 1 vs -j 4 binary and diagnostic parity'

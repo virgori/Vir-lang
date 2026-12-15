@@ -41,6 +41,7 @@ include typecheck_compat_state
 include typecheck_registry
 include typecheck_concurrency
 include typecheck_record_facts
+include typecheck_parallel
 
 func pass6_typecheck(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &DiagnosticEngine, node: &AstNode):
     pass6_init_strings()
@@ -89,7 +90,29 @@ func pass6_typecheck(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
     pass6_collect_externs(node)
     pass6_collect_entities(node)
     pass6_collect_free_functions(node)
-    pass6_walk(symbols, scopes, diag, node)
+    if node.node_type == AstType.Program do
+        var fn_nodes = avec_new_rt()
+        var fn_mods = avec_new_rt()
+        let root_n = vec_len_rt(node.children)
+        var ri = 0
+        when ri < root_n loop
+            let ch = vec_get_rt(node.children, ri) as AstNode
+            if (ch as i64) != 0 do
+                if ch.node_type == AstType.ModuleStmt do
+                    g_pass6_cur_module = ch.name
+                eif ch.node_type == AstType.FuncDef do
+                    fn_nodes = vec_push_rt(fn_nodes, ch as i64)
+                    fn_mods = vec_push_rt(fn_mods, g_pass6_cur_module as i64)
+                else
+                    pass6_walk(symbols, scopes, diag, ch)
+                end
+            end
+            ri = ri + 1
+        end
+        pass6RunParallelFuncs(symbols, scopes, diag, fn_nodes, fn_mods)
+    else
+        pass6_walk(symbols, scopes, diag, node)
+    end
     pass6FinalizeContextualArguments(diag, node)
 end.
 
@@ -125,6 +148,66 @@ func pass6_walk_body(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
         end
         out 0
     end
+    # Hot-path non-leaf dispatch (ordered by profiled frequency in self-host AST).
+    # Note: tensor well-formedness check on node.name2 only applies to nodes carrying
+    # a type annotation; Call/Assign/BinOp/Compare/Block/ReturnStmt/FieldAccess/CastExpr
+    # either have empty name2 or non-tensor name2 (checked only when fat_str_len > 0).
+    if fat_str_len(node.name2) > 0 & is_tensor_type_str(node.name2) & not tensor_type_is_well_formed(node.name2) do
+        report_error(diag, 3024, node.line, 0)
+    end
+
+    if nt == AstType.Call do
+        out pass6WalkCall(symbols, scopes, diag, node)
+    end
+    if nt == AstType.Assign do
+        out pass6WalkAssign(symbols, scopes, diag, node)
+    end
+    if nt == AstType.Block do
+        out pass6WalkBlock(symbols, scopes, diag, node)
+    end
+    if nt == AstType.Compare do
+        pass6WalkCompare(symbols, scopes, diag, node)
+        # Default recurse handled inside pass6WalkCompare? No — fall through to default recurse!
+        let cmp_n = vec_len_rt(node.children)
+        var cmp_i = 0
+        when cmp_i < cmp_n loop
+            pass6_walk(symbols, scopes, diag, vec_get_rt(node.children, cmp_i))
+            cmp_i = cmp_i + 1
+        end
+        out 0
+    end
+    if nt == AstType.BinOp do
+        out pass6WalkBinOp(symbols, scopes, diag, node)
+    end
+    if nt == AstType.FieldAccess do
+        out pass6WalkFieldAccess(symbols, scopes, diag, node)
+    end
+    if nt == AstType.ReturnStmt do
+        out pass6WalkReturnStmt(symbols, scopes, diag, node)
+    end
+    if nt == AstType.ConstDecl do
+        out pass6WalkConstDecl(symbols, scopes, diag, node)
+    end
+    if nt == AstType.CastExpr do
+        pass6WalkCastExpr(symbols, scopes, diag, node)
+        let cast_n = vec_len_rt(node.children)
+        var cast_i = 0
+        when cast_i < cast_n loop
+            pass6_walk(symbols, scopes, diag, vec_get_rt(node.children, cast_i))
+            cast_i = cast_i + 1
+        end
+        out 0
+    end
+    if nt == AstType.VarDecl do
+        out pass6WalkVarDecl(symbols, scopes, diag, node)
+    end
+    if nt == AstType.FuncDef do
+        out pass6WalkFuncDef(symbols, scopes, diag, node)
+    end
+    if nt == AstType.VarDeclGroup do
+        out pass6WalkVarDeclGroup(symbols, scopes, diag, node)
+    end
+
     if pass6WalkConcurrency(symbols, scopes, diag, node) == 1 do out 0 end
 
     if nt == AstType.ModuleStmt do
@@ -132,16 +215,8 @@ func pass6_walk_body(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
         out 0
     end
 
-    if fat_str_len(node.name2) > 0 & is_tensor_type_str(node.name2) & not tensor_type_is_well_formed(node.name2) do
-        report_error(diag, 3024, node.line, 0)
-    end
-
     if node.node_type == AstType.ThrowStmt do
         pass6WalkThrowStmt(symbols, scopes, diag, node)
-    end
-
-    if node.node_type == AstType.ReturnStmt do
-        out pass6WalkReturnStmt(symbols, scopes, diag, node)
     end
 
     if node.node_type == AstType.PrintStmt do
@@ -182,10 +257,6 @@ func pass6_walk_body(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
         out pass6WalkMethodCall(symbols, scopes, diag, node)
     end
 
-    if node.node_type == AstType.FieldAccess do
-        out pass6WalkFieldAccess(symbols, scopes, diag, node)
-    end
-
     if node.node_type == AstType.QuantizeExpr do
         out pass6WalkQuantizeExpr(symbols, scopes, diag, node)
     end
@@ -199,17 +270,6 @@ func pass6_walk_body(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
     # always produces Float. Keep this separate from binary `mod` checking.
     if node.node_type == AstType.PercentExpr do
         out pass6WalkPercentExpr(symbols, scopes, diag, node)
-    end
-
-    # 1. Binary Operator Type Check
-    if node.node_type == AstType.BinOp do
-        out pass6WalkBinOp(symbols, scopes, diag, node)
-    end
-
-    # 2. Assignment & L-Value Check
-    # Parser shape: Assign.name = LHS ident; children[0] = RHS (not lhs child).
-    if node.node_type == AstType.Assign do
-        out pass6WalkAssign(symbols, scopes, diag, node)
     end
 
     if node.node_type == AstType.SwizzleAssign do
@@ -230,21 +290,9 @@ func pass6_walk_body(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
         out 0
     end
 
-    if node.node_type == AstType.CastExpr do
-        pass6WalkCastExpr(symbols, scopes, diag, node)
-    end
-
-    if node.node_type == AstType.Compare do
-        pass6WalkCompare(symbols, scopes, diag, node)
-    end
-
     # 3. Call Resolution & Argument Count Check
     if node.node_type == AstType.EnumConstruct do
         out pass6WalkEnumConstruct(symbols, scopes, diag, node)
-    end
-
-    if node.node_type == AstType.Call do
-        out pass6WalkCall(symbols, scopes, diag, node)
     end
 
     # A dict literal has one key type inferred from its first pair. Reject
@@ -279,33 +327,12 @@ func pass6_walk_body(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
         out pass6WalkReactiveBlock(symbols, scopes, diag, node)
     end
 
-    # 5. FuncDef Scope & Local Parameter Registration
-    if node.node_type == AstType.FuncDef do
-        out pass6WalkFuncDef(symbols, scopes, diag, node)
-    end
-
-    if node.node_type == AstType.Block do
-        out pass6WalkBlock(symbols, scopes, diag, node)
-    end
-
     if node.node_type == AstType.MapExpr do
         out pass6WalkMapExpr(symbols, scopes, diag, node)
     end
 
     if node.node_type == AstType.ExternFunc do
         out 0
-    end
-
-    if node.node_type == AstType.VarDecl do
-        out pass6WalkVarDecl(symbols, scopes, diag, node)
-    end
-
-    if node.node_type == AstType.VarDeclGroup do
-        out pass6WalkVarDeclGroup(symbols, scopes, diag, node)
-    end
-
-    if node.node_type == AstType.ConstDecl do
-        out pass6WalkConstDecl(symbols, scopes, diag, node)
     end
 
     if node.node_type == AstType.ForRange do
@@ -336,4 +363,4 @@ func pass6_walk_body(ref symbols: SymbolTable, ref scopes: ScopeTree, diag: &Dia
 end.
 
 
-export pass6_typecheck
+export pass6_typecheck, pass6_set_jobs

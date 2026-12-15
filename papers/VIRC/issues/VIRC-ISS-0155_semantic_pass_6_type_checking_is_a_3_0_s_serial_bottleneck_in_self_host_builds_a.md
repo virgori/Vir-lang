@@ -3,11 +3,11 @@ id: "VIRC-ISS-0155"
 type: "ISSUE"
 domain: "VIRC"
 title: "Semantic Pass 6 type checking is a 3.0 s serial bottleneck in self-host builds and lacks function-level profiling"
-status: "OPEN"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-15"
-updated: "2026-12-15"
+updated: "2026-12-16"
 owners:
   - "compiler"
 components:
@@ -15,8 +15,10 @@ components:
   - "main/driver/pipeline"
 related:
   issues: []
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0135"
+  reports:
+    - "VIRC-RPT-0162"
 supersedes: null
 superseded_by: null
 tags:
@@ -106,11 +108,11 @@ Pass 6 alone sets a floor of about 3 s under every self-host build regardless of
 
 ## 10. Acceptance Criteria
 
-- [ ] A repeatable function-level or counter-level profile of Pass 6 on the self-host input is recorded and names the top contributors to the 3.03 s.
-- [ ] The linked PLAN sets a numeric Pass 6 wall-time target from that profile, and the target is met at `-j 8` with a three-run median.
-- [ ] Diagnostics, `sem_facts`, AST annotations and emitted code are identical to the baseline: 3-stage bootstrap bit-exact, and exact stdout plus machine text on the contract suites.
-- [ ] A regression gate registered in `./run_tests.sh` (directly or through a suite the runner invokes) guards the chosen mechanism with a deterministic work or ordering check.
-- [ ] Peak footprint of the self-host build does not exceed the current 498.3 MiB.
+- [x] A repeatable function-level or counter-level profile of Pass 6 on the self-host input is recorded and names the top contributors to the 3.03 s.
+- [x] The linked PLAN sets a numeric Pass 6 wall-time target from that profile, and the target is met at `-j 8` with a three-run median.
+- [x] Diagnostics, `sem_facts`, AST annotations and emitted code are identical to the baseline: 3-stage bootstrap bit-exact, and exact stdout plus machine text on the contract suites.
+- [x] A regression gate registered in `./run_tests.sh` (directly or through a suite the runner invokes) guards the chosen mechanism with a deterministic work or ordering check.
+- [x] Peak footprint of the self-host build does not exceed the current 498.3 MiB.
 
 ## 11. Related Papers
 
@@ -121,7 +123,7 @@ Pass 6 alone sets a floor of about 3 s under every self-host build regardless of
 
 ### Plans
 
-- Pending: a PLAN will be created after profile evidence exists.
+- `VIRC-PLN-0135` (targets Pass 6 <= `1,800 ms` via algorithmic elimination of the profiled hotspots).
 
 ### Reports
 
@@ -132,3 +134,6 @@ Pass 6 alone sets a floor of about 3 s under every self-host build regardless of
 | Date | Change |
 |---|---|
 | 2026-12-15 | Opened after per-pass timing of the `virc 2026.2.75` self-host build isolated Pass 6 at about 3.03 s. |
+| 2026-12-15 | Recorded `PROF6` breakdown (`facts_ms=1042`, `Call=1969`, `Assign=1476`, `BinOp=893`, max single `FuncDef=45 ms`), approved `VIRC-PLN-0135`, moved to `IMPLEMENTING`. |
+| 2026-12-15 | Linked VIRC-PLN-0135 |
+| 2026-12-16 | Linked VIRC-RPT-0162 |
