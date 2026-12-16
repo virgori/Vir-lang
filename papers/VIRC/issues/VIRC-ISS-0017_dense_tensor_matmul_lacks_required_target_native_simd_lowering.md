@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-10-03"
-updated: "2026-10-12"
+updated: "2026-12-16"
 owners:
   - "compiler"
 components:
@@ -24,6 +24,7 @@ related:
     - "VIR-ISS-0014"
     - "VIRC-ISS-0036"
     - "VIRC-ISS-0057"
+    - "VIRC-ISS-0159"
   plans:
     - "VIRC-PLN-0049"
   reports:
@@ -209,3 +210,4 @@ standalone correctness blocker.
 | 2026-10-12 | Linked VIRC-PLN-0049 |
 | 2026-10-12 | Linked VIRC-RPT-0066 |
 | 2026-10-12 | Closed after native parity, disassembly, benchmark, version-policy, and fixed-point gates passed |
+| 2026-12-16 | Linked VIRC-ISS-0159 |

@@ -18,6 +18,8 @@ components:
 related:
   issues:
     - "VIRC-ISS-0036"
+    - "VIRC-ISS-0157"
+    - "VIRC-ISS-0160"
   plans:
     - "VIRC-PLN-0136"
   reports:
@@ -110,3 +112,5 @@ Vector-heavy numeric loops and explicit `flux` kernels incur avoidable L1 load/s
 | 2026-12-16 | Linked VIRC-ISS-0036 |
 | 2026-12-16 | Linked VIRC-PLN-0136 |
 | 2026-12-16 | Linked VIRC-RPT-0165 |
+| 2026-12-16 | Linked VIRC-ISS-0157 |
+| 2026-12-16 | Linked VIRC-ISS-0160 |

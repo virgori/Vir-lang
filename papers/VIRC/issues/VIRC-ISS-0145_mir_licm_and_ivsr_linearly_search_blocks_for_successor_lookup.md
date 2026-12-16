@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-11"
-updated: "2026-12-15"
+updated: "2026-12-16"
 owners:
   - "compiler"
 components:
@@ -16,6 +16,7 @@ components:
 related:
   issues:
     - "VIRC-ISS-0144"
+    - "VIRC-ISS-0158"
   plans:
     - "VIRC-PLN-0133"
   reports:
@@ -145,3 +146,4 @@ the distinct LIR liveness investigation in VIRC-ISS-0144.
 | 2026-12-15 | Approved `VIRC-PLN-0133` and moved to `IMPLEMENTING`. |
 | 2026-12-15 | Closed as `virc 2026.2.74` with accepted closure report `VIRC-RPT-0160`. |
 | 2026-12-15 | Linked VIRC-RPT-0160 |
+| 2026-12-16 | Linked VIRC-ISS-0158 |

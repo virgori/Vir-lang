@@ -31,6 +31,7 @@ related:
     - "VIRC-ISS-0091"
     - "VIRC-ISS-0116"
     - "VIRC-ISS-0156"
+    - "VIRC-ISS-0160"
   plans:
     - "VIRC-PLN-0055"
     - "VIRC-PLN-0084"
@@ -442,3 +443,4 @@ For every accepted target/feature row, verification must include:
 | 2026-12-16 | Verified live `linux-x86_64` SSE2/AVX2/FMA3 execution (`14/14` PASS on `qemu-x86_64 -cpu max`), fixed `pass10SessionCopy` (`E-WASM-UNSUPPORTED`) and `g_optTransformLog` (`--json` MIR telemetry) regressions, promoted 3-stage bit-exact `virc 2026.2.77`, confirmed RISC-V ELF runtime blocker belongs to `VIRC-ISS-0116`, and closed with accepted `VIRC-RPT-0163`. |
 | 2026-12-16 | Linked VIRC-RPT-0163 |
 | 2026-12-16 | Linked VIRC-ISS-0156 |
+| 2026-12-16 | Linked VIRC-ISS-0160 |
