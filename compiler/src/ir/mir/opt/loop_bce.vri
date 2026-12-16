@@ -1,0 +1,234 @@
+##
+ * compiler/src/ir/mir/opt/loop_bce.vri — MIR Loop Bounds-Check Elimination
+ * =========================================================================
+ * VIRC-ISS-0158 / VIRC-PLN-0139:
+ * Proves 0 <= iv < bound (or 0 <= iv <= bound) for canonical positive-stride
+ * natural loops and folds provably-redundant in-loop bounds comparisons
+ * (iv < 0, iv >= 0, iv >= bound, iv < bound, iv > bound) to constants so
+ * downstream constant folding and CFG cleanup remove dead trap blocks.
+ * Unproven bounds checks are never touched, preserving exact OOB trap semantics.
+ ##
+
+include mir_opt_context
+include mir_opt_constfold
+
+func mirBceIsIntCmp(ins: &MirInstr) -> bool:
+    let op = mir_instr_op(ins)
+    if op < MirOp.CmpEq || op > MirOp.CmpLe do out false end
+    let t = mir_instr_type(ins)
+    out t == (MirType.None as int) || (t >= (MirType.Int8 as int) & t <= (MirType.Int64 as int))
+end.
+
+func mirBceFindDefInRange(blocks: i64, start_bi: int, end_bi: int, vid: int) -> i64:
+    var bi = start_bi
+    when bi <= end_bi loop
+        let ins_v = mir_block_head(vec_get_rt(blocks, bi))
+        let ni = mirOptVectorLength(ins_v)
+        var ii = 0
+        when ii < ni loop
+            let ins = vec_get_rt(ins_v, ii) as MirInstr
+            let d = mir_instr_dst(ins)
+            if mir_opnd_type(d) == MirOperandType.VReg & mir_opnd_vreg_id(d) == vid do
+                out ins as i64
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    out 0
+end.
+
+func mirBceFoldToConst(ins: &MirInstr, val: i64):
+    mir_instr_set_op(ins, MirOp.Move)
+    mir_instr_set_src1(ins, mir_opnd_imm(val))
+    mir_instr_set_src2(ins, mir_opnd_none())
+    mir_instr_set_aux(ins, 0)
+    mir_opt_note_change()
+end.
+
+func mirOptLoopBoundsCheckElim(blocks: i64) -> i64:
+    let n_blocks = vec_len_rt(blocks)
+    if n_blocks < 3 do out blocks end
+
+    var max_bid = 0
+    var bi = 0
+    when bi < n_blocks loop
+        let bid = mir_block_id(vec_get_rt(blocks, bi))
+        if bid < 0 do out blocks end
+        if bid > max_bid do max_bid = bid end
+        bi = bi + 1
+    end
+    if max_bid > 8192 do out blocks end
+
+    arena:
+        let bid_to_idx = avec_new_filled_rt(max_bid + 1, 0 - 1)
+        bi = 0
+        when bi < n_blocks loop
+            let bid = mir_block_id(vec_get_rt(blocks, bi))
+            vec_set_rt(bid_to_idx, bid, bi)
+            bi = bi + 1
+        end
+
+        var tail_idx = 1
+        when tail_idx < n_blocks loop
+            let t_ins = mir_block_head(vec_get_rt(blocks, tail_idx))
+            let tni = mirOptVectorLength(t_ins)
+            var hdr_idx = 0 - 1
+            if tni > 0 do
+                let last = vec_get_rt(t_ins, tni - 1) as MirInstr
+                let lop = mir_instr_op(last)
+                var tgt_bid = 0 - 1
+                if lop == MirOp.Jump do
+                    let s1 = mir_instr_src1(last)
+                    if mir_opnd_type(s1) == MirOperandType.Imm do tgt_bid = mir_opnd_imm_val(s1) end
+                eif lop == MirOp.JumpIf || lop == MirOp.JumpIfNot do
+                    let s2 = mir_instr_src2(last)
+                    if mir_opnd_type(s2) == MirOperandType.Imm do tgt_bid = mir_opnd_imm_val(s2) end
+                end
+                if tgt_bid >= 0 & tgt_bid <= max_bid do
+                    let cand = vec_get_rt(bid_to_idx, tgt_bid)
+                    if cand >= 0 & cand < tail_idx do hdr_idx = cand end
+                end
+            end
+
+            if hdr_idx >= 0 do
+                let hdr_blk = vec_get_rt(blocks, hdr_idx)
+                let hdr_ins = mir_block_head(hdr_blk)
+                let hni = mirOptVectorLength(hdr_ins)
+                let phis = mir_block_phis(hdr_blk)
+                let n_phis = mirOptVectorLength(phis)
+
+                # Locate header guard: CmpLt/CmpLe/CmpGe/CmpGt followed by JumpIf/JumpIfNot
+                if hni >= 2 & n_phis > 0 do
+                    var br_idx = hni - 1
+                    let br_last = vec_get_rt(hdr_ins, br_idx) as MirInstr
+                    if mir_instr_op(br_last) == MirOp.Jump & hni >= 3 do
+                        br_idx = hni - 2
+                    end
+                    var cmp_idx = br_idx - 1
+                    when cmp_idx > 0 & mir_instr_is_ignored_marker(vec_get_rt(hdr_ins, cmp_idx)) loop
+                        cmp_idx = cmp_idx - 1
+                    end
+                    let cmp_ins = vec_get_rt(hdr_ins, cmp_idx) as MirInstr
+                    let br_ins = vec_get_rt(hdr_ins, br_idx) as MirInstr
+                    let br_op = mir_instr_op(br_ins)
+
+                    if mirBceIsIntCmp(cmp_ins) & (br_op == MirOp.JumpIf || br_op == MirOp.JumpIfNot) do
+                        let cmp_dst = mir_instr_dst(cmp_ins)
+                        if mir_opnd_is_same(cmp_dst, mir_instr_src1(br_ins)) do
+                            let br_tgt = mir_instr_src2(br_ins)
+                            var br_tgt_idx = 0 - 1
+                            if mir_opnd_type(br_tgt) == MirOperandType.Imm do
+                                let tb = mir_opnd_imm_val(br_tgt)
+                                if tb >= 0 & tb <= max_bid do br_tgt_idx = vec_get_rt(bid_to_idx, tb) end
+                            end
+
+                            # In Vir MIR lowering, hdr_idx + 1 is the loop body entry block;
+                            # any other target of the header guard is the loop exit block.
+                            let tgt_in_loop = (br_tgt_idx == hdr_idx + 1)
+                            var body_on_true = false
+                            var body_on_false = false
+                            if br_op == MirOp.JumpIf & tgt_in_loop do body_on_true = true end
+                            if br_op == MirOp.JumpIfNot & not tgt_in_loop do body_on_true = true end
+                            if br_op == MirOp.JumpIf & not tgt_in_loop do body_on_false = true end
+                            if br_op == MirOp.JumpIfNot & tgt_in_loop do body_on_false = true end
+
+                            let cop = mir_instr_op(cmp_ins)
+                            let iv_op = mir_instr_src1(cmp_ins)
+                            let bound_op = mir_instr_src2(cmp_ins)
+                            var is_lt = 0 - 1 # 1 => iv < bound, 0 => iv <= bound
+                            if body_on_true & cop == MirOp.CmpLt do is_lt = 1 end
+                            if body_on_true & cop == MirOp.CmpLe do is_lt = 0 end
+                            if body_on_false & cop == MirOp.CmpGe do is_lt = 1 end
+                            if body_on_false & cop == MirOp.CmpGt do is_lt = 0 end
+
+                            if is_lt >= 0 & mir_opnd_type(iv_op) == MirOperandType.VReg do
+                                let iv_id = mir_opnd_vreg_id(iv_op)
+                                # Verify iv_id is a 2-incoming phi with init >= 0 and step == 1 (or safe positive step)
+                                var proven_nonneg = false
+                                var pi = 0
+                                when pi < n_phis loop
+                                    let phi = vec_get_rt(phis, pi)
+                                    if mir_phi_dst(phi) == iv_id do
+                                        let in_vals = mir_phi_incoming_values(phi)
+                                        let in_blks = mir_phi_incoming_blocks(phi)
+                                        if vec_len_rt(in_vals) == 2 & vec_len_rt(in_blks) == 2 do
+                                            let b0 = vec_get_rt(in_blks, 0)
+                                            let b1 = vec_get_rt(in_blks, 1)
+                                            var init_op = vec_get_rt(in_vals, 0) as MirOperand
+                                            var next_op = vec_get_rt(in_vals, 1) as MirOperand
+                                            if b0 >= hdr_idx & b0 <= tail_idx & (b1 < hdr_idx || b1 > tail_idx) do
+                                                init_op = vec_get_rt(in_vals, 1) as MirOperand
+                                                next_op = vec_get_rt(in_vals, 0) as MirOperand
+                                            eif not (b1 >= hdr_idx & b1 <= tail_idx & (b0 < hdr_idx || b0 > tail_idx)) do
+                                                init_op = mir_opnd_none() as MirOperand
+                                            end
+                                            if mir_opnd_type(init_op) == MirOperandType.Imm & mir_opnd_imm_val(init_op) >= 0 &
+                                               mir_opnd_type(next_op) == MirOperandType.VReg do
+                                                let next_def = mirBceFindDefInRange(blocks, hdr_idx + 1, tail_idx, mir_opnd_vreg_id(next_op))
+                                                if next_def != 0 do
+                                                    let nd = next_def as MirInstr
+                                                    if mir_instr_op(nd) == MirOp.Add & mir_opnd_is_same(mir_instr_src1(nd), iv_op) do
+                                                        let step_op = mir_instr_src2(nd)
+                                                        if mir_opnd_type(step_op) == MirOperandType.Imm do
+                                                            let step_v = mir_opnd_imm_val(step_op)
+                                                            if step_v == 1 do
+                                                                proven_nonneg = true
+                                                            eif step_v > 1 & step_v <= 65536 & mir_opnd_type(bound_op) == MirOperandType.Imm do
+                                                                let bv = mir_opnd_imm_val(bound_op)
+                                                                if bv >= 0 & bv <= 4611686018427387903 do
+                                                                    proven_nonneg = true
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                        break
+                                    end
+                                    pi = pi + 1
+                                end
+
+                                if proven_nonneg do
+                                    # Fold provably-redundant bounds comparisons inside loop body (hdr_idx+1..tail_idx)
+                                    var lb = hdr_idx + 1
+                                    when lb <= tail_idx loop
+                                        let lins = mir_block_head(vec_get_rt(blocks, lb))
+                                        let lni = mirOptVectorLength(lins)
+                                        var lii = 0
+                                        when lii < lni loop
+                                            let ins = vec_get_rt(lins, lii) as MirInstr
+                                            if mirBceIsIntCmp(ins) & mir_opnd_is_same(mir_instr_src1(ins), iv_op) do
+                                                let op2 = mir_instr_op(ins)
+                                                let rhs = mir_instr_src2(ins)
+                                                if mir_opnd_type(rhs) == MirOperandType.Imm & mir_opnd_imm_val(rhs) == 0 do
+                                                    if op2 == MirOp.CmpLt do mirBceFoldToConst(ins, 0)
+                                                    eif op2 == MirOp.CmpGe do mirBceFoldToConst(ins, 1) end
+                                                eif mir_opnd_is_same(rhs, bound_op) do
+                                                    if is_lt == 1 do
+                                                        if op2 == MirOp.CmpGe do mirBceFoldToConst(ins, 0)
+                                                        eif op2 == MirOp.CmpLt do mirBceFoldToConst(ins, 1) end
+                                                    else
+                                                        if op2 == MirOp.CmpGt do mirBceFoldToConst(ins, 0)
+                                                        eif op2 == MirOp.CmpLe do mirBceFoldToConst(ins, 1) end
+                                                    end
+                                                end
+                                            end
+                                            lii = lii + 1
+                                        end
+                                        lb = lb + 1
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            tail_idx = tail_idx + 1
+        end
+    end
+    out blocks
+end.
+
+export mirOptLoopBoundsCheckElim
