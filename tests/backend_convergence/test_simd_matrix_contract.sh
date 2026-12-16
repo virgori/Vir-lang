@@ -266,4 +266,48 @@ WebAssembly.instantiate(fs.readFileSync('$work/wasm_simd_run.wasm'),{wasi_snapsh
     echo "PASS: Wasm32 SIMD128 runtime executed and verified via Node WASI"
 fi
 
+echo "=== 5. VIRC-ISS-0156 Native SIMD Vector Register Class (ARM64 v16..v31, x86-64 ymm6..ymm15, >32-vector spill) ==="
+"$VIRC" -O2 -S "$ROOT_DIR/tests/strict_v2/simd_vector_spill_call_preserve_e2e.vri" -o "$work/vra_arm64.s" >/dev/null
+arm_ldr=$(grep -c 'ldr q' "$work/vra_arm64.s" || true)
+arm_str=$(grep -c 'str q' "$work/vra_arm64.s" || true)
+arm_vhi=$(grep -cE 'v(1[6-9]|2[0-9]|3[01])\.2d' "$work/vra_arm64.s" || true)
+if [ "$arm_vhi" -lt 20 ] || [ "$arm_ldr" -gt 48 ] || [ "$arm_str" -gt 12 ]; then
+    echo "FAIL: ARM64 vector RA regression (v16..v31=$arm_vhi, ldr_q=$arm_ldr, str_q=$arm_str)" >&2
+    exit 1
+fi
+x86_vmov=$(grep -c 'vmovupd' "$work/x86_avx2.s" || true)
+x86_vz=$(grep -c 'vzeroupper' "$work/x86_avx2.s" || true)
+x86_yhi=$(grep -cE 'ymm([6-9]|1[0-5])' "$work/x86_avx2.s" || true)
+if [ "$x86_yhi" -lt 20 ] || [ "$x86_vmov" -gt 28 ] || [ "$x86_vz" -gt 8 ]; then
+    echo "FAIL: x86-64 AVX2 vector RA regression (ymm6..15=$x86_yhi, vmovupd=$x86_vmov, vzeroupper=$x86_vz)" >&2
+    exit 1
+fi
+
+perl -e '
+print "func vraClobber(x: float) -> float:\n    var a = flux(x, x + 1.0, x + 2.0, x + 3.0)\n    var b = flux(1.0, 2.0, 3.0, 4.0)\n    var c = (a + b) * b\n    out c[0] + c[3]\nend.\n\n";
+print "func main() -> int:\n";
+for my $i (0..35) {
+    my $f0 = sprintf("%.1f", $i + 1.0);
+    my $f1 = sprintf("%.1f", $i + 2.0);
+    my $f2 = sprintf("%.1f", $i + 3.0);
+    my $f3 = sprintf("%.1f", $i + 4.0);
+    print "    var v$i = flux($f0, $f1, $f2, $f3)\n";
+}
+print "    let cl = vraClobber(2.0)\n    if cl <= 0.0 do out 1 end\n";
+print "    var acc = v0";
+for my $i (1..35) { print " + v$i"; }
+print "\n    if acc[0] != 666.0 || acc[1] != 702.0 || acc[2] != 738.0 || acc[3] != 774.0 do out 2 end\n";
+print "    print \"PASS: vra_36_live_vectors\"\n    out 0\nend.\n";
+' > "$work/vra_36.vri"
+for opt in -O0 -O1 -O2 -O3 "-O2 --no-simd"; do
+    tag=$(echo "$opt" | tr ' ' '_' | tr -cd 'A-Za-z0-9_-')
+    "$VIRC" $opt "$work/vra_36.vri" -o "$work/vra36_${tag}" >/dev/null
+    res=$("$work/vra36_${tag}")
+    if [ "$res" != "PASS: vra_36_live_vectors" ]; then
+        echo "FAIL: vra_36 ($opt) got '$res'" >&2
+        exit 1
+    fi
+done
+echo "PASS: VIRC-ISS-0156 vector RA (ARM64 v16..v31=$arm_vhi ldr_q=$arm_ldr str_q=$arm_str; x86-64 ymm6..15=$x86_yhi vmovupd=$x86_vmov vz=$x86_vz; 36-live-vector spill O0..O3+--no-simd)"
+
 echo "PASS: SIMD matrix & mutation contract gate passed"

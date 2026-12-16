@@ -3,7 +3,7 @@ id: "VIRC-ISS-0156"
 type: "ISSUE"
 domain: "VIRC"
 title: "Add native SIMD vector register class to graph-coloring register allocator"
-status: "OPEN"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-16"
@@ -18,8 +18,10 @@ components:
 related:
   issues:
     - "VIRC-ISS-0036"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0136"
+  reports:
+    - "VIRC-RPT-0165"
 supersedes: null
 superseded_by: null
 tags:
@@ -89,10 +91,10 @@ Vector-heavy numeric loops and explicit `flux` kernels incur avoidable L1 load/s
 
 ## 10. Acceptance Criteria
 
-- [ ] A dedicated vector register class is represented in LIR and allocated by IRC without breaking scalar IRC allocation or self-host bit-exact determinism.
-- [ ] Chained vector operations (e.g. `a + b`, `b - a`, `a * b` in `SIMD-015` and loop-vectorized kernels) stay register-resident without redundant per-op memory reloads/stores in `-S` / disassembly on ARM64 and x86-64.
-- [ ] Call-clobber handling and 16/32-byte aligned vector spills pass 16-live-vector and >32-live-vector pressure tests across `-O0..-O3` and `--no-simd`.
-- [ ] Measurable reduction in vector memory traffic and runtime on a registered SIMD microbenchmark, with zero regression in self-host compile time or peak RAM.
+- [x] A dedicated vector register class is represented in LIR and allocated by IRC without breaking scalar IRC allocation or self-host bit-exact determinism.
+- [x] Chained vector operations (e.g. `a + b`, `b - a`, `a * b` in `SIMD-015` and loop-vectorized kernels) stay register-resident without redundant per-op memory reloads/stores in `-S` / disassembly on ARM64 and x86-64.
+- [x] Call-clobber handling and 16/32-byte aligned vector spills pass 16-live-vector and >32-live-vector pressure tests across `-O0..-O3` and `--no-simd`.
+- [x] Measurable reduction in vector memory traffic and runtime on a registered SIMD microbenchmark, with zero regression in self-host compile time or peak RAM.
 
 ## 11. Related Papers
 
@@ -106,3 +108,5 @@ Vector-heavy numeric loops and explicit `flux` kernels incur avoidable L1 load/s
 |---|---|---|
 | 2026-12-16 | compiler | Opened follow-up performance issue split from `VIRC-ISS-0036` / `VIRC-RPT-0137` §6 for native SIMD vector register class in IRC register allocator. |
 | 2026-12-16 | Linked VIRC-ISS-0036 |
+| 2026-12-16 | Linked VIRC-PLN-0136 |
+| 2026-12-16 | Linked VIRC-RPT-0165 |
