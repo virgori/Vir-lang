@@ -1,0 +1,550 @@
+##
+ * compiler/src/ir/lir/regalloc/fp_alloc.vri — Native Scalar FP Register Allocator
+ * ===============================================================================
+ * VIRC-ISS-0157 / VIRC-PLN-0138:
+ * Dedicated graph-coloring register allocator for scalar f32/f64 virtual
+ * registers on ARM64 (d16..d31 caller-saved, d8..d15 callee-saved), plus
+ * loop-invariant float immediate hoisting into loop preheaders.
+ *
+ * Runs before integer IRC so colored FP vregs become PhysRegFloat(d_reg) and
+ * never contend with integer GPRs (x19..x27). Zero allocations on non-FP funcs.
+ ##
+
+include types_prelude
+include rt_vec_rt
+include lir
+include mir
+include lir_liveness
+include target
+
+func lirFpIsFloatAluOrCmp(ins: &LirInstr) -> int:
+    let op = ins.op as i64
+    let typ = ins.typ as i64
+    if typ != (LirType.F64 as i64) & typ != (LirType.F32 as i64) do out 0 end
+    if op == (LirOp.Add as i64) || op == (LirOp.Sub as i64) ||
+       op == (LirOp.Mul as i64) || op == (LirOp.Div as i64) ||
+       op == (LirOp.Cmp as i64) do
+        out 1
+    end
+    out 0
+end.
+
+func lirFpIsCallOrClobber(ins: &LirInstr) -> int:
+    let op = ins.op as i64
+    if op == (LirOp.Call as i64) || op == (LirOp.TailCall as i64) ||
+       op == (LirOp.Pow as i64) || op == (LirOp.MatMul as i64) ||
+       op == (LirOp.Fma as i64) do
+        out 1
+    end
+    if op == (LirOp.Intrinsic as i64) do
+        let base_k = ins.aux and 0xFF
+        if base_k == MIR_INTR_NOP_MARKER || base_k == MIR_INTR_CAST do
+            out 0
+        end
+        out 1
+    end
+    out 0
+end.
+
+func lirFpOpndVreg(opnd: i64) -> i64:
+    if opnd <= 4096 do out 0 - 1 end
+    let ot = lir_opnd_type(opnd as LirOperand)
+    if ot == 1 || ot == 2 do
+        out lir_opnd_vreg(opnd as LirOperand)
+    end
+    out 0 - 1
+end.
+
+func lirFpHasStaticVec(blocks: i64, n_blocks: i64) -> int:
+    var bi = 0
+    when bi < n_blocks loop
+        let blk = vec_get_rt(blocks, bi) as LirBlock
+        let instrs = blk.instrs
+        let ni = vec_len_rt(instrs)
+        var ii = 0
+        when ii < ni loop
+            let op = (vec_get_rt(instrs, ii) as LirInstr).op as i64
+            if op == (LirOp.VAdd as i64) || op == (LirOp.VSub as i64) ||
+               op == (LirOp.VMul as i64) || op == (LirOp.VFma as i64) do
+                out 1
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    out 0
+end.
+
+func lirFpRecordSaveMask(fp_color: i64, n_vregs: i64) -> i64:
+    var mask: i64 = 0
+    var v = 0
+    when v < n_vregs loop
+        let reg = vec_get_rt(fp_color, v)
+        if reg == 8 || reg == 9 do mask = mask or 1 end
+        if reg == 10 || reg == 11 do mask = mask or 2 end
+        if reg == 12 || reg == 13 do mask = mask or 4 end
+        if reg == 14 || reg == 15 do mask = mask or 8 end
+        v = v + 1
+    end
+    out mask
+end.
+
+func lirFpTargetBlockId(opnd: i64) -> i64:
+    if opnd <= 4096 do out 0 - 1 end
+    let ot = lir_opnd_type(opnd as LirOperand)
+    if ot == 6 do out lir_opnd_label_id(opnd as LirOperand) end
+    if ot == 5 do out lir_opnd_imm_val(opnd as LirOperand) end
+    out 0 - 1
+end.
+
+func lirFpHoistLoopImms(blocks: i64, n_blocks: i64, used_mask_in: i64, has_vec: int):
+    if has_vec != 0 || n_blocks < 2 do out end
+    var used_mask = used_mask_in
+    # Map block_id -> block index
+    var max_bid = 0
+    var bi = 0
+    when bi < n_blocks loop
+        let bid = (vec_get_rt(blocks, bi) as LirBlock).id
+        if bid > max_bid do max_bid = bid end
+        bi = bi + 1
+    end
+    if max_bid > 4096 do out end
+
+    let bid_to_idx = vec_new_filled_rt(max_bid + 1, 0 - 1)
+    bi = 0
+    when bi < n_blocks loop
+        let bid = (vec_get_rt(blocks, bi) as LirBlock).id
+        if bid >= 0 & bid <= max_bid do vec_set_rt(bid_to_idx, bid, bi) end
+        bi = bi + 1
+    end
+
+    # Scan for single-entry natural loops: back-edge from tail_idx -> hdr_idx
+    var tail_idx = 0
+    when tail_idx < n_blocks loop
+            let tblk = vec_get_rt(blocks, tail_idx) as LirBlock
+            let tinstrs = tblk.instrs
+            let tni = vec_len_rt(tinstrs)
+            var hdr_idx = 0 - 1
+            if tni > 0 do
+                let last_ins = vec_get_rt(tinstrs, tni - 1) as LirInstr
+                let lop = last_ins.op as i64
+                var tgt_id = 0 - 1
+                if lop == (LirOp.Jmp as i64) do
+                    tgt_id = lirFpTargetBlockId(last_ins.src1 as i64)
+                eif lop == (LirOp.JmpCond as i64) do
+                    tgt_id = lirFpTargetBlockId(last_ins.src2 as i64)
+                end
+                if tgt_id >= 0 & tgt_id <= max_bid do
+                    let cand = vec_get_rt(bid_to_idx, tgt_id)
+                    if cand > 0 & cand <= tail_idx do hdr_idx = cand end
+                end
+            end
+
+            if hdr_idx > 0 do
+                let hdr_id = (vec_get_rt(blocks, hdr_idx) as LirBlock).id
+                # Find unique outside-loop predecessor pre_idx and verify no calls in hdr_idx..tail_idx
+                var pre_idx = 0 - 1
+                var safe_loop = 1
+                var scan_b = 0
+                when scan_b < n_blocks & safe_loop == 1 loop
+                    let sb = vec_get_rt(blocks, scan_b) as LirBlock
+                    let si_vec = sb.instrs
+                    let sni = vec_len_rt(si_vec)
+                    var sii = 0
+                    var jumps_to_hdr = 0
+                    when sii < sni loop
+                        let ins = vec_get_rt(si_vec, sii) as LirInstr
+                        if scan_b >= hdr_idx & scan_b <= tail_idx do
+                            if lirFpIsCallOrClobber(ins) == 1 do safe_loop = 0; break end
+                        else
+                            let iop = ins.op as i64
+                            if iop == (LirOp.Jmp as i64) do
+                                if lirFpTargetBlockId(ins.src1 as i64) == hdr_id do
+                                    jumps_to_hdr = 1
+                                end
+                            eif iop == (LirOp.JmpCond as i64) do
+                                if lirFpTargetBlockId(ins.src2 as i64) == hdr_id do
+                                    jumps_to_hdr = 1
+                                end
+                            end
+                        end
+                        sii = sii + 1
+                    end
+                    # Also check fall-through from hdr_idx - 1 if it does not end in unconditional Jmp/Ret
+                    if scan_b == hdr_idx - 1 & jumps_to_hdr == 0 do
+                        if sni == 0 do
+                            # Empty catch/pad block with no incoming edges is ignored
+                            jumps_to_hdr = 0
+                        else
+                            let last_op = (vec_get_rt(si_vec, sni - 1) as LirInstr).op as i64
+                            if last_op != (LirOp.Jmp as i64) & last_op != (LirOp.Ret as i64) & last_op != (LirOp.TailCall as i64) do
+                                jumps_to_hdr = 1
+                            end
+                        end
+                    end
+                    if jumps_to_hdr == 1 do
+                        if pre_idx < 0 do
+                            pre_idx = scan_b
+                        eif pre_idx != scan_b do
+                            safe_loop = 0
+                        end
+                    end
+                    scan_b = scan_b + 1
+                end
+
+                if safe_loop == 1 & pre_idx >= 0 do
+                    # Collect distinct float immediates in hdr_idx..tail_idx and hoist to pre_idx
+                    var hoisted_vals = vec_new_rt()
+                    var hoisted_regs = vec_new_rt()
+                    var lb = hdr_idx
+                    when lb <= tail_idx loop
+                        let blk = vec_get_rt(blocks, lb) as LirBlock
+                        let ins_v = blk.instrs
+                        let ni = vec_len_rt(ins_v)
+                        var ii = 0
+                        when ii < ni loop
+                            let ins = vec_get_rt(ins_v, ii) as LirInstr
+                            if lirFpIsFloatAluOrCmp(ins) == 1 do
+                                var slot_idx = 0
+                                when slot_idx < 2 loop
+                                    var opnd_i: i64 = ins.src1 as i64
+                                    if slot_idx == 1 do opnd_i = ins.src2 as i64 end
+                                    if opnd_i > 4096 & lir_opnd_type(opnd_i as LirOperand) == 5 do
+                                        let imm_bits = lir_opnd_imm_val(opnd_i as LirOperand)
+                                        # Check if already hoisted for this loop
+                                        let nh = vec_len_rt(hoisted_vals)
+                                        var found_reg = 0 - 1
+                                        var hi = 0
+                                        when hi < nh loop
+                                            if vec_get_rt(hoisted_vals, hi) == imm_bits do
+                                                found_reg = vec_get_rt(hoisted_regs, hi)
+                                                break
+                                            end
+                                            hi = hi + 1
+                                        end
+                                        if found_reg < 0 do
+                                            # Find an unused caller-saved d16..d31 register
+                                            var cand_r = 16
+                                            when cand_r < 32 loop
+                                                if (used_mask and (1 shl cand_r)) == 0 do
+                                                    found_reg = cand_r
+                                                    used_mask = used_mask or (1 shl cand_r)
+                                                    break
+                                                end
+                                                cand_r = cand_r + 1
+                                            end
+                                            if found_reg >= 0 do
+                                                hoisted_vals = vec_push_rt(hoisted_vals, imm_bits)
+                                                hoisted_regs = vec_push_rt(hoisted_regs, found_reg)
+                                                # Insert Mov PhysRegFloat(found_reg), Imm(imm_bits) before pre_idx terminator
+                                                let pre_blk = vec_get_rt(blocks, pre_idx) as LirBlock
+                                                let pre_ins = pre_blk.instrs
+                                                let pni = vec_len_rt(pre_ins)
+                                                var insert_at = pni
+                                                if pni > 0 do
+                                                    let plast = (vec_get_rt(pre_ins, pni - 1) as LirInstr).op as i64
+                                                    if plast == (LirOp.Jmp as i64) || plast == (LirOp.JmpCond as i64) || plast == (LirOp.Ret as i64) do
+                                                        insert_at = pni - 1
+                                                    end
+                                                end
+                                                var new_pre = vec_new_rt()
+                                                var pi = 0
+                                                when pi < insert_at loop
+                                                    new_pre = vec_push_rt(new_pre, vec_get_rt(pre_ins, pi))
+                                                    pi = pi + 1
+                                                end
+                                                let mov_ins = lir_instr_new(
+                                                    LirOp.Mov,
+                                                    LirType.F64,
+                                                    lir_opnd_phys_float(found_reg) as LirOperand,
+                                                    lir_opnd_imm(imm_bits) as LirOperand,
+                                                    lir_opnd_none() as LirOperand,
+                                                    0
+                                                )
+                                                new_pre = vec_push_rt(new_pre, mov_ins)
+                                                when pi < pni loop
+                                                    new_pre = vec_push_rt(new_pre, vec_get_rt(pre_ins, pi))
+                                                    pi = pi + 1
+                                                end
+                                                pre_blk.instrs = new_pre
+                                            end
+                                        end
+                                        if found_reg >= 0 do
+                                            let fp_op = lir_opnd_phys_float(found_reg) as LirOperand
+                                            if slot_idx == 0 do ins.src1 = fp_op else ins.src2 = fp_op end
+                                        end
+                                    end
+                                    slot_idx = slot_idx + 1
+                                end
+                            end
+                            ii = ii + 1
+                        end
+                        lb = lb + 1
+                    end
+                    vec_free_rt(hoisted_vals)
+                    vec_free_rt(hoisted_regs)
+                end
+            end
+            tail_idx = tail_idx + 1
+        end
+    vec_free_rt(bid_to_idx)
+end.
+
+func lir_allocate_fp_registers(func_obj: &LirFunc) -> int:
+    if get_codegen_target() != TargetArch.ARM64 do out 0 end
+    let blocks = func_obj.blocks
+    let n_blocks = vec_len_rt(blocks)
+    if n_blocks <= 0 do out 0 end
+
+    # Fast O(blocks) pre-scan: zero overhead on integer-only functions.
+    var has_fp = 0
+    var max_vreg: i64 = 0 - 1
+    var bi = 0
+    when bi < n_blocks loop
+        let blk = vec_get_rt(blocks, bi) as LirBlock
+        let instrs = blk.instrs
+        let ni = vec_len_rt(instrs)
+        var ii = 0
+        when ii < ni loop
+            let ins = vec_get_rt(instrs, ii) as LirInstr
+            if lirFpIsFloatAluOrCmp(ins) == 1 do has_fp = 1 end
+            let vd = lirFpOpndVreg(ins.dst as i64)
+            let vs1 = lirFpOpndVreg(ins.src1 as i64)
+            let vs2 = lirFpOpndVreg(ins.src2 as i64)
+            if vd > max_vreg do max_vreg = vd end
+            if vs1 > max_vreg do max_vreg = vs1 end
+            if vs2 > max_vreg do max_vreg = vs2 end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    if has_fp == 0 || max_vreg < 0 do out 0 end
+
+    let n_vregs = max_vreg + 1
+    let has_vec = lirFpHasStaticVec(blocks, n_blocks)
+    let intervals = lir_compute_liveness(func_obj)
+    let n_int = vec_len_rt(intervals)
+
+    arena:
+        let
+            is_fp = avec_new_zeroed_rt(n_vregs)
+            fp_ok = avec_new_filled_rt(n_vregs, 1)
+            crosses_call = avec_new_zeroed_rt(n_vregs)
+            fp_color = avec_new_filled_rt(n_vregs, 0 - 1)
+            used_regs = avec_new_zeroed_rt(32)
+        var call_positions = avec_new_rt()
+
+        # Pass 1: Identify FP vregs, record call positions, and disqualify any
+        # vreg touched by an instruction that does not support PhysRegFloat.
+        var g_pos: i64 = 0
+        bi = 0
+        when bi < n_blocks loop
+            let blk = vec_get_rt(blocks, bi) as LirBlock
+            let instrs = blk.instrs
+            let ni = vec_len_rt(instrs)
+            var ii = 0
+            when ii < ni loop
+                let ins = vec_get_rt(instrs, ii) as LirInstr
+                let op = ins.op as i64
+                let vd = lirFpOpndVreg(ins.dst as i64)
+                let vs1 = lirFpOpndVreg(ins.src1 as i64)
+                let vs2 = lirFpOpndVreg(ins.src2 as i64)
+
+                if lirFpIsCallOrClobber(ins) == 1 do
+                    call_positions = vec_push_rt(call_positions, g_pos)
+                end
+
+                if lirFpIsFloatAluOrCmp(ins) == 1 do
+                    if op != (LirOp.Cmp as i64) do
+                        if vd >= 0 do vec_set_rt(is_fp, vd, 1) end
+                    else
+                        # Cmp produces integer 0/1 in dst -> dst is NOT an FP register
+                        if vd >= 0 do vec_set_rt(fp_ok, vd, 0) end
+                    end
+                    if vs1 >= 0 do vec_set_rt(is_fp, vs1, 1) end
+                    if vs2 >= 0 do vec_set_rt(is_fp, vs2, 1) end
+                eif op == (LirOp.Mov as i64) do
+                    # Mov supports PhysRegFloat on dst and/or src1
+                    if vd >= 0 & (ins.typ as i64) == (LirType.F64 as i64) do
+                        vec_set_rt(is_fp, vd, 1)
+                    end
+                eif op == (LirOp.Ret as i64) do
+                    # Ret bridges PhysRegFloat(s1) -> x0 cleanly
+                    if vd >= 0 do vec_set_rt(fp_ok, vd, 0) end
+                    if vs2 >= 0 do vec_set_rt(fp_ok, vs2, 0) end
+                eif op == (LirOp.SetArg as i64) do
+                    # SetArg bridges PhysRegFloat(s2) -> x_ai / d_ai cleanly
+                    if vd >= 0 do vec_set_rt(fp_ok, vd, 0) end
+                    if vs1 >= 0 do vec_set_rt(fp_ok, vs1, 0) end
+                else
+                    # Any other op (Load, Store, Intrinsic, Int ALU, Select, etc.):
+                    # keep its vregs in GPR class so every operand stays 100% safe.
+                    if vd >= 0 do vec_set_rt(fp_ok, vd, 0) end
+                    if vs1 >= 0 do vec_set_rt(fp_ok, vs1, 0) end
+                    if vs2 >= 0 do vec_set_rt(fp_ok, vs2, 0) end
+                    if op == (LirOp.Select as i64) do
+                        let cond_v = lirFpOpndVreg(ins.aux)
+                        if cond_v >= 0 do vec_set_rt(fp_ok, cond_v, 0) end
+                    end
+                end
+                g_pos = g_pos + 1
+                ii = ii + 1
+            end
+            bi = bi + 1
+        end
+
+        # Collect eligible FP vregs
+        var fp_vregs = avec_new_rt()
+        var v = 0
+        when v < n_vregs loop
+            if vec_get_rt(is_fp, v) == 1 & vec_get_rt(fp_ok, v) == 1 & v < n_int do
+                let iv = vec_get_rt(intervals, v) as LiveInterval
+                if iv.start_pos >= 0 & iv.end_pos >= iv.start_pos do
+                    fp_vregs = vec_push_rt(fp_vregs, v)
+                    let n_calls = vec_len_rt(call_positions)
+                    var ci = 0
+                    when ci < n_calls loop
+                        let cp = vec_get_rt(call_positions, ci)
+                        if cp > iv.start_pos & cp < iv.end_pos do
+                            vec_set_rt(crosses_call, v, 1)
+                            break
+                        end
+                        ci = ci + 1
+                    end
+                end
+            end
+            v = v + 1
+        end
+
+        # Pass 2: Graph coloring over eligible FP vregs
+        # Caller-saved: d16..d31 (when has_vec == 0 & crosses_call == 0)
+        # Callee-saved: d8..d15 (survives calls)
+        let n_fp = vec_len_rt(fp_vregs)
+        var fi = 0
+        when fi < n_fp loop
+            let u = vec_get_rt(fp_vregs, fi)
+            let iv_u = vec_get_rt(intervals, u) as LiveInterval
+            var forbidden: i64 = 0
+            var fj = 0
+            when fj < fi loop
+                let w = vec_get_rt(fp_vregs, fj)
+                let col_w = vec_get_rt(fp_color, w)
+                if col_w >= 0 do
+                    let iv_w = vec_get_rt(intervals, w) as LiveInterval
+                    if iv_u.start_pos <= iv_w.end_pos & iv_w.start_pos <= iv_u.end_pos do
+                        forbidden = forbidden or (1 shl col_w)
+                    end
+                end
+                fj = fj + 1
+            end
+
+            var chosen = 0 - 1
+            if vec_get_rt(crosses_call, u) == 0 & has_vec == 0 do
+                var r = 16
+                when r < 32 loop
+                    if (forbidden and (1 shl r)) == 0 do
+                        chosen = r
+                        break
+                    end
+                    r = r + 1
+                end
+            end
+            if chosen < 0 do
+                var r = 8
+                when r < 16 loop
+                    if (forbidden and (1 shl r)) == 0 do
+                        chosen = r
+                        break
+                    end
+                    r = r + 1
+                end
+            end
+            if chosen >= 0 do
+                vec_set_rt(fp_color, u, chosen)
+                vec_set_rt(used_regs, chosen, 1)
+            end
+            fi = fi + 1
+        end
+
+        # Pass 3: Rewrite colored FP vregs to PhysRegFloat(d_reg)
+        if n_fp > 0 do
+            bi = 0
+            when bi < n_blocks loop
+                let blk = vec_get_rt(blocks, bi) as LirBlock
+                let instrs = blk.instrs
+                let ni = vec_len_rt(instrs)
+                var ii = 0
+                when ii < ni loop
+                    let ins = vec_get_rt(instrs, ii) as LirInstr
+                    let vd = lirFpOpndVreg(ins.dst as i64)
+                    if vd >= 0 do
+                        let cd = vec_get_rt(fp_color, vd)
+                        if cd >= 0 do ins.dst = lir_opnd_phys_float(cd) as LirOperand end
+                    end
+                    let vs1 = lirFpOpndVreg(ins.src1 as i64)
+                    if vs1 >= 0 do
+                        let c1 = vec_get_rt(fp_color, vs1)
+                        if c1 >= 0 do ins.src1 = lir_opnd_phys_float(c1) as LirOperand end
+                    end
+                    let vs2 = lirFpOpndVreg(ins.src2 as i64)
+                    if vs2 >= 0 do
+                        let c2 = vec_get_rt(fp_color, vs2)
+                        if c2 >= 0 do ins.src2 = lir_opnd_phys_float(c2) as LirOperand end
+                    end
+                    # Eliminate self-copy Mov d_k, d_k -> Nop
+                    if (ins.op as i64) == (LirOp.Mov as i64) do
+                        let d_op = ins.dst as i64
+                        let s_op = ins.src1 as i64
+                        if d_op > 4096 & s_op > 4096 &
+                           lir_opnd_type(d_op as LirOperand) == 8 &
+                           lir_opnd_type(s_op as LirOperand) == 8 &
+                           lir_opnd_phys_reg_val(d_op as LirOperand) == lir_opnd_phys_reg_val(s_op as LirOperand) do
+                            ins.op = LirOp.Nop
+                        end
+                    end
+                    ii = ii + 1
+                end
+                bi = bi + 1
+            end
+        end
+
+        # Build scalar bitmask of used FP registers before leaving scratch arena
+        var used_mask: i64 = 0
+        var ur = 0
+        when ur < 32 loop
+            if vec_get_rt(used_regs, ur) != 0 do used_mask = used_mask or (1 shl ur) end
+            ur = ur + 1
+        end
+        let save_mask = lirFpRecordSaveMask(fp_color, n_vregs)
+        lir_func_set_fp_save_mask(func_obj as i64, save_mask)
+        # Pass 4 runs outside arena: so hoisted Mov LirInstrs survive in function arena
+        vec_set_rt(used_regs, 0, used_mask)
+    end
+
+    # Recompute used_mask from rewritten PhysRegFloat operands outside arena:
+    var outer_used_mask: i64 = 0
+    bi = 0
+    when bi < n_blocks loop
+        let blk = vec_get_rt(blocks, bi) as LirBlock
+        let instrs = blk.instrs
+        let ni = vec_len_rt(instrs)
+        var ii = 0
+        when ii < ni loop
+            let ins = vec_get_rt(instrs, ii) as LirInstr
+            let d_o = ins.dst as i64
+            let s1_o = ins.src1 as i64
+            let s2_o = ins.src2 as i64
+            if d_o > 4096 & lir_opnd_type(d_o as LirOperand) == 8 do outer_used_mask = outer_used_mask or (1 shl lir_opnd_phys_reg_val(d_o as LirOperand)) end
+            if s1_o > 4096 & lir_opnd_type(s1_o as LirOperand) == 8 do outer_used_mask = outer_used_mask or (1 shl lir_opnd_phys_reg_val(s1_o as LirOperand)) end
+            if s2_o > 4096 & lir_opnd_type(s2_o as LirOperand) == 8 do outer_used_mask = outer_used_mask or (1 shl lir_opnd_phys_reg_val(s2_o as LirOperand)) end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    lirFpHoistLoopImms(blocks, n_blocks, outer_used_mask, has_vec)
+
+    lir_free_intervals(intervals)
+    out 1
+end.
+
+export lir_allocate_fp_registers
