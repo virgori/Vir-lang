@@ -21,6 +21,7 @@ import optGenericRunMirLayout from opt_backend_generic
 import opt_backend_run_arc_passes from opt_backend_arc
 import mirOptSelectDiamonds from mir_opt_guard_facts
 import mir_opt_vec_store_loops from mir_opt_loop_vec_store
+import ffi_import_find from ffi_imports
 
 # MIR hooks after shared spec pipeline (ISA-specific MIR prep only).
 func opt_backend_run_mir_post(blocks: i64, arch: int, opt_level: int):
@@ -227,6 +228,91 @@ func lir_block_has_ret(b: i64):
     out 0
 end.
 
+func opt_tco_has_load_addr(blocks: i64, n_blocks: i64) -> int:
+    var bi = 0
+    when bi < n_blocks loop
+        let b = vec_get_rt(blocks, bi)
+        let instrs = lir_block_instrs(b)
+        let n_ins = vec_len_rt(instrs)
+        var ii = 0
+        when ii < n_ins loop
+            let ins = vec_get_rt(instrs, ii)
+            if lir_instr_op(ins) == (LirOp.Intrinsic as i64) & lir_instr_aux(ins) == MIR_INTR_LOAD_ADDR do
+                out 1
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    out 0
+end.
+
+func opt_tco_cstr_starts_with(s: &string, prefix: &string) -> int:
+    let cs = fat_str_to_cstr(s as i64)
+    let cp = fat_str_to_cstr(prefix as i64)
+    if cs == 0 || cp == 0 do out 0 end
+    var i = 0
+    when true loop
+        let pc = native_read_u8(cp, i)
+        if pc == 0 do out 1 end
+        let sc = native_read_u8(cs, i)
+        if sc != pc do out 0 end
+        i = i + 1
+    end
+    out 0
+end.
+
+func opt_tco_is_safe_sibling_callee(call_ins: i64, callee_name: &string) -> int:
+    # Reject indirect calls (src2 is VReg/PhysReg/StackMem)
+    let s2 = lir_instr_src2(call_ins)
+    if (s2 as i64) > 4096 do
+        let st = lir_opnd_type(s2 as LirOperand)
+        if st == 1 || st == 2 || st == 3 || st == 4 do out 0 end
+    end
+    # Reject foreign FFI imports and low-level runtime/entry symbols
+    if ffi_import_find(callee_name) >= 0 do out 0 end
+    if opt_tco_cstr_starts_with(callee_name, "rt_") == 1 do out 0 end
+    if opt_tco_cstr_starts_with(callee_name, "___vir_") == 1 do out 0 end
+    if opt_tco_cstr_starts_with(callee_name, "__vir_") == 1 do out 0 end
+    if opt_tco_str_eq(callee_name, "main") == 1 do out 0 end
+    out 1
+end.
+
+func opt_tco_call_fits_reg_args(instrs: i64, call_idx: int) -> int:
+    let arch = get_codegen_target()
+    var max_reg_args = 0
+    if arch == TargetArch.ARM64 do
+        max_reg_args = 8
+    eif arch == TargetArch.X86_64 do
+        let spec = get_codegen_spec()
+        if spec != 0 & target_spec_abi(spec) == TargetABI.Windows_AMD64 do
+            max_reg_args = 4
+        else
+            max_reg_args = 6
+        end
+    else
+        out 0
+    end
+    var i = call_idx - 1
+    when i >= 0 loop
+        let ins = vec_get_rt(instrs, i)
+        let op = lir_instr_op(ins)
+        if op == (LirOp.SetArg as i64) do
+            var ai = lir_instr_aux(ins)
+            let s1 = lir_instr_src1(ins)
+            if (s1 as i64) > 4096 & lir_opnd_type(s1 as LirOperand) == 5 do
+                ai = lir_opnd_imm_val(s1 as LirOperand)
+            end
+            if ai < 0 || ai >= max_reg_args do out 0 end
+        eif op == (LirOp.Call as i64) || op == (LirOp.TailCall as i64) ||
+            op == (LirOp.Jmp as i64) || op == (LirOp.JmpCond as i64) || op == (LirOp.Ret as i64) do
+            break
+        end
+        i = i - 1
+    end
+    out 1
+end.
+
 func lir_is_pure_return_block(blocks: i64, b: i64, call_dst_vreg: i64):
     if (b as i64) == 0 do out 0 end
     let
@@ -234,6 +320,7 @@ func lir_is_pure_return_block(blocks: i64, b: i64, call_dst_vreg: i64):
         n_ins = vec_len_rt(instrs)
     if n_ins == 0 do out 0 end
     var
+        cur_vr = call_dst_vreg
         has_call_dst_use = 0
         has_any_mov = 0
         ends_in_ret = 0
@@ -252,12 +339,35 @@ func lir_is_pure_return_block(blocks: i64, b: i64, call_dst_vreg: i64):
                 let s1_typ = lir_opnd_type(s1 as LirOperand)
                 if s1_typ == (LirOperandType.VRegInt as i64) || s1_typ == (LirOperandType.VRegFloat as i64) do
                     let s1_vr = lir_opnd_vreg(s1 as LirOperand)
-                    if s1_vr == call_dst_vreg do
+                    if s1_vr == cur_vr do
                         has_call_dst_use = 1
+                        let d_op = lir_instr_dst(ins)
+                        if (d_op as i64) != 0 do
+                            let d_typ = lir_opnd_type(d_op as LirOperand)
+                            if d_typ == (LirOperandType.VRegInt as i64) || d_typ == (LirOperandType.VRegFloat as i64) do
+                                cur_vr = lir_opnd_vreg(d_op as LirOperand)
+                            end
+                        end
+                    else
+                        out 0
                     end
+                else
+                    out 0
                 end
+            else
+                out 0
             end
         eif op == (LirOp.Ret as i64) do
+            let rs1 = lir_instr_src1(ins)
+            if (rs1 as i64) > 4096 & cur_vr >= 0 do
+                let rt = lir_opnd_type(rs1 as LirOperand)
+                if rt == (LirOperandType.VRegInt as i64) || rt == (LirOperandType.VRegFloat as i64) do
+                    if lir_opnd_vreg(rs1 as LirOperand) != cur_vr do out 0 end
+                    has_call_dst_use = 1
+                eif rt != (LirOperandType.None as i64) do
+                    out 0
+                end
+            end
             ends_in_ret = 1
         eif op == (LirOp.Jmp as i64) do
             let s1 = lir_instr_src1(ins)
@@ -320,6 +430,7 @@ func opt_backend_run_tco(lf: i64, level: int):
         blocks = lir_func_blocks(lf)
         n_blocks = vec_len_rt(blocks)
     if n_blocks == 0 do out lf end
+    let has_load_addr = opt_tco_has_load_addr(blocks, n_blocks)
 
     var
         transformed_any = 0
@@ -348,14 +459,19 @@ func opt_backend_run_tco(lf: i64, level: int):
                 call_ins = vec_get_rt(instrs, call_idx)
                 sid = lir_instr_aux(call_ins)
             var is_self = 0
+            var is_sibling = 0
             if sid >= 0 & (strings as i64) != 0 & sid < vec_len_rt(strings) do
                 let callee_name = vec_get_rt(strings, sid) as string
                 if opt_tco_str_eq(callee_name, f_name) == 1 do
                     is_self = 1
+                eif has_load_addr == 0 &
+                    opt_tco_is_safe_sibling_callee(call_ins, vec_get_rt(strings, sid) as string) == 1 &
+                    opt_tco_call_fits_reg_args(instrs, call_idx) == 1 do
+                    is_sibling = 1
                 end
             end
 
-            if is_self == 1 do
+            if is_self == 1 || is_sibling == 1 do
                 let call_dst = lir_instr_dst(call_ins)
                 var call_dst_vr = 0 - 1
                 if (call_dst as i64) != 0 do
@@ -443,6 +559,7 @@ func opt_backend_run_tco(lf: i64, level: int):
                     var
                         pure_rem = 1
                         has_term = 0
+                        cur_rem_vr = call_dst_vr
                         rem_i = idx_after_call
                     when rem_i < n_ins loop
                         let
@@ -451,6 +568,15 @@ func opt_backend_run_tco(lf: i64, level: int):
                         if opt_tco_is_ignorable(r_ins) == 1 do
                             # ok
                         eif r_op == (LirOp.Ret as i64) do
+                            let rs1 = lir_instr_src1(r_ins)
+                            if (rs1 as i64) > 4096 & cur_rem_vr >= 0 do
+                                let rt = lir_opnd_type(rs1 as LirOperand)
+                                if rt == (LirOperandType.VRegInt as i64) || rt == (LirOperandType.VRegFloat as i64) do
+                                    if lir_opnd_vreg(rs1 as LirOperand) != cur_rem_vr do pure_rem = 0 end
+                                eif rt != (LirOperandType.None as i64) do
+                                    pure_rem = 0
+                                end
+                            end
                             has_term = 1
                             rem_i = n_ins
                         eif r_op == (LirOp.Jmp as i64) do
@@ -465,7 +591,7 @@ func opt_backend_run_tco(lf: i64, level: int):
                                 end
                             end
                             let b_target = opt_tco_find_block(blocks, target_bid)
-                            if lir_is_pure_return_block(blocks, b_target, call_dst_vr) == 1 do
+                            if lir_is_pure_return_block(blocks, b_target, cur_rem_vr) == 1 do
                                 has_term = 1
                             else
                                 pure_rem = 0
@@ -473,8 +599,22 @@ func opt_backend_run_tco(lf: i64, level: int):
                             rem_i = n_ins
                         eif r_op == (LirOp.Mov as i64) do
                             let s1 = lir_instr_src1(r_ins)
-                            if (s1 as i64) != 0 & call_dst_vr >= 0 do
-                                if lir_opnd_vreg(s1 as LirOperand) != call_dst_vr do pure_rem = 0 end
+                            if (s1 as i64) != 0 & cur_rem_vr >= 0 do
+                                let st = lir_opnd_type(s1 as LirOperand)
+                                if (st == (LirOperandType.VRegInt as i64) || st == (LirOperandType.VRegFloat as i64)) &
+                                   lir_opnd_vreg(s1 as LirOperand) == cur_rem_vr do
+                                    let d_op = lir_instr_dst(r_ins)
+                                    if (d_op as i64) != 0 do
+                                        let dt = lir_opnd_type(d_op as LirOperand)
+                                        if dt == (LirOperandType.VRegInt as i64) || dt == (LirOperandType.VRegFloat as i64) do
+                                            cur_rem_vr = lir_opnd_vreg(d_op as LirOperand)
+                                        end
+                                    end
+                                else
+                                    pure_rem = 0
+                                end
+                            else
+                                pure_rem = 0
                             end
                         else
                             pure_rem = 0
@@ -485,7 +625,7 @@ func opt_backend_run_tco(lf: i64, level: int):
                     if has_term == 0 do
                         if bi + 1 < n_blocks do
                             let b_next = vec_get_rt(blocks, bi + 1)
-                            if lir_is_pure_return_block(blocks, b_next, call_dst_vr) == 1 do
+                            if lir_is_pure_return_block(blocks, b_next, cur_rem_vr) == 1 do
                                 has_term = 1
                                 ok_bid = lir_block_id(b_next)
                             end
@@ -497,13 +637,19 @@ func opt_backend_run_tco(lf: i64, level: int):
                 end
 
                 if is_tail == 1 do
+                    var tc_kind = 0
+                    var tc_aux = 0
+                    if is_sibling == 1 do
+                        tc_kind = 1
+                        tc_aux = sid
+                    end
                     let tail_ins = lir_instr_new(
                         LirOp.TailCall as i64,
                         LirType.None as i64,
                         lir_opnd_none() as i64,
-                        lir_opnd_imm(0) as i64,
+                        lir_opnd_imm(tc_kind) as i64,
                         lir_opnd_none() as i64,
-                        0
+                        tc_aux
                     )
                     vec_truncate_rt(instrs, call_idx)
                     let updated_instrs = vec_push_rt(instrs, tail_ins)
