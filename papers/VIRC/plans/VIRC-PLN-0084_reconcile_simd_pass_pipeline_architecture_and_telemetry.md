@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Reconcile SIMD pass pipeline architecture and establish truthful vectorization telemetry"
 status: "COMPLETED"
 created: "2026-11-03"
-updated: "2026-12-08"
+updated: "2026-12-16"
 owners:
   - "compiler"
   - "optimizer"
@@ -26,6 +26,7 @@ related:
     - "VIRC-RPT-0104"
     - "VIRC-RPT-0131"
     - "VIRC-RPT-0137"
+    - "VIRC-RPT-0163"
 supersedes: null
 superseded_by: null
 tags:
@@ -171,3 +172,4 @@ Revert changes to `opt_pass.vri` and `mir_opt_pipeline.vri`.
 |---|---|
 | 2026-11-03 | Initial completed implementation plan for VIRC-ISS-0036 |
 | 2026-12-08 | Linked VIRC-RPT-0137 |
+| 2026-12-16 | Linked VIRC-RPT-0163 |

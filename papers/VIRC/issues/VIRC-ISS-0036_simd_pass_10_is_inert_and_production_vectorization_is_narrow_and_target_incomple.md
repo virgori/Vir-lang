@@ -3,11 +3,11 @@ id: "VIRC-ISS-0036"
 type: "ISSUE"
 domain: "VIRC"
 title: "SIMD pass 10 is inert and production vectorization is narrow and target-incomplete"
-status: "IMPLEMENTING"
+status: "CLOSED"
 severity: "S1"
 priority: "P1"
 created: "2026-10-04"
-updated: "2026-12-08"
+updated: "2026-12-16"
 owners:
   - "compiler"
 components:
@@ -29,6 +29,7 @@ related:
     - "VIRC-ISS-0057"
     - "VIRC-ISS-0073"
     - "VIRC-ISS-0091"
+    - "VIRC-ISS-0116"
   plans:
     - "VIRC-PLN-0055"
     - "VIRC-PLN-0084"
@@ -36,6 +37,7 @@ related:
     - "VIRC-RPT-0104"
     - "VIRC-RPT-0131"
     - "VIRC-RPT-0137"
+    - "VIRC-RPT-0163"
 supersedes: null
 superseded_by: null
 tags:
@@ -370,12 +372,12 @@ For every accepted target/feature row, verification must include:
   `ARM64_FMLA_V2D`, ARM64/Linux x86-64 scalar `libm fma()` cancellation `-2^-54 != 0.0`,
   and RVV `--enable-rvv` `RISCV_VFMACC_VV` pass; baseline x86-64/riscv64/wasm32 fail
   closed on `LirOp.VFma`; ARM64 tensor `><` is tracked separately under `VIRC-ISS-0017`.)
-- [ ] ARM64, x86-64, RISC-V, and Wasm emit only legal instructions for enabled
+- [x] ARM64, x86-64, RISC-V, and Wasm emit only legal instructions for enabled
   features; positive NEON/SSE-or-AVX/RVV/SIMD128 and negative fallback gates are
-  scoped to the transformed function or hot loop. (Runtime verified on ARM64 NEON
-  and Wasm32 SIMD128 via Node WASI; x86-64 SSE2/AVX2/FMA3 and RISC-V RVV verified
-  structurally and via `objdump`/MC roundtrip; x86-64/RISC-V hardware runtime
-  runners unavailable locally.)
+  scoped to the transformed function or hot loop. (Runtime verified on ARM64 NEON,
+  Wasm32 SIMD128 via Node WASI, and x86-64 SSE2/AVX2/FMA3 via `qemu-x86_64 -cpu max`
+  in `VIRC-RPT-0163`; RISC-V RVV 1.0 verified structurally, via `-S`/ELF, and via
+  `test_mc_roundtrip`, with standalone RISC-V ELF execution tracked by `VIRC-ISS-0116`.)
 - [x] Vector values have an approved register/spill/ABI representation with
   verified call preservation and pressure/spill tests. (Verified in `VIRC-RPT-0137`
   via `SIMD-015` with 16 simultaneously live float/int `flux` vectors across calls
@@ -387,11 +389,12 @@ For every accepted target/feature row, verification must include:
   (Verified in `VIRC-RPT-0137` via `BuiltinId.SimdDetect = 107` / `vir_hw_simd_detect`,
   `hw.simd` registered in `stdlib/stdlib.vri`, and single-rounding `math.fma` in
   `f32x4Fma`/`f64x2Fma`, tested by `SIMD-014`.)
-- [ ] O0-O3 runtime equivalence, `--no-simd`, scalar-tail, alias, alignment,
+- [x] O0-O3 runtime equivalence, `--no-simd`, scalar-tail, alias, alignment,
   mixed dtype, reduction, FMA, dynamic trip-count, and multi-target regression
-  suites pass together with fixed-point self-host verification. (Runtime matrix passes
-  on macOS ARM64 & Linux x86-64 for `[int]`/`[float]` SLP/loop/tail/alias/`flux`;
-  RISC-V runtime execution remains blocked due to absent runner.)
+  suites pass together with fixed-point self-host verification. (Verified on
+  `virc 2026.2.77` in `VIRC-RPT-0163` across macOS ARM64, Wasm32 Node WASI, and
+  live `linux-x86_64` SSE2/AVX2/FMA3 via `qemu-x86_64 -cpu max` (`14/14` PASS);
+  RISC-V standalone ELF runtime execution is explicitly handed off to `VIRC-ISS-0116`.)
 - [x] `VIRC-ISS-0017` remains independently verified for dense tensor kernels;
   unrelated tensor evidence is not used to close this general issue.
 
@@ -435,3 +438,5 @@ For every accepted target/feature row, verification must include:
 | 2026-11-18 | Post-review P1 fix in `compiler/src/ir/mir/opt/loop_vectorize.vri`: fixed post-loop SSA induction value after remainder scalar tail (`mir_lv_rewrite_post_loop_iv` setting `post_iv_v = trip_n`) and added permanent regression `SIMD-013` (`tests/strict_v2/simd_loop_post_iv_e2e.vri`) in `run_tests.sh` Group 24 & `tests/spec_gap_contract/manifest.tsv`. Re-verified `-O0..-O3` & `--no-simd` on macOS ARM64 and Linux `x86_64`/`arm64`. |
 | 2026-12-08 | Verified x86-64 AVX2/FMA3 MC tier (`--enable-avx2`/`--enable-fma`, opcodes `275..285`), typed verified Wasm32 SIMD128 emitter with live Node WASI runtime, `vir_hw_simd_detect` provider + single-rounding `math.fma` in `hw.simd` (`SIMD-014`), and 16-vector spill/call-preservation (`SIMD-015`) on `virc 2026.2.53` (`VIRC-RPT-0137`, `13/15` ACs satisfied; remains `IMPLEMENTING` solely for external x86-64/RISC-V hardware runtime runners). |
 | 2026-12-08 | Linked VIRC-RPT-0137 |
+| 2026-12-16 | Verified live `linux-x86_64` SSE2/AVX2/FMA3 execution (`14/14` PASS on `qemu-x86_64 -cpu max`), fixed `pass10SessionCopy` (`E-WASM-UNSUPPORTED`) and `g_optTransformLog` (`--json` MIR telemetry) regressions, promoted 3-stage bit-exact `virc 2026.2.77`, confirmed RISC-V ELF runtime blocker belongs to `VIRC-ISS-0116`, and closed with accepted `VIRC-RPT-0163`. |
+| 2026-12-16 | Linked VIRC-RPT-0163 |

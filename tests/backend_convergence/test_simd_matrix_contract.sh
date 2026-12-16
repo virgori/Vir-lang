@@ -53,12 +53,12 @@ func main() -> int:
     cf_mul[0] = af[0] * bf[0]
     cf_mul[1] = af[1] * bf[1]
 
-    if ci_add[0] != 13 or ci_add[1] != 24 do out 1 end
-    if ci_sub[0] != 7 or ci_sub[1] != 16 do out 2 end
-    if ci_mul[0] != 30 or ci_mul[1] != 80 do out 3 end
-    if cf_add[0] != 4.75 or cf_add[1] != 7.0 do out 4 end
-    if cf_sub[0] != -2.25 or cf_sub[1] != -2.0 do out 5 end
-    if cf_mul[0] != 4.375 or cf_mul[1] != 11.25 do out 6 end
+    if ci_add[0] != 13 || ci_add[1] != 24 do out 1 end
+    if ci_sub[0] != 7 || ci_sub[1] != 16 do out 2 end
+    if ci_mul[0] != 30 || ci_mul[1] != 80 do out 3 end
+    if cf_add[0] != 4.75 || cf_add[1] != 7.0 do out 4 end
+    if cf_sub[0] != -2.25 || cf_sub[1] != -2.0 do out 5 end
+    if cf_mul[0] != 4.375 || cf_mul[1] != 11.25 do out 6 end
     print "PASS: slp_int_float"
     out 0
 end.
@@ -74,7 +74,7 @@ func check_alias() -> int:
         c[i] = c[i] + b[i]
         i = i + 1
     end
-    if c[0] != 11 or c[1] != 22 or c[2] != 33 or c[3] != 44 do out 10 end
+    if c[0] != 11 || c[1] != 22 || c[2] != 33 || c[3] != 44 do out 10 end
     out 0
 end.
 
@@ -87,7 +87,7 @@ func main() -> int:
         ci[i] = ai[i] + bi[i]
         i = i + 1
     end
-    if ci[0] != 11 or ci[3] != 44 or ci[4] != 55 or ci[6] != 77 do out 1 end
+    if ci[0] != 11 || ci[3] != 44 || ci[4] != 55 || ci[6] != 77 do out 1 end
 
     var af: [float] = [1.0, 2.0, 3.0, 4.0, 5.0]
     var bf: [float] = [0.5, 5.5, 6.5, 5.5, 4.5]
@@ -97,7 +97,7 @@ func main() -> int:
         cf[j] = af[j] + bf[j]
         j = j + 1
     end
-    if cf[0] != 1.5 or cf[1] != 7.5 or cf[2] != 9.5 or cf[3] != 9.5 or cf[4] != 9.5 do out 2 end
+    if cf[0] != 1.5 || cf[1] != 7.5 || cf[2] != 9.5 || cf[3] != 9.5 || cf[4] != 9.5 do out 2 end
     if check_alias() != 0 do out 3 end
     print "PASS: loop_tail_alias"
     out 0
@@ -113,8 +113,8 @@ func main() -> int:
     var vf: flux of (float, 2) = flux(1.5, 2.5)
     var wf: flux of (float, 2) = flux(4.0, 5.0)
     var zf = vf + wf
-    if zi[0] != 13 or zi[1] != 27 do out 1 end
-    if zf[0] != 5.5 or zf[1] != 7.5 do out 2 end
+    if zi[0] != 13 || zi[1] != 27 do out 1 end
+    if zf[0] != 5.5 || zf[1] != 7.5 do out 2 end
     print "PASS: flux_vec"
     out 0
 end.
@@ -207,7 +207,7 @@ grep -Fq '"transform":"slp_vectorize","changed":0,"reason":"mutation_bypassed"' 
 # --mutate-mir=missing_slp_tail must miscompile odd-tail loop (causing runtime check to catch missing c[4])
 "$VIRC" -O2 --mutate-mir=missing_slp_tail "$work/loop_tail_alias.vri" -o "$work/mut_tail" >/dev/null
 set +e
-"$work/mut_tail" >/dev/null 2>&1
+perl -e 'alarm 3; exec @ARGV' "$work/mut_tail" >/dev/null 2>&1
 mut_tail_ec=$?
 set -e
 if [ "$mut_tail_ec" -eq 0 ]; then

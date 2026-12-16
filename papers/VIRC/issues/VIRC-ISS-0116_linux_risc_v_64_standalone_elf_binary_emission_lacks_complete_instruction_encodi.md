@@ -7,7 +7,7 @@ status: "OPEN"
 severity: "S1"
 priority: "P2"
 created: "2026-11-20"
-updated: "2026-11-20"
+updated: "2026-12-16"
 owners:
   - "compiler"
 components:
@@ -16,6 +16,7 @@ components:
   - "elf-backend"
 related:
   issues:
+    - "VIRC-ISS-0036"
     - "VIRC-ISS-0115"
   plans: []
   reports: []
@@ -111,3 +112,4 @@ Actual: `Segmentation fault` (`rc=139`).
 | Date | Change |
 |---|---|
 | 2026-11-20 | Initial issue created from `qemu-riscv64` execution audit on `virc 2026.2.37`; separated from `VIRC-ISS-0115`. |
+| 2026-12-16 | Linked VIRC-ISS-0036 |
