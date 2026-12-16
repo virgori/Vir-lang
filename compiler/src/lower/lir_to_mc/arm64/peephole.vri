@@ -1,0 +1,784 @@
+##
+ * compiler/src/lower/lir_to_mc/arm64/peephole.vri — ARM64 MC Peephole & Reg Compaction
+ * ====================================================================================
+ * VIRC-ISS-0164: General post-lowering ARM64 MC optimizations (non-Windows ARM64):
+ *   1. Pre-epilogue ALU-into-x0 coalescing
+ *   2. Pre-BL ALU-into-x0 coalescing
+ *   3. Entry mov r1, x0; mov r2, r1 copy forwarding
+ *   4. Post-BL return-value x0 forwarding
+ *   5. Fallthrough unconditional branch elimination (b LBB_X; LBB_X:)
+ *   6. Callee-saved register compaction (x20..x27) & dead stp/ldp pair pruning
+ ##
+
+include types_prelude
+include rt_vec_rt
+include mc
+include lir_to_mc_common
+
+func arm64_peep_is_reg(op: i64, r: int) -> int:
+    if op <= 4096 do out 0 end
+    if mc_opnd_kind(op as MCOperand) != (MCOperandKind.Reg as i64) do out 0 end
+    if mc_opnd_reg_val(op) == r do out 1 end
+    out 0
+end.
+
+func arm64_peep_get_reg(op: i64) -> int:
+    if op <= 4096 do out 0 - 1 end
+    if mc_opnd_kind(op as MCOperand) != (MCOperandKind.Reg as i64) do out 0 - 1 end
+    out mc_opnd_reg_val(op)
+end.
+
+func arm64_peep_is_callee_reg(r: int) -> int:
+    if r >= 20 & r <= 27 do out 1 end
+    out 0
+end.
+
+func arm64_peep_is_pure_def_opc(opc: int) -> int:
+    if opc == MCOpcode.ARM64_MOV_RR || opc == MCOpcode.ARM64_MOVZ ||
+       opc == MCOpcode.ARM64_ADD_IMM || opc == MCOpcode.ARM64_SUB_IMM ||
+       opc == MCOpcode.ARM64_ADD_RRR || opc == MCOpcode.ARM64_SUB_RRR ||
+       opc == MCOpcode.ARM64_MUL_RRR || opc == MCOpcode.ARM64_ORR_RRR ||
+       opc == MCOpcode.ARM64_EOR_RRR || opc == MCOpcode.ARM64_AND_RRR ||
+       opc == MCOpcode.ARM64_LDR_UOFF do
+        out 1
+    end
+    out 0
+end.
+
+func arm64_peep_is_alu_x0_opc(opc: int) -> int:
+    if opc == MCOpcode.ARM64_ADD_IMM || opc == MCOpcode.ARM64_SUB_IMM ||
+       opc == MCOpcode.ARM64_ADD_RRR || opc == MCOpcode.ARM64_SUB_RRR ||
+       opc == MCOpcode.ARM64_MUL_RRR || opc == MCOpcode.ARM64_ORR_RRR ||
+       opc == MCOpcode.ARM64_EOR_RRR do
+        out 1
+    end
+    out 0
+end.
+
+func arm64_peep_is_alu_rrr_opc(opc: int) -> int:
+    if opc == MCOpcode.ARM64_ADD_RRR || opc == MCOpcode.ARM64_SUB_RRR ||
+       opc == MCOpcode.ARM64_MUL_RRR || opc == MCOpcode.ARM64_ORR_RRR ||
+       opc == MCOpcode.ARM64_EOR_RRR do
+        out 1
+    end
+    out 0
+end.
+
+func arm64_peep_opnd_uses_reg(op: i64, r: int) -> int:
+    if op <= 4096 do out 0 end
+    let k = mc_opnd_kind(op as MCOperand)
+    if k == (MCOperandKind.Reg as i64) do
+        if mc_opnd_reg_val(op) == r do out 1 end
+    eif k == (MCOperandKind.Mem as i64) do
+        if mc_opnd_mem_base(op) == r || mc_opnd_mem_idx(op) == r do out 1 end
+    end
+    out 0
+end.
+
+func arm64_peep_inst_reads_reg(inst: i64, r: int) -> int:
+    if inst <= 4096 do out 0 end
+    let opc = mc_inst_opc(inst as MCInst)
+    if opc == MCOpcode.LABEL_DEF || opc == MCOpcode.ARM64_BL || opc == MCOpcode.ARM64_RET do
+        out 0
+    end
+    # Skip prologue/epilogue callee-saved STP/LDP
+    if opc == MCOpcode.ARM64_STP_PRE || opc == MCOpcode.ARM64_LDP_POST do
+        let r0 = arm64_peep_get_reg(mc_inst_op0(inst))
+        if (r0 >= 20 & r0 <= 27) || r0 == 29 do out 0 end
+    end
+    if arm64_peep_opnd_uses_reg(mc_inst_op1(inst), r) == 1 do out 1 end
+    if arm64_peep_opnd_uses_reg(mc_inst_op2(inst), r) == 1 do out 1 end
+    if arm64_peep_opnd_uses_reg(mc_inst_op3(inst), r) == 1 do out 1 end
+    # Pure def opcodes only write op0; all other opcodes may read op0 (STR, CMP, CBZ, MOVK, etc.)
+    if arm64_peep_is_pure_def_opc(opc) == 0 do
+        if arm64_peep_opnd_uses_reg(mc_inst_op0(inst), r) == 1 do out 1 end
+    end
+    out 0
+end.
+
+func arm64_peep_inst_writes_reg(inst: i64, r: int) -> int:
+    if inst <= 4096 do out 0 end
+    let opc = mc_inst_opc(inst as MCInst)
+    if arm64_peep_is_pure_def_opc(opc) == 1 do
+        if arm64_peep_is_reg(mc_inst_op0(inst), r) == 1 do out 1 end
+    end
+    out 0
+end.
+
+func arm64_peep_find_label(insts: i64, n: int, lbl: i64) -> int:
+    var i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if ins > 4096 & mc_inst_opc(ins as MCInst) == MCOpcode.LABEL_DEF do
+            let op0 = mc_inst_op0(ins)
+            if op0 > 4096 & mc_opnd_kind(op0 as MCOperand) == (MCOperandKind.Imm as i64) & mc_opnd_imm_val(op0) == lbl do
+                out i
+            end
+        end
+        i = i + 1
+    end
+    out 0 - 1
+end.
+
+# Locally proves `r` is dead starting at `start_idx` (follows at most 1 unconditional local B).
+func arm64_peep_reg_dead_from(insts: i64, n: int, start_idx: int, r: int) -> int:
+    var
+        idx = start_idx
+        hops = 0
+        steps = 0
+    when idx < n & steps < 64 loop
+        steps = steps + 1
+        let ins = vec_get_rt(insts, idx)
+        if ins > 4096 do
+            let opc = mc_inst_opc(ins as MCInst)
+            if opc == MCOpcode.ARM64_RET do out 1 end
+            if opc == MCOpcode.ARM64_LDP_POST do
+                let r0 = arm64_peep_get_reg(mc_inst_op0(ins))
+                let r1 = arm64_peep_get_reg(mc_inst_op1(ins))
+                if r0 == r || r1 == r do out 1 end
+            eif opc == MCOpcode.ARM64_B do
+                let op0 = mc_inst_op0(ins)
+                if hops == 0 & op0 > 4096 & mc_opnd_kind(op0 as MCOperand) == (MCOperandKind.Imm as i64) do
+                    let tgt = arm64_peep_find_label(insts, n, mc_opnd_imm_val(op0))
+                    if tgt >= 0 do
+                        idx = tgt + 1
+                        hops = 1
+                        continue
+                    end
+                end
+                out 0
+            eif opc == MCOpcode.LABEL_DEF || opc == MCOpcode.ARM64_BR || opc == MCOpcode.ARM64_BLR ||
+                opc == MCOpcode.ARM64_BEQ || opc == MCOpcode.ARM64_BNE || opc == MCOpcode.ARM64_BLT ||
+                opc == MCOpcode.ARM64_BLE || opc == MCOpcode.ARM64_BGT || opc == MCOpcode.ARM64_BGE ||
+                opc == MCOpcode.ARM64_BHI || opc == MCOpcode.ARM64_BLS || opc == MCOpcode.ARM64_BMI ||
+                opc == MCOpcode.ARM64_BPL || opc == MCOpcode.ARM64_CBZ || opc == MCOpcode.ARM64_CBNZ do
+                out 0
+            else
+                if arm64_peep_inst_reads_reg(ins, r) == 1 do out 0 end
+                if arm64_peep_inst_writes_reg(ins, r) == 1 do out 1 end
+            end
+        end
+        idx = idx + 1
+    end
+    out 0
+end.
+
+func arm64_peep_read_count_in_body(insts: i64, n: int, r: int) -> int:
+    var
+        cnt = 0
+        i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if arm64_peep_inst_reads_reg(ins, r) == 1 do
+            cnt = cnt + 1
+        end
+        i = i + 1
+    end
+    out cnt
+end.
+
+func arm64_peep_next_live(insts: i64, n: int, start_idx: int) -> int:
+    var i = start_idx
+    when i < n loop
+        if vec_get_rt(insts, i) > 4096 do out i end
+        i = i + 1
+    end
+    out 0 - 1
+end.
+
+func arm64_peep_remap_opnd(op: i64, remap: i64) -> i64:
+    if op <= 4096 do out op end
+    let k = mc_opnd_kind(op as MCOperand)
+    if k == (MCOperandKind.Reg as i64) do
+        let r = mc_opnd_reg_val(op)
+        if r >= 20 & r <= 27 do
+            let nr = vec_get_rt(remap, r - 20)
+            if nr != r do out mc_opnd_reg(nr) as i64 end
+        end
+    eif k == (MCOperandKind.Mem as i64) do
+        var b = mc_opnd_mem_base(op)
+        var ix = mc_opnd_mem_idx(op)
+        var changed = 0
+        if b >= 20 & b <= 27 do
+            let nb = vec_get_rt(remap, b - 20)
+            if nb != b do b = nb; changed = 1 end
+        end
+        if ix >= 20 & ix <= 27 do
+            let nix = vec_get_rt(remap, ix - 20)
+            if nix != ix do ix = nix; changed = 1 end
+        end
+        if changed == 1 do
+            if ix >= 0 do
+                out mc_opnd_mem_indexed(b, ix, mc_opnd_mem_scale(op)) as i64
+            else
+                out mc_opnd_mem(b, mc_opnd_mem_off(op)) as i64
+            end
+        end
+    end
+    out op
+end.
+
+func arm64_mc_peephole(insts_slot: i64, aligned_ssz: int, fp_save_mask: int):
+    let insts = mc_inst_buf_get(insts_slot)
+    let n = vec_len_rt(insts)
+    if n < 4 do out 0 end
+
+    # Pattern 1: Pre-epilogue ALU-into-x0 coalescing
+    #   alu rd, ... ; [movz x19, #0] ; mov x0, rd ; (ldp_post | ret)
+    var i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if ins > 4096 & arm64_peep_is_alu_x0_opc(mc_inst_opc(ins as MCInst)) == 1 do
+            let rd = arm64_peep_get_reg(mc_inst_op0(ins))
+            if arm64_peep_is_callee_reg(rd) == 1 do
+                var k = arm64_peep_next_live(insts, n, i + 1)
+                if k >= 0 do
+                    let ins_k = vec_get_rt(insts, k)
+                    if mc_inst_opc(ins_k as MCInst) == MCOpcode.ARM64_MOVZ & arm64_peep_is_reg(mc_inst_op0(ins_k), 19) == 1 do
+                        k = arm64_peep_next_live(insts, n, k + 1)
+                    end
+                end
+                if k >= 0 do
+                    let ins_mov = vec_get_rt(insts, k)
+                    if mc_inst_opc(ins_mov as MCInst) == MCOpcode.ARM64_MOV_RR &
+                       arm64_peep_is_reg(mc_inst_op0(ins_mov), 0) == 1 &
+                       arm64_peep_is_reg(mc_inst_op1(ins_mov), rd) == 1 do
+                        let k_next = arm64_peep_next_live(insts, n, k + 1)
+                        if k_next >= 0 do
+                            let next_opc = mc_inst_opc(vec_get_rt(insts, k_next) as MCInst)
+                            if next_opc == MCOpcode.ARM64_LDP_POST || next_opc == MCOpcode.ARM64_RET do
+                                let new_ins = mc_inst_new(
+                                    mc_inst_opc(ins as MCInst),
+                                    mc_opnd_reg(0),
+                                    mc_inst_op1(ins) as MCOperand,
+                                    mc_inst_op2(ins) as MCOperand,
+                                    mc_inst_op3(ins) as MCOperand,
+                                    mc_inst_flags(ins)
+                                )
+                                vec_set_rt(insts, i, new_ins as i64)
+                                vec_set_rt(insts, k, 0)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    # Pattern 2: Pre-BL ALU-into-x0 coalescing
+    #   alu rd, ... ; mov x0, rd ; bl sym  (when rd is dead right after bl)
+    i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if ins > 4096 & arm64_peep_is_alu_x0_opc(mc_inst_opc(ins as MCInst)) == 1 do
+            let rd = arm64_peep_get_reg(mc_inst_op0(ins))
+            if arm64_peep_is_callee_reg(rd) == 1 do
+                let k1 = arm64_peep_next_live(insts, n, i + 1)
+                if k1 >= 0 do
+                    let ins1 = vec_get_rt(insts, k1)
+                    if mc_inst_opc(ins1 as MCInst) == MCOpcode.ARM64_MOV_RR &
+                       arm64_peep_is_reg(mc_inst_op0(ins1), 0) == 1 &
+                       arm64_peep_is_reg(mc_inst_op1(ins1), rd) == 1 do
+                        let k2 = arm64_peep_next_live(insts, n, k1 + 1)
+                        if k2 >= 0 & mc_inst_opc(vec_get_rt(insts, k2) as MCInst) == MCOpcode.ARM64_BL do
+                            if arm64_peep_reg_dead_from(insts, n, k2 + 1, rd) == 1 do
+                                let new_ins = mc_inst_new(
+                                    mc_inst_opc(ins as MCInst),
+                                    mc_opnd_reg(0),
+                                    mc_inst_op1(ins) as MCOperand,
+                                    mc_inst_op2(ins) as MCOperand,
+                                    mc_inst_op3(ins) as MCOperand,
+                                    mc_inst_flags(ins)
+                                )
+                                vec_set_rt(insts, i, new_ins as i64)
+                                vec_set_rt(insts, k1, 0)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    # Pattern 3: Entry mov r1, x0 ; mov r2, r1 copy forwarding (when r1 is dead after mov r2, r1)
+    i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if ins > 4096 & mc_inst_opc(ins as MCInst) == MCOpcode.ARM64_MOV_RR &
+           arm64_peep_is_reg(mc_inst_op1(ins), 0) == 1 do
+            let r1 = arm64_peep_get_reg(mc_inst_op0(ins))
+            if arm64_peep_is_callee_reg(r1) == 1 do
+                let k1 = arm64_peep_next_live(insts, n, i + 1)
+                if k1 >= 0 do
+                    let ins1 = vec_get_rt(insts, k1)
+                    if mc_inst_opc(ins1 as MCInst) == MCOpcode.ARM64_MOV_RR &
+                       arm64_peep_is_reg(mc_inst_op1(ins1), r1) == 1 do
+                        let r2 = arm64_peep_get_reg(mc_inst_op0(ins1))
+                        if arm64_peep_is_callee_reg(r2) == 1 & r2 != r1 &
+                           arm64_peep_reg_dead_from(insts, n, k1 + 1, r1) == 1 do
+                            let new_ins1 = mc_inst_new(
+                                MCOpcode.ARM64_MOV_RR,
+                                mc_opnd_reg(r2),
+                                mc_opnd_reg(0),
+                                mc_opnd_none(),
+                                mc_opnd_none(),
+                                0
+                            )
+                            vec_set_rt(insts, k1, new_ins1 as i64)
+                            vec_set_rt(insts, i, 0)
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    # Pattern 4: Post-BL return-value x0 forwarding
+    #   bl sym ; mov rd, x0 ; alu_rrr dst, a, rd  (when rd is only read here or locally dead)
+    i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if ins > 4096 & mc_inst_opc(ins as MCInst) == MCOpcode.ARM64_BL do
+            let k1 = arm64_peep_next_live(insts, n, i + 1)
+            if k1 >= 0 do
+                let ins1 = vec_get_rt(insts, k1)
+                if mc_inst_opc(ins1 as MCInst) == MCOpcode.ARM64_MOV_RR &
+                   arm64_peep_is_reg(mc_inst_op1(ins1), 0) == 1 do
+                    let rd = arm64_peep_get_reg(mc_inst_op0(ins1))
+                    if arm64_peep_is_callee_reg(rd) == 1 do
+                        let k2 = arm64_peep_next_live(insts, n, k1 + 1)
+                        if k2 >= 0 do
+                            let ins2 = vec_get_rt(insts, k2)
+                            let opc2 = mc_inst_opc(ins2 as MCInst)
+                            if arm64_peep_is_alu_rrr_opc(opc2) == 1 do
+                                let dst2 = arm64_peep_get_reg(mc_inst_op0(ins2))
+                                let use_op1 = arm64_peep_is_reg(mc_inst_op1(ins2), rd)
+                                let use_op2 = arm64_peep_is_reg(mc_inst_op2(ins2), rd)
+                                if dst2 != 0 & (use_op1 + use_op2 == 1) do
+                                    if dst2 == rd ||
+                                       arm64_peep_reg_dead_from(insts, n, k2 + 1, rd) == 1 ||
+                                       arm64_peep_read_count_in_body(insts, n, rd) == 1 do
+                                        var nop1 = mc_inst_op1(ins2)
+                                        var nop2 = mc_inst_op2(ins2)
+                                        if use_op1 == 1 do nop1 = mc_opnd_reg(0) as i64 end
+                                        if use_op2 == 1 do nop2 = mc_opnd_reg(0) as i64 end
+                                        let new_ins2 = mc_inst_new(
+                                            opc2,
+                                            mc_inst_op0(ins2) as MCOperand,
+                                            nop1 as MCOperand,
+                                            nop2 as MCOperand,
+                                            mc_inst_op3(ins2) as MCOperand,
+                                            mc_inst_flags(ins2)
+                                        )
+                                        vec_set_rt(insts, k2, new_ins2 as i64)
+                                        vec_set_rt(insts, k1, 0)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    # Pattern 5: Fallthrough unconditional branch elimination (b LBB_X ; LBB_X:)
+    i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if ins > 4096 & mc_inst_opc(ins as MCInst) == MCOpcode.ARM64_B do
+            let op0 = mc_inst_op0(ins)
+            if op0 > 4096 & mc_opnd_kind(op0 as MCOperand) == (MCOperandKind.Imm as i64) do
+                let k1 = arm64_peep_next_live(insts, n, i + 1)
+                if k1 >= 0 do
+                    let ins1 = vec_get_rt(insts, k1)
+                    if mc_inst_opc(ins1 as MCInst) == MCOpcode.LABEL_DEF do
+                        let lop0 = mc_inst_op0(ins1)
+                        if lop0 > 4096 & mc_opnd_kind(lop0 as MCOperand) == (MCOperandKind.Imm as i64) &
+                           mc_opnd_imm_val(lop0) == mc_opnd_imm_val(op0) do
+                            vec_set_rt(insts, i, 0)
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    # Pattern 5b: Self-loop critical-edge trampoline coalescing
+    # Matches:
+    #   L_head: ... (loop body) ... b.<cond> L_tramp
+    #   L_exit: ... ret
+    #   L_tramp: mov rA1, rB1 ; [mov rA2, rB2] ; b L_head
+    # When L_tramp is referenced ONLY by the single branch `b.<cond> L_tramp`,
+    # and for each pair (rA, rB), rB is written once in L_head..branch, rA is never
+    # read between that write and `branch` nor after `branch` in L_exit, we coalesce
+    # rB -> rA across [def_idx .. n) (excluding L_tramp), retarget `b.<cond> L_head`,
+    # and delete L_tramp.
+    i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if ins > 4096 do
+            let opc = mc_inst_opc(ins as MCInst)
+            if opc == MCOpcode.ARM64_BEQ || opc == MCOpcode.ARM64_BNE ||
+               opc == MCOpcode.ARM64_BLT || opc == MCOpcode.ARM64_BLE ||
+               opc == MCOpcode.ARM64_BGT || opc == MCOpcode.ARM64_BGE do
+                let op0 = mc_inst_op0(ins)
+                if op0 > 4096 & mc_opnd_kind(op0 as MCOperand) == (MCOperandKind.Imm as i64) do
+                    let tramp_lbl = mc_opnd_imm_val(op0)
+                    let tramp_idx = arm64_peep_find_label(insts, n, tramp_lbl)
+                    if tramp_idx > i do
+                        # Verify tramp_lbl is ONLY referenced at index i
+                        var ref_cnt = 0
+                        var rc_i = 0
+                        when rc_i < n loop
+                            let r_ins = vec_get_rt(insts, rc_i)
+                            if r_ins > 4096 & mc_inst_opc(r_ins as MCInst) != MCOpcode.LABEL_DEF do
+                                let ro0 = mc_inst_op0(r_ins)
+                                let ro1 = mc_inst_op1(r_ins)
+                                if ro0 > 4096 & mc_opnd_kind(ro0 as MCOperand) == (MCOperandKind.Imm as i64) & mc_opnd_imm_val(ro0) == tramp_lbl do
+                                    ref_cnt = ref_cnt + 1
+                                end
+                                if ro1 > 4096 & mc_opnd_kind(ro1 as MCOperand) == (MCOperandKind.Imm as i64) & mc_opnd_imm_val(ro1) == tramp_lbl do
+                                    ref_cnt = ref_cnt + 1
+                                end
+                            end
+                            rc_i = rc_i + 1
+                        end
+                        if ref_cnt == 1 do
+                            # Parse trampoline: 1-2 MOV_RR (callee -> callee) followed by B L_head
+                            var
+                                t_ok = 1
+                                t_movs = 0
+                                ra1 = 0 - 1
+                                rb1 = 0 - 1
+                                ra2 = 0 - 1
+                                rb2 = 0 - 1
+                                head_lbl = 0 - 1
+                                tramp_end = 0 - 1
+                                tk = arm64_peep_next_live(insts, n, tramp_idx + 1)
+                            when tk >= 0 & t_ok == 1 loop
+                                let t_ins = vec_get_rt(insts, tk)
+                                let t_opc = mc_inst_opc(t_ins as MCInst)
+                                if t_opc == MCOpcode.ARM64_MOV_RR & t_movs < 2 do
+                                    let da = arm64_peep_get_reg(mc_inst_op0(t_ins))
+                                    let sb = arm64_peep_get_reg(mc_inst_op1(t_ins))
+                                    if arm64_peep_is_callee_reg(da) == 1 & arm64_peep_is_callee_reg(sb) == 1 & da != sb do
+                                        if t_movs == 0 do
+                                            ra1 = da
+                                            rb1 = sb
+                                        else
+                                            ra2 = da
+                                            rb2 = sb
+                                        end
+                                        t_movs = t_movs + 1
+                                    else
+                                        t_ok = 0
+                                    end
+                                eif t_opc == MCOpcode.ARM64_B do
+                                    let bop0 = mc_inst_op0(t_ins)
+                                    if bop0 > 4096 & mc_opnd_kind(bop0 as MCOperand) == (MCOperandKind.Imm as i64) do
+                                        head_lbl = mc_opnd_imm_val(bop0)
+                                        tramp_end = tk
+                                    else
+                                        t_ok = 0
+                                    end
+                                    break
+                                else
+                                    t_ok = 0
+                                end
+                                tk = arm64_peep_next_live(insts, n, tk + 1)
+                            end
+
+                            # Reject conflicting parallel copies (e.g. swap ra1==rb2 or ra2==rb1)
+                            if t_movs == 2 & (ra1 == ra2 || rb1 == rb2 || ra1 == rb2 || ra2 == rb1) do
+                                t_ok = 0
+                            end
+
+                            if t_ok == 1 & t_movs >= 1 & head_lbl >= 0 do
+                                let head_idx = arm64_peep_find_label(insts, n, head_lbl)
+                                if head_idx >= 0 & head_idx < i do
+                                    # Verify single-block loop body [head_idx+1 .. i-1] has no internal labels/branches
+                                    var body_clean = 1
+                                    var bk = head_idx + 1
+                                    when bk < i loop
+                                        let b_ins = vec_get_rt(insts, bk)
+                                        if b_ins > 4096 do
+                                            let b_opc = mc_inst_opc(b_ins as MCInst)
+                                            if b_opc == MCOpcode.LABEL_DEF || b_opc == MCOpcode.ARM64_B ||
+                                               b_opc == MCOpcode.ARM64_BEQ || b_opc == MCOpcode.ARM64_BNE ||
+                                               b_opc == MCOpcode.ARM64_BLT || b_opc == MCOpcode.ARM64_BLE ||
+                                               b_opc == MCOpcode.ARM64_BGT || b_opc == MCOpcode.ARM64_BGE ||
+                                               b_opc == MCOpcode.ARM64_CBZ || b_opc == MCOpcode.ARM64_CBNZ do
+                                                body_clean = 0
+                                                break
+                                            end
+                                        end
+                                        bk = bk + 1
+                                    end
+
+                                    # Verify each (ra, rb) pair can be safely coalesced:
+                                    # - rb is never read before its def in [head_idx+1 .. i-1]
+                                    # - rb is defined once in [head_idx+1 .. i-1] at def_idx
+                                    # - ra is never read in [def_idx+1 .. tramp_idx-1] (rest of loop + exit)
+                                    # - rb is never referenced before head_idx
+                                    var can_coalesce = body_clean
+                                    var def1 = 0 - 1
+                                    var def2 = 0 - 1
+                                    var pair_i = 0
+                                    when pair_i < t_movs & can_coalesce == 1 loop
+                                        var cur_ra = ra1
+                                        var cur_rb = rb1
+                                        if pair_i == 1 do cur_ra = ra2; cur_rb = rb2 end
+                                        # Check rb not used before head_idx
+                                        var ck = 0
+                                        when ck < head_idx loop
+                                            let c_ins = vec_get_rt(insts, ck)
+                                            if c_ins > 4096 do
+                                                let c_opc = mc_inst_opc(c_ins as MCInst)
+                                                if c_opc != MCOpcode.ARM64_STP_PRE & c_opc != MCOpcode.ARM64_LDP_POST do
+                                                    if arm64_peep_inst_reads_reg(c_ins, cur_rb) == 1 || arm64_peep_inst_writes_reg(c_ins, cur_rb) == 1 do
+                                                        can_coalesce = 0
+                                                        break
+                                                    end
+                                                end
+                                            end
+                                            ck = ck + 1
+                                        end
+                                        # Find unique def of rb in loop body
+                                        var d_idx = 0 - 1
+                                        ck = head_idx + 1
+                                        when ck < i & can_coalesce == 1 loop
+                                            let c_ins = vec_get_rt(insts, ck)
+                                            if c_ins > 4096 do
+                                                if d_idx < 0 & arm64_peep_inst_reads_reg(c_ins, cur_rb) == 1 do
+                                                    can_coalesce = 0
+                                                    break
+                                                end
+                                                if arm64_peep_inst_writes_reg(c_ins, cur_rb) == 1 do
+                                                    if d_idx >= 0 do can_coalesce = 0; break end
+                                                    d_idx = ck
+                                                end
+                                            end
+                                            ck = ck + 1
+                                        end
+                                        if d_idx < 0 do can_coalesce = 0 end
+                                        # Check ra not read or written in [d_idx+1 .. tramp_idx-1]
+                                        if can_coalesce == 1 do
+                                            ck = d_idx + 1
+                                            when ck < tramp_idx loop
+                                                let c_ins = vec_get_rt(insts, ck)
+                                                if c_ins > 4096 do
+                                                    let c_opc = mc_inst_opc(c_ins as MCInst)
+                                                    if c_opc != MCOpcode.ARM64_STP_PRE & c_opc != MCOpcode.ARM64_LDP_POST do
+                                                        if arm64_peep_inst_reads_reg(c_ins, cur_ra) == 1 || arm64_peep_inst_writes_reg(c_ins, cur_ra) == 1 do
+                                                            can_coalesce = 0
+                                                            break
+                                                        end
+                                                    end
+                                                end
+                                                ck = ck + 1
+                                            end
+                                        end
+                                        if pair_i == 0 do def1 = d_idx else def2 = d_idx end
+                                        pair_i = pair_i + 1
+                                    end
+
+                                    if can_coalesce == 1 do
+                                        # Build tiny remap table for rb -> ra
+                                        var tr_remap = avec_new_cap_rt(8)
+                                        var tri = 0
+                                        when tri < 8 loop
+                                            var nr = 20 + tri
+                                            if nr == rb1 do nr = ra1 end
+                                            if t_movs == 2 & nr == rb2 do nr = ra2 end
+                                            tr_remap = vec_push_rt(tr_remap, nr)
+                                            tri = tri + 1
+                                        end
+                                        # Rewrite rb -> ra in [head_idx+1 .. tramp_idx-1]
+                                        var rk = head_idx + 1
+                                        when rk < tramp_idx loop
+                                            let r_ins = vec_get_rt(insts, rk)
+                                            if r_ins > 4096 do
+                                                let r_opc = mc_inst_opc(r_ins as MCInst)
+                                                if r_opc != MCOpcode.ARM64_STP_PRE & r_opc != MCOpcode.ARM64_LDP_POST do
+                                                    let nop0 = arm64_peep_remap_opnd(mc_inst_op0(r_ins), tr_remap)
+                                                    let nop1 = arm64_peep_remap_opnd(mc_inst_op1(r_ins), tr_remap)
+                                                    let nop2 = arm64_peep_remap_opnd(mc_inst_op2(r_ins), tr_remap)
+                                                    let nop3 = arm64_peep_remap_opnd(mc_inst_op3(r_ins), tr_remap)
+                                                    if nop0 != mc_inst_op0(r_ins) || nop1 != mc_inst_op1(r_ins) ||
+                                                       nop2 != mc_inst_op2(r_ins) || nop3 != mc_inst_op3(r_ins) do
+                                                        let n_ins = mc_inst_new(
+                                                            r_opc,
+                                                            nop0 as MCOperand,
+                                                            nop1 as MCOperand,
+                                                            nop2 as MCOperand,
+                                                            nop3 as MCOperand,
+                                                            mc_inst_flags(r_ins)
+                                                        )
+                                                        vec_set_rt(insts, rk, n_ins as i64)
+                                                    end
+                                                end
+                                            end
+                                            rk = rk + 1
+                                        end
+                                        # Retarget branch at i directly to head_lbl and delete trampoline
+                                        let br_head = mc_inst_new(opc, mc_opnd_imm(head_lbl), mc_opnd_none(), mc_opnd_none(), mc_opnd_none(), 0)
+                                        vec_set_rt(insts, i, br_head as i64)
+                                        var dk = tramp_idx
+                                        when dk <= tramp_end loop
+                                            vec_set_rt(insts, dk, 0)
+                                            dk = dk + 1
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    # Pattern 6: Callee-saved register compaction (x20..x27) & dead pair pruning
+    # Only when aligned_ssz == 0 and fp_save_mask == 0 so frame-relative offsets are unaffected.
+    if aligned_ssz == 0 & fp_save_mask == 0 do
+        var
+            used_mask = 0
+            old_pair_mask = 0
+        i = 0
+        when i < n loop
+            let ins = vec_get_rt(insts, i)
+            if ins > 4096 do
+                let opc = mc_inst_opc(ins as MCInst)
+                if opc == MCOpcode.ARM64_STP_PRE do
+                    let r0 = arm64_peep_get_reg(mc_inst_op0(ins))
+                    if r0 == 20 do old_pair_mask = old_pair_mask or 1 end
+                    if r0 == 22 do old_pair_mask = old_pair_mask or 2 end
+                    if r0 == 24 do old_pair_mask = old_pair_mask or 4 end
+                    if r0 == 26 do old_pair_mask = old_pair_mask or 8 end
+                eif opc != MCOpcode.ARM64_LDP_POST do
+                    var r = 20
+                    when r <= 27 loop
+                        if arm64_peep_opnd_uses_reg(mc_inst_op0(ins), r) == 1 ||
+                           arm64_peep_opnd_uses_reg(mc_inst_op1(ins), r) == 1 ||
+                           arm64_peep_opnd_uses_reg(mc_inst_op2(ins), r) == 1 ||
+                           arm64_peep_opnd_uses_reg(mc_inst_op3(ins), r) == 1 do
+                            used_mask = used_mask or (1 shl (r - 20))
+                        end
+                        r = r + 1
+                    end
+                end
+            end
+            i = i + 1
+        end
+
+        var
+            remap = avec_new_cap_rt(8)
+            next_r = 20
+            need_remap = 0
+            ri = 0
+        when ri < 8 loop
+            if (used_mask and (1 shl ri)) != 0 do
+                remap = vec_push_rt(remap, next_r)
+                if next_r != 20 + ri do need_remap = 1 end
+                next_r = next_r + 1
+            else
+                remap = vec_push_rt(remap, 20 + ri)
+            end
+            ri = ri + 1
+        end
+
+        let used_cnt = next_r - 20
+        var new_pair_mask = 0
+        if used_cnt >= 1 do new_pair_mask = new_pair_mask or 1 end
+        if used_cnt >= 3 do new_pair_mask = new_pair_mask or 2 end
+        if used_cnt >= 5 do new_pair_mask = new_pair_mask or 4 end
+        if used_cnt >= 7 do new_pair_mask = new_pair_mask or 8 end
+
+        if new_pair_mask != old_pair_mask do
+            var old_pairs = 0
+            var new_pairs = 0
+            var pi = 0
+            when pi < 4 loop
+                if (old_pair_mask and (1 shl pi)) != 0 do old_pairs = old_pairs + 1 end
+                if (new_pair_mask and (1 shl pi)) != 0 do new_pairs = new_pairs + 1 end
+                pi = pi + 1
+            end
+            if new_pairs < old_pairs & (new_pair_mask and old_pair_mask) == new_pair_mask do
+                let saved_bytes = (old_pairs - new_pairs) * 16
+                var adjusted_stk_chk = 0
+                i = 0
+                when i < n loop
+                    let ins = vec_get_rt(insts, i)
+                    if ins > 4096 do
+                        let opc = mc_inst_opc(ins as MCInst)
+                        if adjusted_stk_chk == 0 & opc == MCOpcode.ARM64_ADD_IMM &
+                           arm64_peep_is_reg(mc_inst_op0(ins), 9) == 1 &
+                           arm64_peep_is_reg(mc_inst_op1(ins), 9) == 1 do
+                            let op2 = mc_inst_op2(ins)
+                            if op2 > 4096 & mc_opnd_kind(op2 as MCOperand) == (MCOperandKind.Imm as i64) do
+                                let old_sz = mc_opnd_imm_val(op2)
+                                if old_sz > saved_bytes do
+                                    let new_chk = mc_inst_new(
+                                        MCOpcode.ARM64_ADD_IMM,
+                                        mc_opnd_reg(9),
+                                        mc_opnd_reg(9),
+                                        mc_opnd_imm(old_sz - saved_bytes),
+                                        mc_opnd_none(),
+                                        0
+                                    )
+                                    vec_set_rt(insts, i, new_chk as i64)
+                                    adjusted_stk_chk = 1
+                                end
+                            end
+                        eif opc == MCOpcode.ARM64_STP_PRE || opc == MCOpcode.ARM64_LDP_POST do
+                            let r0 = arm64_peep_get_reg(mc_inst_op0(ins))
+                            if r0 == 20 & (new_pair_mask and 1) == 0 do vec_set_rt(insts, i, 0) end
+                            if r0 == 22 & (new_pair_mask and 2) == 0 do vec_set_rt(insts, i, 0) end
+                            if r0 == 24 & (new_pair_mask and 4) == 0 do vec_set_rt(insts, i, 0) end
+                            if r0 == 26 & (new_pair_mask and 8) == 0 do vec_set_rt(insts, i, 0) end
+                        eif need_remap == 1 do
+                            let nop0 = arm64_peep_remap_opnd(mc_inst_op0(ins), remap)
+                            let nop1 = arm64_peep_remap_opnd(mc_inst_op1(ins), remap)
+                            let nop2 = arm64_peep_remap_opnd(mc_inst_op2(ins), remap)
+                            let nop3 = arm64_peep_remap_opnd(mc_inst_op3(ins), remap)
+                            if nop0 != mc_inst_op0(ins) || nop1 != mc_inst_op1(ins) ||
+                               nop2 != mc_inst_op2(ins) || nop3 != mc_inst_op3(ins) do
+                                let r_ins = mc_inst_new(
+                                    opc,
+                                    nop0 as MCOperand,
+                                    nop1 as MCOperand,
+                                    nop2 as MCOperand,
+                                    nop3 as MCOperand,
+                                    mc_inst_flags(ins)
+                                )
+                                vec_set_rt(insts, i, r_ins as i64)
+                            end
+                        end
+                    end
+                    i = i + 1
+                end
+            end
+        end
+    end
+
+    # Compact out deleted (0) instructions in-place (preserves persistent vec lifetime across streaming arenas)
+    var w = 0
+    i = 0
+    when i < n loop
+        let ins = vec_get_rt(insts, i)
+        if ins > 4096 do
+            if w != i do vec_set_rt(insts, w, ins) end
+            w = w + 1
+        end
+        i = i + 1
+    end
+    if w < n do vec_truncate_rt(insts, w) end
+    out 1
+end.
