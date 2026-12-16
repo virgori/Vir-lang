@@ -1,0 +1,421 @@
+##
+ * compiler/src/lower/lir_codegen/rt_stubs_math/matmul_f64_neon.vri
+ * VIRC-ISS-0159: Cache-blocked (KC=64, NC=64), 4x8 register-tiled ARM64 NEON
+ * dense f64 matmul and FMA microkernel with zero-mul pointer-increment inner k
+ * loops and exact sequential k=0..K-1 FMA rounding.
+ ##
+
+include codegen
+
+const MATMUL_F64_KC: 64
+const MATMUL_F64_NC: 64
+
+func matmul_patch_bge(cb: &CodeBuf, fixup_pos: int):
+    let cur = codebuf_offset(cb) as int
+    let imm19 = ((cur - fixup_pos) shr 2) and 0x7FFFF
+    out codebuf_patch_u32(cb, fixup_pos, (0x5400000A or (imm19 shl 5)) as int)
+end.
+
+func matmul_patch_cbz(cb: &CodeBuf, fixup_pos: int, rt: int):
+    let cur = codebuf_offset(cb) as int
+    let imm19 = ((cur - fixup_pos) shr 2) and 0x7FFFF
+    out codebuf_patch_u32(cb, fixup_pos, (0xB4000000 or (imm19 shl 5) or (rt and 0x1F)) as int)
+end.
+
+func matmul_patch_cbnz(cb: &CodeBuf, fixup_pos: int, rt: int):
+    let cur = codebuf_offset(cb) as int
+    let imm19 = ((cur - fixup_pos) shr 2) and 0x7FFFF
+    out codebuf_patch_u32(cb, fixup_pos, (0xB5000000 or (imm19 shl 5) or (rt and 0x1F)) as int)
+end.
+
+func matmul_patch_b(cb: &CodeBuf, fixup_pos: int):
+    let cur = codebuf_offset(cb) as int
+    let imm26 = ((cur - fixup_pos) shr 2) and 0x03FFFFFF
+    out codebuf_patch_u32(cb, fixup_pos, (0x14000000 or imm26) as int)
+end.
+
+# Zero all M*N elements of C when K == 0.
+# Inputs: X2=M, X4=N, X5=&C[0]. Clobbers: X6, X7, X8.
+func emit_f64_zero_c_when_k0(cb: &CodeBuf):
+    cb = arm64_mul_rrr(cb, 6, 2, 4)
+    cb = arm64_mov_rr(cb, 7, 5)
+    cb = arm64_movz_imm64(cb, 8, 0)
+    let loop_z = codebuf_offset(cb)
+    cb = arm64_cbz_imm19(cb, 6, 0)
+    let done_z_fixup = (codebuf_offset(cb) - 4) as int
+    cb = arm64_str_uoff(cb, 8, 7, 0)
+    cb = arm64_add_imm(cb, 7, 7, 8)
+    cb = arm64_sub_imm(cb, 6, 6, 1)
+    cb = arm64_b_imm26(cb, (loop_z - codebuf_offset(cb)) as int)
+    out matmul_patch_cbz(cb, done_z_fixup, 6)
+end.
+
+# Emit one 4x8 f64 microkernel tile at rows X23..X23+3, cols X24..X24+7,
+# accumulating k = X19 .. X19+X20-1 into v16..v31.
+# Preserves: X0..X5, X19..X26. Clobbers: X6..X17, X27, v0..v7, v16..v31.
+func emit_f64_4x8_tile(cb: &CodeBuf):
+    # c0_ptr (X27) = X5 + (X23 * X4 + X24) * 8
+    cb = arm64_mul_rrr(cb, 27, 23, 4)
+    cb = arm64_add_rrr(cb, 27, 27, 24)
+    cb = arm64_lsl_imm(cb, 27, 27, 3)
+    cb = arm64_add_rrr(cb, 27, 5, 27)
+
+    # Load or zero 16 v2d accumulators (v16..v31) depending on k0 == 0
+    cb = arm64_cbnz_imm19(cb, 19, 0)
+    let load_c_fixup = (codebuf_offset(cb) - 4) as int
+    var r = 16
+    when r < 32 loop
+        cb = arm64_eor_v16b(cb, r, r, r)
+        r = r + 1
+    end
+    cb = arm64_b_imm26(cb, 0)
+    let init_done_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = matmul_patch_cbnz(cb, load_c_fixup, 19)
+    cb = arm64_mov_rr(cb, 17, 27)
+    var row = 0
+    when row < 4 loop
+        let base_v = 16 + row * 4
+        cb = arm64_ldr_q_uoff(cb, base_v + 0, 17, 0)
+        cb = arm64_ldr_q_uoff(cb, base_v + 1, 17, 16)
+        cb = arm64_ldr_q_uoff(cb, base_v + 2, 17, 32)
+        cb = arm64_ldr_q_uoff(cb, base_v + 3, 17, 48)
+        if row < 3 do
+            cb = arm64_add_rrr(cb, 17, 17, 26)
+        end
+        row = row + 1
+    end
+    cb = matmul_patch_b(cb, init_done_fixup)
+
+    # a0..a3 pointers (X6..X9) = &A[(i+0..3)*K + k0]
+    cb = arm64_mul_rrr(cb, 6, 23, 3)
+    cb = arm64_add_rrr(cb, 6, 6, 19)
+    cb = arm64_lsl_imm(cb, 6, 6, 3)
+    cb = arm64_add_rrr(cb, 6, 0, 6)
+    cb = arm64_add_rrr(cb, 7, 6, 25)
+    cb = arm64_add_rrr(cb, 8, 7, 25)
+    cb = arm64_add_rrr(cb, 9, 8, 25)
+
+    # b_ptr (X10) = &B[k0*N + j]
+    cb = arm64_mul_rrr(cb, 10, 19, 4)
+    cb = arm64_add_rrr(cb, 10, 10, 24)
+    cb = arm64_lsl_imm(cb, 10, 10, 3)
+    cb = arm64_add_rrr(cb, 10, 1, 10)
+
+    # Inner k loop: X11 = k_len down to 0 (ZERO mul instructions)
+    cb = arm64_mov_rr(cb, 11, 20)
+    let loop_k = codebuf_offset(cb)
+    cb = arm64_ldr_q_uoff(cb, 0, 10, 0)
+    cb = arm64_ldr_q_uoff(cb, 1, 10, 16)
+    cb = arm64_ldr_q_uoff(cb, 2, 10, 32)
+    cb = arm64_ldr_q_uoff(cb, 3, 10, 48)
+    cb = arm64_add_rrr(cb, 10, 10, 26)
+
+    cb = arm64_ldr_uoff(cb, 12, 6, 0)
+    cb = arm64_ldr_uoff(cb, 13, 7, 0)
+    cb = arm64_ldr_uoff(cb, 15, 8, 0)
+    cb = arm64_ldr_uoff(cb, 16, 9, 0)
+    cb = arm64_add_imm(cb, 6, 6, 8)
+    cb = arm64_add_imm(cb, 7, 7, 8)
+    cb = arm64_add_imm(cb, 8, 8, 8)
+    cb = arm64_add_imm(cb, 9, 9, 8)
+
+    cb = arm64_dup_2d(cb, 4, 12)
+    cb = arm64_dup_2d(cb, 5, 13)
+    cb = arm64_dup_2d(cb, 6, 15)
+    cb = arm64_dup_2d(cb, 7, 16)
+
+    var fr = 0
+    when fr < 4 loop
+        let av = 4 + fr
+        let cv = 16 + fr * 4
+        cb = arm64_fmla_v2d(cb, cv + 0, av, 0)
+        cb = arm64_fmla_v2d(cb, cv + 1, av, 1)
+        cb = arm64_fmla_v2d(cb, cv + 2, av, 2)
+        cb = arm64_fmla_v2d(cb, cv + 3, av, 3)
+        fr = fr + 1
+    end
+
+    cb = arm64_sub_imm(cb, 11, 11, 1)
+    cb = arm64_cbnz_imm19(cb, 11, (loop_k - codebuf_offset(cb)) as int)
+
+    # Store 16 v2d accumulators back to C[i+0..3, j..j+7]
+    cb = arm64_mov_rr(cb, 17, 27)
+    var sr = 0
+    when sr < 4 loop
+        let base_v = 16 + sr * 4
+        cb = arm64_str_q_uoff(cb, base_v + 0, 17, 0)
+        cb = arm64_str_q_uoff(cb, base_v + 1, 17, 16)
+        cb = arm64_str_q_uoff(cb, base_v + 2, 17, 32)
+        cb = arm64_str_q_uoff(cb, base_v + 3, 17, 48)
+        if sr < 3 do
+            cb = arm64_add_rrr(cb, 17, 17, 26)
+        end
+        sr = sr + 1
+    end
+    out cb
+end.
+
+# Emit single-row pointer-increment tails (4-col, 2-col, 1-col) for row X12,
+# columns X15 .. X22-1, over k = X19 .. X19+X20-1.
+# Preserves: X0..X5, X12, X19..X26. Clobbers: X6..X11, X15, X16, X17, v0..v4, v16..v17.
+func emit_f64_1row_range(cb: &CodeBuf):
+    # Precompute a_row_base (X16) = &A[row*K + k0], c_row_base (X17) = &C[row*N]
+    cb = arm64_mul_rrr(cb, 16, 12, 3)
+    cb = arm64_add_rrr(cb, 16, 16, 19)
+    cb = arm64_lsl_imm(cb, 16, 16, 3)
+    cb = arm64_add_rrr(cb, 16, 0, 16)
+
+    cb = arm64_mul_rrr(cb, 17, 12, 4)
+    cb = arm64_lsl_imm(cb, 17, 17, 3)
+    cb = arm64_add_rrr(cb, 17, 5, 17)
+
+    # --- 4-col vector loop (X15 + 3 < X22) ---
+    let loop_4 = codebuf_offset(cb)
+    cb = arm64_add_imm(cb, 10, 15, 3)
+    cb = arm64_cmp_rr(cb, 10, 22)
+    cb = arm64_bge_imm19(cb, 0)
+    let to_2_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_lsl_imm(cb, 8, 15, 3)
+    cb = arm64_add_rrr(cb, 8, 17, 8)   # c_ptr
+    cb = arm64_cbnz_imm19(cb, 19, 0)
+    let ld4_fixup = (codebuf_offset(cb) - 4) as int
+    cb = arm64_eor_v16b(cb, 16, 16, 16)
+    cb = arm64_eor_v16b(cb, 17, 17, 17)
+    cb = arm64_b_imm26(cb, 0)
+    let dn4_fixup = (codebuf_offset(cb) - 4) as int
+    cb = matmul_patch_cbnz(cb, ld4_fixup, 19)
+    cb = arm64_ldr_q_uoff(cb, 16, 8, 0)
+    cb = arm64_ldr_q_uoff(cb, 17, 8, 16)
+    cb = matmul_patch_b(cb, dn4_fixup)
+
+    cb = arm64_mov_rr(cb, 6, 16)
+    cb = arm64_mul_rrr(cb, 7, 19, 4)
+    cb = arm64_add_rrr(cb, 7, 7, 15)
+    cb = arm64_lsl_imm(cb, 7, 7, 3)
+    cb = arm64_add_rrr(cb, 7, 1, 7)
+    cb = arm64_mov_rr(cb, 9, 20)
+    let k4_loop = codebuf_offset(cb)
+    cb = arm64_ldr_uoff(cb, 10, 6, 0)
+    cb = arm64_add_imm(cb, 6, 6, 8)
+    cb = arm64_dup_2d(cb, 2, 10)
+    cb = arm64_ldr_q_uoff(cb, 0, 7, 0)
+    cb = arm64_ldr_q_uoff(cb, 1, 7, 16)
+    cb = arm64_add_rrr(cb, 7, 7, 26)
+    cb = arm64_fmla_v2d(cb, 16, 2, 0)
+    cb = arm64_fmla_v2d(cb, 17, 2, 1)
+    cb = arm64_sub_imm(cb, 9, 9, 1)
+    cb = arm64_cbnz_imm19(cb, 9, (k4_loop - codebuf_offset(cb)) as int)
+
+    cb = arm64_str_q_uoff(cb, 16, 8, 0)
+    cb = arm64_str_q_uoff(cb, 17, 8, 16)
+    cb = arm64_add_imm(cb, 15, 15, 4)
+    cb = arm64_b_imm26(cb, (loop_4 - codebuf_offset(cb)) as int)
+
+    # --- 2-col vector loop (X15 + 1 < X22) ---
+    cb = matmul_patch_bge(cb, to_2_fixup)
+    let loop_2 = codebuf_offset(cb)
+    cb = arm64_add_imm(cb, 10, 15, 1)
+    cb = arm64_cmp_rr(cb, 10, 22)
+    cb = arm64_bge_imm19(cb, 0)
+    let to_1_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_lsl_imm(cb, 8, 15, 3)
+    cb = arm64_add_rrr(cb, 8, 17, 8)
+    cb = arm64_cbnz_imm19(cb, 19, 0)
+    let ld2_fixup = (codebuf_offset(cb) - 4) as int
+    cb = arm64_eor_v16b(cb, 16, 16, 16)
+    cb = arm64_b_imm26(cb, 0)
+    let dn2_fixup = (codebuf_offset(cb) - 4) as int
+    cb = matmul_patch_cbnz(cb, ld2_fixup, 19)
+    cb = arm64_ldr_q_uoff(cb, 16, 8, 0)
+    cb = matmul_patch_b(cb, dn2_fixup)
+
+    cb = arm64_mov_rr(cb, 6, 16)
+    cb = arm64_mul_rrr(cb, 7, 19, 4)
+    cb = arm64_add_rrr(cb, 7, 7, 15)
+    cb = arm64_lsl_imm(cb, 7, 7, 3)
+    cb = arm64_add_rrr(cb, 7, 1, 7)
+    cb = arm64_mov_rr(cb, 9, 20)
+    let k2_loop = codebuf_offset(cb)
+    cb = arm64_ldr_uoff(cb, 10, 6, 0)
+    cb = arm64_add_imm(cb, 6, 6, 8)
+    cb = arm64_dup_2d(cb, 2, 10)
+    cb = arm64_ldr_q_uoff(cb, 0, 7, 0)
+    cb = arm64_add_rrr(cb, 7, 7, 26)
+    cb = arm64_fmla_v2d(cb, 16, 2, 0)
+    cb = arm64_sub_imm(cb, 9, 9, 1)
+    cb = arm64_cbnz_imm19(cb, 9, (k2_loop - codebuf_offset(cb)) as int)
+
+    cb = arm64_str_q_uoff(cb, 16, 8, 0)
+    cb = arm64_add_imm(cb, 15, 15, 2)
+    cb = arm64_b_imm26(cb, (loop_2 - codebuf_offset(cb)) as int)
+
+    # --- 1-col scalar tail (X15 < X22) ---
+    cb = matmul_patch_bge(cb, to_1_fixup)
+    cb = arm64_cmp_rr(cb, 15, 22)
+    cb = arm64_bge_imm19(cb, 0)
+    let done_row_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_lsl_imm(cb, 8, 15, 3)
+    cb = arm64_add_rrr(cb, 8, 17, 8)
+    cb = arm64_cbnz_imm19(cb, 19, 0)
+    let ld1_fixup = (codebuf_offset(cb) - 4) as int
+    cb = arm64_eor_v16b(cb, 16, 16, 16)
+    cb = arm64_b_imm26(cb, 0)
+    let dn1_fixup = (codebuf_offset(cb) - 4) as int
+    cb = matmul_patch_cbnz(cb, ld1_fixup, 19)
+    cb = arm64_ldr_d_uoff(cb, 16, 8, 0)
+    cb = matmul_patch_b(cb, dn1_fixup)
+
+    cb = arm64_mov_rr(cb, 6, 16)
+    cb = arm64_mul_rrr(cb, 7, 19, 4)
+    cb = arm64_add_rrr(cb, 7, 7, 15)
+    cb = arm64_lsl_imm(cb, 7, 7, 3)
+    cb = arm64_add_rrr(cb, 7, 1, 7)
+    cb = arm64_mov_rr(cb, 9, 20)
+    let k1_loop = codebuf_offset(cb)
+    cb = arm64_ldr_d_uoff(cb, 0, 6, 0)
+    cb = arm64_add_imm(cb, 6, 6, 8)
+    cb = arm64_ldr_d_uoff(cb, 1, 7, 0)
+    cb = arm64_add_rrr(cb, 7, 7, 26)
+    cb = arm64_fmadd_dddd(cb, 16, 0, 1, 16)
+    cb = arm64_sub_imm(cb, 9, 9, 1)
+    cb = arm64_cbnz_imm19(cb, 9, (k1_loop - codebuf_offset(cb)) as int)
+
+    cb = arm64_str_d_uoff(cb, 16, 8, 0)
+    out matmul_patch_bge(cb, done_row_fixup)
+end.
+
+# Entry: X0=&A[0], X1=&B[0], X2=M, X3=K, X4=N, X5=&C[0], X14=C header ptr.
+# Exit:  X0=C header ptr; all AAPCS64 callee-saved registers preserved.
+func emit_arm64_matmul_f64_neon_kernel(cb: &CodeBuf):
+    cb = arm64_stp_pre(cb, 19, 20, 31, -16)
+    cb = arm64_stp_pre(cb, 21, 22, 31, -16)
+    cb = arm64_stp_pre(cb, 23, 24, 31, -16)
+    cb = arm64_stp_pre(cb, 25, 26, 31, -16)
+    cb = arm64_stp_pre(cb, 14, 27, 31, -16)
+
+    # Guard M == 0 || N == 0
+    cb = arm64_cbz_imm19(cb, 2, 0)
+    let zero_m_fixup = (codebuf_offset(cb) - 4) as int
+    cb = arm64_cbz_imm19(cb, 4, 0)
+    let zero_n_fixup = (codebuf_offset(cb) - 4) as int
+
+    # Guard K == 0 -> zero C and exit
+    cb = arm64_cbnz_imm19(cb, 3, 0)
+    let non_zero_k_fixup = (codebuf_offset(cb) - 4) as int
+    cb = emit_f64_zero_c_when_k0(cb)
+    cb = arm64_b_imm26(cb, 0)
+    let k0_exit_fixup = (codebuf_offset(cb) - 4) as int
+    cb = matmul_patch_cbnz(cb, non_zero_k_fixup, 3)
+
+    # Strides in bytes: X25 = K*8, X26 = N*8
+    cb = arm64_lsl_imm(cb, 25, 3, 3)
+    cb = arm64_lsl_imm(cb, 26, 4, 3)
+
+    # Outer K-blocking loop: k0 (X19) = 0..K step KC
+    cb = arm64_movz_imm64(cb, 19, 0)
+    let loop_k0 = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 19, 3)
+    cb = arm64_bge_imm19(cb, 0)
+    let exit_k0_fixup = (codebuf_offset(cb) - 4) as int
+
+    # k_len (X20) = min(KC, K - k0)
+    cb = arm64_sub_rrr(cb, 20, 3, 19)
+    cb = arm64_movz_imm64(cb, 10, MATMUL_F64_KC)
+    cb = arm64_cmp_rr(cb, 20, 10)
+    cb = arm64_blt_imm19(cb, 8)
+    cb = arm64_mov_rr(cb, 20, 10)
+
+    # Middle N-blocking loop: j0 (X21) = 0..N step NC
+    cb = arm64_movz_imm64(cb, 21, 0)
+    let loop_j0 = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 21, 4)
+    cb = arm64_bge_imm19(cb, 0)
+    let exit_j0_fixup = (codebuf_offset(cb) - 4) as int
+
+    # j_end (X22) = min(j0 + NC, N)
+    cb = arm64_add_imm(cb, 22, 21, MATMUL_F64_NC)
+    cb = arm64_cmp_rr(cb, 22, 4)
+    cb = arm64_blt_imm19(cb, 8)
+    cb = arm64_mov_rr(cb, 22, 4)
+
+    # 4-row panel loop: i (X23) = 0; while i + 3 < M
+    cb = arm64_movz_imm64(cb, 23, 0)
+    let loop_i4 = codebuf_offset(cb)
+    cb = arm64_add_imm(cb, 10, 23, 3)
+    cb = arm64_cmp_rr(cb, 10, 2)
+    cb = arm64_bge_imm19(cb, 0)
+    let tail_rows_fixup = (codebuf_offset(cb) - 4) as int
+
+    # 8-col microkernel loop: j (X24) = j0; while j + 7 < j_end
+    cb = arm64_mov_rr(cb, 24, 21)
+    let loop_j8 = codebuf_offset(cb)
+    cb = arm64_add_imm(cb, 10, 24, 7)
+    cb = arm64_cmp_rr(cb, 10, 22)
+    cb = arm64_bge_imm19(cb, 0)
+    let j8_rem_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = emit_f64_4x8_tile(cb)
+    cb = arm64_add_imm(cb, 24, 24, 8)
+    cb = arm64_b_imm26(cb, (loop_j8 - codebuf_offset(cb)) as int)
+
+    # Remaining 0..7 cols for the 4 rows i..i+3
+    cb = matmul_patch_bge(cb, j8_rem_fixup)
+    cb = arm64_cmp_rr(cb, 24, 22)
+    cb = arm64_bge_imm19(cb, 0)
+    let next_i4_fixup = (codebuf_offset(cb) - 4) as int
+
+    cb = arm64_mov_rr(cb, 12, 23)
+    cb = arm64_add_imm(cb, 13, 23, 4)
+    let rem_r4_loop = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 12, 13)
+    cb = arm64_bge_imm19(cb, 0)
+    let rem_r4_done_fixup = (codebuf_offset(cb) - 4) as int
+    cb = arm64_mov_rr(cb, 15, 24)
+    cb = emit_f64_1row_range(cb)
+    cb = arm64_add_imm(cb, 12, 12, 1)
+    cb = arm64_b_imm26(cb, (rem_r4_loop - codebuf_offset(cb)) as int)
+    cb = matmul_patch_bge(cb, rem_r4_done_fixup)
+
+    cb = matmul_patch_bge(cb, next_i4_fixup)
+    cb = arm64_add_imm(cb, 23, 23, 4)
+    cb = arm64_b_imm26(cb, (loop_i4 - codebuf_offset(cb)) as int)
+
+    # Bottom 0..3 tail rows: i (X23) .. M-1 over j0..j_end
+    cb = matmul_patch_bge(cb, tail_rows_fixup)
+    cb = arm64_mov_rr(cb, 12, 23)
+    let tail_r_loop = codebuf_offset(cb)
+    cb = arm64_cmp_rr(cb, 12, 2)
+    cb = arm64_bge_imm19(cb, 0)
+    let tail_r_done_fixup = (codebuf_offset(cb) - 4) as int
+    cb = arm64_mov_rr(cb, 15, 21)
+    cb = emit_f64_1row_range(cb)
+    cb = arm64_add_imm(cb, 12, 12, 1)
+    cb = arm64_b_imm26(cb, (tail_r_loop - codebuf_offset(cb)) as int)
+    cb = matmul_patch_bge(cb, tail_r_done_fixup)
+
+    # Next j0 block
+    cb = arm64_add_imm(cb, 21, 21, MATMUL_F64_NC)
+    cb = arm64_b_imm26(cb, (loop_j0 - codebuf_offset(cb)) as int)
+    cb = matmul_patch_bge(cb, exit_j0_fixup)
+
+    # Next k0 block
+    cb = arm64_add_imm(cb, 19, 19, MATMUL_F64_KC)
+    cb = arm64_b_imm26(cb, (loop_k0 - codebuf_offset(cb)) as int)
+    cb = matmul_patch_bge(cb, exit_k0_fixup)
+
+    # Epilogue
+    cb = matmul_patch_cbz(cb, zero_m_fixup, 2)
+    cb = matmul_patch_cbz(cb, zero_n_fixup, 4)
+    cb = matmul_patch_b(cb, k0_exit_fixup)
+    cb = arm64_ldp_post(cb, 14, 27, 31, 16)
+    cb = arm64_ldp_post(cb, 25, 26, 31, 16)
+    cb = arm64_ldp_post(cb, 23, 24, 31, 16)
+    cb = arm64_ldp_post(cb, 21, 22, 31, 16)
+    cb = arm64_ldp_post(cb, 19, 20, 31, 16)
+    cb = arm64_mov_rr(cb, 0, 14)
+    out cb
+end.
