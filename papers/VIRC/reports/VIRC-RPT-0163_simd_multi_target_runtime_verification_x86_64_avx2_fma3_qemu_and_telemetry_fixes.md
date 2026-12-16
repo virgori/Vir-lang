@@ -53,7 +53,8 @@ Completed live `linux-x86_64` SSE2 + `--no-simd` + `--enable-avx2` + `--enable-a
 1. **`compiler/src/semantic/diagnostics/session.vri`:** Added lazy `g_diagSessionBody = vir_alloc(16777217)` guard in `pass10SessionCopy` so backend fail-closed diagnostics (`compilerFailure` / `E-WASM-UNSUPPORTED`) never dereference `NULL`.
 2. **`compiler/src/backend/opt_trace.vri`:** Allocated `g_optTransformLog` in `optTraceReset` (outside per-function `arena:` blocks) and reset `.len = 0` on subsequent sessions, fixing `SIGSEGV` (`KERN_INVALID_ADDRESS at 0x41`) when `--json` MIR optimization telemetry ran across multiple functions (`slp_vectorize`).
 3. **`tests/backend_convergence/test_simd_matrix_contract.sh`:** Migrated pre-v3.11 boolean `or` to `||` in inline `.vri` fixtures and added a 3-second `alarm` guard around the intentional `--mutate-mir=missing_slp_tail` miscompilation check.
-4. **Versioning & Sync:** Bumped `compiler/src/main/driver/config.vri` to `2026.2.77`, synchronized `compiler/generated/virc.vri`, promoted `./bin/virc`, and rebuilt `./bin/vir-lsp` and `./bin/viron`.
+4. **`compiler/src/main/driver/pipeline/step_stream.vri`:** Fixed dangling arena symbol registration in the `-O0` streaming path (`mc_verify_register_symbol_cstr(f_name)` using TLSF-backed `f_name` instead of arena-backed `raw_fname`, and calling `virc_preregister_ast_symbols(ast)` for all streaming targets rather than only `encode_arm64_inline == 1`), resolving `mc_verify` failure on multi-function `linux-x86_64 -O0` builds (`simd_hw_detect_fma_e2e.vri`, `52` functions).
+5. **Versioning & Sync:** Bumped `compiler/src/main/driver/config.vri` to `2026.2.78`, synchronized `compiler/generated/virc.vri`, promoted `./bin/virc`, and rebuilt `./bin/vir-lsp` and `./bin/viron`.
 
 ## 5. Changes by Component
 
@@ -80,8 +81,8 @@ None. Live `linux-riscv64` execution was tested on `qemu-riscv64 8.2.2` and conf
 
 | Test | Result | Evidence |
 |---|---|---|
-| 3-stage bit-exact self-host bootstrap (`virc 2026.2.77`, `-O2 -j 8`) | PASS | `Stage 2 == Stage 3` SHA-256 `a5e7e15b01ecaa01f315e7e0b9bdfb0879b90eda7cc7f13abee673faead441e6` |
-| Live `linux-x86_64` runtime (`qemu-x86_64 7.0.0 -cpu max`) | PASS | `14/14` PASS (`simd_vector_spill_call_preserve_e2e.vri` & `simd_loop_post_iv_e2e.vri` across `-O0`, `-O1`, `-O2`, `-O3`, `-O2 --no-simd`, `-O2 --enable-avx2`, `-O2 --enable-avx2 --enable-fma`) |
+| 3-stage bit-exact self-host bootstrap (`virc 2026.2.78`, `-O2 -j 8`) | PASS | `Stage 2 == Stage 3` SHA-256 `b83189753d0cd0a1f39d7d06a3319adbfda76e11ca72e9eaba438b42a1b0a10b` |
+| Live `linux-x86_64` runtime (`qemu-x86_64 7.0.0 -cpu max`) | PASS | `14/14` PASS (`simd_vector_spill_call_preserve_e2e.vri` & `simd_loop_post_iv_e2e.vri` across `-O0..-O3`, `--no-simd`, `--enable-avx2`, `--enable-avx2 --enable-fma`) + `6/6` PASS (`simd_hw_detect_fma_e2e.vri` with `vir_hw_simd_detect()` & single-rounding `math.fma()` `-2^-54` via `-L /usr/x86_64-linux-gnu` across `-O0..-O3`, `--enable-avx2`, `--enable-avx2 --enable-fma`) |
 | `bash tests/test_fma_single_rounding_gate.sh` | PASS | ARM64 NEON FMLA + tensor `><` `-2^-54` + scalar `math.fma()` + RVV `VFMACC` + Wasm32 `E-WASM-UNSUPPORTED` fail-closed |
 | `bash tests/backend_convergence/test_simd_matrix_contract.sh` | PASS | ARM64 O0..O3/`--no-simd`, x86-64 AVX2/SSE2 isolation, RVV structural/ELF, Wasm32 SIMD128 Node WASI runtime, telemetry & `--mutate-mir` |
 | `tests/backend_convergence/test_mc_roundtrip.vri` | PASS | ALL MCModule Roundtrip & Mutation Tests PASSED (ARM64, x86-64 SSE2/AVX2/FMA3, RISCV64 RVV) |
@@ -119,3 +120,4 @@ None. Live `linux-riscv64` execution was tested on `qemu-riscv64 8.2.2` and conf
 | Date | Author | Summary |
 |---|---|---|
 | 2026-12-16 | compiler | Accepted closure report for `VIRC-ISS-0036` on `virc 2026.2.77` with live x86-64 AVX2/FMA3 QEMU verification, Wasm32/telemetry bug fixes, and explicit `VIRC-ISS-0116` handoff for RISC-V standalone ELF runtime. |
+| 2026-12-16 | compiler | Follow-up fix in `step_stream.vri` (`virc 2026.2.78`) resolving `-O0` `linux-x86_64` streaming symbol verification + live `6/6` execution of `simd_hw_detect_fma_e2e.vri` (`vir_hw_simd_detect()` + `math.fma()` `-2^-54`) via `qemu-x86_64 -cpu max -L /usr/x86_64-linux-gnu`. |

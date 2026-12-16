@@ -228,7 +228,9 @@ if grep -Eq "vaddpd|vpaddq|vzeroupper" "$work/x86_sse2.s"; then
     exit 1
 fi
 grep -q "addpd" "$work/x86_sse2.s"
-echo "PASS: x86-64 AVX2 (-S & ELF objdump) and SSE2 baseline isolation verified"
+"$VIRC" -O0 --target linux-x86_64 --enable-avx2 --enable-fma "$ROOT_DIR/tests/strict_v2/simd_hw_detect_fma_e2e.vri" -o "$work/x86_hw_o0.elf" >/dev/null
+file "$work/x86_hw_o0.elf" | grep -Eq 'ELF 64-bit.*x86-64'
+echo "PASS: x86-64 AVX2 (-S & ELF objdump), -O0 streaming FFI ELF, and SSE2 baseline isolation verified"
 
 cat << 'EOF' > "$work/wasm_simd_run.vri"
 func main() -> int:
