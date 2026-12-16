@@ -1779,11 +1779,13 @@ run_group_6() {
         run_test_in_group 6 "tests/test_2var_loop_call.vri"
         run_test_in_group 6 "tests/test_adv_013_deep_recursion.vri"
         run_test_in_group 6 "tests/strict_v2/tail_call_mutual_and_tre_e2e.vri"
+        run_test_in_group 6 "tests/strict_v2/fib_tre_shrinkwrap_nothrow_e2e.vri"
     else
         run_test_in_group 6 "tests/boot_in_form2_call.vri"
         run_test_in_group 6 "tests/test_2var_loop_call.vri"
         run_test_in_group 6 "tests/test_adv_013_deep_recursion.vri"
         run_test_in_group 6 "tests/strict_v2/tail_call_mutual_and_tre_e2e.vri"
+        run_test_in_group 6 "tests/strict_v2/fib_tre_shrinkwrap_nothrow_e2e.vri"
         run_test_in_group 6 "tests/test_adv_023_tailcall.vri"
         run_test_in_group 6 "tests/test_adv_056_callee_save.vri"
         run_test_in_group 6 "tests/test_adv_057_func_ptr_arr.vri"

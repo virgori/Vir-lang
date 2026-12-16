@@ -683,10 +683,242 @@ func opt_backend_run_tco(lf: i64, level: int):
     out lf
 end.
 
+# ── Self-Nothrow ERX Check Elimination (VIRC-ISS-0163) ──
+# When a function has no cleanup, never throws or writes a non-zero ERX value,
+# and only makes direct self-calls, every internal self-call is guaranteed to
+# return with x19 == 0. Eliminate pre-call ERX(0) writes and post-call
+# ERX-read + JmpCond error-propagation branches on those internal self-calls
+# while preserving ERX(0) before Ret for external callers.
+
+func opt_nothrow_is_self_only(lf: i64, strings: i64, blocks: i64, n_blocks: i64) -> int:
+    var err_vr = 0 - 1
+    var bi = 0
+    when bi < n_blocks loop
+        let b = vec_get_rt(blocks, bi)
+        let instrs = lir_block_instrs(b)
+        let n_ins = vec_len_rt(instrs)
+        var ii = 0
+        when ii < n_ins loop
+            let ins = vec_get_rt(instrs, ii)
+            let op = lir_instr_op(ins)
+            if op == (LirOp.Intrinsic as i64) do
+                let aux = lir_instr_aux(ins)
+                # Reject any throwing / panic / try / revert intrinsic
+                if aux == 31 || aux == 20 || aux == 36 || aux == 55 || aux == 15 do
+                    out 0
+                end
+                # Reject any ERX write with a non-zero immediate; track boilerplate error_ret VReg
+                if aux == 35 do
+                    let d = lir_instr_dst(ins)
+                    let has_dst = (d as i64) > 4096 & lir_opnd_type(d as LirOperand) != (LirOperandType.None as i64)
+                    if not has_dst do
+                        let s1 = lir_instr_src1(ins)
+                        if (s1 as i64) > 4096 do
+                            let st = lir_opnd_type(s1 as LirOperand)
+                            if st == (LirOperandType.Imm as i64) do
+                                if lir_opnd_imm_val(s1 as LirOperand) != 0 do out 0 end
+                            eif st == (LirOperandType.VRegInt as i64) do
+                                let sv = lir_opnd_vreg(s1 as LirOperand)
+                                if err_vr >= 0 & err_vr != sv do out 0 end
+                                err_vr = sv
+                            eif st != (LirOperandType.None as i64) do
+                                out 0
+                            end
+                        end
+                    end
+                end
+            eif op == (LirOp.Call as i64) do
+                let sid = lir_instr_aux(ins)
+                if sid < 0 || (strings as i64) == 0 || sid >= vec_len_rt(strings) do out 0 end
+                let s2 = lir_instr_src2(ins)
+                if (s2 as i64) > 4096 do
+                    let st = lir_opnd_type(s2 as LirOperand)
+                    if st == 1 || st == 2 || st == 3 || st == 4 do out 0 end
+                end
+                let callee_name = vec_get_rt(strings, sid) as string
+                let cur_fname = lir_func_name(lf)
+                if opt_tco_str_eq(callee_name, cur_fname) == 0 do out 0 end
+            eif op == (LirOp.TailCall as i64) do
+                let s1 = lir_instr_src1(ins)
+                if (s1 as i64) > 4096 & lir_opnd_type(s1 as LirOperand) == (LirOperandType.Imm as i64) do
+                    if lir_opnd_imm_val(s1 as LirOperand) != 0 do out 0 end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    # If an error_ret VReg is written to x19, verify no instruction ever assigns a
+    # non-ERX-read value (e.g. Imm != 0 or ALU result) to it.
+    if err_vr >= 0 do
+        bi = 0
+        when bi < n_blocks loop
+            let b = vec_get_rt(blocks, bi)
+            let instrs = lir_block_instrs(b)
+            let n_ins = vec_len_rt(instrs)
+            var ii = 0
+            when ii < n_ins loop
+                let ins = vec_get_rt(instrs, ii)
+                let d = lir_instr_dst(ins)
+                if (d as i64) > 4096 & lir_opnd_type(d as LirOperand) == (LirOperandType.VRegInt as i64) & lir_opnd_vreg(d as LirOperand) == err_vr do
+                    let op = lir_instr_op(ins)
+                    if op == (LirOp.Intrinsic as i64) & lir_instr_aux(ins) == 35 do
+                        # ERX read into err_vr — OK
+                    eif op == (LirOp.Mov as i64) do
+                        let s1 = lir_instr_src1(ins)
+                        if (s1 as i64) > 4096 & lir_opnd_type(s1 as LirOperand) == (LirOperandType.Imm as i64) do
+                            if lir_opnd_imm_val(s1 as LirOperand) != 0 do out 0 end
+                        eif (s1 as i64) <= 4096 || lir_opnd_type(s1 as LirOperand) != (LirOperandType.VRegInt as i64) do
+                            out 0
+                        end
+                    else
+                        out 0
+                    end
+                end
+                ii = ii + 1
+            end
+            bi = bi + 1
+        end
+    end
+    out 1
+end.
+
+func opt_backend_run_nothrow_erx(lf: i64, level: int):
+    if level < 1 do out lf end
+    if (lf as i64) == 0 do out lf end
+    let f_name = lir_func_name(lf)
+    if (f_name as i64) == 0 do out lf end
+    if lir_func_has_cleanup(lf) == 1 do out lf end
+
+    let
+        strings = lir_func_strings(lf)
+        blocks = lir_func_blocks(lf)
+        n_blocks = vec_len_rt(blocks)
+    if n_blocks == 0 do out lf end
+    if opt_nothrow_is_self_only(lf, strings, blocks, n_blocks) == 0 do
+        out lf
+    end
+
+    var bi = 0
+    when bi < n_blocks loop
+        let
+            b = vec_get_rt(blocks, bi)
+            instrs = lir_block_instrs(b)
+            n_ins = vec_len_rt(instrs)
+        var ii = 0
+        when ii < n_ins loop
+            let ins = vec_get_rt(instrs, ii)
+            if lir_instr_op(ins) == (LirOp.Call as i64) do
+                # 1. Eliminate pre-call ERX(0) write right before SetArg/Call
+                var pre = ii - 1
+                when pre >= 0 loop
+                    let p_ins = vec_get_rt(instrs, pre)
+                    let p_op = lir_instr_op(p_ins)
+                    if p_op == (LirOp.SetArg as i64) || opt_tco_is_ignorable(p_ins) == 1 do
+                        pre = pre - 1
+                    eif p_op == (LirOp.Intrinsic as i64) & lir_instr_aux(p_ins) == 35 do
+                        let pd = lir_instr_dst(p_ins)
+                        let has_pd = (pd as i64) > 4096 & lir_opnd_type(pd as LirOperand) != (LirOperandType.None as i64)
+                        if not has_pd do
+                            let nop = lir_instr_new(LirOp.Nop as i64, LirType.None as i64, lir_opnd_none() as i64, lir_opnd_none() as i64, lir_opnd_none() as i64, 0)
+                            vec_set_rt(instrs, pre, nop)
+                        end
+                        break
+                    else
+                        break
+                    end
+                end
+
+                # 2. Eliminate post-call ERX-read + JmpCond error branch
+                let idx_erx = opt_tco_skip_ignorable(instrs, ii + 1, n_ins)
+                if idx_erx < n_ins do
+                    let ins_erx = vec_get_rt(instrs, idx_erx)
+                    if lir_instr_op(ins_erx) == (LirOp.Intrinsic as i64) & lir_instr_aux(ins_erx) == 35 do
+                        let ed = lir_instr_dst(ins_erx)
+                        if (ed as i64) > 4096 & lir_opnd_type(ed as LirOperand) == (LirOperandType.VRegInt as i64) do
+                            let erx_vr = lir_opnd_vreg(ed as LirOperand)
+                            let idx_jmp = opt_tco_skip_ignorable(instrs, idx_erx + 1, n_ins)
+                            if idx_jmp < n_ins do
+                                let ins_jmp = vec_get_rt(instrs, idx_jmp)
+                                if lir_instr_op(ins_jmp) == (LirOp.JmpCond as i64) do
+                                    let js1 = lir_instr_src1(ins_jmp)
+                                    if (js1 as i64) > 4096 & lir_opnd_type(js1 as LirOperand) == (LirOperandType.VRegInt as i64) & lir_opnd_vreg(js1 as LirOperand) == erx_vr do
+                                        let js2 = lir_instr_src2(ins_jmp)
+                                        var target_cond = 0 - 1
+                                        if (js2 as i64) > 4096 do
+                                            let st = lir_opnd_type(js2 as LirOperand)
+                                            if st == (LirOperandType.Imm as i64) do
+                                                target_cond = lir_opnd_imm_val(js2 as LirOperand)
+                                            eif st == (LirOperandType.Label as i64) do
+                                                target_cond = lir_opnd_label_id(js2 as LirOperand)
+                                            end
+                                        end
+                                        var target_fall = 0 - 1
+                                        let idx_fall = opt_tco_skip_ignorable(instrs, idx_jmp + 1, n_ins)
+                                        var has_fall_jmp = 0
+                                        if idx_fall < n_ins do
+                                            let ins_fall = vec_get_rt(instrs, idx_fall)
+                                            if lir_instr_op(ins_fall) == (LirOp.Jmp as i64) do
+                                                has_fall_jmp = 1
+                                                let fs1 = lir_instr_src1(ins_fall)
+                                                if (fs1 as i64) > 4096 do
+                                                    let fst = lir_opnd_type(fs1 as LirOperand)
+                                                    if fst == (LirOperandType.Imm as i64) do
+                                                        target_fall = lir_opnd_imm_val(fs1 as LirOperand)
+                                                    eif fst == (LirOperandType.Label as i64) do
+                                                        target_fall = lir_opnd_label_id(fs1 as LirOperand)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                        if target_fall < 0 & bi + 1 < n_blocks do
+                                            target_fall = lir_block_id(vec_get_rt(blocks, bi + 1))
+                                        end
+                                        var ok_bid = 0 - 1
+                                        var fail_bid = 0 - 1
+                                        let jmp_aux = lir_instr_aux(ins_jmp)
+                                        if jmp_aux == LIR_JMP_IF do
+                                            fail_bid = target_cond
+                                            ok_bid = target_fall
+                                        eif jmp_aux == LIR_JMP_IFNOT do
+                                            ok_bid = target_cond
+                                            fail_bid = target_fall
+                                        end
+                                        let b_fail = opt_tco_find_block(blocks, fail_bid)
+                                        if ok_bid >= 0 & (b_fail as i64) != 0 & lir_is_pure_fail_block(b_fail) == 1 do
+                                            let nop1 = lir_instr_new(LirOp.Nop as i64, LirType.None as i64, lir_opnd_none() as i64, lir_opnd_none() as i64, lir_opnd_none() as i64, 0)
+                                            vec_set_rt(instrs, idx_erx, nop1)
+                                            let jmp_ok = lir_instr_new(LirOp.Jmp as i64, LirType.None as i64, lir_opnd_none() as i64, lir_opnd_imm(ok_bid) as i64, lir_opnd_none() as i64, 0)
+                                            vec_set_rt(instrs, idx_jmp, jmp_ok)
+                                            if has_fall_jmp == 1 do
+                                                let nop2 = lir_instr_new(LirOp.Nop as i64, LirType.None as i64, lir_opnd_none() as i64, lir_opnd_none() as i64, lir_opnd_none() as i64, 0)
+                                                vec_set_rt(instrs, idx_fall, nop2)
+                                            end
+                                            if fail_bid >= 0 & opt_tco_block_is_referenced(blocks, fail_bid) == 0 do
+                                                let fail_ins = lir_block_instrs(b_fail)
+                                                if fail_ins > 0 do vec_clear_rt(fail_ins) end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+
+    out lf
+end.
+
 # LIR hooks: shrink-wrap (21), TCO (11); IRC (12) in regalloc.
 func optBackendRunLirPreLevel(lf: i64, arch: int, level: int):
     if level < 1 do out lf end
     if arch != TargetArch.Wasm32 do
+        lf = opt_backend_run_nothrow_erx(lf, level)
         lf = opt_backend_run_tco(lf, level)
     end
     out opt_backend_run_lir_pre(lf, arch)

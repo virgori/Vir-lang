@@ -15,7 +15,8 @@ components:
   - "ir/mir/opt"
   - "lower/lir_to_mc"
 related:
-  issues: []
+  issues:
+    - "VIRC-ISS-0163"
   plans:
     - "VIRC-PLN-0141"
   reports:
