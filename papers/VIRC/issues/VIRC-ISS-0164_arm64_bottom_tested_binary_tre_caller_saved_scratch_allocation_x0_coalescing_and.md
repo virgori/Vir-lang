@@ -16,6 +16,7 @@ components:
 related:
   issues:
     - "VIRC-ISS-0163"
+    - "VIRC-ISS-0165"
   plans:
     - "VIRC-PLN-0143"
   reports:
