@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-16"
-updated: "2026-12-16"
+updated: "2026-12-17"
 owners:
   - "compiler"
 components:
@@ -19,6 +19,7 @@ related:
   issues:
     - "VIRC-ISS-0156"
     - "VIRC-ISS-0160"
+    - "VIRC-ISS-0169"
   plans:
     - "VIRC-PLN-0138"
   reports:
@@ -142,3 +143,4 @@ Any scalar floating-point numeric workload in Vir (fractals, physics/N-body, sci
 | 2026-12-16 | Resolved and closed via `VIRC-PLN-0138` and `VIRC-RPT-0167` (`virc 2026.2.81`): Mandelbrot 4000×4000 `4,684 ms -> 1,095 ms` (`4.28×` faster), 0 `fmov x↔d`, 0 stack spills, hoisted float imms, NaN-exact `fcmp`+`b.<cc>`, `d8..d15` call preservation verified. |
 | 2026-12-16 | Linked VIRC-PLN-0138 |
 | 2026-12-16 | Linked VIRC-RPT-0167 |
+| 2026-12-17 | Linked VIRC-ISS-0169 |

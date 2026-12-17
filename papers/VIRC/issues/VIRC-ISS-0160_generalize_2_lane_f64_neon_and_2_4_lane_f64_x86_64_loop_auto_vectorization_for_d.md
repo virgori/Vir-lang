@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-16"
-updated: "2026-12-16"
+updated: "2026-12-17"
 owners:
   - "compiler"
 components:
@@ -20,6 +20,7 @@ related:
     - "VIRC-ISS-0156"
     - "VIRC-ISS-0157"
     - "VIRC-ISS-0161"
+    - "VIRC-ISS-0173"
   plans:
     - "VIRC-PLN-0140"
   reports:
@@ -138,3 +139,4 @@ Generalizing 2-lane `f64` NEON and 2/4-lane `f64` x86-64 loop auto-vectorization
 | 2026-12-16 | Linked VIRC-PLN-0140 |
 | 2026-12-16 | Closed `VIRC-ISS-0160` (`virc 2026.2.83`, `VIRC-RPT-0169`, `5.43×` ARM64 matmul speedup, x86-64 SSE2/AVX2/FMA disassembly verified); tracked live x86-64 runtime execution and parity in `VIRC-ISS-0161`. |
 | 2026-12-16 | Linked VIRC-RPT-0169 |
+| 2026-12-17 | Linked VIRC-ISS-0173 |

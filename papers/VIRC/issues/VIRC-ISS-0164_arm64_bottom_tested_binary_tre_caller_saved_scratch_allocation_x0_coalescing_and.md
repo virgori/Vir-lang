@@ -7,7 +7,7 @@ status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-16"
-updated: "2026-12-16"
+updated: "2026-12-17"
 owners:
   - "compiler"
 components:
@@ -17,6 +17,7 @@ related:
   issues:
     - "VIRC-ISS-0163"
     - "VIRC-ISS-0165"
+    - "VIRC-ISS-0171"
   plans:
     - "VIRC-PLN-0143"
   reports:
@@ -89,3 +90,4 @@ All four optimizations are general-purpose and apply across all non-Windows ARM6
 | Date | Author | Summary |
 |---|---|---|
 | 2026-12-16 | compiler | Opened, implemented, verified, and closed `VIRC-ISS-0164` (`virc 2026.2.86`) |
+| 2026-12-17 | Linked VIRC-ISS-0171 |

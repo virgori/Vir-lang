@@ -18,6 +18,8 @@ related:
   issues:
     - "VIRC-ISS-0164"
     - "VIRC-ISS-0167"
+    - "VIRC-ISS-0168"
+    - "VIRC-ISS-0171"
   plans:
     - "VIRC-PLN-0144"
   reports:
@@ -94,3 +96,5 @@ Every integer/array-heavy Vir program on ARM64 suffers unnecessary stack spills 
 |---|---|---|
 | 2026-12-17 | compiler | Opened `VIRC-ISS-0165` from Fannkuch-redux ARM64 disassembly analysis |
 | 2026-12-17 | Linked VIRC-RPT-0174 |
+| 2026-12-17 | Linked VIRC-ISS-0168 |
+| 2026-12-17 | Linked VIRC-ISS-0171 |

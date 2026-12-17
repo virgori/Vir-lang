@@ -19,6 +19,7 @@ components:
 related:
   issues:
     - "VIRC-ISS-0165"
+    - "VIRC-ISS-0169"
   plans:
     - "VIRC-PLN-0146"
   reports:
@@ -92,3 +93,4 @@ Encoding `ARM64_FSQRT_DD` (`0x1E61C000 | (dn << 5) | dd`) and rewriting `Call("s
 | Date | Author | Summary |
 |---|---|---|
 | 2026-12-17 | compiler | Opened, implemented, verified, and closed `VIRC-ISS-0167` (`virc 2026.2.89`) |
+| 2026-12-17 | Linked VIRC-ISS-0169 |
