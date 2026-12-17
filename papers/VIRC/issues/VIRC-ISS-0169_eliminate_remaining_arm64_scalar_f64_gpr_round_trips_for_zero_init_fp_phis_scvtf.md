@@ -3,7 +3,7 @@ id: "VIRC-ISS-0169"
 type: "ISSUE"
 domain: "VIRC"
 title: "Eliminate remaining ARM64 scalar f64 GPR round-trips for zero-init FP PHIs, scvtf, and indexed f64 loads"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-12-17"
@@ -21,8 +21,10 @@ related:
     - "VIRC-ISS-0170"
     - "VIRC-ISS-0172"
     - "VIRC-ISS-0173"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0148"
+  reports:
+    - "VIRC-RPT-0178"
 supersedes: null
 superseded_by: null
 tags:
@@ -125,10 +127,10 @@ Any Vir numerical loop that accumulates a `var sum: f64 = 0.0`, casts integers t
 
 ## 10. Acceptance Criteria
 
-- [ ] `var sum: f64 = 0.0` loop accumulators allocate to FP `d` registers (`movi d, #0` / `fmov d, xzr`) with zero `fmov d↔x` inside the reduction loop.
-- [ ] `scvtf` (`int as f64`) writes directly to an FP `d` destination VReg without `fmov x, d; fmov d, x` round-trips.
-- [ ] Scaled-index `native_load of (f64)` and `native_store of (f64)` lower directly to `ldr d, [base, idx, lsl #3]` / `str d, [base, idx, lsl #3]` on ARM64.
-- [ ] Registered regression tests verify zero `fmov` in the `multAv` inner loop (`-O3 -S`), bit-exact Spectral Norm output (`1274224152`), 3-stage self-host determinism, and `>= 3.5×` speedup on inlined Spectral Norm (`N = 2000`) on Apple M2.
+- [x] `var sum: f64 = 0.0` loop accumulators allocate to FP `d` registers (`movi d, #0` / `fmov d, xzr`) with zero `fmov d↔x` inside the reduction loop.
+- [x] `scvtf` (`int as f64`) writes directly to an FP `d` destination VReg without `fmov x, d; fmov d, x` round-trips.
+- [x] Scaled-index `native_load of (f64)` and `native_store of (f64)` lower directly to `ldr d, [base, idx, lsl #3]` / `str d, [base, idx, lsl #3]` on ARM64.
+- [x] Registered regression tests verify zero `fmov` in the `multAv` inner loop (`-O3 -S`), bit-exact Spectral Norm output (`1274224152`), 3-stage self-host determinism, and `>= 3.5×` speedup on inlined Spectral Norm (`N = 2000`) on Apple M2.
 
 ## 11. Related Papers
 
@@ -140,11 +142,11 @@ Any Vir numerical loop that accumulates a `var sum: f64 = 0.0`, casts integers t
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0148`
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0178`
 
 ## 12. Revision History
 
@@ -153,3 +155,5 @@ Any Vir numerical loop that accumulates a `var sum: f64 = 0.0`, casts integers t
 | 2026-12-17 | Opened `VIRC-ISS-0169` from Spectral Norm (`N = 2000`) benchmark and `virc 2026.2.89 -O3 -S` disassembly confirming 5 `fmov d↔x` round-trips per iteration in `_multAv`; linked to `VIRC-ISS-0157`, `VIRC-ISS-0167`, and `VIRC-ISS-0170`. |
 | 2026-12-17 | Linked VIRC-ISS-0172 |
 | 2026-12-17 | Linked VIRC-ISS-0173 |
+| 2026-12-17 | Linked VIRC-PLN-0148 |
+| 2026-12-17 | Linked VIRC-RPT-0178 |
