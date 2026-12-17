@@ -261,8 +261,10 @@ func mir_inline_intrinsic_safe(ins: &MirInstr) -> bool:
     let s2k = mir_instr_src2(ins)
     if mir_opnd_type(s2k) != MirOperandType.Imm do out false end
     let ik = mir_opnd_imm_val(s2k)
+    let base_ik = ik and 255
     if ik == MIR_INTR_PARAM || ik == MIR_INTR_INDEX || ik == MIR_INTR_INDEX_STORE ||
        ik == MIR_INTR_FIELD || ik == MIR_INTR_FIELD_STORE || ik == MIR_INTR_CAST ||
+       base_ik == MIR_INTR_CAST || base_ik == MIR_INTR_BIT_EXTRACT || base_ik == MIR_INTR_BIT_INSERT ||
        ik == MIR_INTR_SAFE_ACCESS || ik == MIR_INTR_PERCENT || ik == MIR_INTR_NOP_MARKER ||
        ik == MIR_INTR_PATCH_POINT || ik == MIR_INTR_DECL ||
        ik == MIR_INTR_BIT_EXTRACT || ik == MIR_INTR_BIT_INSERT do
@@ -392,6 +394,370 @@ func mir_callee_max_vreg_in_block(c_instrs: i64) -> i64:
     out max_v
 end.
 
+# Multi-block leaf callee eligibility & reachability check (VIRC-ISS-0170).
+# Returns (entry_idx, reach_vec) if eligible, or (-1, 0) otherwise.
+func mir_callee_multi_block_eligible(callee: &MirFunc, callee_blocks: i64) -> (i64, i64):
+    let n_cb = vec_len_rt(callee_blocks)
+    if n_cb <= 0 || n_cb > 12 do out (0 - 1, 0) end
+    var entry_idx = mir_func_entry_block(callee)
+    if entry_idx < 0 || entry_idx >= n_cb do entry_idx = 0 end
+    let entry_b = vec_get_rt(callee_blocks, entry_idx)
+    let entry_phis = mir_block_phis(entry_b)
+    if entry_phis >= 0 & vec_len_rt(entry_phis) > 0 do out (0 - 1, 0) end
+
+    # BFS reachability from entry_idx
+    let reach = avec_new_zeroed_rt(n_cb)
+    var bfs = avec_new_cap_rt(n_cb)
+    vec_set_rt(reach, entry_idx, 1)
+    bfs = vec_push_rt(bfs, entry_idx)
+    var head = 0
+    var real_instrs = 0
+    var ret_count = 0
+    when head < vec_len_rt(bfs) loop
+        let cur = vec_get_rt(bfs, head)
+        head = head + 1
+        let cb = vec_get_rt(callee_blocks, cur)
+        let c_ins = mir_block_head(cb)
+        if c_ins < 0 do out (0 - 1, 0) end
+        let ni = vec_len_rt(c_ins)
+        var has_term = 0
+        var ci = 0
+        when ci < ni loop
+            let raw = vec_get_rt(c_ins, ci)
+            let op = mir_instr_op(raw)
+            if has_term != 0 do
+                if op != MirOp.Nop do out (0 - 1, 0) end
+            eif op == MirOp.Call || op == MirOp.JumpTable do
+                out (0 - 1, 0)
+            eif op == MirOp.Return do
+                has_term = 1
+                ret_count = ret_count + 1
+            eif op == MirOp.Jump do
+                has_term = 1
+                let tgt = mir_instr_src1(raw)
+                if mir_opnd_type(tgt) != MirOperandType.Imm do out (0 - 1, 0) end
+                let ti = mir_find_block_index(callee_blocks, mir_opnd_imm_val(tgt))
+                if ti < 0 do out (0 - 1, 0) end
+                if vec_get_rt(reach, ti) == 0 do
+                    vec_set_rt(reach, ti, 1)
+                    bfs = vec_push_rt(bfs, ti)
+                end
+            eif op == MirOp.JumpIf || op == MirOp.JumpIfNot do
+                let tgt = mir_instr_src2(raw)
+                if mir_opnd_type(tgt) != MirOperandType.Imm do out (0 - 1, 0) end
+                let ti = mir_find_block_index(callee_blocks, mir_opnd_imm_val(tgt))
+                if ti < 0 do out (0 - 1, 0) end
+                if vec_get_rt(reach, ti) == 0 do
+                    vec_set_rt(reach, ti, 1)
+                    bfs = vec_push_rt(bfs, ti)
+                end
+                real_instrs = real_instrs + 1
+            eif op == MirOp.Intrinsic do
+                if not mir_inline_intrinsic_safe(raw) do out (0 - 1, 0) end
+                let ik = mir_opnd_imm_val(mir_instr_src2(raw))
+                if ik != MIR_INTR_NOP_MARKER & ik != MIR_INTR_PARAM & ik != MIR_INTR_ERX & ik != MIR_INTR_PATCH_POINT do
+                    real_instrs = real_instrs + 1
+                end
+            eif op != MirOp.Nop do
+                real_instrs = real_instrs + 1
+            end
+            ci = ci + 1
+        end
+        if real_instrs > 40 do out (0 - 1, 0) end
+        if has_term == 0 do
+            if cur + 1 >= n_cb do out (0 - 1, 0) end
+            if vec_get_rt(reach, cur + 1) == 0 do
+                vec_set_rt(reach, cur + 1, 1)
+                bfs = vec_push_rt(bfs, cur + 1)
+            end
+        end
+    end
+    if ret_count <= 0 do out (0 - 1, 0) end
+    out (entry_idx, reach)
+end.
+
+func mir_opt_inline_multi_block_at:
+    in blocks_in: i64
+       caller: &MirFunc
+       b_idx: i64
+       call_idx: i64
+       callee: &MirFunc
+       callee_blocks: i64
+       entry_idx: i64
+       reach: i64
+       nargs: i64
+       arg_vals: i64
+       param_vregs: i64
+       fold_post_erx: i64
+       drop_pre_erx_idx: i64
+    var blocks = blocks_in
+    let orig_n = vec_len_rt(blocks)
+    if orig_n >= 256 do out (blocks, 0) end
+    let n_cb = vec_len_rt(callee_blocks)
+    let b = vec_get_rt(blocks, b_idx)
+    let instrs = mir_block_head(b)
+    let n_orig = vec_len_rt(instrs)
+    let call_ins = vec_get_rt(instrs, call_idx)
+    let call_dst = mir_instr_dst(call_ins)
+
+    # Compute safe fresh vreg base across ALL callee blocks and PHIs
+    var vreg_base = mir_func_next_vreg(caller)
+    let fresh_v = mir_opt_fresh_vreg(blocks)
+    if fresh_v > vreg_base do vreg_base = fresh_v end
+    var max_callee_v: i64 = 0
+    var cbi = 0
+    when cbi < n_cb loop
+        if vec_get_rt(reach, cbi) != 0 do
+            let cb = vec_get_rt(callee_blocks, cbi)
+            let bmax = mir_callee_max_vreg_in_block(mir_block_head(cb))
+            if bmax > max_callee_v do max_callee_v = bmax end
+            let cphis = mir_block_phis(cb)
+            if cphis >= 0 do
+                var pi = 0
+                when pi < vec_len_rt(cphis) loop
+                    let phi = vec_get_rt(cphis, pi)
+                    let pd = mir_phi_dst(phi)
+                    if pd > max_callee_v do max_callee_v = pd end
+                    let ivs = mir_phi_incoming_values(phi)
+                    if ivs >= 0 do
+                        var vi = 0
+                        when vi < vec_len_rt(ivs) loop
+                            let iv = vec_get_rt(ivs, vi)
+                            if mir_opnd_type(iv) == MirOperandType.VReg do
+                                let ivid = mir_opnd_vreg_id(iv)
+                                if ivid > max_callee_v do max_callee_v = ivid end
+                            end
+                            vi = vi + 1
+                        end
+                    end
+                    pi = pi + 1
+                end
+            end
+        end
+        cbi = cbi + 1
+    end
+    var callee_span = max_callee_v + 1
+    if mir_func_next_vreg(callee) > callee_span do
+        callee_span = mir_func_next_vreg(callee)
+    end
+    mir_func_set_next_vreg(caller, vreg_base + callee_span + 1)
+
+    # Assign dense new block IDs:
+    #   cont_idx = orig_n
+    #   reachable callee blocks -> orig_n + 1 .. orig_n + n_reach
+    let cont_idx = orig_n
+    let cb_to_new = avec_new_filled_rt(n_cb, 0 - 1)
+    var next_bid = orig_n + 1
+    cbi = 0
+    when cbi < n_cb loop
+        if vec_get_rt(reach, cbi) != 0 do
+            vec_set_rt(cb_to_new, cbi, next_bid)
+            next_bid = next_bid + 1
+        end
+        cbi = cbi + 1
+    end
+    let entry_new_bid = vec_get_rt(cb_to_new, entry_idx)
+    if entry_new_bid < 0 do out (blocks, 0) end
+
+    # 1. Split caller block b_idx: prefix stays in b_idx and jumps to cloned entry
+    var pre_ins = avec_new_cap_rt(call_idx + 2)
+    var ii = 0
+    when ii < call_idx loop
+        let ins = vec_get_rt(instrs, ii)
+        if ii != drop_pre_erx_idx & (ii < (call_idx - nargs) || mir_instr_op(ins) != MirOp.SetArg) do
+            pre_ins = vec_push_rt(pre_ins, ins)
+        end
+        ii = ii + 1
+    end
+    pre_ins = vec_push_rt(pre_ins, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(entry_new_bid), mir_opnd_none()))
+    vec_set_rt(blocks, b_idx, mir_block_replace_head(b, pre_ins))
+
+    # 2. Build continuation block cont_b (at index cont_idx = orig_n)
+    let cont_b = mir_create_block(cont_idx)
+    var cont_tail = avec_new_cap_rt((n_orig - call_idx) + 4)
+    ii = call_idx + 1
+    if fold_post_erx == 1 do
+        let post_ins = vec_get_rt(instrs, call_idx + 1)
+        cont_tail = vec_push_rt(cont_tail, mir_instr_new(MirOp.Move, mir_instr_dst(post_ins), mir_opnd_imm(0), mir_opnd_none()))
+        ii = call_idx + 2
+    end
+    var tail_has_term = 0
+    when ii < n_orig loop
+        let tins = vec_get_rt(instrs, ii)
+        let top = mir_instr_op(tins)
+        if top == MirOp.Jump || top == MirOp.Return || top == MirOp.JumpTable do
+            tail_has_term = 1
+        end
+        cont_tail = vec_push_rt(cont_tail, tins)
+        ii = ii + 1
+    end
+    if tail_has_term == 0 & b_idx + 1 < orig_n do
+        let fall_bid = mir_block_id(vec_get_rt(blocks, b_idx + 1))
+        cont_tail = vec_push_rt(cont_tail, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(fall_bid), mir_opnd_none()))
+    end
+    blocks = vec_push_rt(blocks, cont_b)
+
+    # Retarget any original caller PHI incoming edge from b_idx -> cont_idx
+    var pi = 0
+    when pi < orig_n loop
+        let pb = vec_get_rt(blocks, pi)
+        let phis = mir_block_phis(pb)
+        if phis >= 0 do
+            let np = vec_len_rt(phis)
+            var pk = 0
+            when pk < np loop
+                let phi = vec_get_rt(phis, pk)
+                let ibs = mir_phi_incoming_blocks(phi)
+                if ibs >= 0 do
+                    let nib = vec_len_rt(ibs)
+                    var ik = 0
+                    when ik < nib loop
+                        if vec_get_rt(ibs, ik) == b_idx do
+                            vec_set_rt(ibs, ik, cont_idx)
+                        end
+                        ik = ik + 1
+                    end
+                end
+                pk = pk + 1
+            end
+        end
+        pi = pi + 1
+    end
+
+    # 3. Clone reachable callee blocks into orig_n + 1 .. next_bid - 1
+    var ret_blocks = avec_new_rt()
+    var ret_vals = avec_new_rt()
+    cbi = 0
+    when cbi < n_cb loop
+        let new_bid = vec_get_rt(cb_to_new, cbi)
+        if new_bid >= 0 do
+            let orig_cb = vec_get_rt(callee_blocks, cbi)
+            let new_cb = mir_create_block(new_bid)
+
+            # Clone PHIs (only keeping reachable predecessors)
+            let orig_phis = mir_block_phis(orig_cb)
+            if orig_phis >= 0 & vec_len_rt(orig_phis) > 0 do
+                var new_phis = avec_new_rt()
+                let np = vec_len_rt(orig_phis)
+                var pk = 0
+                when pk < np loop
+                    let ophi = vec_get_rt(orig_phis, pk)
+                    let oibs = mir_phi_incoming_blocks(ophi)
+                    let oivs = mir_phi_incoming_values(ophi)
+                    var nibs = avec_new_rt()
+                    var nivs = avec_new_rt()
+                    if oibs >= 0 & oivs >= 0 do
+                        let nib = vec_len_rt(oibs)
+                        var ik = 0
+                        when ik < nib loop
+                            let ob = vec_get_rt(oibs, ik)
+                            var ob_idx = 0 - 1
+                            if ob >= 0 & ob < n_cb & mir_block_id(vec_get_rt(callee_blocks, ob)) == ob do
+                                ob_idx = ob
+                            else
+                                ob_idx = mir_find_block_index(callee_blocks, ob)
+                            end
+                            if ob_idx >= 0 do
+                                let mapped_b = vec_get_rt(cb_to_new, ob_idx)
+                                if mapped_b >= 0 do
+                                    nibs = vec_push_rt(nibs, mapped_b)
+                                    let mapped_v = mir_inline_remap_opnd(vec_get_rt(oivs, ik), param_vregs, arg_vals, vreg_base)
+                                    nivs = vec_push_rt(nivs, mapped_v)
+                                end
+                            end
+                            ik = ik + 1
+                        end
+                    end
+                    let nphi = mir_phi_new(
+                        vreg_base + mir_phi_dst(ophi),
+                        vreg_base + mir_phi_orig_vreg(ophi),
+                        nivs,
+                        nibs,
+                        0
+                    )
+                    new_phis = vec_push_rt(new_phis, nphi)
+                    pk = pk + 1
+                end
+                mir_block_replace_phis(new_cb, new_phis)
+            end
+
+            # Clone instructions
+            let orig_ins = mir_block_head(orig_cb)
+            let ni = vec_len_rt(orig_ins)
+            var new_ins = avec_new_cap_rt(ni + 2)
+            var c_has_term = 0
+            var ci = 0
+            when ci < ni loop
+                let raw = vec_get_rt(orig_ins, ci)
+                let rop = mir_instr_op(raw)
+                if rop == MirOp.Return do
+                    c_has_term = 1
+                    var rv = mir_inline_remap_opnd(mir_instr_src1(raw), param_vregs, arg_vals, vreg_base)
+                    if mir_opnd_type(rv) == MirOperandType.None do rv = mir_opnd_imm(0) end
+                    ret_blocks = vec_push_rt(ret_blocks, new_bid)
+                    ret_vals = vec_push_rt(ret_vals, rv)
+                    new_ins = vec_push_rt(new_ins, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(cont_idx), mir_opnd_none()))
+                eif rop == MirOp.Jump do
+                    c_has_term = 1
+                    let ti = mir_find_block_index(callee_blocks, mir_opnd_imm_val(mir_instr_src1(raw)))
+                    let mapped_t = vec_get_rt(cb_to_new, ti)
+                    new_ins = vec_push_rt(new_ins, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(mapped_t), mir_opnd_none()))
+                eif rop == MirOp.JumpIf || rop == MirOp.JumpIfNot do
+                    let cond = mir_inline_remap_opnd(mir_instr_src1(raw), param_vregs, arg_vals, vreg_base)
+                    let ti = mir_find_block_index(callee_blocks, mir_opnd_imm_val(mir_instr_src2(raw)))
+                    let mapped_t = vec_get_rt(cb_to_new, ti)
+                    new_ins = vec_push_rt(new_ins, mir_instr_new(rop, mir_opnd_none(), cond, mir_opnd_imm(mapped_t)))
+                else
+                    let cloned = mir_inline_clone_instr(raw, param_vregs, arg_vals, vreg_base)
+                    if mir_instr_op(cloned) != MirOp.Nop do
+                        new_ins = vec_push_rt(new_ins, cloned)
+                    end
+                end
+                ci = ci + 1
+            end
+            if c_has_term == 0 & cbi + 1 < n_cb do
+                let fall_t = vec_get_rt(cb_to_new, cbi + 1)
+                if fall_t >= 0 do
+                    new_ins = vec_push_rt(new_ins, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(fall_t), mir_opnd_none()))
+                end
+            end
+            mir_block_replace_head(new_cb, new_ins)
+            blocks = vec_push_rt(blocks, new_cb)
+        end
+        cbi = cbi + 1
+    end
+
+    # 4. Wire return value into call_dst at cont_b
+    var final_cont = cont_tail
+    if mir_opnd_type(call_dst) == MirOperandType.VReg do
+        let n_rets = vec_len_rt(ret_blocks)
+        if n_rets == 1 do
+            let mv_ret = mir_instr_new(MirOp.Move, call_dst, vec_get_rt(ret_vals, 0), mir_opnd_none())
+            mir_instr_set_type(mv_ret, mir_instr_type(call_ins))
+            var prep = avec_new_cap_rt(vec_len_rt(cont_tail) + 1)
+            prep = vec_push_rt(prep, mv_ret)
+            var ti = 0
+            when ti < vec_len_rt(cont_tail) loop
+                prep = vec_push_rt(prep, vec_get_rt(cont_tail, ti))
+                ti = ti + 1
+            end
+            final_cont = prep
+        eif n_rets >= 2 do
+            let dst_vid = mir_opnd_vreg_id(call_dst)
+            let rphi = mir_phi_new(dst_vid, dst_vid, ret_vals, ret_blocks, 0)
+            var cphis = mir_block_phis(cont_b)
+            if cphis < 0 do cphis = avec_new_rt() end
+            cphis = vec_push_rt(cphis, rphi)
+            mir_block_replace_phis(cont_b, cphis)
+        end
+    end
+    mir_block_replace_head(cont_b, final_cont)
+    mir_func_set_next_block_id(caller, vec_len_rt(blocks))
+    if instrs != pre_ins do vec_free_rt(instrs) end
+    mir_opt_note_change()
+    out (blocks, 1)
+end.
+
 func mir_opt_try_inline_at(blocks: i64, b_idx: i64, call_idx: i64):
     if g_mir_opt_program < 0 || g_mir_opt_current_func == 0 do out (blocks, 0) end
     caller = g_mir_opt_current_func
@@ -407,12 +773,18 @@ func mir_opt_try_inline_at(blocks: i64, b_idx: i64, call_idx: i64):
     callee = mir_program_find_func(g_mir_opt_program, callee_name)
     if callee == 0 do out (blocks, 0) end
     callee_blocks = mir_func_blocks(callee)
-    let (entry_idx, ret_idx) = mir_callee_straight_line_blocks(callee, callee_blocks)
-    if entry_idx < 0 do out (blocks, 0) end
     if mir_count_all_instrs(blocks) > MIR_INLINE_CALLER_BUDGET do out (blocks, 0) end
 
-    let entry_b = vec_get_rt(callee_blocks, entry_idx)
-    let c_instrs = mir_block_head(entry_b)
+    let (entry_idx, ret_idx) = mir_callee_straight_line_blocks(callee, callee_blocks)
+    var multi_entry: i64 = 0 - 1
+    var multi_reach: i64 = 0
+    if entry_idx < 0 do
+        let (me, mr) = mir_callee_multi_block_eligible(callee, callee_blocks)
+        if me < 0 do out (blocks, 0) end
+        multi_entry = me
+        multi_reach = mr
+    end
+
     nargs = mir_opnd_imm_val(mir_instr_src1(call_ins))
     if nargs < 0 || call_idx < nargs do out (blocks, 0) end
     # Verify all nargs immediately preceding call_idx are SetArg
@@ -464,6 +836,17 @@ func mir_opt_try_inline_at(blocks: i64, b_idx: i64, call_idx: i64):
             end
         end
     end
+
+    if entry_idx < 0 do
+        out mir_opt_inline_multi_block_at(
+            blocks, caller, b_idx, call_idx, callee, callee_blocks,
+            multi_entry, multi_reach, nargs, arg_vals, param_vregs,
+            fold_post_erx, drop_pre_erx_idx
+        )
+    end
+
+    let entry_b = vec_get_rt(callee_blocks, entry_idx)
+    let c_instrs = mir_block_head(entry_b)
 
     var vreg_base = mir_func_next_vreg(caller)
     let fresh_v = mir_opt_fresh_vreg(blocks)
@@ -579,20 +962,21 @@ end.
 
 func mir_opt_inlining(blocks: i64):
     mir_inline_visit_begin()
-    n_blocks = vec_len_rt(blocks)
     var b_idx = 0
-    when b_idx < n_blocks loop
+    var total_inlines = 0
+    when b_idx < vec_len_rt(blocks) & total_inlines < 64 loop
         instrs = mir_block_head(vec_get_rt(blocks, b_idx))
         if instrs >= 0 do
             var i = 0
             var inlines_in_block = 0
-            when i < vec_len_rt(instrs) & inlines_in_block < 64 loop
+            when i < vec_len_rt(instrs) & inlines_in_block < 32 & total_inlines < 64 loop
                 if mir_instr_op(vec_get_rt(instrs, i)) == MirOp.Call do
                     let (nb, did_inline) = mir_opt_try_inline_at(blocks, b_idx, i)
                     blocks = nb
                     instrs = mir_block_head(vec_get_rt(blocks, b_idx))
                     if did_inline == 1 do
                         inlines_in_block = inlines_in_block + 1
+                        total_inlines = total_inlines + 1
                         i = 0
                     else
                         i = i + 1

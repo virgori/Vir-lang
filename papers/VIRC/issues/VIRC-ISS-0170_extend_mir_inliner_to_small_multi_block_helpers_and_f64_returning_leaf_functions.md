@@ -3,7 +3,7 @@ id: "VIRC-ISS-0170"
 type: "ISSUE"
 domain: "VIRC"
 title: "Extend MIR inliner to small multi-block helpers and f64-returning leaf functions"
-status: "OPEN"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-17"
@@ -18,8 +18,10 @@ related:
     - "VIRC-ISS-0168"
     - "VIRC-ISS-0169"
     - "VIRC-ISS-0172"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0149"
+  reports:
+    - "VIRC-RPT-0179"
 supersedes: null
 superseded_by: null
 tags:
@@ -103,10 +105,10 @@ Inlining small leaf helpers with `if`/short loops (`eqSlice`, `min`/`max`, `clam
 
 ## 10. Acceptance Criteria
 
-- [ ] `evalA` in Spectral Norm (`N = 2000`) is automatically inlined into `multAv` and `multAtv` at `-O2`/`-O3` (`0` occurrences of `bl _evalA` in `-O3 -S`), preserving exact `F64` types.
-- [ ] Small multi-block leaf helpers with branches or short loops (including `eqSlice` in Word Count, `min`/`max`, and early-return helpers within budget) are safely inlined at `-O2`/`-O3` with sound block-ID/PHI remapping (`0` occurrences of `bl _eqSlice` in `-O3 -S`).
-- [ ] Multi-block inlining passes `mir_verifier`, `lir_verifier`, 3-stage bit-exact self-host bootstrap, and registered positive/negative regression tests (including multi-return, PHI-merge, and recursion-guard cases) under `./run_tests.sh`.
-- [ ] Word Count (`32 MB`) and Spectral Norm (`N = 2000`, together with `VIRC-ISS-0169`) show verified speedup with no self-host compile-time regression.
+- [x] `evalA` in Spectral Norm (`N = 2000`) is automatically inlined into `multAv` and `multAtv` at `-O2`/`-O3` (`0` occurrences of `bl _evalA` in `-O3 -S`), preserving exact `F64` types.
+- [x] Small multi-block leaf helpers with branches or short loops (including `eqSlice` in Word Count, `min`/`max`, and early-return helpers within budget) are safely inlined at `-O2`/`-O3` with sound block-ID/PHI remapping (`0` occurrences of `bl _eqSlice` in `-O3 -S`).
+- [x] Multi-block inlining passes `mir_verifier`, `lir_verifier`, 3-stage bit-exact self-host bootstrap, and registered positive/negative regression tests (including multi-return, PHI-merge, and recursion-guard cases) under `./run_tests.sh`.
+- [x] Word Count (`32 MB`) and Spectral Norm (`N = 2000`, together with `VIRC-ISS-0169`) show verified speedup with no self-host compile-time regression.
 
 ## 11. Related Papers
 
@@ -117,11 +119,11 @@ Inlining small leaf helpers with `if`/short loops (`eqSlice`, `min`/`max`, `clam
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0149`
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0179`
 
 ## 12. Revision History
 
@@ -129,3 +131,5 @@ Inlining small leaf helpers with `if`/short loops (`eqSlice`, `min`/`max`, `clam
 |---|---|
 | 2026-12-17 | Opened `VIRC-ISS-0170` from Spectral Norm (`evalA`) and Word Count (`eqSlice`) inlining audit on `virc 2026.2.89`; linked to `VIRC-ISS-0168` and `VIRC-ISS-0169`. |
 | 2026-12-17 | Linked VIRC-ISS-0172 |
+| 2026-12-17 | Linked VIRC-PLN-0149 |
+| 2026-12-17 | Linked VIRC-RPT-0179 |

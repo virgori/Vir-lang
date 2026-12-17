@@ -1782,6 +1782,7 @@ run_group_6() {
         run_test_in_group 6 "tests/strict_v2/fib_tre_shrinkwrap_nothrow_e2e.vri"
         run_test_in_group 6 "tests/strict_v2/arm64_ror_uxtw_and_cfg_merge_e2e.vri"
         run_test_in_group 6 "tests/strict_v2/arm64_fp_phi_scvtf_indexed_mem_e2e.vri"
+        run_test_in_group 6 "tests/strict_v2/mir_inline_multiblock_and_f64_leaf_e2e.vri"
     else
         run_test_in_group 6 "tests/boot_in_form2_call.vri"
         run_test_in_group 6 "tests/test_2var_loop_call.vri"
@@ -1790,6 +1791,7 @@ run_group_6() {
         run_test_in_group 6 "tests/strict_v2/fib_tre_shrinkwrap_nothrow_e2e.vri"
         run_test_in_group 6 "tests/strict_v2/arm64_ror_uxtw_and_cfg_merge_e2e.vri"
         run_test_in_group 6 "tests/strict_v2/arm64_fp_phi_scvtf_indexed_mem_e2e.vri"
+        run_test_in_group 6 "tests/strict_v2/mir_inline_multiblock_and_f64_leaf_e2e.vri"
         run_test_in_group 6 "tests/test_adv_023_tailcall.vri"
         run_test_in_group 6 "tests/test_adv_056_callee_save.vri"
         run_test_in_group 6 "tests/test_adv_057_func_ptr_arr.vri"
