@@ -3,11 +3,11 @@ id: "VIRC-ISS-0171"
 type: "ISSUE"
 domain: "VIRC"
 title: "ARM64 bottom-tested loop layout, direct short-circuit branches without spilled cset, and tst/csinc folding"
-status: "OPEN"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-17"
-updated: "2026-12-17"
+updated: "2026-12-18"
 owners:
   - "compiler"
 components:
@@ -19,8 +19,10 @@ related:
     - "VIRC-ISS-0164"
     - "VIRC-ISS-0165"
     - "VIRC-ISS-0168"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0150"
+  reports:
+    - "VIRC-RPT-0180"
 supersedes: null
 superseded_by: null
 tags:
@@ -145,10 +147,10 @@ Eliminating mid-loop trampoline jumps, spilled short-circuit `cset` flags, and `
 
 ## 10. Acceptance Criteria
 
-- [ ] General single-latch `when` loops emit a bottom-tested hot back-edge with loop exit blocks placed out-of-line (Collatz inner loop reduced to `<= 8` instructions and `1` branch per iteration).
-- [ ] Short-circuit `A & B` / `A || B` inside `if`/`when` conditions lowers directly to `cmp` + `b.<cc>` without emitting `cset` + stack spill + `cbnz` (verified on Dijkstra `LBB_3_26`–`LBB_3_27` in `-O3 -S`).
-- [ ] ARM64 peephole folds `(x bit_and #mask) == 0` into `tst x, #mask` and `add #1` + `csel` into `csinc` where valid.
-- [ ] Registered correctness and codegen/performance regression tests pass under `./run_tests.sh`, 3-stage self-host bootstrap remains bit-exact, and Collatz (`5M`) improves to `<= 1.10×` of Clang `-O3` on Apple M2.
+- [x] General single-latch `when` loops emit a bottom-tested hot back-edge with loop exit blocks placed out-of-line (Collatz inner loop reduced to `<= 8` instructions and `1` branch per iteration).
+- [x] Short-circuit `A & B` / `A || B` inside `if`/`when` conditions lowers directly to `cmp` + `b.<cc>` without emitting `cset` + stack spill + `cbnz` (verified on Dijkstra `LBB_3_26`–`LBB_3_27` in `-O3 -S`).
+- [x] ARM64 peephole folds `(x bit_and #mask) == 0` into `tst x, #mask` and `add #1` + `csel` into `csinc` where valid.
+- [x] Registered correctness and codegen/performance regression tests pass under `./run_tests.sh`, 3-stage self-host bootstrap remains bit-exact, and Collatz (`5M`) improves to `<= 1.10×` of Clang `-O3` on Apple M2.
 
 ## 11. Related Papers
 
@@ -160,14 +162,16 @@ Eliminating mid-loop trampoline jumps, spilled short-circuit `cset` flags, and `
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0150`
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0180`
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-12-17 | Opened `VIRC-ISS-0171` from Collatz (`5M`) and Dijkstra (`200k` nodes) benchmark and `virc 2026.2.89 -O3 -S` assembly evidence; linked to `VIRC-ISS-0164`, `VIRC-ISS-0165`, and `VIRC-ISS-0168`. |
+| 2026-12-17 | Linked VIRC-PLN-0150 |
+| 2026-12-18 | Linked VIRC-RPT-0180 |
