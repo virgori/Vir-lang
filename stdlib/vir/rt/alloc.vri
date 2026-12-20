@@ -1,17 +1,40 @@
 ##
- * vir/rt/alloc.vri — Memory Allocator (Pure Vir, No libc)
- * ========================================================
- * Strict Two-Level Segregated Fit (TLSF) O(1) Allocator + Bump Arena.
- * Zero C library. Zero malloc. Zero free. Pure kernel syscalls.
+ * vir/rt/alloc.vri — Low-Level Custom TLSF Heap & Promotion Runtime (Pure Vir, No libc)
+ * =====================================================================================
+ *
+ * !! ARCHITECTURAL POLICY — READ BEFORE IMPORTING (HUMANS & AI AGENTS) !!
+ *
+ * DO NOT import or include `alloc` / `rt.alloc` (`vir_alloc`, `vir_realloc`, `vir_free`,
+ * `heap_alloc`, `heap_free`) for ordinary Vir applications, HTTP handlers, or general
+ * stdlib data structures (`string`, `Vec`, `vec_rt`, `json`, `url`, `fs`, etc.)!
+ *
+ * Vir ALREADY provides built-in language-level memory management:
+ *   1. `entity`, `array`, `dict`, string interpolation, and the language built-in
+ *      `alloc(size)` (`MIR_MEM_ALLOC`) all allocate directly on the standard runtime
+ *      bump arena (`[native_runtime_header() + 0]`).
+ *   2. Lexical `arena: ... end` scopes reclaim ALL bump-arena allocations in O(1)
+ *      on exit (`MIR_MEM_MARK` / `MIR_MEM_RESET`) and automatically deep-promote
+ *      escaping owned graphs via `rt_promote_graph` (`MIR_MEM_PROMOTE`).
+ *   3. Calling `vir_alloc` bypasses `arena: ... end` completely — allocations on
+ *      the TLSF heap are NEVER reclaimed by `MIR_MEM_RESET` and will leak RSS in
+ *      long-running services unless manually freed on every exit path.
+ *
+ * ONLY use this module (`vir_alloc` / `vir_realloc` / `vir_free` / `vm_alloc`) for
+ * custom, low-level memory patterns that Vir's lexical `arena:` does NOT support:
+ *   - Long-lived cross-request buffers (e.g., persistent socket/client ring buffers
+ *     owned by an event loop across multiple `arena:` cycles).
+ *   - Direct-mapped large allocations (> 8 MB) that must be returned immediately
+ *     to the OS via `munmap` (`vm_free`) independently of lexical scope.
+ *   - Compiler/runtime internals (`rt_promote_graph`, `rt_is_arena_block`, TLSF tests).
  *
  * Strategy:
- *   - Arena (bump) allocator for fast sequential allocation (lex, parse, IR).
  *   - Two-Level Segregated Fit (TLSF) O(1) segregated-bin heap allocator.
  *     * O(1) allocate, O(1) free, O(1) bidirectional coalescing.
  *     * Constant-time bitmap search (FL/SL bitmaps) via branchless bit-scan (ffs/fls).
  *     * Intrusive doubly-linked lists inside free block payloads.
  *     * Boundary tags with prev_size for O(1) bidirectional coalescing.
  *   - Page allocator (mmap/munmap) as the backing layer.
+ *   - Runtime graph promotion (`rt_promote_graph`) for `MIR_MEM_PROMOTE`.
  *
  * Memory block layout:
  *   Allocated block:
@@ -187,58 +210,47 @@ func rt_is_arena_block(block: int) -> int:
     if block < arena_start || block >= arena_curr do
         out 0
     end
-    # Allocation boundary proof: walk contiguous headers from arena_start up to block.
-    # Cost model: O(K) where K is the number of allocations preceding block, terminating
-    # immediately upon cur >= block. Forwarded blocks preserve their physical extent in
-    # header payload offset 16 (hdr[16]), enabling uninterrupted traversal across promoted
-    # allocations without an artificial iteration ceiling.
-    var cur = arena_start
-    when cur < block loop
-        let flag = native_read_i64(cur, 8)
-        var cur_sz = 0
-        if flag == 1 do
-            cur_sz = native_read_i64(cur, 0)
-        eif flag == 0 - 1 do
-            cur_sz = native_read_i64(cur, 16)
+    # O(1) header + alignment + range + next-block continuity validation.
+    let arena_flag = native_read_i64(block, 8)
+    var arena_total_sz = 0
+    if arena_flag == 1 do
+        arena_total_sz = native_read_i64(block, 0)
+    eif arena_flag == 0 - 1 do
+        arena_total_sz = native_read_i64(block, 16)
+    else
+        out 0
+    end
+    if arena_total_sz < BLOCK_HEADER || arena_total_sz > MAX_ALLOC_SIZE + BLOCK_HEADER do
+        out 0
+    end
+    if (arena_total_sz bit_and (ALIGNMENT - 1)) != 0 do
+        out 0
+    end
+    let next_blk = block + arena_total_sz
+    if next_blk > arena_curr do
+        out 0
+    end
+    if next_blk < arena_curr do
+        let next_flag = native_read_i64(next_blk, 8)
+        var next_sz = 0
+        if next_flag == 1 do
+            next_sz = native_read_i64(next_blk, 0)
+        eif next_flag == 0 - 1 do
+            next_sz = native_read_i64(next_blk, 16)
         else
             out 0
         end
-        if cur_sz < BLOCK_HEADER || (cur_sz bit_and (ALIGNMENT - 1)) != 0 || cur + cur_sz > arena_curr do
-            out 0
-        end
-        cur = cur + cur_sz
-    end
-    if cur != block do
-        out 0
-    end
-    let arena_flag = native_read_i64(block, 8)
-    if arena_flag != 1 & arena_flag != 0 - 1 do
-        out 0
-    end
-    if arena_flag == 1 do
-        let arena_total_sz = native_read_i64(block, 0)
-        if arena_total_sz < BLOCK_HEADER || arena_total_sz > MAX_ALLOC_SIZE + BLOCK_HEADER do
-            out 0
-        end
-        if (arena_total_sz bit_and (ALIGNMENT - 1)) != 0 do
-            out 0
-        end
-        if block + arena_total_sz > arena_curr do
-            out 0
-        end
-    eif arena_flag == 0 - 1 do
-        let arena_total_sz = native_read_i64(block, 16)
-        if arena_total_sz < BLOCK_HEADER || arena_total_sz > MAX_ALLOC_SIZE + BLOCK_HEADER do
-            out 0
-        end
-        if (arena_total_sz bit_and (ALIGNMENT - 1)) != 0 do
-            out 0
-        end
-        if block + arena_total_sz > arena_curr do
+        if next_sz < BLOCK_HEADER || (next_sz bit_and (ALIGNMENT - 1)) != 0 || next_blk + next_sz > arena_curr do
             out 0
         end
     end
     out 1
+end.
+
+func rt_bump_curr() -> int:
+    let arena_base = native_runtime_header()
+    if arena_base <= 0 do out 0 end
+    out native_read_i64(arena_base, 0)
 end.
 
 # ═══════════════════════════════════════════════════════
@@ -857,8 +869,11 @@ func heap_free(p: int):
     extern func native_read_i64(addr: int, offset: int) -> int
     extern func native_write_i64(addr: int, offset: int, val: int)
 
-    # Validate alignment: payload pointer must be 16-byte aligned
+    # Validate alignment: allow bump-arena length-bearing strings (base+8) as safe no-ops
     if (p bit_and (ALIGNMENT - 1)) != 0 do
+        if (p bit_and 15) == 8 & rt_is_arena_block(p - 24) == 1 do
+            out 0
+        end
         sys_exit(134)
         out 0
     end
@@ -1455,6 +1470,8 @@ func _rt_promote_copy_one(p: int, rt_hdr: int) -> int:
     if (p bit_and 8) != 0 do
         is_str = 1
         hdr_off = 24
+    eif rt_is_arena_block(p - 16) == 0 & rt_is_arena_block(p - 32) == 1 do
+        hdr_off = 32
     end
 
     let hdr = p - hdr_off
@@ -1505,7 +1522,7 @@ func _rt_promote_copy_one(p: int, rt_hdr: int) -> int:
     let new_p = cur_heap + hdr_off
 
     # Copy payload
-    let src = p - (is_str * 8)
+    let src = hdr + 16
     let dst = cur_heap + 16
     if size >= 32 do
         extern func native_mem_copy(dst: int, src: int, len: int)
@@ -1590,6 +1607,7 @@ export PAGE_SIZE, MIN_ARENA_SIZE, BLOCK_HEADER, MIN_BLOCK_SIZE, ALIGNMENT, BLOCK
 export PREV_FREE, BLOCK_DIRECT_MAP, FLAG_MASK, LARGE_ALLOC_THRESHOLD, MAX_ALLOC_SIZE
 export FL_INDEX_COUNT, SL_INDEX_COUNT, TOTAL_BINS, HEAP_THREAD_SAFE, vm_alloc, vm_free
 export rt_page_size, page_alloc, page_free, Arena, arena_new, arena_alloc, arena_reset
+export rt_is_arena_block, rt_bump_curr
 export arena_destroy, FreeNode, Heap, g_heap, g_tlsf_ctrl, g_heapSegments
 export g_heapSegmentCapacity, g_heap_inspect_count, heap_is_thread_safe
 export heap_get_inspect_count, heap_reset_inspect_count, get_fl_bitmap, set_fl_bitmap
