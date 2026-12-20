@@ -1784,6 +1784,7 @@ run_group_6() {
         run_test_in_group 6 "tests/strict_v2/arm64_fp_phi_scvtf_indexed_mem_e2e.vri"
         run_test_in_group 6 "tests/strict_v2/mir_inline_multiblock_and_f64_leaf_e2e.vri"
         run_test_in_group 6 "tests/strict_v2/arm64_bottom_loop_shortcircuit_tst_csinc_e2e.vri"
+        run_test_in_group 6 "tests/strict_v2/arm64_entity_sroa_bump_fold_imm_addr_e2e.vri"
     else
         run_test_in_group 6 "tests/boot_in_form2_call.vri"
         run_test_in_group 6 "tests/test_2var_loop_call.vri"
@@ -1794,6 +1795,7 @@ run_group_6() {
         run_test_in_group 6 "tests/strict_v2/arm64_fp_phi_scvtf_indexed_mem_e2e.vri"
         run_test_in_group 6 "tests/strict_v2/mir_inline_multiblock_and_f64_leaf_e2e.vri"
         run_test_in_group 6 "tests/strict_v2/arm64_bottom_loop_shortcircuit_tst_csinc_e2e.vri"
+        run_test_in_group 6 "tests/strict_v2/arm64_entity_sroa_bump_fold_imm_addr_e2e.vri"
         run_test_in_group 6 "tests/test_adv_023_tailcall.vri"
         run_test_in_group 6 "tests/test_adv_056_callee_save.vri"
         run_test_in_group 6 "tests/test_adv_057_func_ptr_arr.vri"

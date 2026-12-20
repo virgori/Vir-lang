@@ -154,6 +154,27 @@ func lirFpHoistLoopImms(blocks: i64, n_blocks: i64, used_mask_in: i64, has_vec: 
                     let hlast = (vec_get_rt(hdr_ins, hni - 1) as LirInstr).op as i64
                     if hlast == (LirOp.Ret as i64) || hlast == (LirOp.TailCall as i64) do
                         safe_loop = 0
+                    eif hdr_idx < tail_idx do
+                        # Confirm hdr_idx actually has an edge into (hdr_idx .. tail_idx]
+                        # (distinguishes a real loop header from a diamond merge placed before cloned blocks).
+                        var hdr_enters_body = 0
+                        var hi_chk = 0
+                        when hi_chk < hni loop
+                            let hins = vec_get_rt(hdr_ins, hi_chk) as LirInstr
+                            let hop = hins.op as i64
+                            var htid = 0 - 1
+                            if hop == (LirOp.Jmp as i64) do htid = lirFpTargetBlockId(hins.src1 as i64) end
+                            if hop == (LirOp.JmpCond as i64) do htid = lirFpTargetBlockId(hins.src2 as i64) end
+                            if htid >= 0 & htid <= max_bid do
+                                let hti = vec_get_rt(bid_to_idx, htid)
+                                if hti > hdr_idx & hti <= tail_idx do hdr_enters_body = 1 end
+                            end
+                            hi_chk = hi_chk + 1
+                        end
+                        if hlast != (LirOp.Jmp as i64) & hlast != (LirOp.JumpTable as i64) do
+                            hdr_enters_body = 1
+                        end
+                        if hdr_enters_body == 0 do safe_loop = 0 end
                     end
                 end
                 var scan_b = 0
@@ -165,24 +186,42 @@ func lirFpHoistLoopImms(blocks: i64, n_blocks: i64, used_mask_in: i64, has_vec: 
                     var jumps_to_hdr = 0
                     when sii < sni loop
                         let ins = vec_get_rt(si_vec, sii) as LirInstr
+                        let iop = ins.op as i64
+                        if iop == (LirOp.JumpTable as i64) do
+                            safe_loop = 0
+                            break
+                        end
                         if scan_b >= hdr_idx & scan_b <= tail_idx do
-                            let lop_chk = ins.op as i64
-                            if lirFpIsCallOrClobber(ins) == 1 || lop_chk == (LirOp.Ret as i64) do
+                            if lirFpIsCallOrClobber(ins) == 1 || iop == (LirOp.Ret as i64) do
                                 safe_loop = 0
                                 break
                             end
                         else
-                            let iop = ins.op as i64
                             if iop == (LirOp.Jmp as i64) do
-                                if lirFpTargetBlockId(ins.src1 as i64) == hdr_id do
+                                let tid = lirFpTargetBlockId(ins.src1 as i64)
+                                if tid == hdr_id do
                                     jumps_to_hdr = 1
+                                eif tid >= 0 & tid <= max_bid do
+                                    let ti = vec_get_rt(bid_to_idx, tid)
+                                    if ti > hdr_idx & ti <= tail_idx do
+                                        # Reject side-entry jumps into the middle of [hdr_idx .. tail_idx]
+                                        safe_loop = 0
+                                        break
+                                    end
                                 end
                             eif iop == (LirOp.JmpCond as i64) do
-                                if lirFpTargetBlockId(ins.src2 as i64) == hdr_id do
+                                let tid = lirFpTargetBlockId(ins.src2 as i64)
+                                if tid == hdr_id do
                                     # Do not hoist into a block whose conditional branch enters hdr_id
                                     # (inserting before Jmp would skip the taken JmpCond edge).
                                     safe_loop = 0
                                     break
+                                eif tid >= 0 & tid <= max_bid do
+                                    let ti = vec_get_rt(bid_to_idx, tid)
+                                    if ti > hdr_idx & ti <= tail_idx do
+                                        safe_loop = 0
+                                        break
+                                    end
                                 end
                             end
                         end
@@ -365,6 +404,7 @@ func lir_allocate_fp_registers(func_obj: &LirFunc) -> int:
         let
             is_fp = avec_new_zeroed_rt(n_vregs)
             fp_ok = avec_new_filled_rt(n_vregs, 1)
+            fp_uses = avec_new_zeroed_rt(n_vregs)
             crosses_call = avec_new_zeroed_rt(n_vregs)
             fp_color = avec_new_filled_rt(n_vregs, 0 - 1)
             used_regs = avec_new_zeroed_rt(32)
@@ -385,6 +425,9 @@ func lir_allocate_fp_registers(func_obj: &LirFunc) -> int:
                 let vd = lirFpOpndVreg(ins.dst as i64)
                 let vs1 = lirFpOpndVreg(ins.src1 as i64)
                 let vs2 = lirFpOpndVreg(ins.src2 as i64)
+                if vd >= 0 do vec_set_rt(fp_uses, vd, vec_get_rt(fp_uses, vd) + 1) end
+                if vs1 >= 0 do vec_set_rt(fp_uses, vs1, vec_get_rt(fp_uses, vs1) + 1) end
+                if vs2 >= 0 do vec_set_rt(fp_uses, vs2, vec_get_rt(fp_uses, vs2) + 1) end
 
                 if lirFpIsCallOrClobber(ins) == 1 do
                     call_positions = vec_push_rt(call_positions, g_pos)
@@ -527,10 +570,27 @@ func lir_allocate_fp_registers(func_obj: &LirFunc) -> int:
             v = v + 1
         end
 
-        # Pass 2: Graph coloring over eligible FP vregs
+        # Pass 2: Graph coloring over eligible FP vregs sorted by descending use count
         # Caller-saved: d16..d31 (when has_vec == 0 & crosses_call == 0)
         # Callee-saved: d8..d15 (survives calls)
         let n_fp = vec_len_rt(fp_vregs)
+        var si = 1
+        when si < n_fp loop
+            let key_v = vec_get_rt(fp_vregs, si)
+            let key_u = vec_get_rt(fp_uses, key_v)
+            var sj = si - 1
+            when sj >= 0 loop
+                let prev_v = vec_get_rt(fp_vregs, sj)
+                if vec_get_rt(fp_uses, prev_v) < key_u do
+                    vec_set_rt(fp_vregs, sj + 1, prev_v)
+                    sj = sj - 1
+                else
+                    break
+                end
+            end
+            vec_set_rt(fp_vregs, sj + 1, key_v)
+            si = si + 1
+        end
         var fi = 0
         when fi < n_fp loop
             let u = vec_get_rt(fp_vregs, fi)

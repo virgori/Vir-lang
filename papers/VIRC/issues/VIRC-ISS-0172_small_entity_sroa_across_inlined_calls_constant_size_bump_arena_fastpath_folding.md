@@ -3,11 +3,11 @@ id: "VIRC-ISS-0172"
 type: "ISSUE"
 domain: "VIRC"
 title: "Small entity SROA across inlined calls, constant-size bump-arena fastpath folding, and ARM64 base-immediate field addressing"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P2"
 created: "2026-12-17"
-updated: "2026-12-17"
+updated: "2026-12-21"
 owners:
   - "compiler"
 components:
@@ -19,8 +19,10 @@ related:
   issues:
     - "VIRC-ISS-0169"
     - "VIRC-ISS-0170"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0151"
+  reports:
+    - "VIRC-RPT-0181"
 supersedes: null
 superseded_by: null
 tags:
@@ -105,10 +107,10 @@ Eliminating dead constant-size arena guards, folding `[base, #imm]` field loads/
 
 ## 10. Acceptance Criteria
 
-- [ ] Compile-time constant-size `alloc(N)` / `entity` allocations emit a constant-folded bump-arena fastpath with zero runtime `cmp #0` / `lsr #4` / `lsl #4` guards.
-- [ ] ARM64 peephole folds `add x_tmp, x_base, #imm` + `ldr/str [x_tmp]` into `ldr/str [x_base, #imm]` for both `x*` and `d*` registers (verified on `_vecDot` offsets `#8`, `#16`).
-- [ ] Small non-escaping `entity` temporaries created by inlined leaf helpers (such as `Vec3` in Raytracer) are scalarized by SROA without arena allocation or field memory round-trips.
-- [ ] Registered correctness and performance regression tests pass under `./run_tests.sh`, 3-stage self-host bootstrap stays bit-exact, and Raytracer (`1024×1024`) improves by `>= 3×` over the `76.87 ms` `virc 2026.2.89` baseline on Apple M2.
+- [x] Compile-time constant-size `alloc(N)` / `entity` allocations emit a constant-folded bump-arena fastpath with zero runtime `cmp #0` / `lsr #4` / `lsl #4` guards.
+- [x] ARM64 peephole folds `add x_tmp, x_base, #imm` + `ldr/str [x_tmp]` into `ldr/str [x_base, #imm]` for both `x*` and `d*` registers (verified on `_vecDot` offsets `#8`, `#16`).
+- [x] Small non-escaping `entity` temporaries created by inlined leaf helpers (such as `Vec3` in Raytracer) are scalarized by SROA without arena allocation or field memory round-trips.
+- [x] Registered correctness and performance regression tests pass under `./run_tests.sh`, 3-stage self-host bootstrap stays bit-exact, and Raytracer (`1024×1024`) improves by `>= 3×` over the `76.87 ms` `virc 2026.2.89` baseline on Apple M2.
 
 ## 11. Related Papers
 
@@ -119,14 +121,16 @@ Eliminating dead constant-size arena guards, folding `[base, #imm]` field loads/
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0151` — Implementation plan for `VIRC-ISS-0172`.
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0181` — Verification report for `VIRC-ISS-0172` (`ACCEPTED`, `READY_FOR_CLOSE`).
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-12-17 | Opened `VIRC-ISS-0172` from `entity Vec3` Raytracer (`5.92×`) and Bytecode VM (`1.79×`) benchmarks and `virc 2026.2.89 -O3 -S` disassembly evidence; linked to `VIRC-ISS-0169` and `VIRC-ISS-0170`. |
+| 2026-12-18 | Linked VIRC-PLN-0151 |
+| 2026-12-21 | Linked VIRC-RPT-0181 and closed `VIRC-ISS-0172` (`virc 2026.2.94`: `3.39×` Raytracer speedup `76.87 ms -> 22.69 ms`, `49/49` Group 6 PASS, bit-exact 3-stage bootstrap). |

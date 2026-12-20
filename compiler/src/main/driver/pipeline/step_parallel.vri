@@ -330,6 +330,162 @@ func vircParallelRunWorker(pctx: &VircParallelCtx):
     sys_exit(0)
 end.
 
+func vircParallelBlockIsPureReturn(blk: i64) -> int:
+    let instrs = mir_block_head(blk)
+    if instrs < 0 do out 0 end
+    let ni = vec_len_rt(instrs)
+    var has_ret = 0
+    var i = 0
+    when i < ni loop
+        let ins = vec_get_rt(instrs, i)
+        let op = mir_instr_op(ins)
+        if op == MirOp.Return do
+            has_ret = 1
+        eif op == MirOp.Nop do
+            # ok
+        eif op == MirOp.Intrinsic do
+            let s2 = mir_instr_src2(ins)
+            if mir_opnd_type(s2) != MirOperandType.Imm do out 0 end
+            let ik = mir_opnd_imm_val(s2)
+            if ik != MIR_INTR_ERX & ik != MIR_INTR_NOP_MARKER & ik != MIR_INTR_PATCH_POINT do out 0 end
+        else
+            out 0
+        end
+        i = i + 1
+    end
+    out has_ret
+end.
+
+func vircParallelFuncHasF64(blocks: i64) -> int:
+    let nb = vec_len_rt(blocks)
+    var bi = 0
+    when bi < nb loop
+        let instrs = mir_block_head(vec_get_rt(blocks, bi))
+        if instrs >= 0 do
+            let ni = vec_len_rt(instrs)
+            var ii = 0
+            when ii < ni loop
+                if mir_instr_type(vec_get_rt(instrs, ii)) == (MirType.F64 as i64) do out 1 end
+                ii = ii + 1
+            end
+        end
+        bi = bi + 1
+    end
+    out 0
+end.
+
+func vircParallelFuncHasPhis(blocks: i64) -> int:
+    let nb = vec_len_rt(blocks)
+    var has_ret_phi = 0
+    var bi = 0
+    when bi < nb loop
+        let blk = vec_get_rt(blocks, bi)
+        let phis = mir_block_phis(blk)
+        if phis >= 0 & vec_len_rt(phis) > 0 do
+            if vircParallelBlockIsPureReturn(blk) == 0 do out 1 end
+            has_ret_phi = 1
+        end
+        bi = bi + 1
+    end
+    if has_ret_phi == 1 & vircParallelFuncHasF64(blocks) == 0 do out 1 end
+    out 0
+end.
+
+func vircParallelPrepareInlinePool(inline_mir_funcs: i64):
+    let n_il = vec_len_rt(inline_mir_funcs)
+    if n_il <= 0 do out 0 end
+    # Step 1: Convert every inline candidate to valid SSA form.
+    var ii = 0
+    when ii < n_il loop
+        let mf = vec_get_rt(inline_mir_funcs, ii) as MirFunc
+        let blocks1 = mir_build_cfg(mir_func_blocks(mf))
+        var e_idx = mir_func_entry_block(mf)
+        if e_idx < 0 || e_idx >= vec_len_rt(blocks1) do e_idx = 0 end
+        let blocks2 = mir_compute_dominators(blocks1, e_idx)
+        let blocks3 = mir_insert_phi_nodes(mf, blocks2)
+        let (mf2, blocks4) = mir_rename_variables(mf, blocks3)
+        let mf_ssa = mir_func_new(
+            mir_func_id(mf2), mir_func_name(mf2), mir_func_next_vreg(mf2),
+            mir_func_def_uses(mf2), mir_func_next_block_id(mf2), mir_func_entry_block(mf2),
+            blocks4, mir_func_strings(mf2), mir_func_var_buckets(mf2)
+        )
+        vec_set_rt(inline_mir_funcs, ii, mf_ssa as i64)
+        ii = ii + 1
+    end
+    # Filter out multi-block candidates with internal PHIs before publishing to workers
+    # (temporarily retain f64 helpers through Step 2 so 2-level f64 helpers can fold/simplify CFG first)
+    var clean_pool = vec_new_rt()
+    ii = 0
+    when ii < n_il loop
+        let mf = vec_get_rt(inline_mir_funcs, ii) as MirFunc
+        let mblks = mir_func_blocks(mf)
+        if vircParallelFuncHasPhis(mblks) == 0 || vircParallelFuncHasF64(mblks) == 1 do
+            clean_pool = vec_push_rt(clean_pool, mf as i64)
+        end
+        ii = ii + 1
+    end
+    let n_clean = vec_len_rt(clean_pool)
+    if n_clean <= 0 do
+        mir_opt_set_program(0 - 1)
+        out 0
+    end
+    mir_opt_set_program(clean_pool)
+    let _prewarm = mir_program_find_func(clean_pool, "__virc_prewarm_idx__")
+    # Step 2: Run one quick inlining + CFG cleanup + SROA pass on candidates that call other helpers
+    # so 2-level helpers (e.g. vecNorm -> vecDot/vecScale, hitSphere -> vecSub/vecDot) inline cleanly.
+    ii = 0
+    when ii < n_clean loop
+        let mf = vec_get_rt(clean_pool, ii) as MirFunc
+        let blks = mir_func_blocks(mf)
+        if mir_blocks_contain_call(blks) do
+            mir_opt_set_current_func(mf)
+            let pre_nb = vec_len_rt(blks)
+            var b_opt = mir_opt_inlining(blks)
+            if vec_len_rt(b_opt) != pre_nb do
+                mir_refresh_cfg(mf, b_opt)
+            end
+            b_opt = mir_opt_constant_propagation(b_opt)
+            b_opt = mir_opt_copy_propagation(b_opt)
+            b_opt = mir_opt_branch_folding(b_opt)
+            b_opt = mir_opt_cfg_simplification(b_opt)
+            b_opt = mir_opt_merge_linear_blocks(b_opt)
+            b_opt = mir_opt_phi_simplification(b_opt)
+            b_opt = mir_opt_sweep_dead_phis(b_opt)
+            mir_refresh_cfg(mf, b_opt)
+            b_opt = mir_opt_sroa(b_opt)
+            b_opt = mir_opt_copy_propagation(b_opt)
+            b_opt = mir_opt_dce(b_opt)
+            mir_refresh_cfg(mf, b_opt)
+            if vircParallelFuncHasPhis(b_opt) == 0 do
+                let mf_opt = mir_func_new(
+                    mir_func_id(mf), mir_func_name(mf), mir_func_next_vreg(mf),
+                    mir_func_def_uses(mf), mir_func_next_block_id(mf), mir_func_entry_block(mf),
+                    b_opt, mir_func_strings(mf), mir_func_var_buckets(mf)
+                )
+                vec_set_rt(clean_pool, ii, mf_opt as i64)
+            end
+        end
+        ii = ii + 1
+    end
+    var final_pool = vec_new_rt()
+    ii = 0
+    when ii < n_clean loop
+        let mf = vec_get_rt(clean_pool, ii) as MirFunc
+        if vircParallelFuncHasPhis(mir_func_blocks(mf)) == 0 do
+            final_pool = vec_push_rt(final_pool, mf as i64)
+        end
+        ii = ii + 1
+    end
+    if vec_len_rt(final_pool) <= 0 do
+        mir_opt_set_program(0 - 1)
+    else
+        mir_opt_set_program(final_pool)
+        let _prewarm2 = mir_program_find_func(final_pool, "__virc_prewarm_idx__")
+    end
+    mir_opt_set_current_func(0 as MirFunc)
+    out 0
+end.
+
 func virc_step_parallel_arm64_compile(cfg: CompilerConfig, input_path: int, ast: &AstNode, target_spec: &TargetSpec, output_path: int, verbose: int) -> int:
     let target_arch = target_spec_arch(target_spec) as int
     let target_os = target_spec_os(target_spec) as int
@@ -376,8 +532,7 @@ func virc_step_parallel_arm64_compile(cfg: CompilerConfig, input_path: int, ast:
     end
 
     if opt_level >= 2 & vec_len_rt(inline_mir_funcs) > 0 do
-        mir_opt_set_program(inline_mir_funcs)
-        let _prewarm = mir_program_find_func(inline_mir_funcs, "__virc_prewarm_idx__")
+        vircParallelPrepareInlinePool(inline_mir_funcs)
     else
         mir_opt_set_program(0 - 1)
     end
