@@ -3,11 +3,11 @@ id: "VIRC-ISS-0173"
 type: "ISSUE"
 domain: "VIRC"
 title: "Generalize MIR f64 loop auto-vectorization and 2D loop tiling to multi-load stencil expressions"
-status: "OPEN"
+status: "CLOSED"
 severity: "S3"
 priority: "P2"
 created: "2026-12-17"
-updated: "2026-12-17"
+updated: "2026-12-21"
 owners:
   - "compiler"
 components:
@@ -18,8 +18,10 @@ related:
   issues:
     - "VIRC-ISS-0160"
     - "VIRC-ISS-0169"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0152"
+  reports:
+    - "VIRC-RPT-0182"
 supersedes: null
 superseded_by: null
 tags:
@@ -103,9 +105,9 @@ Observe 0 `.2d` NEON instructions and scalar `fmul d0, d19, d16` + `fmov x14, d0
 
 ## 10. Acceptance Criteria
 
-- [ ] `loop_vectorize.vri` auto-vectorizes unit-stride multi-load `f64` expression-tree loops (including 5-point 2D Jacobi Stencil with `c - 1` / `c + 1` offsets) into 2-lane NEON (`v2d`) on ARM64 and 2/4-lane SSE2/AVX2 on x86-64, with scalar epilogue and non-overlap legality guard.
-- [ ] `-O3 -S` on `stencil.vri` verifies `.2d` vector instructions (`fadd.2d`, `fmul.2d`, `ldr q`/`str q`) and bit-exact parity (`641563690`) between `-O3` and `-O3 --no-simd`.
-- [ ] Registered correctness (including odd grid sizes and aliased-buffer negative fallback tests) and performance regression tests pass under `./run_tests.sh`, achieving `>= 1.8×` speedup on 2D Jacobi Stencil (`512×512`, `200` steps) over the `45.43 ms` `virc 2026.2.89` baseline on Apple M2.
+- [x] `loop_vectorize.vri` auto-vectorizes unit-stride multi-load `f64` expression-tree loops (including 5-point 2D Jacobi Stencil with `c - 1` / `c + 1` offsets) into 2-lane NEON (`v2d`) on ARM64 and 2/4-lane SSE2/AVX2 on x86-64, with scalar epilogue and non-overlap legality guard.
+- [x] `-O3 -S` on `stencil.vri` verifies `.2d` vector instructions (`fadd.2d`, `fmul.2d`, `ldr q`/`str q`) and bit-exact parity (`641563690`) between `-O3` and `-O3 --no-simd`.
+- [x] Registered correctness (including odd grid sizes and aliased-buffer negative fallback tests) and performance regression tests pass under `./run_tests.sh`, achieving `>= 1.8×` speedup on 2D Jacobi Stencil (`512×512`, `200` steps) over the `45.43 ms` `virc 2026.2.89` baseline on Apple M2.
 
 ## 11. Related Papers
 
@@ -116,14 +118,16 @@ Observe 0 `.2d` NEON instructions and scalar `fmul d0, d19, d16` + `fmov x14, d0
 
 ### Plans
 
-- None yet.
+- `VIRC-PLN-0152` — Implementation plan for `VIRC-ISS-0173`.
 
 ### Reports
 
-- None yet.
+- `VIRC-RPT-0182` — Verification report for `VIRC-ISS-0173` (`ACCEPTED`, `READY_FOR_CLOSE`).
 
 ## 12. Revision History
 
 | Date | Change |
 |---|---|
 | 2026-12-17 | Opened `VIRC-ISS-0173` from 2D Jacobi Stencil (`2.85×`) vs STREAM Triad (`1.07×`) comparison and `virc 2026.2.89 -O3 -S` disassembly evidence; linked to `VIRC-ISS-0160` and `VIRC-ISS-0169`. |
+| 2026-12-21 | Linked VIRC-PLN-0152 |
+| 2026-12-21 | Linked VIRC-RPT-0182 and closed `VIRC-ISS-0173` (`virc 2026.2.95`: `1.98×` 2D Jacobi Stencil speedup `45.43 ms -> 22.91 ms`, `21` ARM64 `.2d` ops, x86-64 SSE2/AVX2 verified, `50/50` Group 6 PASS, bit-exact 3-stage bootstrap). |

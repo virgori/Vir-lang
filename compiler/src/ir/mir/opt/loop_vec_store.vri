@@ -1,19 +1,19 @@
 ##
  * compiler/src/ir/mir/opt/loop_vec_store.vri
  * =============================================================================
- * VIRC-ISS-0160 / VIRC-PLN-0140: Generalized dynamic-trip-count contiguous f64
+ * VIRC-ISS-0160 / VIRC-ISS-0173: Generalized dynamic-trip-count contiguous f64
  * store-loop auto-vectorization for ARM64 NEON (v2d) and x86-64 SSE2/AVX2/FMA.
  *
- * Matches canonical single-phi loops:
- *   var j = 0
+ * Matches canonical single-phi loops with arbitrary loop-invariant start:
+ *   var j = start
  *   when j < n loop
- *       c[offC + j] = <f64 expr>
+ *       c[offC + j + dC] = <pure f64 expr over unit-stride loads & scalars>
  *       j = j + 1
  *   end
  * over BOTH raw `native_load of (f64)` / `native_store of (f64)` (`MirOp.Load` /
  * `MirOp.Store` with 8-byte stride) and Vir `f64` arrays (`MIR_INTR_INDEX` /
- * `MIR_INTR_INDEX_STORE`), replacing the loop with pre-computed starting byte
- * pointers and a target-neutral `MIR_INTR_VEC_*` intrinsic.
+ * `MIR_INTR_INDEX_STORE`), emitting specialized 1/2-load `MIR_INTR_VEC_*` or
+ * general multi-load expression-tree `MIR_INTR_VEC_EXPR_F64` intrinsics.
  ##
 
 include types_prelude
@@ -21,6 +21,13 @@ include rt_vec_rt
 include mir
 include mir_opt_context
 include mir_opt_slp_common
+
+const VEC_RPN_END: i64     = 0
+const VEC_RPN_LOAD0: i64   = 1
+const VEC_RPN_SCALAR0: i64 = 5
+const VEC_RPN_ADD: i64     = 8
+const VEC_RPN_SUB: i64     = 9
+const VEC_RPN_MUL: i64     = 10
 
 func mir_vs_is_ignored_ins(ins: &MirInstr) -> bool:
     if mir_instr_is_ignored_marker(ins) do out true end
@@ -122,39 +129,70 @@ func mir_vs_trace_copy(body_instrs: i64, limit_pos: i64, opnd: &MirOperand):
     out cur
 end.
 
-# Match index expression `idx_op` as `iv` (off = 0) or `off + iv` / `iv + off`
-# where `off` is loop-invariant. Returns (ok, off_op).
-func mir_vs_match_iv_index(body_instrs: i64, limit_pos: i64, idx_op_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock):
+# Match index expression `idx_op` as `off + iv + delta` where `off` is
+# loop-invariant (or Imm(0)) and `delta` is a compile-time constant integer.
+# Handles `iv`, `off + iv`, `iv + off`, `(off + iv) - 1`, `(off + iv) + 1`,
+# `off + (iv - 1)`, `iv + 1`, `iv - 1`, etc.
+# Returns (ok, off_op, delta_imm).
+func mir_vs_match_iv_index_rec(body_instrs: i64, limit_pos: i64, idx_op_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock, depth: int):
+    if depth > 4 do out (0, mir_opnd_none(), 0) end
     let idx_op = mir_vs_trace_copy(body_instrs, limit_pos, idx_op_in)
     if mir_opnd_type(idx_op) != MirOperandType.VReg do
-        out (0, mir_opnd_none())
+        out (0, mir_opnd_none(), 0)
     end
     let idx_v = mir_opnd_vreg_id(idx_op)
     if idx_v == iv_v do
-        out (1, mir_opnd_imm(0))
+        out (1, mir_opnd_imm(0), 0)
     end
     let pos = mir_slp_find_def_before(body_instrs, limit_pos, idx_v)
-    if pos < 0 do out (0, mir_opnd_none()) end
+    if pos < 0 do out (0, mir_opnd_none(), 0) end
     let ins = vec_get_rt(body_instrs, pos)
-    if mir_instr_op(ins) != MirOp.Add do out (0, mir_opnd_none()) end
+    let op = mir_instr_op(ins)
+    if op != MirOp.Add & op != MirOp.Sub do out (0, mir_opnd_none(), 0) end
     let s1 = mir_vs_trace_copy(body_instrs, pos, mir_instr_src1(ins))
     let s2 = mir_vs_trace_copy(body_instrs, pos, mir_instr_src2(ins))
-    if mir_opnd_type(s1) == MirOperandType.VReg & mir_opnd_vreg_id(s1) == iv_v & mir_vs_is_invariant(cond_b, body_b, s2) do
-        out (1, s2)
+    if op == MirOp.Add do
+        if mir_opnd_type(s2) == MirOperandType.Imm do
+            let (ok1, o1, d1) = mir_vs_match_iv_index_rec(body_instrs, pos, s1, iv_v, cond_b, body_b, depth + 1)
+            if ok1 == 1 do out (1, o1, d1 + mir_opnd_imm_val(s2)) end
+        end
+        if mir_opnd_type(s1) == MirOperandType.Imm do
+            let (ok2, o2, d2) = mir_vs_match_iv_index_rec(body_instrs, pos, s2, iv_v, cond_b, body_b, depth + 1)
+            if ok2 == 1 do out (1, o2, d2 + mir_opnd_imm_val(s1)) end
+        end
+        if mir_vs_is_invariant(cond_b, body_b, s2) do
+            let (ok1, o1, d1) = mir_vs_match_iv_index_rec(body_instrs, pos, s1, iv_v, cond_b, body_b, depth + 1)
+            if ok1 == 1 & mir_opnd_type(o1) == MirOperandType.Imm & mir_opnd_imm_val(o1) == 0 do
+                out (1, s2, d1)
+            end
+        end
+        if mir_vs_is_invariant(cond_b, body_b, s1) do
+            let (ok2, o2, d2) = mir_vs_match_iv_index_rec(body_instrs, pos, s2, iv_v, cond_b, body_b, depth + 1)
+            if ok2 == 1 & mir_opnd_type(o2) == MirOperandType.Imm & mir_opnd_imm_val(o2) == 0 do
+                out (1, s1, d2)
+            end
+        end
+    else
+        # Sub: (expr) - imm
+        if mir_opnd_type(s2) == MirOperandType.Imm do
+            let (ok1, o1, d1) = mir_vs_match_iv_index_rec(body_instrs, pos, s1, iv_v, cond_b, body_b, depth + 1)
+            if ok1 == 1 do out (1, o1, d1 - mir_opnd_imm_val(s2)) end
+        end
     end
-    if mir_opnd_type(s2) == MirOperandType.VReg & mir_opnd_vreg_id(s2) == iv_v & mir_vs_is_invariant(cond_b, body_b, s1) do
-        out (1, s1)
-    end
-    out (0, mir_opnd_none())
+    out (0, mir_opnd_none(), 0)
+end.
+
+func mir_vs_match_iv_index(body_instrs: i64, limit_pos: i64, idx_op_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock):
+    out mir_vs_match_iv_index_rec(body_instrs, limit_pos, idx_op_in, iv_v, cond_b, body_b, 0)
 end.
 
 # Match scaled 8-byte offset `scaled_op` as `Mul(idx, 8)`, `Mul(8, idx)`, or `Shl(idx, 3)`.
-# Returns (ok, off_op) where `idx = off + iv`.
+# Returns (ok, off_op, delta_imm) where `idx = off + iv + delta`.
 func mir_vs_match_scaled8(body_instrs: i64, limit_pos: i64, scaled_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock):
     let sc = mir_vs_trace_copy(body_instrs, limit_pos, scaled_in)
-    if mir_opnd_type(sc) != MirOperandType.VReg do out (0, mir_opnd_none()) end
+    if mir_opnd_type(sc) != MirOperandType.VReg do out (0, mir_opnd_none(), 0) end
     let pos = mir_slp_find_def_before(body_instrs, limit_pos, mir_opnd_vreg_id(sc))
-    if pos < 0 do out (0, mir_opnd_none()) end
+    if pos < 0 do out (0, mir_opnd_none(), 0) end
     let ins = vec_get_rt(body_instrs, pos)
     let op = mir_instr_op(ins)
     let s1 = mir_instr_src1(ins)
@@ -170,45 +208,76 @@ func mir_vs_match_scaled8(body_instrs: i64, limit_pos: i64, scaled_in: &MirOpera
             out mir_vs_match_iv_index(body_instrs, pos, s2, iv_v, cond_b, body_b)
         end
     end
-    out (0, mir_opnd_none())
+    out (0, mir_opnd_none(), 0)
 end.
 
-# Match raw pointer address `addr_op = base + (off + iv) * 8`.
-# Returns (ok, base_op, off_op).
-func mir_vs_match_raw_addr(body_instrs: i64, limit_pos: i64, addr_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock):
+# Match raw pointer address `addr_op = base + (off + iv + delta) * 8`.
+# Also handles strength-reduced trailing byte offsets `Add/Sub(addr, k * 8)`.
+# Returns (ok, base_op, off_op, delta_imm).
+func mir_vs_match_raw_addr_rec(body_instrs: i64, limit_pos: i64, addr_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock, depth: int):
+    if depth > 3 do out (0, mir_opnd_none(), mir_opnd_none(), 0) end
     let addr = mir_vs_trace_copy(body_instrs, limit_pos, addr_in)
-    if mir_opnd_type(addr) != MirOperandType.VReg do out (0, mir_opnd_none(), mir_opnd_none()) end
+    if mir_opnd_type(addr) != MirOperandType.VReg do out (0, mir_opnd_none(), mir_opnd_none(), 0) end
     let pos = mir_slp_find_def_before(body_instrs, limit_pos, mir_opnd_vreg_id(addr))
-    if pos < 0 do out (0, mir_opnd_none(), mir_opnd_none()) end
+    if pos < 0 do out (0, mir_opnd_none(), mir_opnd_none(), 0) end
     let ins = vec_get_rt(body_instrs, pos)
-    if mir_instr_op(ins) != MirOp.Add do out (0, mir_opnd_none(), mir_opnd_none()) end
+    let op = mir_instr_op(ins)
+    if op != MirOp.Add & op != MirOp.Sub do out (0, mir_opnd_none(), mir_opnd_none(), 0) end
     let s1 = mir_vs_trace_copy(body_instrs, pos, mir_instr_src1(ins))
     let s2 = mir_vs_trace_copy(body_instrs, pos, mir_instr_src2(ins))
-    if mir_vs_is_invariant(cond_b, body_b, s1) do
-        let (ok2, off2) = mir_vs_match_scaled8(body_instrs, pos, s2, iv_v, cond_b, body_b)
-        if ok2 == 1 do out (1, s1, off2) end
+    if op == MirOp.Add do
+        if mir_opnd_type(s2) == MirOperandType.Imm do
+            let boff = mir_opnd_imm_val(s2)
+            if (boff and 7) == 0 do
+                let (okr, br, or_, dr) = mir_vs_match_raw_addr_rec(body_instrs, pos, s1, iv_v, cond_b, body_b, depth + 1)
+                if okr == 1 do out (1, br, or_, dr + (boff / 8)) end
+            end
+        end
+        if mir_opnd_type(s1) == MirOperandType.Imm do
+            let boff = mir_opnd_imm_val(s1)
+            if (boff and 7) == 0 do
+                let (okr, br, or_, dr) = mir_vs_match_raw_addr_rec(body_instrs, pos, s2, iv_v, cond_b, body_b, depth + 1)
+                if okr == 1 do out (1, br, or_, dr + (boff / 8)) end
+            end
+        end
+        if mir_vs_is_invariant(cond_b, body_b, s1) do
+            let (ok2, off2, d2) = mir_vs_match_scaled8(body_instrs, pos, s2, iv_v, cond_b, body_b)
+            if ok2 == 1 do out (1, s1, off2, d2) end
+        end
+        if mir_vs_is_invariant(cond_b, body_b, s2) do
+            let (ok1, off1, d1) = mir_vs_match_scaled8(body_instrs, pos, s1, iv_v, cond_b, body_b)
+            if ok1 == 1 do out (1, s2, off1, d1) end
+        end
+    else
+        if mir_opnd_type(s2) == MirOperandType.Imm do
+            let boff = mir_opnd_imm_val(s2)
+            if (boff and 7) == 0 do
+                let (okr, br, or_, dr) = mir_vs_match_raw_addr_rec(body_instrs, pos, s1, iv_v, cond_b, body_b, depth + 1)
+                if okr == 1 do out (1, br, or_, dr - (boff / 8)) end
+            end
+        end
     end
-    if mir_vs_is_invariant(cond_b, body_b, s2) do
-        let (ok1, off1) = mir_vs_match_scaled8(body_instrs, pos, s1, iv_v, cond_b, body_b)
-        if ok1 == 1 do out (1, s2, off1) end
-    end
-    out (0, mir_opnd_none(), mir_opnd_none())
+    out (0, mir_opnd_none(), mir_opnd_none(), 0)
+end.
+
+func mir_vs_match_raw_addr(body_instrs: i64, limit_pos: i64, addr_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock):
+    out mir_vs_match_raw_addr_rec(body_instrs, limit_pos, addr_in, iv_v, cond_b, body_b, 0)
 end.
 
 # Match an f64 unit-stride load at `val_op` (either MirOp.Load or MIR_INTR_INDEX).
-# Returns (ok, is_arr, base_op, off_op).
+# Returns (ok, is_arr, base_op, off_op, delta_imm).
 func mir_vs_match_f64_load(body_instrs: i64, limit_pos: i64, val_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock):
     let val = mir_vs_trace_copy(body_instrs, limit_pos, val_in)
-    if mir_opnd_type(val) != MirOperandType.VReg do out (0, 0, mir_opnd_none(), mir_opnd_none()) end
+    if mir_opnd_type(val) != MirOperandType.VReg do out (0, 0, mir_opnd_none(), mir_opnd_none(), 0) end
     let pos = mir_slp_find_def_before(body_instrs, limit_pos, mir_opnd_vreg_id(val))
-    if pos < 0 do out (0, 0, mir_opnd_none(), mir_opnd_none()) end
+    if pos < 0 do out (0, 0, mir_opnd_none(), mir_opnd_none(), 0) end
     let ins = vec_get_rt(body_instrs, pos)
     let op = mir_instr_op(ins)
     if op == MirOp.Load do
         let sz = mir_instr_aux(ins)
         if sz == 8 || sz == 0 do
-            let (ok, base_op, off_op) = mir_vs_match_raw_addr(body_instrs, pos, mir_instr_src1(ins), iv_v, cond_b, body_b)
-            if ok == 1 do out (1, 0, base_op, off_op) end
+            let (ok, base_op, off_op, d_imm) = mir_vs_match_raw_addr(body_instrs, pos, mir_instr_src1(ins), iv_v, cond_b, body_b)
+            if ok == 1 do out (1, 0, base_op, off_op, d_imm) end
         end
     eif op == MirOp.Intrinsic & mir_opnd_imm_val(mir_instr_src2(ins)) == MIR_INTR_INDEX do
         let arr_op = mir_vs_trace_copy(body_instrs, pos, mir_instr_src1(ins))
@@ -228,80 +297,285 @@ func mir_vs_match_f64_load(body_instrs: i64, limit_pos: i64, val_in: &MirOperand
                 p = p - 1
             end
             if found_idx == 1 do
-                let (ok, off_op) = mir_vs_match_iv_index(body_instrs, pos, idx_op, iv_v, cond_b, body_b)
-                if ok == 1 do out (1, 1, arr_op, off_op) end
+                let (ok, off_op, d_imm) = mir_vs_match_iv_index(body_instrs, pos, idx_op, iv_v, cond_b, body_b)
+                if ok == 1 do out (1, 1, arr_op, off_op, d_imm) end
             end
         end
     end
-    out (0, 0, mir_opnd_none(), mir_opnd_none())
+    out (0, 0, mir_opnd_none(), mir_opnd_none(), 0)
 end.
 
-func mir_vs_same_access(is_arr1: i64, b1: &MirOperand, o1: &MirOperand, is_arr2: i64, b2: &MirOperand, o2: &MirOperand) -> bool:
-    if is_arr1 != is_arr2 do out false end
+func mir_vs_same_access(is_arr1: i64, b1: &MirOperand, o1: &MirOperand, d1: i64, is_arr2: i64, b2: &MirOperand, o2: &MirOperand, d2: i64) -> bool:
+    if is_arr1 != is_arr2 || d1 != d2 do out false end
     if not mir_opnd_is_same(b1, b2) do out false end
     out mir_opnd_is_same(o1, o2)
 end.
 
 # Match `mul_op` as `s * load(b)` or `load(b) * s` (f64 Mul with invariant scalar `s`).
-# Returns (ok, is_arr, b_base, b_off, s_op).
+# Returns (ok, is_arr, b_base, b_off, b_delta, s_op).
 func mir_vs_match_scalar_mul_load(body_instrs: i64, limit_pos: i64, mul_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock):
     let mv = mir_vs_trace_copy(body_instrs, limit_pos, mul_in)
-    if mir_opnd_type(mv) != MirOperandType.VReg do out (0, 0, mir_opnd_none(), mir_opnd_none(), mir_opnd_none()) end
+    if mir_opnd_type(mv) != MirOperandType.VReg do out (0, 0, mir_opnd_none(), mir_opnd_none(), 0, mir_opnd_none()) end
     let pos = mir_slp_find_def_before(body_instrs, limit_pos, mir_opnd_vreg_id(mv))
-    if pos < 0 do out (0, 0, mir_opnd_none(), mir_opnd_none(), mir_opnd_none()) end
+    if pos < 0 do out (0, 0, mir_opnd_none(), mir_opnd_none(), 0, mir_opnd_none()) end
     let ins = vec_get_rt(body_instrs, pos)
     if mir_instr_op(ins) != MirOp.Mul || mir_instr_type(ins) != (MirType.F64 as i64) do
-        out (0, 0, mir_opnd_none(), mir_opnd_none(), mir_opnd_none())
+        out (0, 0, mir_opnd_none(), mir_opnd_none(), 0, mir_opnd_none())
     end
     let s1 = mir_vs_trace_copy(body_instrs, pos, mir_instr_src1(ins))
     let s2 = mir_vs_trace_copy(body_instrs, pos, mir_instr_src2(ins))
     if mir_vs_is_invariant(cond_b, body_b, s1) do
-        let (ok2, ia2, b2, o2) = mir_vs_match_f64_load(body_instrs, pos, s2, iv_v, cond_b, body_b)
-        if ok2 == 1 do out (1, ia2, b2, o2, s1) end
+        let (ok2, ia2, b2, o2, d2) = mir_vs_match_f64_load(body_instrs, pos, s2, iv_v, cond_b, body_b)
+        if ok2 == 1 do out (1, ia2, b2, o2, d2, s1) end
     end
     if mir_vs_is_invariant(cond_b, body_b, s2) do
-        let (ok1, ia1, b1, o1) = mir_vs_match_f64_load(body_instrs, pos, s1, iv_v, cond_b, body_b)
-        if ok1 == 1 do out (1, ia1, b1, o1, s2) end
+        let (ok1, ia1, b1, o1, d1) = mir_vs_match_f64_load(body_instrs, pos, s1, iv_v, cond_b, body_b)
+        if ok1 == 1 do out (1, ia1, b1, o1, d1, s2) end
     end
-    out (0, 0, mir_opnd_none(), mir_opnd_none(), mir_opnd_none())
+    out (0, 0, mir_opnd_none(), mir_opnd_none(), 0, mir_opnd_none())
+end.
+
+# ── General Multi-Load f64 Expression-Tree Matcher (VIRC-ISS-0173) ───────────
+# Compiles pure f64 Add/Sub/Mul trees over up to 4 unit-stride loads and up to 2
+# loop-invariant f64 scalars into a self-describing 64-bit RPN nibble bytecode.
+
+entity MirVsExprBuilder:
+    load_is_arr: i64,
+    load_base: i64,
+    load_off: i64,
+    load_delta: i64,
+    n_loads: i64,
+    scalars: i64,
+    n_scalars: i64,
+    rpn_bits: i64,
+    n_ops: i64,
+    ok: i64
+end.
+
+func mir_vs_expr_builder_new() -> MirVsExprBuilder:
+    out MirVsExprBuilder(
+        load_is_arr: avec_new_rt(),
+        load_base: avec_new_rt(),
+        load_off: avec_new_rt(),
+        load_delta: avec_new_rt(),
+        n_loads: 0,
+        scalars: avec_new_rt(),
+        n_scalars: 0,
+        rpn_bits: 0,
+        n_ops: 0,
+        ok: 1
+    )
+end.
+
+func mir_vs_expr_push_op(b: &MirVsExprBuilder, op_nib: i64):
+    if b.ok == 0 || b.n_ops >= 15 do
+        b.ok = 0
+        out 0
+    end
+    b.rpn_bits = b.rpn_bits bit_or ((op_nib and 15) shl (b.n_ops * 4))
+    b.n_ops = b.n_ops + 1
+    out 0
+end.
+
+func mir_vs_expr_add_load(b: &MirVsExprBuilder, is_arr: i64, base_op: &MirOperand, off_op: &MirOperand, delta: i64) -> i64:
+    var i = 0
+    when i < b.n_loads loop
+        let bi_op = vec_get_rt(b.load_base, i) as MirOperand
+        let oi_op = vec_get_rt(b.load_off, i) as MirOperand
+        if mir_vs_same_access(vec_get_rt(b.load_is_arr, i), bi_op, oi_op, vec_get_rt(b.load_delta, i), is_arr, base_op, off_op, delta) do
+            out i
+        end
+        i = i + 1
+    end
+    if b.n_loads >= 4 do
+        b.ok = 0
+        out 0 - 1
+    end
+    let slot = b.n_loads
+    b.load_is_arr = vec_push_rt(b.load_is_arr, is_arr)
+    b.load_base = vec_push_rt(b.load_base, base_op as i64)
+    b.load_off = vec_push_rt(b.load_off, off_op as i64)
+    b.load_delta = vec_push_rt(b.load_delta, delta)
+    b.n_loads = slot + 1
+    out slot
+end.
+
+func mir_vs_expr_add_scalar(b: &MirVsExprBuilder, s_op: &MirOperand) -> i64:
+    var i = 0
+    when i < b.n_scalars loop
+        if mir_opnd_is_same(vec_get_rt(b.scalars, i) as MirOperand, s_op) do
+            out i
+        end
+        i = i + 1
+    end
+    if b.n_scalars >= 2 do
+        b.ok = 0
+        out 0 - 1
+    end
+    let slot = b.n_scalars
+    b.scalars = vec_push_rt(b.scalars, s_op as i64)
+    b.n_scalars = slot + 1
+    out slot
+end.
+
+# Estimate Sethi-Ullman register depth so commutative Add/Mul evaluate deeper
+# subtrees first (and push invariant scalars to the RHS). Returns 0 if invalid.
+func mir_vs_expr_depth(body_instrs: i64, limit_pos: i64, val_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock, rec_d: int) -> i64:
+    if rec_d > 10 do out 0 end
+    let val = mir_vs_trace_copy(body_instrs, limit_pos, val_in)
+    if mir_vs_is_invariant(cond_b, body_b, val) do out 1 end
+    let (okl, _, _, _, _) = mir_vs_match_f64_load(body_instrs, limit_pos, val, iv_v, cond_b, body_b)
+    if okl == 1 do out 2 end
+    if mir_opnd_type(val) != MirOperandType.VReg do out 0 end
+    let pos = mir_slp_find_def_before(body_instrs, limit_pos, mir_opnd_vreg_id(val))
+    if pos < 0 do out 0 end
+    let ins = vec_get_rt(body_instrs, pos)
+    let op = mir_instr_op(ins)
+    if mir_instr_type(ins) != (MirType.F64 as i64) do out 0 end
+    if op != MirOp.Add & op != MirOp.Sub & op != MirOp.Mul do out 0 end
+    let dl = mir_vs_expr_depth(body_instrs, pos, mir_instr_src1(ins), iv_v, cond_b, body_b, rec_d + 1)
+    if dl <= 0 do out 0 end
+    let dr = mir_vs_expr_depth(body_instrs, pos, mir_instr_src2(ins), iv_v, cond_b, body_b, rec_d + 1)
+    if dr <= 0 do out 0 end
+    if dl > dr do out dl + 1 end
+    out dr + 1
+end.
+
+func mir_vs_expr_compile(b: &MirVsExprBuilder, body_instrs: i64, limit_pos: i64, val_in: &MirOperand, iv_v: i64, cond_b: &MirBlock, body_b: &MirBlock, rec_d: int):
+    if b.ok == 0 || rec_d > 10 do b.ok = 0; out 0 end
+    let val = mir_vs_trace_copy(body_instrs, limit_pos, val_in)
+    if mir_vs_is_invariant(cond_b, body_b, val) do
+        let slot = mir_vs_expr_add_scalar(b, val)
+        if slot >= 0 do mir_vs_expr_push_op(b, VEC_RPN_SCALAR0 + slot) end
+        out 0
+    end
+    let (okl, is_arr, base_op, off_op, delta) = mir_vs_match_f64_load(body_instrs, limit_pos, val, iv_v, cond_b, body_b)
+    if okl == 1 do
+        let slot = mir_vs_expr_add_load(b, is_arr, base_op, off_op, delta)
+        if slot >= 0 do mir_vs_expr_push_op(b, VEC_RPN_LOAD0 + slot) end
+        out 0
+    end
+    if mir_opnd_type(val) != MirOperandType.VReg do b.ok = 0; out 0 end
+    let pos = mir_slp_find_def_before(body_instrs, limit_pos, mir_opnd_vreg_id(val))
+    if pos < 0 do b.ok = 0; out 0 end
+    let ins = vec_get_rt(body_instrs, pos)
+    let op = mir_instr_op(ins)
+    if mir_instr_type(ins) != (MirType.F64 as i64) do b.ok = 0; out 0 end
+    var rpn_op: i64 = 0
+    if op == MirOp.Add do rpn_op = VEC_RPN_ADD
+    eif op == MirOp.Sub do rpn_op = VEC_RPN_SUB
+    eif op == MirOp.Mul do rpn_op = VEC_RPN_MUL
+    else
+        b.ok = 0
+        out 0
+    end
+    var lhs = mir_instr_src1(ins)
+    var rhs = mir_instr_src2(ins)
+    # Commutative Add/Mul are IEEE-754 bit-exact under operand swap:
+    # evaluate deeper subtree first and push invariant scalars onto RHS.
+    if op == MirOp.Add || op == MirOp.Mul do
+        let dl = mir_vs_expr_depth(body_instrs, pos, lhs, iv_v, cond_b, body_b, rec_d + 1)
+        let dr = mir_vs_expr_depth(body_instrs, pos, rhs, iv_v, cond_b, body_b, rec_d + 1)
+        if dr > dl do
+            let tmp = lhs
+            lhs = rhs
+            rhs = tmp
+        end
+    end
+    mir_vs_expr_compile(b, body_instrs, pos, lhs, iv_v, cond_b, body_b, rec_d + 1)
+    mir_vs_expr_compile(b, body_instrs, pos, rhs, iv_v, cond_b, body_b, rec_d + 1)
+    mir_vs_expr_push_op(b, rpn_op)
+    out 0
+end.
+
+func mir_vs_rpn_validate_stack(rpn_bits: i64, n_ops: i64) -> bool:
+    var sp = 0
+    var max_sp = 0
+    var i = 0
+    when i < n_ops loop
+        let op = (rpn_bits shr (i * 4)) and 15
+        if op >= 1 & op <= 6 do
+            sp = sp + 1
+            if sp > max_sp do max_sp = sp end
+        eif op >= 8 & op <= 10 do
+            if sp < 2 do out false end
+            sp = sp - 1
+        else
+            out false
+        end
+        i = i + 1
+    end
+    out sp == 1 & max_sp <= 4
 end.
 
 # Emit starting byte pointer computation into `out_instrs`:
-#   raw:   base + (off << 3)
-#   array: arr + 16 + (off << 3)
+#   raw:   base + ((off + start + delta) << 3)
+#   array: arr + 16 + ((off + start + delta) << 3)
 # Returns (out_instrs, ptr_opnd).
-func mir_vs_emit_start_ptr(blocks: i64, out_instrs_in: i64, is_arr: i64, base_op: &MirOperand, off_op: &MirOperand):
+func mir_vs_emit_start_ptr(blocks: i64, out_instrs_in: i64, is_arr: i64, base_op: &MirOperand, off_op: &MirOperand, start_op: &MirOperand, delta_imm: i64):
     var out_instrs = out_instrs_in
-    let off_is_imm = mir_opnd_type(off_op) == MirOperandType.Imm
-    let off_imm = mir_opnd_imm_val(off_op)
-    if is_arr == 0 do
-        if off_is_imm & off_imm == 0 do
+    var const_elem = delta_imm
+    var has_vreg = 0
+    var elem_v = mir_opnd_none()
+
+    if mir_opnd_type(off_op) == MirOperandType.Imm do
+        const_elem = const_elem + mir_opnd_imm_val(off_op)
+    else
+        elem_v = off_op
+        has_vreg = 1
+    end
+    if mir_opnd_type(start_op) == MirOperandType.Imm do
+        const_elem = const_elem + mir_opnd_imm_val(start_op)
+    else
+        if has_vreg == 0 do
+            elem_v = start_op
+            has_vreg = 1
+        else
+            let sum_v = mir_opt_fresh_vreg(blocks)
+            out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(sum_v), elem_v, start_op))
+            elem_v = mir_opnd_vreg(sum_v)
+        end
+    end
+
+    if has_vreg == 0 do
+        var byte_off = const_elem * 8
+        if is_arr == 1 do byte_off = byte_off + 16 end
+        if byte_off == 0 do
             out (out_instrs, base_op)
         end
-        if off_is_imm do
-            let pv = mir_opt_fresh_vreg(blocks)
-            out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(pv), base_op, mir_opnd_imm(off_imm * 8)))
-            out (out_instrs, mir_opnd_vreg(pv))
-        end
-        let shv = mir_opt_fresh_vreg(blocks)
-        out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Shl, mir_opnd_vreg(shv), off_op, mir_opnd_imm(3)))
+        let pv = mir_opt_fresh_vreg(blocks)
+        out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(pv), base_op, mir_opnd_imm(byte_off)))
+        out (out_instrs, mir_opnd_vreg(pv))
+    end
+
+    if const_elem != 0 do
+        let av = mir_opt_fresh_vreg(blocks)
+        out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(av), elem_v, mir_opnd_imm(const_elem)))
+        elem_v = mir_opnd_vreg(av)
+    end
+
+    let shv = mir_opt_fresh_vreg(blocks)
+    out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Shl, mir_opnd_vreg(shv), elem_v, mir_opnd_imm(3)))
+    if is_arr == 0 do
         let pv = mir_opt_fresh_vreg(blocks)
         out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(pv), base_op, mir_opnd_vreg(shv)))
         out (out_instrs, mir_opnd_vreg(pv))
     else
-        if off_is_imm do
-            let pv = mir_opt_fresh_vreg(blocks)
-            out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(pv), base_op, mir_opnd_imm(16 + off_imm * 8)))
-            out (out_instrs, mir_opnd_vreg(pv))
-        end
-        let shv = mir_opt_fresh_vreg(blocks)
-        out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Shl, mir_opnd_vreg(shv), off_op, mir_opnd_imm(3)))
         let hv = mir_opt_fresh_vreg(blocks)
         out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(hv), mir_opnd_vreg(shv), mir_opnd_imm(16)))
         let pv = mir_opt_fresh_vreg(blocks)
         out_instrs = vec_push_rt(out_instrs, mir_instr_new(MirOp.Add, mir_opnd_vreg(pv), base_op, mir_opnd_vreg(hv)))
         out (out_instrs, mir_opnd_vreg(pv))
     end
+end.
+
+func mir_vs_emit_trip_count(blocks: i64, out_instrs_in: i64, limit_op: &MirOperand, start_op: &MirOperand):
+    if mir_opnd_type(start_op) == MirOperandType.Imm & mir_opnd_imm_val(start_op) == 0 do
+        out (out_instrs_in, limit_op)
+    end
+    let tv = mir_opt_fresh_vreg(blocks)
+    let out_instrs = vec_push_rt(out_instrs_in, mir_instr_new(MirOp.Sub, mir_opnd_vreg(tv), limit_op, start_op))
+    out (out_instrs, mir_opnd_vreg(tv))
 end.
 
 func mir_opt_vec_store_loops(blocks: i64) -> i64:
@@ -369,8 +643,9 @@ func mir_opt_vec_store_loops(blocks: i64) -> i64:
                            body_instrs > 0 &
                            mir_vs_is_invariant(cond_b, body_b, limit_op) &
                            not mir_vs_vreg_used_outside(blocks, iv_v, ci_b, body_idx) do
-                            # Verify iv starts at 0 and steps by +1
-                            var iv_start_zero = 0
+                            # Extract loop-invariant iv_start (0, 1, or any invariant operand) and backedge iv_next_v
+                            var iv_start_ok = 0
+                            var iv_start_op = mir_opnd_none()
                             var iv_next_v: i64 = 0 - 1
                             let iv_vals = mir_phi_incoming_values(iv_phi)
                             let iv_blks = mir_phi_incoming_blocks(iv_phi)
@@ -383,24 +658,30 @@ func mir_opt_vec_store_loops(blocks: i64) -> i64:
                                         iv_next_v = mir_opnd_vreg_id(iv_in)
                                     end
                                 else
-                                    if mir_opnd_type(iv_in) == MirOperandType.Imm & mir_opnd_imm_val(iv_in) == 0 do
-                                        iv_start_zero = 1
+                                    if mir_opnd_type(iv_in) == MirOperandType.Imm do
+                                        iv_start_ok = 1
+                                        iv_start_op = iv_in
                                     eif mir_opnd_type(iv_in) == MirOperandType.VReg do
+                                        var resolved_start = iv_in
                                         let pre_i = mir_find_block_index(blocks, ib)
                                         if pre_i >= 0 do
                                             let pi_ins = mir_block_head(vec_get_rt(blocks, pre_i))
                                             if pi_ins > 0 do
-                                                let tr = mir_trace_source_opnd(pi_ins, vec_len_rt(pi_ins), iv_in)
-                                                if mir_opnd_type(tr) == MirOperandType.Imm & mir_opnd_imm_val(tr) == 0 do
-                                                    iv_start_zero = 1
+                                                let tr = mir_trace_source_opnd(pi_ins, vec_len_rt(pi_ins), resolved_start)
+                                                if mir_opnd_type(tr) == MirOperandType.Imm do
+                                                    resolved_start = tr
                                                 end
                                             end
+                                        end
+                                        if mir_vs_is_invariant(cond_b, body_b, resolved_start) do
+                                            iv_start_ok = 1
+                                            iv_start_op = resolved_start
                                         end
                                     end
                                 end
                                 k = k + 1
                             end
-                            if iv_start_zero == 1 & iv_next_v >= 0 do
+                            if iv_start_ok == 1 & iv_next_v >= 0 do
                                 # Scan body_b for single store, iv step, and purity
                                 var body_pure = 1
                                 var iv_step_ok = 0
@@ -464,11 +745,12 @@ func mir_opt_vec_store_loops(blocks: i64) -> i64:
                                     var c_ok = 0
                                     var c_base = mir_opnd_none()
                                     var c_off = mir_opnd_none()
+                                    var c_delta: i64 = 0
                                     var st_val = mir_opnd_none()
                                     if store_is_arr == 0 do
                                         st_val = mir_instr_src1(st_ins)
-                                        let (okc, bc, oc) = mir_vs_match_raw_addr(body_instrs, store_pos, mir_instr_src2(st_ins), iv_v, cond_b, body_b)
-                                        c_ok = okc; c_base = bc; c_off = oc
+                                        let (okc, bc, oc, dc) = mir_vs_match_raw_addr(body_instrs, store_pos, mir_instr_src2(st_ins), iv_v, cond_b, body_b)
+                                        c_ok = okc; c_base = bc; c_off = oc; c_delta = dc
                                     else
                                         let arr_c = mir_vs_trace_copy(body_instrs, store_pos, mir_instr_src1(st_ins))
                                         if mir_vs_is_invariant(cond_b, body_b, arr_c) do
@@ -489,8 +771,8 @@ func mir_opt_vec_store_loops(blocks: i64) -> i64:
                                                 p = p - 1
                                             end
                                             if got0 == 1 & got1 == 1 do
-                                                let (okc, oc) = mir_vs_match_iv_index(body_instrs, store_pos, idx_c, iv_v, cond_b, body_b)
-                                                if okc == 1 do c_ok = 1; c_base = arr_c; c_off = oc end
+                                                let (okc, oc, dc) = mir_vs_match_iv_index(body_instrs, store_pos, idx_c, iv_v, cond_b, body_b)
+                                                if okc == 1 do c_ok = 1; c_base = arr_c; c_off = oc; c_delta = dc end
                                             end
                                         end
                                     end
@@ -509,122 +791,125 @@ func mir_opt_vec_store_loops(blocks: i64) -> i64:
                                                     var a_ia = 0
                                                     var a_base = mir_opnd_none()
                                                     var a_off = mir_opnd_none()
+                                                    var a_delta: i64 = 0
                                                     var b_ia = 0
                                                     var b_base = mir_opnd_none()
                                                     var b_off = mir_opnd_none()
+                                                    var b_delta: i64 = 0
                                                     var s_op = mir_opnd_none()
 
                                                     # 1. Add: DAXPY (c + s*b), FMA3 (a + s*b), ElemAdd (a + b), ScalarAdd (a + s)
                                                     if rop == MirOp.Add do
-                                                        let (okl1, ia1, ba1, oa1) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
-                                                        let (okm2, im2, bm2, om2, sm2) = mir_vs_match_scalar_mul_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
+                                                        let (okl1, ia1, ba1, oa1, da1) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
+                                                        let (okm2, im2, bm2, om2, dm2, sm2) = mir_vs_match_scalar_mul_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
                                                         if okl1 == 1 & okm2 == 1 do
-                                                            b_ia = im2; b_base = bm2; b_off = om2; s_op = sm2
-                                                            if mir_vs_same_access(store_is_arr, c_base, c_off, ia1, ba1, oa1) do
+                                                            b_ia = im2; b_base = bm2; b_off = om2; b_delta = dm2; s_op = sm2
+                                                            if mir_vs_same_access(store_is_arr, c_base, c_off, c_delta, ia1, ba1, oa1, da1) do
                                                                 matched_kind = MIR_INTR_VEC_DAXPY_F64
                                                             else
                                                                 matched_kind = MIR_INTR_VEC_FMA3_F64
-                                                                a_ia = ia1; a_base = ba1; a_off = oa1
+                                                                a_ia = ia1; a_base = ba1; a_off = oa1; a_delta = da1
                                                             end
                                                         end
                                                         if matched_kind == 0 do
-                                                            let (okl2, ia2, ba2, oa2) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
-                                                            let (okm1, im1, bm1, om1, sm1) = mir_vs_match_scalar_mul_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
+                                                            let (okl2, ia2, ba2, oa2, da2) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
+                                                            let (okm1, im1, bm1, om1, dm1, sm1) = mir_vs_match_scalar_mul_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
                                                             if okl2 == 1 & okm1 == 1 do
-                                                                b_ia = im1; b_base = bm1; b_off = om1; s_op = sm1
-                                                                if mir_vs_same_access(store_is_arr, c_base, c_off, ia2, ba2, oa2) do
+                                                                b_ia = im1; b_base = bm1; b_off = om1; b_delta = dm1; s_op = sm1
+                                                                if mir_vs_same_access(store_is_arr, c_base, c_off, c_delta, ia2, ba2, oa2, da2) do
                                                                     matched_kind = MIR_INTR_VEC_DAXPY_F64
                                                                 else
                                                                     matched_kind = MIR_INTR_VEC_FMA3_F64
-                                                                    a_ia = ia2; a_base = ba2; a_off = oa2
+                                                                    a_ia = ia2; a_base = ba2; a_off = oa2; a_delta = da2
                                                                 end
                                                             end
                                                         end
                                                         if matched_kind == 0 do
-                                                            let (oka, iaa, baa, oaa) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
-                                                            let (okb, iab, bab, oab) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
+                                                            let (oka, iaa, baa, oaa, daa) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
+                                                            let (okb, iab, bab, oab, dab) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
                                                             if oka == 1 & okb == 1 do
                                                                 matched_kind = MIR_INTR_VEC_ELEM_ADD_F64
-                                                                a_ia = iaa; a_base = baa; a_off = oaa
-                                                                b_ia = iab; b_base = bab; b_off = oab
+                                                                a_ia = iaa; a_base = baa; a_off = oaa; a_delta = daa
+                                                                b_ia = iab; b_base = bab; b_off = oab; b_delta = dab
                                                             eif oka == 1 & mir_vs_is_invariant(cond_b, body_b, rs2) do
                                                                 matched_kind = MIR_INTR_VEC_SCALAR_ADD_F64
-                                                                b_ia = iaa; b_base = baa; b_off = oaa; s_op = rs2
+                                                                b_ia = iaa; b_base = baa; b_off = oaa; b_delta = daa; s_op = rs2
                                                             eif okb == 1 & mir_vs_is_invariant(cond_b, body_b, rs1) do
                                                                 matched_kind = MIR_INTR_VEC_SCALAR_ADD_F64
-                                                                b_ia = iab; b_base = bab; b_off = oab; s_op = rs1
+                                                                b_ia = iab; b_base = bab; b_off = oab; b_delta = dab; s_op = rs1
                                                             end
                                                         end
                                                     # 2. Sub: DAXPY_SUB (c - s*b), ElemSub (a - b)
                                                     eif rop == MirOp.Sub do
-                                                        let (okl1, ia1, ba1, oa1) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
-                                                        let (okm2, im2, bm2, om2, sm2) = mir_vs_match_scalar_mul_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
-                                                        if okl1 == 1 & okm2 == 1 & mir_vs_same_access(store_is_arr, c_base, c_off, ia1, ba1, oa1) do
+                                                        let (okl1, ia1, ba1, oa1, da1) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
+                                                        let (okm2, im2, bm2, om2, dm2, sm2) = mir_vs_match_scalar_mul_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
+                                                        if okl1 == 1 & okm2 == 1 & mir_vs_same_access(store_is_arr, c_base, c_off, c_delta, ia1, ba1, oa1, da1) do
                                                             matched_kind = MIR_INTR_VEC_DAXPY_SUB_F64
-                                                            b_ia = im2; b_base = bm2; b_off = om2; s_op = sm2
+                                                            b_ia = im2; b_base = bm2; b_off = om2; b_delta = dm2; s_op = sm2
                                                         end
                                                         if matched_kind == 0 do
-                                                            let (okb, iab, bab, oab) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
+                                                            let (okb, iab, bab, oab, dab) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
                                                             if okl1 == 1 & okb == 1 do
                                                                 matched_kind = MIR_INTR_VEC_ELEM_SUB_F64
-                                                                a_ia = ia1; a_base = ba1; a_off = oa1
-                                                                b_ia = iab; b_base = bab; b_off = oab
+                                                                a_ia = ia1; a_base = ba1; a_off = oa1; a_delta = da1
+                                                                b_ia = iab; b_base = bab; b_off = oab; b_delta = dab
                                                             end
                                                         end
                                                     # 3. Mul: ElemMul (a * b) or Scale (s * b)
                                                     eif rop == MirOp.Mul do
-                                                        let (oka, iaa, baa, oaa) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
-                                                        let (okb, iab, bab, oab) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
+                                                        let (oka, iaa, baa, oaa, daa) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
+                                                        let (okb, iab, bab, oab, dab) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
                                                         if oka == 1 & okb == 1 do
                                                             matched_kind = MIR_INTR_VEC_ELEM_MUL_F64
-                                                            a_ia = iaa; a_base = baa; a_off = oaa
-                                                            b_ia = iab; b_base = bab; b_off = oab
+                                                            a_ia = iaa; a_base = baa; a_off = oaa; a_delta = daa
+                                                            b_ia = iab; b_base = bab; b_off = oab; b_delta = dab
                                                         eif oka == 1 & mir_vs_is_invariant(cond_b, body_b, rs2) do
                                                             matched_kind = MIR_INTR_VEC_SCALE_F64
-                                                            b_ia = iaa; b_base = baa; b_off = oaa; s_op = rs2
+                                                            b_ia = iaa; b_base = baa; b_off = oaa; b_delta = daa; s_op = rs2
                                                         eif okb == 1 & mir_vs_is_invariant(cond_b, body_b, rs1) do
                                                             matched_kind = MIR_INTR_VEC_SCALE_F64
-                                                            b_ia = iab; b_base = bab; b_off = oab; s_op = rs1
+                                                            b_ia = iab; b_base = bab; b_off = oab; b_delta = dab; s_op = rs1
                                                         end
                                                     # 4. Div: ElemDiv (a / b)
                                                     eif rop == MirOp.Div do
-                                                        let (oka, iaa, baa, oaa) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
-                                                        let (okb, iab, bab, oab) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
+                                                        let (oka, iaa, baa, oaa, daa) = mir_vs_match_f64_load(body_instrs, rpos, rs1, iv_v, cond_b, body_b)
+                                                        let (okb, iab, bab, oab, dab) = mir_vs_match_f64_load(body_instrs, rpos, rs2, iv_v, cond_b, body_b)
                                                         if oka == 1 & okb == 1 do
                                                             matched_kind = MIR_INTR_VEC_ELEM_DIV_F64
-                                                            a_ia = iaa; a_base = baa; a_off = oaa
-                                                            b_ia = iab; b_base = bab; b_off = oab
+                                                            a_ia = iaa; a_base = baa; a_off = oaa; a_delta = daa
+                                                            b_ia = iab; b_base = bab; b_off = oab; b_delta = dab
                                                         end
                                                     end
 
                                                     if matched_kind != 0 do
                                                         var new_cond = avec_new_rt()
-                                                        let (nc1, c_ptr) = mir_vs_emit_start_ptr(blocks, new_cond, store_is_arr, c_base, c_off)
+                                                        let (nc0, trip_op) = mir_vs_emit_trip_count(blocks, new_cond, limit_op, iv_start_op)
+                                                        let (nc1, c_ptr) = mir_vs_emit_start_ptr(blocks, nc0, store_is_arr, c_base, c_off, iv_start_op, c_delta)
                                                         new_cond = nc1
                                                         if matched_kind == MIR_INTR_VEC_DAXPY_F64 ||
                                                            matched_kind == MIR_INTR_VEC_DAXPY_SUB_F64 ||
                                                            matched_kind == MIR_INTR_VEC_SCALE_F64 ||
                                                            matched_kind == MIR_INTR_VEC_SCALAR_ADD_F64 do
-                                                            let (nc2, b_ptr) = mir_vs_emit_start_ptr(blocks, new_cond, b_ia, b_base, b_off)
+                                                            let (nc2, b_ptr) = mir_vs_emit_start_ptr(blocks, new_cond, b_ia, b_base, b_off, iv_start_op, b_delta)
                                                             new_cond = nc2
                                                             new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(0), b_ptr))
                                                             new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(1), s_op))
-                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(2), limit_op))
+                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(2), trip_op))
                                                         eif matched_kind == MIR_INTR_VEC_FMA3_F64 do
-                                                            let (nc2, a_ptr) = mir_vs_emit_start_ptr(blocks, new_cond, a_ia, a_base, a_off)
-                                                            let (nc3, b_ptr) = mir_vs_emit_start_ptr(blocks, nc2, b_ia, b_base, b_off)
+                                                            let (nc2, a_ptr) = mir_vs_emit_start_ptr(blocks, new_cond, a_ia, a_base, a_off, iv_start_op, a_delta)
+                                                            let (nc3, b_ptr) = mir_vs_emit_start_ptr(blocks, nc2, b_ia, b_base, b_off, iv_start_op, b_delta)
                                                             new_cond = nc3
                                                             new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(0), a_ptr))
                                                             new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(1), b_ptr))
                                                             new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(2), s_op))
-                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(3), limit_op))
+                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(3), trip_op))
                                                         else
-                                                            let (nc2, a_ptr) = mir_vs_emit_start_ptr(blocks, new_cond, a_ia, a_base, a_off)
-                                                            let (nc3, b_ptr) = mir_vs_emit_start_ptr(blocks, nc2, b_ia, b_base, b_off)
+                                                            let (nc2, a_ptr) = mir_vs_emit_start_ptr(blocks, new_cond, a_ia, a_base, a_off, iv_start_op, a_delta)
+                                                            let (nc3, b_ptr) = mir_vs_emit_start_ptr(blocks, nc2, b_ia, b_base, b_off, iv_start_op, b_delta)
                                                             new_cond = nc3
                                                             new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(0), a_ptr))
                                                             new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(1), b_ptr))
-                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(2), limit_op))
+                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(2), trip_op))
                                                         end
                                                         let vec_ins = mir_instr_new(MirOp.Intrinsic, mir_opnd_none(), c_ptr, mir_opnd_imm(matched_kind))
                                                         new_cond = vec_push_rt(new_cond, vec_ins)
@@ -633,6 +918,52 @@ func mir_opt_vec_store_loops(blocks: i64) -> i64:
                                                         vec_set_rt(blocks, ci_b, mir_block_replace_head(cond_b, new_cond))
                                                         vec_set_rt(blocks, body_idx, mir_block_replace_head(body_b, avec_new_rt()))
                                                         mir_opt_note_change()
+                                                    else
+                                                        # 5. Generalized multi-load pure f64 expression tree (VIRC-ISS-0173)
+                                                        let eb = mir_vs_expr_builder_new()
+                                                        mir_vs_expr_compile(eb, body_instrs, store_pos, rv, iv_v, cond_b, body_b, 0)
+                                                        if eb.ok == 1 & eb.n_loads >= 1 & eb.n_loads <= 4 & eb.n_scalars <= 2 &
+                                                           eb.n_ops >= 3 & eb.n_ops <= 15 &
+                                                           mir_vs_rpn_validate_stack(eb.rpn_bits, eb.n_ops) do
+                                                            var new_cond = avec_new_rt()
+                                                            let (nc0, trip_op) = mir_vs_emit_trip_count(blocks, new_cond, limit_op, iv_start_op)
+                                                            let (nc1, c_ptr) = mir_vs_emit_start_ptr(blocks, nc0, store_is_arr, c_base, c_off, iv_start_op, c_delta)
+                                                            new_cond = nc1
+                                                            var ptrs = avec_new_rt()
+                                                            var li = 0
+                                                            when li < eb.n_loads loop
+                                                                let (nc_l, lp) = mir_vs_emit_start_ptr(
+                                                                    blocks, new_cond,
+                                                                    vec_get_rt(eb.load_is_arr, li),
+                                                                    vec_get_rt(eb.load_base, li) as MirOperand,
+                                                                    vec_get_rt(eb.load_off, li) as MirOperand,
+                                                                    iv_start_op,
+                                                                    vec_get_rt(eb.load_delta, li)
+                                                                )
+                                                                new_cond = nc_l
+                                                                ptrs = vec_push_rt(ptrs, lp as i64)
+                                                                li = li + 1
+                                                            end
+                                                            li = 0
+                                                            when li < eb.n_loads loop
+                                                                new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(li), vec_get_rt(ptrs, li) as MirOperand))
+                                                                li = li + 1
+                                                            end
+                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(eb.n_loads), trip_op))
+                                                            var si = 0
+                                                            when si < eb.n_scalars loop
+                                                                new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(eb.n_loads + 1 + si), vec_get_rt(eb.scalars, si) as MirOperand))
+                                                                si = si + 1
+                                                            end
+                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.SetArg, mir_opnd_none(), mir_opnd_imm(7), mir_opnd_imm(eb.rpn_bits)))
+                                                            let vec_ins = mir_instr_new(MirOp.Intrinsic, mir_opnd_none(), c_ptr, mir_opnd_imm(MIR_INTR_VEC_EXPR_F64))
+                                                            new_cond = vec_push_rt(new_cond, vec_ins)
+                                                            new_cond = vec_push_rt(new_cond, mir_instr_new(MirOp.Jump, mir_opnd_none(), mir_opnd_imm(end_id), mir_opnd_none()))
+                                                            mir_block_replace_phis(cond_b, avec_new_rt())
+                                                            vec_set_rt(blocks, ci_b, mir_block_replace_head(cond_b, new_cond))
+                                                            vec_set_rt(blocks, body_idx, mir_block_replace_head(body_b, avec_new_rt()))
+                                                            mir_opt_note_change()
+                                                        end
                                                     end
                                                 end
                                             end

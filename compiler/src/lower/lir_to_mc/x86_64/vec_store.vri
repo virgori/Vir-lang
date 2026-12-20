@@ -304,4 +304,357 @@ func emit_x86_vec_store_mc(insts_slot: i64, kind: int, s1: &LirOperand, assigned
     mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(lbl_done), op_n0, op_n0, op_n1, 0) as i64)
 end.
 
-export emit_x86_vec_store_mc
+func x86_expr_ptr_reg(slot: int) -> int:
+    if slot == 0 do out 8 end   # r8
+    if slot == 1 do out 9 end   # r9
+    if slot == 2 do out 0 end   # rax
+    out 2                       # rdx
+end.
+
+func x86_expr_resolve_arg_to_reg(insts_slot: i64, arg_idx: int, abi: int, recent_setargs: i64, assigned_phys: i64, scratch: int) -> int:
+    let max_reg = 6
+    var eff_max = max_reg
+    if abi == TargetABI.Windows_AMD64 do eff_max = 4 end
+    if arg_idx < eff_max do
+        if abi == TargetABI.Windows_AMD64 do
+            if arg_idx == 0 do out 1 end
+            if arg_idx == 1 do out 2 end
+            if arg_idx == 2 do out 8 end
+            out 9
+        else
+            if arg_idx == 0 do out 7 end
+            if arg_idx == 1 do out 6 end
+            if arg_idx == 2 do out 2 end
+            if arg_idx == 3 do out 1 end
+            if arg_idx == 4 do out 8 end
+            out 9
+        end
+    end
+    let op_arg = vec_get_rt(recent_setargs, arg_idx) as LirOperand
+    out lir_to_mc_x86_resolve_opnd(insts_slot, op_arg, assigned_phys, scratch) as int
+end.
+
+# mode: 2 = AVX2 4-lane (ymm), 1 = SSE2 2-lane (xmm), 0 = scalar 1-lane (xmm)
+# Broadcast scalars live in xmm4/ymm4 (slot 0) and xmm5/ymm5 (slot 1).
+# Eval stack uses xmm0..xmm3 / ymm0..ymm3 (max depth 4).
+func x86_emit_vec_expr_eval(insts_slot: i64, rpn_bits: i64, n_ops: int, mode: int):
+    let op_n0 = mc_opnd_none()
+    let op_n1 = mc_opnd_none()
+    var s_reg0 = 0
+    var s_reg1 = 0
+    var s_reg2 = 0
+    var s_reg3 = 0
+    var s_sc0 = 0
+    var s_sc1 = 0
+    var s_sc2 = 0
+    var s_sc3 = 0
+    var used_mask = 0
+    var sp = 0
+    var i = 0
+    when i < n_ops loop
+        let nib = ((rpn_bits shr (i * 4)) and 15) as int
+        if nib >= 1 & nib <= 4 do
+            var slot = 0
+            if (used_mask and 1) == 0 do slot = 0
+            eif (used_mask and 2) == 0 do slot = 1
+            eif (used_mask and 4) == 0 do slot = 2
+            else slot = 3 end
+            used_mask = used_mask bit_or (1 shl slot)
+            let ptr_r = x86_expr_ptr_reg(nib - 1)
+            if mode == 2 do
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_VMOVUPD_LOAD, mc_opnd_reg(slot), mc_opnd_mem(ptr_r, 0), op_n0, op_n1, 0) as i64)
+            eif mode == 1 do
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOVDQU_LOAD, mc_opnd_reg(slot), mc_opnd_mem(ptr_r, 0), op_n0, op_n1, 0) as i64)
+            else
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_LOAD, mc_opnd_reg(11), mc_opnd_mem(ptr_r, 0), op_n0, op_n1, 0) as i64)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOVQ_XMM_GPR, mc_opnd_reg(slot), mc_opnd_reg(11), op_n0, op_n1, 0) as i64)
+            end
+            if sp == 0 do s_reg0 = slot; s_sc0 = 0
+            eif sp == 1 do s_reg1 = slot; s_sc1 = 0
+            eif sp == 2 do s_reg2 = slot; s_sc2 = 0
+            else s_reg3 = slot; s_sc3 = 0 end
+            sp = sp + 1
+        eif nib == 5 || nib == 6 do
+            let sc_reg = 4 + (nib - 5)
+            if sp == 0 do s_reg0 = sc_reg; s_sc0 = 1
+            eif sp == 1 do s_reg1 = sc_reg; s_sc1 = 1
+            eif sp == 2 do s_reg2 = sc_reg; s_sc2 = 1
+            else s_reg3 = sc_reg; s_sc3 = 1 end
+            sp = sp + 1
+        eif nib >= 8 & nib <= 10 do
+            sp = sp - 1
+            var r_reg = 0
+            var r_sc = 0
+            if sp == 0 do r_reg = s_reg0; r_sc = s_sc0
+            eif sp == 1 do r_reg = s_reg1; r_sc = s_sc1
+            eif sp == 2 do r_reg = s_reg2; r_sc = s_sc2
+            else r_reg = s_reg3; r_sc = s_sc3 end
+            sp = sp - 1
+            var l_reg = 0
+            var l_sc = 0
+            if sp == 0 do l_reg = s_reg0; l_sc = s_sc0
+            eif sp == 1 do l_reg = s_reg1; l_sc = s_sc1
+            eif sp == 2 do l_reg = s_reg2; l_sc = s_sc2
+            else l_reg = s_reg3; l_sc = s_sc3 end
+
+            var dst_reg = l_reg
+            if mode == 2 do
+                # 3-address AVX2 (ymm): never clobbers scalar broadcasts ymm4/ymm5
+                if l_sc == 0 do
+                    if r_sc == 0 do used_mask = used_mask and (15 - (1 shl r_reg)) end
+                    dst_reg = l_reg
+                eif r_sc == 0 do
+                    dst_reg = r_reg
+                else
+                    var dslot = 0
+                    if (used_mask and 1) == 0 do dslot = 0
+                    eif (used_mask and 2) == 0 do dslot = 1
+                    eif (used_mask and 4) == 0 do dslot = 2
+                    else dslot = 3 end
+                    used_mask = used_mask bit_or (1 shl dslot)
+                    dst_reg = dslot
+                end
+                if nib == 8 do
+                    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_VADDPD_YMM, mc_opnd_reg(dst_reg), mc_opnd_reg(l_reg), mc_opnd_reg(r_reg), op_n1, 0) as i64)
+                eif nib == 9 do
+                    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_VSUBPD_YMM, mc_opnd_reg(dst_reg), mc_opnd_reg(l_reg), mc_opnd_reg(r_reg), op_n1, 0) as i64)
+                else
+                    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_VMULPD_YMM, mc_opnd_reg(dst_reg), mc_opnd_reg(l_reg), mc_opnd_reg(r_reg), op_n1, 0) as i64)
+                end
+            else
+                # 2-address SSE2 / scalar: dst = dst op src (must not overwrite xmm4/xmm5)
+                if l_sc == 1 & r_sc == 0 & (nib == 8 || nib == 10) do
+                    let tmp_r = l_reg
+                    l_reg = r_reg
+                    r_reg = tmp_r
+                    l_sc = 0
+                    r_sc = 1
+                end
+                if l_sc == 0 do
+                    if r_sc == 0 do used_mask = used_mask and (15 - (1 shl r_reg)) end
+                    dst_reg = l_reg
+                else
+                    var dslot = 0
+                    if (used_mask and 1) == 0 do dslot = 0
+                    eif (used_mask and 2) == 0 do dslot = 1
+                    eif (used_mask and 4) == 0 do dslot = 2
+                    else dslot = 3 end
+                    used_mask = used_mask bit_or (1 shl dslot)
+                    dst_reg = dslot
+                    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOVQ_GPR_XMM, mc_opnd_reg(11), mc_opnd_reg(l_reg), op_n0, op_n1, 0) as i64)
+                    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOVQ_XMM_GPR, mc_opnd_reg(dst_reg), mc_opnd_reg(11), op_n0, op_n1, 0) as i64)
+                    if mode == 1 do
+                        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_PUNPCKLQDQ, mc_opnd_reg(dst_reg), mc_opnd_reg(dst_reg), op_n0, op_n1, 0) as i64)
+                    end
+                    if r_sc == 0 do used_mask = used_mask and (15 - (1 shl r_reg)) end
+                end
+                if mode == 1 do
+                    if nib == 8 do
+                        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_ADDPD_XX, mc_opnd_reg(dst_reg), mc_opnd_reg(r_reg), op_n0, op_n1, 0) as i64)
+                    eif nib == 9 do
+                        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SUBPD_XX, mc_opnd_reg(dst_reg), mc_opnd_reg(r_reg), op_n0, op_n1, 0) as i64)
+                    else
+                        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MULPD_XX, mc_opnd_reg(dst_reg), mc_opnd_reg(r_reg), op_n0, op_n1, 0) as i64)
+                    end
+                else
+                    if nib == 8 do
+                        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_ADDSD_XX, mc_opnd_reg(dst_reg), mc_opnd_reg(r_reg), op_n0, op_n1, 0) as i64)
+                    eif nib == 9 do
+                        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SUBSD_XX, mc_opnd_reg(dst_reg), mc_opnd_reg(r_reg), op_n0, op_n1, 0) as i64)
+                    else
+                        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MULSD_XX, mc_opnd_reg(dst_reg), mc_opnd_reg(r_reg), op_n0, op_n1, 0) as i64)
+                    end
+                end
+            end
+
+            if sp == 0 do s_reg0 = dst_reg; s_sc0 = 0
+            eif sp == 1 do s_reg1 = dst_reg; s_sc1 = 0
+            eif sp == 2 do s_reg2 = dst_reg; s_sc2 = 0
+            else s_reg3 = dst_reg; s_sc3 = 0 end
+            sp = sp + 1
+        end
+        i = i + 1
+    end
+    let res_reg = s_reg0
+    if mode == 2 do
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_VMOVUPD_STORE, mc_opnd_mem(10, 0), mc_opnd_reg(res_reg), op_n0, op_n1, 0) as i64)
+    eif mode == 1 do
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOVDQU_STORE, mc_opnd_mem(10, 0), mc_opnd_reg(res_reg), op_n0, op_n1, 0) as i64)
+    else
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOVQ_GPR_XMM, mc_opnd_reg(11), mc_opnd_reg(res_reg), op_n0, op_n1, 0) as i64)
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_STORE, mc_opnd_mem(10, 0), mc_opnd_reg(11), op_n0, op_n1, 0) as i64)
+    end
+end.
+
+func emit_x86_vec_expr_mc(insts_slot: i64, s1: &LirOperand, assigned_phys: i64, recent_setargs: i64, abi: int):
+    let op_n0 = mc_opnd_none()
+    let op_n1 = mc_opnd_none()
+    let op7 = vec_get_rt(recent_setargs, 7) as LirOperand
+    let rpn_bits = lir_opnd_imm_val(op7)
+
+    var n_ops = 0
+    var n_loads = 0
+    var n_scalars = 0
+    when n_ops < 15 loop
+        let nib = ((rpn_bits shr (n_ops * 4)) and 15) as int
+        if nib == 0 do break end
+        if nib >= 1 & nib <= 4 & nib > n_loads do n_loads = nib end
+        if nib >= 5 & nib <= 6 & (nib - 4) > n_scalars do n_scalars = nib - 4 end
+        n_ops = n_ops + 1
+    end
+
+    # 1. Broadcast invariant scalars s0 -> xmm4/ymm4, s1 -> xmm5/ymm5 BEFORE shuffling GP arg regs
+    var si = 0
+    when si < n_scalars loop
+        let sr = x86_expr_resolve_arg_to_reg(insts_slot, n_loads + 1 + si, abi, recent_setargs, assigned_phys, 11)
+        let xr = 4 + si
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOVQ_XMM_GPR, mc_opnd_reg(xr), mc_opnd_reg(sr), op_n0, op_n1, 0) as i64)
+        if target_has_avx2() == 1 do
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_VBROADCASTSD_YMM, mc_opnd_reg(xr), mc_opnd_reg(xr), op_n0, op_n1, 0) as i64)
+        eif target_has_sse2() == 1 do
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_PUNPCKLQDQ, mc_opnd_reg(xr), mc_opnd_reg(xr), op_n0, op_n1, 0) as i64)
+        end
+        si = si + 1
+    end
+
+    # 2. Resolve c_ptr -> r10 (10)
+    let r_c = lir_to_mc_x86_resolve_opnd(insts_slot, s1, assigned_phys, 10)
+    if r_c != 10 do
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(10), mc_opnd_reg(r_c as int), op_n0, op_n1, 0) as i64)
+    end
+
+    # 3. Cycle-free shuffle of p0..p{n_loads-1}, n -> r8(8), r9(9), rax(0), rdx(2), rcx(1)
+    if abi == TargetABI.Windows_AMD64 do
+        if n_loads == 4 do
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(0), mc_opnd_reg(8), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(8), mc_opnd_reg(1), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(11), mc_opnd_reg(9), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(9), mc_opnd_reg(2), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(2), mc_opnd_reg(11), op_n0, op_n1, 0) as i64)
+            let nr = x86_expr_resolve_arg_to_reg(insts_slot, 4, abi, recent_setargs, assigned_phys, 11)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(1), mc_opnd_reg(nr), op_n0, op_n1, 0) as i64)
+        eif n_loads == 3 do
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(0), mc_opnd_reg(8), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(8), mc_opnd_reg(1), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(1), mc_opnd_reg(9), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(9), mc_opnd_reg(2), op_n0, op_n1, 0) as i64)
+        eif n_loads == 2 do
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(11), mc_opnd_reg(8), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(8), mc_opnd_reg(1), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(9), mc_opnd_reg(2), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(1), mc_opnd_reg(11), op_n0, op_n1, 0) as i64)
+        else
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(8), mc_opnd_reg(1), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(1), mc_opnd_reg(2), op_n0, op_n1, 0) as i64)
+        end
+    else
+        # SysV AMD64: rdi(7)=arg0, rsi(6)=arg1, rdx(2)=arg2, rcx(1)=arg3, r8(8)=arg4
+        if n_loads == 4 do
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(0), mc_opnd_reg(2), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(2), mc_opnd_reg(1), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(1), mc_opnd_reg(8), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(8), mc_opnd_reg(7), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(9), mc_opnd_reg(6), op_n0, op_n1, 0) as i64)
+        eif n_loads == 3 do
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(0), mc_opnd_reg(2), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(8), mc_opnd_reg(7), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(9), mc_opnd_reg(6), op_n0, op_n1, 0) as i64)
+        eif n_loads == 2 do
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(1), mc_opnd_reg(2), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(8), mc_opnd_reg(7), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(9), mc_opnd_reg(6), op_n0, op_n1, 0) as i64)
+        else
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(8), mc_opnd_reg(7), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(1), mc_opnd_reg(6), op_n0, op_n1, 0) as i64)
+        end
+    end
+
+    let lbl_vec4 = x86_mc_new_aux_label()
+    let lbl_avx_end = x86_mc_new_aux_label()
+    let lbl_vec2 = x86_mc_new_aux_label()
+    let lbl_scalar_restore = x86_mc_new_aux_label()
+    let lbl_scalar = x86_mc_new_aux_label()
+    let lbl_done = x86_mc_new_aux_label()
+
+    # Early exit if n <= 0
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_CMP_RI, mc_opnd_reg(1), mc_opnd_imm(0), op_n0, op_n1, 0) as i64)
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JLE, mc_opnd_imm(lbl_done), op_n0, op_n0, op_n1, 0) as i64)
+
+    let use_avx2 = target_has_avx2() == 1
+    let use_sse2 = target_has_sse2() == 1
+
+    if use_avx2 || use_sse2 do
+        # Per-stream runtime forward-overlap guard using rcx = n*8 temporarily
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SHL_IMM, mc_opnd_reg(1), mc_opnd_imm(3), op_n0, op_n1, 0) as i64)
+        var li = 0
+        when li < n_loads loop
+            let pr = x86_expr_ptr_reg(li)
+            let lbl_ok = x86_mc_new_aux_label()
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(11), mc_opnd_reg(10), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SUB_RR, mc_opnd_reg(11), mc_opnd_reg(pr), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_CMP_RI, mc_opnd_reg(11), mc_opnd_imm(0), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JE, mc_opnd_imm(lbl_ok), op_n0, op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_CMP_RR, mc_opnd_reg(1), mc_opnd_reg(11), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JA, mc_opnd_imm(lbl_scalar_restore), op_n0, op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(lbl_ok), op_n0, op_n0, op_n1, 0) as i64)
+            li = li + 1
+        end
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SHR_IMM, mc_opnd_reg(1), mc_opnd_imm(3), op_n0, op_n1, 0) as i64)
+
+        if use_avx2 do
+            # 4-lane AVX2 loop (ymm)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(lbl_vec4), op_n0, op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_CMP_RI, mc_opnd_reg(1), mc_opnd_imm(4), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JL, mc_opnd_imm(lbl_avx_end), op_n0, op_n0, op_n1, 0) as i64)
+            x86_emit_vec_expr_eval(insts_slot, rpn_bits, n_ops, 2)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_ADD_RI, mc_opnd_reg(10), mc_opnd_imm(32), op_n0, op_n1, 0) as i64)
+            li = 0
+            when li < n_loads loop
+                let pr = x86_expr_ptr_reg(li)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_ADD_RI, mc_opnd_reg(pr), mc_opnd_imm(32), op_n0, op_n1, 0) as i64)
+                li = li + 1
+            end
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SUB_RI, mc_opnd_reg(1), mc_opnd_imm(4), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JMP, mc_opnd_imm(lbl_vec4), op_n0, op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(lbl_avx_end), op_n0, op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_VZEROUPPER, op_n0, op_n0, op_n0, op_n1, 0) as i64)
+        eif use_sse2 do
+            # 2-lane SSE2 loop (xmm)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(lbl_vec2), op_n0, op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_CMP_RI, mc_opnd_reg(1), mc_opnd_imm(2), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JL, mc_opnd_imm(lbl_scalar), op_n0, op_n0, op_n1, 0) as i64)
+            x86_emit_vec_expr_eval(insts_slot, rpn_bits, n_ops, 1)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_ADD_RI, mc_opnd_reg(10), mc_opnd_imm(16), op_n0, op_n1, 0) as i64)
+            li = 0
+            when li < n_loads loop
+                let pr = x86_expr_ptr_reg(li)
+                mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_ADD_RI, mc_opnd_reg(pr), mc_opnd_imm(16), op_n0, op_n1, 0) as i64)
+                li = li + 1
+            end
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SUB_RI, mc_opnd_reg(1), mc_opnd_imm(2), op_n0, op_n1, 0) as i64)
+            mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JMP, mc_opnd_imm(lbl_vec2), op_n0, op_n0, op_n1, 0) as i64)
+        end
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JMP, mc_opnd_imm(lbl_scalar), op_n0, op_n0, op_n1, 0) as i64)
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(lbl_scalar_restore), op_n0, op_n0, op_n1, 0) as i64)
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SHR_IMM, mc_opnd_reg(1), mc_opnd_imm(3), op_n0, op_n1, 0) as i64)
+    end
+
+    # Scalar epilogue / overlap fallback / --no-simd loop (1 f64 / iter)
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(lbl_scalar), op_n0, op_n0, op_n1, 0) as i64)
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_CMP_RI, mc_opnd_reg(1), mc_opnd_imm(0), op_n0, op_n1, 0) as i64)
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JLE, mc_opnd_imm(lbl_done), op_n0, op_n0, op_n1, 0) as i64)
+    x86_emit_vec_expr_eval(insts_slot, rpn_bits, n_ops, 0)
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_ADD_RI, mc_opnd_reg(10), mc_opnd_imm(8), op_n0, op_n1, 0) as i64)
+    var sl = 0
+    when sl < n_loads loop
+        let pr = x86_expr_ptr_reg(sl)
+        mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_ADD_RI, mc_opnd_reg(pr), mc_opnd_imm(8), op_n0, op_n1, 0) as i64)
+        sl = sl + 1
+    end
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_SUB_RI, mc_opnd_reg(1), mc_opnd_imm(1), op_n0, op_n1, 0) as i64)
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.X86_64_JMP, mc_opnd_imm(lbl_scalar), op_n0, op_n0, op_n1, 0) as i64)
+
+    mc_emit_inst(insts_slot, mc_inst_new(MCOpcode.LABEL_DEF, mc_opnd_imm(lbl_done), op_n0, op_n0, op_n1, 0) as i64)
+end.
+
+export emit_x86_vec_store_mc, emit_x86_vec_expr_mc
