@@ -25,9 +25,14 @@ trap cleanup EXIT
 
 EXPECTED=$(printf 'true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue')
 
+LINK_FLAGS="-Wl,-e,_start"
+if [ "$(uname -s)" = "Linux" ]; then
+    LINK_FLAGS="-nostartfiles -Wl,-e,_start"
+fi
+
 for level in 0 1 2 3; do
     "$VIRC" "-O$level" -q -S tests/stdlib_contract/test_security_tls_backend_harness.vri -o "$WORK/harness_O$level.s"
-    clang -Wl,-e,_start -o "$WORK/harness_O$level" "$WORK/harness_O$level.s" tests/stdlib_contract/mock_tls_backend.c
+    clang $LINK_FLAGS -o "$WORK/harness_O$level" "$WORK/harness_O$level.s" tests/stdlib_contract/mock_tls_backend.c
     actual=$("$WORK/harness_O$level")
     if [ "$actual" != "$EXPECTED" ]; then
         echo "FAIL: TLS mock backend harness mismatch at -O$level" >&2

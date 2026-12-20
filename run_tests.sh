@@ -13,6 +13,34 @@ cd "$(dirname "$0")"
 VIRC="${VIRC:-./bin/virc}"
 BOOTSTRAP_VIRC="${BOOTSTRAP_VIRC:-$VIRC}"
 export VIRC_UI=classic
+detect_host_target() {
+    local os_name arch_name
+    os_name="$(uname -s 2>/dev/null || echo Darwin)"
+    arch_name="$(uname -m 2>/dev/null || echo arm64)"
+    case "$os_name" in
+        Darwin)
+            echo "macos-arm64"
+            ;;
+        Linux)
+            case "$arch_name" in
+                aarch64|arm64) echo "linux-arm64" ;;
+                x86_64|amd64)  echo "linux-x86_64" ;;
+                riscv64)       echo "linux-riscv64" ;;
+                *)             echo "linux-arm64" ;;
+            esac
+            ;;
+        MINGW*|MSYS*|CYGWIN*)
+            case "$arch_name" in
+                aarch64|arm64) echo "windows-arm64" ;;
+                *)             echo "windows-x86_64" ;;
+            esac
+            ;;
+        *)
+            echo "macos-arm64"
+            ;;
+    esac
+}
+HOST_TARGET="${VIR_HOST_TARGET:-$(detect_host_target)}"
 if [ ! -x "$VIRC" ]; then
     echo "Lỗi: Compiler không tồn tại hoặc không executable: $VIRC" >&2
     exit 1
@@ -318,7 +346,7 @@ run_contract_suite_in_group() {
     local label="$2"
     local manifest="$3"
     local fixtures="$4"
-    local target="${5:-macos-arm64}"
+    local target="${5:-$HOST_TARGET}"
     local filter="${6:-}"
     local opt_level="${7:-}"
     local require_metadata="${8:-0}"
@@ -1259,7 +1287,7 @@ run_group_3() {
         GP_FAIL[3]=$((${GP_FAIL[3]} + 1))
         TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
-    run_contract_suite_in_group 3 "stdlib security and fail-closed contracts" "tests/stdlib_contract/manifest.tsv" "tests/stdlib_contract" "macos-arm64" "" "" 1
+    run_contract_suite_in_group 3 "stdlib security and fail-closed contracts" "tests/stdlib_contract/manifest.tsv" "tests/stdlib_contract" "$HOST_TARGET" "" "" 1
     local single_form_out
     local language_boundary_out
     if language_boundary_out=$(bash tests/test_language_library_boundary.sh 2>&1); then
@@ -1536,10 +1564,10 @@ run_group_4() {
     for generic_opt in -O0 -O1 -O2 -O3; do
         run_contract_suite_in_group 4 "VIR-ISS-0001 canonical generic rejection $generic_opt" \
             "tests/language_closure/generics.tsv" "tests/language_closure" \
-            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$generic_opt"
+            "${LANGUAGE_CLOSURE_TARGET:-$HOST_TARGET}" "" "$generic_opt"
         run_contract_suite_in_group 4 "VIR-ISS-0002 type identity $generic_opt" \
             "tests/language_closure/typeIdentity.tsv" "tests/language_closure" \
-            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$generic_opt"
+            "${LANGUAGE_CLOSURE_TARGET:-$HOST_TARGET}" "" "$generic_opt"
     done
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  4: Kiểu dữ liệu (Primitives, Casts, Nil-safety)"
@@ -1652,7 +1680,7 @@ run_group_4() {
         "Full type-system soundness contract" \
         "tests/type_safety_contract/manifest.tsv" \
         "tests/type_safety_contract" \
-        "${TYPE_SAFETY_CONTRACT_TARGET:-macos-arm64}"
+        "${TYPE_SAFETY_CONTRACT_TARGET:-$HOST_TARGET}"
     local pass_cnt=${GP_PASS[4]}
     local fail_cnt=${GP_FAIL[4]}
     local total_cnt=$((pass_cnt + fail_cnt))
@@ -1664,7 +1692,7 @@ run_group_5() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  5: Biến & Hằng số (var, let, const, Scoping)"
     echo "──────────────────────────────────────────────────────────────────────────"
-    run_contract_suite_in_group 5 "Declaration boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "DECLEDGE"
+    run_contract_suite_in_group 5 "Declaration boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "$HOST_TARGET" "DECLEDGE"
     run_test_in_group 5 "tests/bootstrap_codegen/cg_function_type_scope_isolation.vri"
     if [ "$MODE" = "min" ]; then
         run_test_in_group 5 "tests/test_10vars.vri"
@@ -1748,7 +1776,7 @@ run_group_6() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  6: Hàm (Functions, out, Recursion, TCO)"
     echo "──────────────────────────────────────────────────────────────────────────"
-    run_contract_suite_in_group 6 "Parameter group boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "PARAMEDGE"
+    run_contract_suite_in_group 6 "Parameter group boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "$HOST_TARGET" "PARAMEDGE"
     local tco_runner="./bin/tail-call-test"
     local tco_src="tests/opt/tail_call_test.vri"
     if [ ! -x "$tco_runner" ] || [ "$tco_src" -nt "$tco_runner" ]; then
@@ -1844,7 +1872,7 @@ run_group_7() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  7: Entity & Packed Entity (Structs, Fields, Methods)"
     echo "──────────────────────────────────────────────────────────────────────────"
-    run_contract_suite_in_group 7 "Packed layout and reference boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "PACKEDGE"
+    run_contract_suite_in_group 7 "Packed layout and reference boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "$HOST_TARGET" "PACKEDGE"
     if [ "$MODE" = "min" ]; then
         run_test_in_group 7 "tests/vri/test_3vars.vri"
         run_test_in_group 7 "tests/vri/test_6vars.vri"
@@ -1925,7 +1953,7 @@ run_group_8() {
     for selector_opt in -O0 -O1 -O2 -O3; do
         run_contract_suite_in_group 8 "VIR-ISS-0016 contextual selectors $selector_opt" \
             "tests/language_closure/selectors.tsv" "tests/language_closure" \
-            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$selector_opt"
+            "${LANGUAGE_CLOSURE_TARGET:-$HOST_TARGET}" "" "$selector_opt"
     done
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm  8: Enum (Tagged unions, Variants)"
@@ -2047,7 +2075,7 @@ run_group_9() {
             "Control-flow edge cases $edge_opt" \
             "tests/control_precedence/control.tsv" \
             "tests/control_precedence" \
-            "${CONTROL_PRECEDENCE_TARGET:-macos-arm64}" "" "$edge_opt" 1
+            "${CONTROL_PRECEDENCE_TARGET:-$HOST_TARGET}" "" "$edge_opt" 1
     done
     local pass_cnt=${GP_PASS[9]}
     local fail_cnt=${GP_FAIL[9]}
@@ -2331,7 +2359,7 @@ run_group_12() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 12: Nội suy chuỗi & Thao tác chuỗi"
     echo "──────────────────────────────────────────────────────────────────────────"
-    run_contract_suite_in_group 12 "Interpolation lexical boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "INTERPEDGE"
+    run_contract_suite_in_group 12 "Interpolation lexical boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "$HOST_TARGET" "INTERPEDGE"
     run_test_in_group 12 "tests/strict_v2/sql_value_e2e.vri"
     run_test_in_group 12 "tests/strict_v2/sql_parser_e2e.vri"
     run_test_in_group 12 "tests/strict_v2/sql_builder_e2e.vri"
@@ -2439,7 +2467,7 @@ run_group_13() {
     for saga_opt in -O0 -O1 -O2 -O3; do
         run_contract_suite_in_group 13 "VIR-ISS-0003 canonical Saga transfers $saga_opt" \
             "tests/language_closure/saga.tsv" "tests/language_closure" \
-            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$saga_opt"
+            "${LANGUAGE_CLOSURE_TARGET:-$HOST_TARGET}" "" "$saga_opt"
     done
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 13: Xử lý lỗi (throw, try, ensure, revert)"
@@ -2498,7 +2526,7 @@ run_group_14() {
     for default_opt in -O0 -O1 -O2 -O3; do
         run_contract_suite_in_group 14 "VIR-ISS-0015 declaration defaults $default_opt" \
             "tests/language_closure/defaults.tsv" "tests/language_closure" \
-            "${LANGUAGE_CLOSURE_TARGET:-macos-arm64}" "" "$default_opt"
+            "${LANGUAGE_CLOSURE_TARGET:-$HOST_TARGET}" "" "$default_opt"
     done
     if [ "$MODE" = "min" ]; then
         run_test_in_group 14 "tests/strict_v2/param_in_value_isolation_e2e.vri"
@@ -2580,7 +2608,7 @@ run_group_15() {
         GP_FAIL[15]=$((${GP_FAIL[15]} + 1))
         TOTAL_FAIL=$((TOTAL_FAIL + 1))
     fi
-    run_contract_suite_in_group 15 "FFI attribute and signed ABI boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "FFIEDGE"
+    run_contract_suite_in_group 15 "FFI attribute and signed ABI boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "$HOST_TARGET" "FFIEDGE"
     if [ "$MODE" = "min" ]; then
         run_test_in_group 15 "tests/strict_v2/test_ffi_macos.vri"
         run_test_in_group 15 "tests/strict_v2/test_ffi_multi.vri"
@@ -2598,7 +2626,7 @@ run_group_15() {
         "FFI semantic, native ABI, asm no-opt, and Wasm import contracts" \
         "tests/spec_gap_contract/manifest.tsv" \
         "tests/spec_gap_contract" \
-        "macos-arm64" \
+        "$HOST_TARGET" \
         '| FFI $- @0!3 |'
     local pass_cnt=${GP_PASS[15]}
     local fail_cnt=${GP_FAIL[15]}
@@ -2611,7 +2639,7 @@ run_group_16() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 16: Register & Mold (Bit structures, pack)"
     echo "──────────────────────────────────────────────────────────────────────────"
-    run_contract_suite_in_group 16 "Register and mold boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "macos-arm64" "REGEDGE"
+    run_contract_suite_in_group 16 "Register and mold boundary contracts" "tests/boundary_contract/manifest.tsv" "tests/boundary_contract" "$HOST_TARGET" "REGEDGE"
     local narrow_runner="./bin/narrow-cast-test"
     local narrow_src="tests/types/narrow_cast_test.vri"
     if [ ! -x "$narrow_runner" ] || [ "$narrow_src" -nt "$narrow_runner" ]; then
@@ -2991,11 +3019,11 @@ run_group_22() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "  Compile checks do not certify coroutine execution; worker cases use the native pool."
     run_contract_suite_in_group 22 "Async static contracts, multi-executor and native workers" \
-        "tests/async_contract/manifest.tsv" "tests/async_contract" "macos-arm64" \
+        "tests/async_contract/manifest.tsv" "tests/async_contract" "$HOST_TARGET" \
         '| :( ASYNCCHECK | ASYNCNEG | ASYNCEXEC | WORKER :) $- @0!3 |' "-O0" 1
     run_async_semantic_in_group 22 ASYNCNEG
     run_contract_suite_in_group 22 "Executable serial executor and quiet lifecycle contracts (VIRC-ISS-0105)" \
-        "tests/spec_gap_contract/manifest.tsv" "tests/spec_gap_contract" "macos-arm64" \
+        "tests/spec_gap_contract/manifest.tsv" "tests/spec_gap_contract" "$HOST_TARGET" \
         '| ASYNC $- @0!3 |' "-O0" 1
     if VIRC="$VIRC" bash tests/async_contract/testZeroCostAndTargets.sh; then
         GP_PASS[22]=$((GP_PASS[22] + 1))
@@ -3023,7 +3051,7 @@ run_group_23() {
     echo "► Nhóm 23: Port & Worker Channels (send, recv)"
     echo "──────────────────────────────────────────────────────────────────────────"
     run_contract_suite_in_group 23 "Typed port, suspension and integer-queue compatibility contracts" \
-        "tests/async_contract/manifest.tsv" "tests/async_contract" "macos-arm64" \
+        "tests/async_contract/manifest.tsv" "tests/async_contract" "$HOST_TARGET" \
         '| :( PORTCHECK | PORTNEG | PORTCOMPAT | PORTGAP :) $- @0!3 |' "-O0" 1
     run_async_semantic_in_group 23 PORTNEG
     local pass_cnt=${GP_PASS[23]}
@@ -3053,7 +3081,7 @@ run_group_24() {
         "SIMD semantic rejection contracts" \
         "tests/spec_gap_contract/manifest.tsv" \
         "tests/spec_gap_contract" \
-        "macos-arm64" \
+        "$HOST_TARGET" \
         "SIMD"
     local pass_cnt=${GP_PASS[24]}
     local fail_cnt=${GP_FAIL[24]}
@@ -3157,7 +3185,7 @@ run_group_26() {
             "Executable AI tensor and quantization contracts ($ai_opt)" \
             "tests/spec_gap_contract/manifest.tsv" \
             "tests/spec_gap_contract" \
-            "macos-arm64" \
+            "$HOST_TARGET" \
             "AI" \
             "$ai_opt" \
             1
@@ -3189,7 +3217,7 @@ run_group_26() {
             "Q8_0 external-view and kernel contracts ($q80_opt)" \
             "tests/spec_gap_contract/manifest.tsv" \
             "tests/spec_gap_contract" \
-            "macos-arm64" \
+            "$HOST_TARGET" \
             "Q80" \
             "$q80_opt" \
             1
@@ -3256,7 +3284,7 @@ run_group_27() {
     for lifetime_opt in -O0 -O1 -O2 -O3; do
         run_contract_suite_in_group 27 "VIR-ISS-0022 lexical lifetime $lifetime_opt" \
             "tests/language_closure/memory.tsv" "tests/language_closure" \
-            "${MEMORY_CONTRACT_TARGET:-macos-arm64}" "" "$lifetime_opt"
+            "${MEMORY_CONTRACT_TARGET:-$HOST_TARGET}" "" "$lifetime_opt"
     done
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 27: Intrinsics hệ thống (Memory read/write, low-level)"
@@ -3284,7 +3312,7 @@ run_group_27() {
         "Memory ownership contract" \
         "tests/memory_contract/manifest.tsv" \
         "tests/memory_contract" \
-        "${MEMORY_CONTRACT_TARGET:-macos-arm64}"
+        "${MEMORY_CONTRACT_TARGET:-$HOST_TARGET}"
 
     local perf_runner="./bin/perf-scaling-test"
     local perf_src="tests/perf_contract/scaling_test.vri"
@@ -3349,7 +3377,7 @@ run_group_28() {
             "VPS canonical Unicode bytes (-O$unicode_level)" \
             "tests/virgex_unicode/manifest.tsv" \
             "tests/virgex_unicode" \
-            "macos-arm64" "" "-O$unicode_level"
+            "$HOST_TARGET" "" "-O$unicode_level"
     done
     if VIRC="$VIRC" bash tests/virgex_unicode/testExport.sh >/dev/null 2>&1; then
         echo "  [PASS-CONTRACT] pinned Unicode regex export across O0-O3"
@@ -3440,7 +3468,7 @@ run_group_30() {
             "Operator-precedence edge cases $edge_opt" \
             "tests/control_precedence/precedence.tsv" \
             "tests/control_precedence" \
-            "${CONTROL_PRECEDENCE_TARGET:-macos-arm64}" "" "$edge_opt" 1
+            "${CONTROL_PRECEDENCE_TARGET:-$HOST_TARGET}" "" "$edge_opt" 1
     done
     local pass_cnt=${GP_PASS[30]}
     local fail_cnt=${GP_FAIL[30]}
@@ -3453,7 +3481,7 @@ run_group_31() {
     echo "──────────────────────────────────────────────────────────────────────────"
     echo "► Nhóm 31: Thay đổi so với v1.2 (Strict v2.0 Conformance)"
     echo "──────────────────────────────────────────────────────────────────────────"
-    run_contract_suite_in_group 31 "Runner integrity positive control" "tests/boundary_contract/runner_control.tsv" "tests/boundary_contract" "macos-arm64"
+    run_contract_suite_in_group 31 "Runner integrity positive control" "tests/boundary_contract/runner_control.tsv" "tests/boundary_contract" "$HOST_TARGET"
     if VIRC="$VIRC" bash tests/boundary_contract/test_runner_integrity.sh; then
         GP_PASS[31]=$((GP_PASS[31] + 1))
         TOTAL_PASS=$((TOTAL_PASS + 1))
