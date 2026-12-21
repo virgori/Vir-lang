@@ -130,6 +130,13 @@ run_test_in_group() {
             my $v = $1; $v =~ s/\\n/\n/g; chomp $v; print $v;
         }
     ' "$test")
+    if [ "$HOST_TARGET" != "macos-arm64" ]; then
+        local expected_non_macos
+        expected_non_macos=$(sed -n 's/^#[[:space:]]*EXPECT_NON_MACOS:[[:space:]]*//p' "$test" | head -1)
+        if [ -n "$expected_non_macos" ]; then
+            expected="$expected_non_macos"
+        fi
+    fi
 
     local expected_diag
     expected_diag=$(sed -n 's/^#[[:space:]]*EXPECT_DIAGNOSTIC:[[:space:]]*//p' "$test" | head -1)
