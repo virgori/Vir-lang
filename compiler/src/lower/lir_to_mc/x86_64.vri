@@ -18,6 +18,136 @@ include lir_to_mc_x86_64_intrinsics_core
 include lir_to_mc_x86_64_intrinsics_builtin
 include lir_to_mc_x86_64_intrinsics_mem
 
+func x86_mc_peep_is_scratch_dead_after(insts: i64, n: int, start_k: int, tmp: int) -> int:
+    if tmp == 10 || tmp == 11 do out 1 end
+    var k = start_k
+    var steps = 0
+    when k < n & steps < 6 loop
+        let ins = vec_get_rt(insts, k)
+        let opc = mc_inst_opc(ins)
+        if opc == MCOpcode.LABEL_DEF || opc == MCOpcode.X86_64_JMP || opc == MCOpcode.X86_64_CALL ||
+           opc == MCOpcode.X86_64_RET || opc == MCOpcode.X86_64_JMP_R ||
+           (opc >= MCOpcode.X86_64_JE & opc <= MCOpcode.X86_64_JLE) || opc == MCOpcode.X86_64_JA do
+            out 0
+        end
+        if opc == MCOpcode.X86_64_MOV_RI & mc_opnd_reg_val(mc_inst_op0(ins)) == tmp do out 1 end
+        if opc == MCOpcode.X86_64_MOV_RR & mc_opnd_reg_val(mc_inst_op0(ins)) == tmp & mc_opnd_reg_val(mc_inst_op1(ins)) != tmp do out 1 end
+        if opc == MCOpcode.X86_64_MOV_LOAD & mc_opnd_reg_val(mc_inst_op0(ins)) == tmp & mc_opnd_mem_base(mc_inst_op1(ins)) != tmp do out 1 end
+        if opc == MCOpcode.X86_64_MOV_LOAD_SIB8 & mc_opnd_reg_val(mc_inst_op0(ins)) == tmp &
+           mc_opnd_reg_val(mc_inst_op1(ins)) != tmp & mc_opnd_reg_val(mc_inst_op2(ins)) != tmp do out 1 end
+        # Conservative stop if tmp might be read by this instruction
+        let o0 = mc_inst_op0(ins)
+        let o1 = mc_inst_op1(ins)
+        let o2 = mc_inst_op2(ins)
+        if (mc_opnd_kind(o0) == MCOperandKind.Reg & mc_opnd_reg_val(o0) == tmp) ||
+           (mc_opnd_kind(o0) == MCOperandKind.Mem & mc_opnd_mem_base(o0) == tmp) ||
+           (mc_opnd_kind(o1) == MCOperandKind.Reg & mc_opnd_reg_val(o1) == tmp) ||
+           (mc_opnd_kind(o1) == MCOperandKind.Mem & mc_opnd_mem_base(o1) == tmp) ||
+           (mc_opnd_kind(o2) == MCOperandKind.Reg & mc_opnd_reg_val(o2) == tmp) do
+            out 0
+        end
+        k = k + 1
+        steps = steps + 1
+    end
+    out 0
+end.
+
+func x86_mc_peephole_sib8(insts: i64) -> i64:
+    let n = vec_len_rt(insts)
+    if n < 3 do out insts end
+    let op_n0 = mc_opnd_none()
+    let op_n1 = mc_opnd_none()
+    var out_insts = vec_new_cap_rt(n)
+    var i = 0
+    when i < n loop
+        var folded = 0
+        # Pattern 1: MOV_RR tmp, idx; SHL_IMM tmp, 3; ADD_RR tmp, base; LOAD/STORE [tmp+0]
+        if i + 3 < n do
+            let m0 = vec_get_rt(insts, i)
+            let m1 = vec_get_rt(insts, i + 1)
+            let m2 = vec_get_rt(insts, i + 2)
+            let m3 = vec_get_rt(insts, i + 3)
+            if mc_inst_opc(m0) == MCOpcode.X86_64_MOV_RR &
+               mc_inst_opc(m1) == MCOpcode.X86_64_SHL_IMM &
+               mc_inst_opc(m2) == MCOpcode.X86_64_ADD_RR do
+                let tmp = mc_opnd_reg_val(mc_inst_op0(m0))
+                let idx = mc_opnd_reg_val(mc_inst_op1(m0))
+                let base = mc_opnd_reg_val(mc_inst_op1(m2))
+                if tmp != idx & tmp != base & idx != 4 &
+                   mc_opnd_reg_val(mc_inst_op0(m1)) == tmp & mc_opnd_imm_val(mc_inst_op1(m1)) == 3 &
+                   mc_opnd_reg_val(mc_inst_op0(m2)) == tmp do
+                    let opc3 = mc_inst_opc(m3)
+                    if (opc3 == MCOpcode.X86_64_MOV_LOAD || opc3 == MCOpcode.X86_64_MOVSD_LOAD) &
+                       mc_opnd_mem_base(mc_inst_op1(m3)) == tmp & mc_opnd_mem_off(mc_inst_op1(m3)) == 0 do
+                        let dst = mc_opnd_reg_val(mc_inst_op0(m3))
+                        let dead = (opc3 == MCOpcode.X86_64_MOV_LOAD & dst == tmp) ||
+                                   x86_mc_peep_is_scratch_dead_after(insts, n, i + 4, tmp) == 1
+                        if dead do
+                            var new_opc = MCOpcode.X86_64_MOV_LOAD_SIB8
+                            if opc3 == MCOpcode.X86_64_MOVSD_LOAD do new_opc = MCOpcode.X86_64_MOVSD_LOAD_SIB8 end
+                            out_insts = vec_push_rt(out_insts, mc_inst_new(new_opc, mc_opnd_reg(dst), mc_opnd_reg(base), mc_opnd_reg(idx), op_n1, 0) as i64)
+                            i = i + 4
+                            folded = 1
+                        end
+                    eif (opc3 == MCOpcode.X86_64_MOV_STORE || opc3 == MCOpcode.X86_64_MOVSD_STORE) &
+                        mc_opnd_mem_base(mc_inst_op0(m3)) == tmp & mc_opnd_mem_off(mc_inst_op0(m3)) == 0 do
+                        let src = mc_opnd_reg_val(mc_inst_op1(m3))
+                        let src_ok = (opc3 == MCOpcode.X86_64_MOVSD_STORE) || (src != tmp)
+                        if src_ok & x86_mc_peep_is_scratch_dead_after(insts, n, i + 4, tmp) == 1 do
+                            var new_opc = MCOpcode.X86_64_MOV_STORE_SIB8
+                            if opc3 == MCOpcode.X86_64_MOVSD_STORE do new_opc = MCOpcode.X86_64_MOVSD_STORE_SIB8 end
+                            out_insts = vec_push_rt(out_insts, mc_inst_new(new_opc, mc_opnd_reg(base), mc_opnd_reg(idx), mc_opnd_reg(src), op_n1, 0) as i64)
+                            i = i + 4
+                            folded = 1
+                        end
+                    end
+                end
+            end
+        end
+        # Pattern 2: MOV_RR tmp, base; ADD_RI tmp, imm; LOAD/STORE [tmp+0] -> [base+imm]
+        if folded == 0 & i + 2 < n do
+            let m0 = vec_get_rt(insts, i)
+            let m1 = vec_get_rt(insts, i + 1)
+            let m2 = vec_get_rt(insts, i + 2)
+            if mc_inst_opc(m0) == MCOpcode.X86_64_MOV_RR &
+               mc_inst_opc(m1) == MCOpcode.X86_64_ADD_RI do
+                let tmp = mc_opnd_reg_val(mc_inst_op0(m0))
+                let base = mc_opnd_reg_val(mc_inst_op1(m0))
+                let imm = mc_opnd_imm_val(mc_inst_op1(m1))
+                if tmp != base & mc_opnd_reg_val(mc_inst_op0(m1)) == tmp &
+                   imm >= 0 - 2147483648 & imm <= 2147483647 do
+                    let opc2 = mc_inst_opc(m2)
+                    if (opc2 == MCOpcode.X86_64_MOV_LOAD || opc2 == MCOpcode.X86_64_MOVSD_LOAD) &
+                       mc_opnd_mem_base(mc_inst_op1(m2)) == tmp & mc_opnd_mem_off(mc_inst_op1(m2)) == 0 do
+                        let dst = mc_opnd_reg_val(mc_inst_op0(m2))
+                        let dead = (opc2 == MCOpcode.X86_64_MOV_LOAD & dst == tmp) ||
+                                   x86_mc_peep_is_scratch_dead_after(insts, n, i + 3, tmp) == 1
+                        if dead do
+                            out_insts = vec_push_rt(out_insts, mc_inst_new(opc2, mc_opnd_reg(dst), mc_opnd_mem(base, imm), op_n0, op_n1, 0) as i64)
+                            i = i + 3
+                            folded = 1
+                        end
+                    eif (opc2 == MCOpcode.X86_64_MOV_STORE || opc2 == MCOpcode.X86_64_MOVSD_STORE) &
+                        mc_opnd_mem_base(mc_inst_op0(m2)) == tmp & mc_opnd_mem_off(mc_inst_op0(m2)) == 0 do
+                        let src = mc_opnd_reg_val(mc_inst_op1(m2))
+                        let src_ok = (opc2 == MCOpcode.X86_64_MOVSD_STORE) || (src != tmp)
+                        if src_ok & x86_mc_peep_is_scratch_dead_after(insts, n, i + 3, tmp) == 1 do
+                            out_insts = vec_push_rt(out_insts, mc_inst_new(opc2, mc_opnd_mem(base, imm), mc_opnd_reg(src), op_n0, op_n1, 0) as i64)
+                            i = i + 3
+                            folded = 1
+                        end
+                    end
+                end
+            end
+        end
+        if folded == 0 do
+            out_insts = vec_push_rt(out_insts, vec_get_rt(insts, i))
+            i = i + 1
+        end
+    end
+    out out_insts
+end.
+
 func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
     let blocks = lir_func_blocks(func_obj)
         n_blocks = vec_len_rt(blocks)
@@ -40,16 +170,25 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
 
     # ── Prologue ──
     let ssz = lir_func_stack_size(func_obj)
-    var aligned_ssz = ssz
-    if (aligned_ssz mod 16) != 0 do
-        aligned_ssz = aligned_ssz + (16 - (aligned_ssz mod 16))
+    var base_ssz = ssz
+    if (base_ssz mod 16) != 0 do
+        base_ssz = base_ssz + (16 - (base_ssz mod 16))
+    end
+    let fp_save_mask = lir_func_fp_save_mask(func_obj as i64)
+    var fp_save_bytes = 0
+    if abi == TargetABI.Windows_AMD64 & fp_save_mask != 0 do
+        var fb = 0
+        when fb < 10 loop
+            if (fp_save_mask and (1 shl fb)) != 0 do fp_save_bytes = fp_save_bytes + 16 end
+            fb = fb + 1
+        end
     end
     # Four saved words plus the SysV call-alignment padding below.
-    var total_frame = 40 + aligned_ssz
+    var total_frame = 40 + base_ssz
     if abi == TargetABI.Windows_AMD64 do
         # Six saved registers consume 48 bytes. Add an 8-byte local-frame pad
         # so RSP is 16-byte aligned at each Win64 call site.
-        total_frame = 56 + aligned_ssz
+        total_frame = 56 + base_ssz + fp_save_bytes
     end
 
     # Controlled call-stack exhaustion check before prologue frame growth (VIRC-ISS-0053, VIRC-ISS-0190)
@@ -86,18 +225,24 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
         insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_PUSH_R, op_rsi, op_n0, op_n0, op_n1, 0) as i64)
     end
 
-    let ssz = lir_func_stack_size(func_obj)
-    var aligned_ssz = ssz
-    if (aligned_ssz mod 16) != 0 do
-        aligned_ssz = aligned_ssz + (16 - (aligned_ssz mod 16))
-    end
     # Both prologues push an even number of words (four for SysV, six
     # for Win64). Entry RSP is 8 mod 16, so reserve one additional word
     # after rounding local storage before emitting calls on either ABI.
-    aligned_ssz = aligned_ssz + 8
+    let aligned_ssz = base_ssz + fp_save_bytes + 8
     if aligned_ssz > 0 do
         let op_ssz = mc_opnd_imm(aligned_ssz)
         insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_SUB_RSP_IMM, op_ssz, op_n0, op_n0, op_n1, 0) as i64)
+    end
+    if abi == TargetABI.Windows_AMD64 & fp_save_mask != 0 do
+        var fb_s = 0
+        var fp_off_s = 40 + base_ssz
+        when fb_s < 10 loop
+            if (fp_save_mask and (1 shl fb_s)) != 0 do
+                fp_off_s = fp_off_s + 16
+                insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVDQU_STORE, mc_opnd_mem(5, 0 - fp_off_s), mc_opnd_reg(6 + fb_s), op_n0, op_n1, 0) as i64)
+            end
+            fb_s = fb_s + 1
+        end
     end
 
     # ── Blocks & Instructions ──
@@ -266,6 +411,17 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
                         callee_restore_bytes = 40
                     end
                     let op_restore_imm = mc_opnd_imm(callee_restore_bytes)
+                    if abi == TargetABI.Windows_AMD64 & fp_save_mask != 0 do
+                        var fb_t = 0
+                        var fp_off_t = 40 + base_ssz
+                        when fb_t < 10 loop
+                            if (fp_save_mask and (1 shl fb_t)) != 0 do
+                                fp_off_t = fp_off_t + 16
+                                insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVDQU_LOAD, mc_opnd_reg(6 + fb_t), mc_opnd_mem(5, 0 - fp_off_t), op_n0, op_n1, 0) as i64)
+                            end
+                            fb_t = fb_t + 1
+                        end
+                    end
                     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_RR, op_rsp, op_rbp, op_n0, op_n1, 0) as i64)
                     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_SUB_RSP_IMM, op_restore_imm, op_n0, op_n0, op_n1, 0) as i64)
                     if abi == TargetABI.Windows_AMD64 do
@@ -294,7 +450,10 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
                             let s_s2 = lir_instr_src2(s_ins)
                             let s_rs2 = resolve_mc_reg(s_s2 as LirOperand, assigned_phys)
                             var r_val = s_rs2
-                            if is_stack_mem(s_s2 as LirOperand) do
+                            if is_fp_reg(s_s2 as LirOperand) == 1 do
+                            insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVQ_GPR_XMM, mc_opnd_reg(10), mc_opnd_reg(fp_reg_num(s_s2 as LirOperand)), op_n0, op_n1, 0) as i64)
+                            r_val = 10
+                        eif is_stack_mem(s_s2 as LirOperand) do
                                 let op_r10 = mc_opnd_reg(10)
                                 let op_mem_src = mc_opnd_mem(5, stack_mem_off(s_s2 as LirOperand))
                                 insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_LOAD, op_r10, op_mem_src, op_n0, op_n1, 0) as i64)
@@ -429,7 +588,10 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
                         let s_s2 = lir_instr_src2(s_ins)
                         let s_rs2 = resolve_mc_reg(s_s2 as LirOperand, assigned_phys)
                         var r_val = s_rs2
-                        if is_stack_mem(s_s2 as LirOperand) do
+                        if is_fp_reg(s_s2 as LirOperand) == 1 do
+                            insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVQ_GPR_XMM, mc_opnd_reg(10), mc_opnd_reg(fp_reg_num(s_s2 as LirOperand)), op_n0, op_n1, 0) as i64)
+                            r_val = 10
+                        eif is_stack_mem(s_s2 as LirOperand) do
                             let op_r10 = mc_opnd_reg(10)
                             let op_mem_src = mc_opnd_mem(5, stack_mem_off(s_s2 as LirOperand))
                             insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_LOAD, op_r10, op_mem_src, op_n0, op_n1, 0) as i64)
@@ -459,7 +621,10 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
                             let s_s2 = lir_instr_src2(s_ins)
                             let s_rs2 = resolve_mc_reg(s_s2 as LirOperand, assigned_phys)
                             var r_val = s_rs2
-                            if is_stack_mem(s_s2 as LirOperand) do
+                            if is_fp_reg(s_s2 as LirOperand) == 1 do
+                            insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVQ_GPR_XMM, mc_opnd_reg(10), mc_opnd_reg(fp_reg_num(s_s2 as LirOperand)), op_n0, op_n1, 0) as i64)
+                            r_val = 10
+                        eif is_stack_mem(s_s2 as LirOperand) do
                                 let op_r10 = mc_opnd_reg(10)
                                 let op_mem_src = mc_opnd_mem(5, stack_mem_off(s_s2 as LirOperand))
                                 insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_LOAD, op_r10, op_mem_src, op_n0, op_n1, 0) as i64)
@@ -575,28 +740,40 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
                         arg_r = x86_mc_arg_reg_win64(ai)
                     end
                     if setarg_is_f64 do
-                        var float_src_reg = rs2
-                        if is_stack_mem(s2) do
-                            let op_r10 = mc_opnd_reg(10)
-                            let op_ms = mc_opnd_mem(5, stack_mem_off(s2))
-                            insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_LOAD, op_r10, op_ms, op_n0, op_n1, 0) as i64)
-                            float_src_reg = 10
-                        eif (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
-                            let imm = lir_opnd_imm_val(s2)
-                            let op_r10 = mc_opnd_reg(10)
-                            insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_RI, op_r10, mc_opnd_imm(imm), op_n0, op_n1, 0) as i64)
-                            float_src_reg = 10
-                        end
-                        if float_src_reg >= 0 do
-                            # Internal Vir parameters and memory intrinsics
-                            # consume word-sized IEEE payloads in the normal
-                            # argument registers. Keep that payload as well as
-                            # the XMM copy used by the existing FFI path.
-                            if float_src_reg != arg_r & setarg_is_foreign == 0 do
-                                insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(arg_r), mc_opnd_reg(float_src_reg), op_n0, op_n1, 0) as i64)
+                        if is_fp_reg(s2) == 1 do
+                            let fx = fp_reg_num(s2)
+                            if setarg_is_foreign == 0 do
+                                insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVQ_GPR_XMM, mc_opnd_reg(arg_r), mc_opnd_reg(fx), op_n0, op_n1, 0) as i64)
                             end
-                            insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVQ_XMM_GPR, mc_opnd_reg(ai), mc_opnd_reg(float_src_reg), op_n0, op_n1, 0) as i64)
+                            if ai != fx do
+                                insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVAPD_XX, mc_opnd_reg(ai), mc_opnd_reg(fx), op_n0, op_n1, 0) as i64)
+                            end
+                        else
+                            var float_src_reg = rs2
+                            if is_stack_mem(s2) do
+                                let op_r10 = mc_opnd_reg(10)
+                                let op_ms = mc_opnd_mem(5, stack_mem_off(s2))
+                                insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_LOAD, op_r10, op_ms, op_n0, op_n1, 0) as i64)
+                                float_src_reg = 10
+                            eif (s2 as i64) > 4096 & lir_opnd_type(s2) == 5 do
+                                let imm = lir_opnd_imm_val(s2)
+                                let op_r10 = mc_opnd_reg(10)
+                                insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_RI, op_r10, mc_opnd_imm(imm), op_n0, op_n1, 0) as i64)
+                                float_src_reg = 10
+                            end
+                            if float_src_reg >= 0 do
+                                # Internal Vir parameters and memory intrinsics
+                                # consume word-sized IEEE payloads in the normal
+                                # argument registers. Keep that payload as well as
+                                # the XMM copy used by the existing FFI path.
+                                if float_src_reg != arg_r & setarg_is_foreign == 0 do
+                                    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_RR, mc_opnd_reg(arg_r), mc_opnd_reg(float_src_reg), op_n0, op_n1, 0) as i64)
+                                end
+                                insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVQ_XMM_GPR, mc_opnd_reg(ai), mc_opnd_reg(float_src_reg), op_n0, op_n1, 0) as i64)
+                            end
                         end
+                    eif is_fp_reg(s2) == 1 do
+                        insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVQ_GPR_XMM, mc_opnd_reg(arg_r), mc_opnd_reg(fp_reg_num(s2)), op_n0, op_n1, 0) as i64)
                     eif is_stack_mem(s2) do
                         let op_ar = mc_opnd_reg(arg_r)
                         let op_ms = mc_opnd_mem(5, stack_mem_off(s2))
@@ -626,7 +803,9 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
                 if insts == 0 do out 0 end
                 last_cmp_cond = 0 - 1
             eif op == LirOp.Ret do
-                if is_stack_mem(s1) do
+                if is_fp_reg(s1) == 1 do
+                    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVQ_GPR_XMM, mc_opnd_reg(0), mc_opnd_reg(fp_reg_num(s1)), op_n0, op_n1, 0) as i64)
+                eif is_stack_mem(s1) do
                     let op_rax = mc_opnd_reg(0)
                     let op_ms = mc_opnd_mem(5, stack_mem_off(s1))
                     insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_LOAD, op_rax, op_ms, op_n0, op_n1, 0) as i64)
@@ -658,6 +837,17 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
                 end
                 let op_restore_imm = mc_opnd_imm(callee_restore_bytes)
 
+                if abi == TargetABI.Windows_AMD64 & fp_save_mask != 0 do
+                    var fb_r = 0
+                    var fp_off_r = 40 + base_ssz
+                    when fb_r < 10 loop
+                        if (fp_save_mask and (1 shl fb_r)) != 0 do
+                            fp_off_r = fp_off_r + 16
+                            insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVDQU_LOAD, mc_opnd_reg(6 + fb_r), mc_opnd_mem(5, 0 - fp_off_r), op_n0, op_n1, 0) as i64)
+                        end
+                        fb_r = fb_r + 1
+                    end
+                end
                 insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_RR, op_rsp, op_rbp, op_n0, op_n1, 0) as i64)
                 insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_SUB_RSP_IMM, op_restore_imm, op_n0, op_n0, op_n1, 0) as i64)
                 if abi == TargetABI.Windows_AMD64 do
@@ -698,6 +888,17 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
         end
         let op_restore_imm = mc_opnd_imm(callee_restore_bytes)
 
+        if abi == TargetABI.Windows_AMD64 & fp_save_mask != 0 do
+            var fb_e = 0
+            var fp_off_e = 40 + base_ssz
+            when fb_e < 10 loop
+                if (fp_save_mask and (1 shl fb_e)) != 0 do
+                    fp_off_e = fp_off_e + 16
+                    insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOVDQU_LOAD, mc_opnd_reg(6 + fb_e), mc_opnd_mem(5, 0 - fp_off_e), op_n0, op_n1, 0) as i64)
+                end
+                fb_e = fb_e + 1
+            end
+        end
         insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_MOV_RR, op_rsp, op_rbp, op_n0, op_n1, 0) as i64)
         insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_SUB_RSP_IMM, op_restore_imm, op_n0, op_n0, op_n1, 0) as i64)
         if abi == TargetABI.Windows_AMD64 do
@@ -713,7 +914,7 @@ func lir_func_to_mc_x86_64(func_obj: &LirFunc, assigned_phys: i64, abi: int):
         insts = vec_push_rt(insts, mc_inst_new(MCOpcode.X86_64_RET, op_n0, op_n0, op_n0, op_n1, 0) as i64)
     end
 
-    out insts
+    out x86_mc_peephole_sib8(insts)
 end.
 
 # ═══════════════════════════════════════════════════════
