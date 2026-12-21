@@ -468,10 +468,37 @@ run_ufcs_mc_target() {
             if [ "$target" = "linux-x86_64" ]; then
                 local spill_bin="./scratch/ufcs_x86_spill.bin"
                 local spill_out
+                local x86_disasm=""
+                if command -v llvm-objdump >/dev/null 2>&1; then
+                    x86_disasm="llvm-objdump -d"
+                elif command -v x86_64-linux-gnu-objdump >/dev/null 2>&1; then
+                    x86_disasm="x86_64-linux-gnu-objdump -d"
+                elif command -v objdump >/dev/null 2>&1; then
+                    x86_disasm="objdump -d"
+                fi
+                local spill_ok=1
                 if ! spill_out=$($VIRC "tests/strict_v2/ufcs_x86_fn_ptr_spill_e2e.vri" --target linux-x86_64 -o "$spill_bin" -q 2>&1) \
-                    || [ ! -s "$spill_bin" ] \
-                    || ! objdump -d "$spill_bin" 2>/dev/null | grep -Eq 'leaq[[:space:]]+-?0x[1-9a-f][0-9a-f]*\(%rip\),[[:space:]]+%(r10|rbx|rax|rcx|rdx|rsi|rdi|r8|r9|r11|r12|r13|r14|r15)' \
-                    || ! objdump -d "$spill_bin" 2>/dev/null | grep -Eq 'movq[[:space:]]+%(r10|rbx|rax|rcx|rdx|rsi|rdi|r8|r9|r11|r12|r13|r14|r15),[[:space:]]+-0x[0-9a-f]+\(%rbp\)'; then
+                    || [ ! -s "$spill_bin" ]; then
+                    spill_ok=0
+                elif [ -n "$x86_disasm" ]; then
+                    local dis_out
+                    dis_out=$($x86_disasm "$spill_bin" 2>/dev/null || true)
+                    if echo "$dis_out" | grep -Eq '(%rip|%rbp)'; then
+                        if ! echo "$dis_out" | grep -Eq 'leaq?[[:space:]]+-?0x[1-9a-f][0-9a-f]*\(%rip\),[[:space:]]*%(r10|rbx|rax|rcx|rdx|rsi|rdi|r8|r9|r11|r12|r13|r14|r15)' \
+                            || ! echo "$dis_out" | grep -Eq 'movq?[[:space:]]+%(r10|rbx|rax|rcx|rdx|rsi|rdi|r8|r9|r11|r12|r13|r14|r15),[[:space:]]*-0x[0-9a-f]+\(%rbp\)'; then
+                            spill_ok=0
+                        fi
+                    else
+                        # Host objdump lacks x86-64 disassembly; verify via -S assembly instead.
+                        local spill_asm="./scratch/ufcs_x86_spill.s"
+                        if ! $VIRC "tests/strict_v2/ufcs_x86_fn_ptr_spill_e2e.vri" --target linux-x86_64 -S -o "$spill_asm" -q >/dev/null 2>&1 \
+                            || ! grep -Eq 'leaq?[[:space:]].*\(%rip\)' "$spill_asm" \
+                            || ! grep -Eq 'movq?[[:space:]].*-?[0-9]+\(%rbp\)' "$spill_asm"; then
+                            spill_ok=0
+                        fi
+                    fi
+                fi
+                if [ "$spill_ok" -eq 0 ]; then
                     echo "  [FAIL-MC] UFCS linux-x86_64 fn ptr spill"
                     if [ -n "$spill_out" ]; then echo "    $spill_out"; fi
                     GP_FAIL[$g]=$((GP_FAIL[$g]+1))

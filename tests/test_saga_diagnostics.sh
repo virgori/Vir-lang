@@ -7,16 +7,27 @@ work=$(mktemp -d "$repo_root/scratch/saga-diagnostics.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 for fixture in sagaLegacyRetry sagaLegacyRethrow; do
     "$compiler" "tests/language_closure/$fixture.vri" --check > "$work/$fixture.json"
-    jq -e --arg file "$fixture.vri" '
-        .success == true and .error_count == 0 and
-        ([.diagnostics[] | select(.code == "W4010")] | length) == 1 and
-        all(.diagnostics[] | select(.code == "W4010");
-            .severity == "warning" and (.primary_span.file | endswith($file)) and
-            .primary_span.start_line > 0 and .primary_span.start_column > 0)
-    ' "$work/$fixture.json" > /dev/null
+    python3 -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+fname = sys.argv[2]
+diags = [d for d in data.get("diagnostics", []) if d.get("code") == "W4010"]
+assert data.get("success") is True and data.get("error_count") == 0
+assert len(diags) == 1
+d = diags[0]
+sp = d.get("primary_span", {})
+assert d.get("severity") == "warning"
+assert sp.get("file", "").endswith(fname)
+assert sp.get("start_line", 0) > 0 and sp.get("start_column", 0) > 0
+' "$work/$fixture.json" "$fixture.vri"
 done
 for fixture in sagaRetry sagaRethrow; do
     "$compiler" "tests/language_closure/$fixture.vri" --check > "$work/$fixture.json"
-    jq -e '.success == true and all(.diagnostics[]; .code != "W4010")' "$work/$fixture.json" > /dev/null
+    python3 -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data.get("success") is True
+assert all(d.get("code") != "W4010" for d in data.get("diagnostics", []))
+' "$work/$fixture.json"
 done
 echo "PASS: legacy Saga transfers warn once; canonical transfers do not"
