@@ -7189,6 +7189,9 @@ const PE_STUB_ATOMIC_EXCHANGE64: int = 21856
 const PE_STUB_PORT_CREATE: int = 21888
 const PE_STUB_PORT_SEND: int = 21984
 const PE_STUB_PORT_RECV: int = 22080
+const PE_STUB_THREAD_TRAMPOLINE: int = 22176
+const PE_STUB_THREAD_GET_TRAMPOLINE: int = 22240
+const PE_STUB_NOOP_ZERO: int = 22272
 const PE_STUB_END: int = 24576
 
 # Slot size limits for compile-time bounds checking
@@ -7461,6 +7464,10 @@ func pe_stub_offset_for_symbol(arch: int, sym: int, start_offset: int) -> int:
         out start_offset + PE_STUB_PORT_SEND
     eif rt_streq(s, "rt_port_recv" as int) == 1 || rt_streq(s, "recv" as int) == 1 do
         out start_offset + PE_STUB_PORT_RECV
+    eif rt_streq(s, "__vir_thread_trampoline" as int) == 1 do
+        out start_offset + PE_STUB_THREAD_TRAMPOLINE
+    eif rt_streq(s, "native_thread_trampoline" as int) == 1 do
+        out start_offset + PE_STUB_THREAD_GET_TRAMPOLINE
     end
     out 0 - 1
 end.
@@ -7474,7 +7481,7 @@ export PE_STUB_STR_LEN, PE_STUB_STR_CAT, PE_STUB_INT_TO_STR, PE_STUB_BOOL_TO_STR
 export PE_STUB_PRINT_FLOAT, PE_STUB_QUANTIZE, PE_STUB_MATMUL, PE_STUB_MATMUL_F64, PE_STUB_MATMUL_QUANTIZED, PE_STUB_BACKWARD, PE_STUB_WRITE_BYTES, PE_STUB_GET_EXE_PATH, PE_STUB_END
 export PE_STUB_ATOMIC_LOAD32, PE_STUB_ATOMIC_STORE32, PE_STUB_ATOMIC_ADD32, PE_STUB_ATOMIC_SUB32, PE_STUB_ATOMIC_CAS32, PE_STUB_ATOMIC_EXCHANGE32
 export PE_STUB_ATOMIC_LOAD64, PE_STUB_ATOMIC_STORE64, PE_STUB_ATOMIC_ADD64, PE_STUB_ATOMIC_SUB64, PE_STUB_ATOMIC_CAS64, PE_STUB_ATOMIC_EXCHANGE64
-export PE_STUB_PORT_CREATE, PE_STUB_PORT_SEND, PE_STUB_PORT_RECV
+export PE_STUB_PORT_CREATE, PE_STUB_PORT_SEND, PE_STUB_PORT_RECV, PE_STUB_THREAD_TRAMPOLINE, PE_STUB_THREAD_GET_TRAMPOLINE, PE_STUB_NOOP_ZERO
 export PE_SLOT_SIZE_ARG_COUNT, PE_SLOT_SIZE_GET_ARG, PE_SLOT_SIZE_PRINT_STR, PE_SLOT_SIZE_THUNK_X86, PE_SLOT_SIZE_THUNK_ARM64
 export PE_SLOT_SIZE_ALLOC, PE_SLOT_SIZE_FREE, PE_SLOT_SIZE_POW, PE_SLOT_SIZE_STR_EQ, PE_SLOT_SIZE_PRINT_INT, PE_SLOT_SIZE_PRINT_BOOL, PE_SLOT_SIZE_SPAWN, PE_SLOT_SIZE_NANOSLEEP, PE_SLOT_SIZE_GET_ENV_STRINGS, PE_SLOT_SIZE_PROMOTE_GRAPH
 export PE_SLOT_SIZE_PRINT_FLOAT, PE_SLOT_SIZE_QUANTIZE, PE_SLOT_SIZE_MATMUL, PE_SLOT_SIZE_MATMUL_F64, PE_SLOT_SIZE_MATMUL_QUANTIZED, PE_SLOT_SIZE_BACKWARD
@@ -7490,487 +7497,413 @@ export pe_assert_slot_start, pe_verify_and_pad_slot
 ##
  * vir/compiler/backend/pe/rdata.vri
  *
- * Windows PE/COFF .rdata Import Section Generator.
+ * Windows PE/COFF .rdata Dynamic Import Section Generator.
  * Emits Import Address Table (IAT), Import Lookup Table (ILT),
- * Import Directory Table (IDT), DLL Hint/Name table, and
- * the base relocation target slot for KERNEL32.dll.
+ * Import Directory Table (IDT), DLL Hint/Name tables for KERNEL32.dll
+ * plus dynamically bound DLLs (ucrtbase.dll, WS2_32.dll, custom DLLs),
+ * and the base relocation target slot.
  ##
 
 
 import bvec_new, bvec_push, bvec_push_u16_le, bvec_push_u32_le,
-       bvec_push_u64_le, bvec_len from rt_vec_rt
+       bvec_push_u64_le, bvec_len, bvec_patch_u32_le,
+       vec_new_rt, vec_push_rt, vec_get_rt, vec_set_rt, vec_len_rt from rt_vec_rt
+import rt_strlen, rt_streq, fat_str_to_cstr, fat_cstr_eq from rt_string_rt
+
+extern func native_read_u8(addr: int, offset: int) -> int
+
+var g_pe_dyn_names: i64 = 0
+var g_pe_dyn_links: i64 = 0
+var g_pe_dyn_dlls: i64 = 0
+var g_pe_dyn_syms: i64 = 0
+var g_pe_dyn_iat_rvas: i64 = 0
+
+var g_pe_rdata_idt_offset: int = PE_RDATA_IDT_OFFSET
+var g_pe_rdata_idt_size: int = 40
+var g_pe_rdata_iat_size: int = PE_RDATA_IAT_SIZE
+var g_pe_rdata_reloc_offset: int = PE_RDATA_RELOC_TARGET_OFFSET
+
+func pe_rdata_last_idt_offset() -> int:
+    out g_pe_rdata_idt_offset
+end.
+
+func pe_rdata_last_idt_size() -> int:
+    out g_pe_rdata_idt_size
+end.
+
+func pe_rdata_last_iat_size() -> int:
+    out g_pe_rdata_iat_size
+end.
+
+func pe_rdata_last_reloc_offset() -> int:
+    out g_pe_rdata_reloc_offset
+end.
+
+func pe_ffi_dynamic_reset():
+    g_pe_dyn_names = vec_new_rt()
+    g_pe_dyn_links = vec_new_rt()
+    g_pe_dyn_dlls = vec_new_rt()
+    g_pe_dyn_syms = vec_new_rt()
+    g_pe_dyn_iat_rvas = vec_new_rt()
+end.
+
+func pe_ffi_dynamic_count() -> int:
+    if g_pe_dyn_names == 0 do out 0 end
+    out vec_len_rt(g_pe_dyn_names)
+end.
+
+func pe_ffi_dynamic_iat_rva(idx: int) -> int:
+    if g_pe_dyn_iat_rvas == 0 || idx < 0 || idx >= vec_len_rt(g_pe_dyn_iat_rvas) do out 0 end
+    out vec_get_rt(g_pe_dyn_iat_rvas, idx)
+end.
+
+func pe_cstr_starts_with(s: int, prefix: int) -> int:
+    if s == 0 || prefix == 0 do out 0 end
+    let plen = rt_strlen(prefix)
+    let slen = rt_strlen(s)
+    if slen < plen do out 0 end
+    var i = 0
+    when i < plen loop
+        if native_read_u8(s, i) != native_read_u8(prefix, i) do out 0 end
+        i = i + 1
+    end
+    out 1
+end.
+
+func pe_ffi_is_posix_dead_branch_cstr(sym: int) -> int:
+    if sym == 0 do out 0 end
+    var s = sym
+    let clen = rt_strlen(s)
+    var p = clen - 1
+    when p >= 0 loop
+        if native_read_u8(s, p) == 46 do
+            s = s + p + 1
+            p = 0 - 1
+        else
+            p = p - 1
+        end
+    end
+    if pe_cstr_starts_with(s, "pthread_" as int) == 1 ||
+       rt_streq(s, "sched_yield" as int) == 1 ||
+       rt_streq(s, "usleep" as int) == 1 ||
+       rt_streq(s, "syscall" as int) == 1 do
+        out 1
+    end
+    out 0
+end.
+
+func pe_ffi_is_kernel32_sym(sym: int) -> int:
+    if rt_streq(sym, "CreateThread" as int) == 1 ||
+       rt_streq(sym, "WaitForSingleObject" as int) == 1 ||
+       rt_streq(sym, "SwitchToThread" as int) == 1 ||
+       rt_streq(sym, "Sleep" as int) == 1 ||
+       rt_streq(sym, "GetCurrentThreadId" as int) == 1 ||
+       rt_streq(sym, "InitializeSRWLock" as int) == 1 ||
+       rt_streq(sym, "AcquireSRWLockExclusive" as int) == 1 ||
+       rt_streq(sym, "TryAcquireSRWLockExclusive" as int) == 1 ||
+       rt_streq(sym, "ReleaseSRWLockExclusive" as int) == 1 ||
+       rt_streq(sym, "AcquireSRWLockShared" as int) == 1 ||
+       rt_streq(sym, "TryAcquireSRWLockShared" as int) == 1 ||
+       rt_streq(sym, "ReleaseSRWLockShared" as int) == 1 ||
+       rt_streq(sym, "InitializeConditionVariable" as int) == 1 ||
+       rt_streq(sym, "SleepConditionVariableSRW" as int) == 1 ||
+       rt_streq(sym, "WakeConditionVariable" as int) == 1 ||
+       rt_streq(sym, "WakeAllConditionVariable" as int) == 1 ||
+       rt_streq(sym, "GetSystemInfo" as int) == 1 ||
+       rt_streq(sym, "QueryPerformanceCounter" as int) == 1 ||
+       rt_streq(sym, "QueryPerformanceFrequency" as int) == 1 ||
+       rt_streq(sym, "GetEnvironmentVariableA" as int) == 1 ||
+       rt_streq(sym, "GetLastError" as int) == 1 do
+        out 1
+    end
+    out 0
+end.
+
+func pe_ffi_is_ws2_sym(sym: int) -> int:
+    if rt_streq(sym, "WSAStartup" as int) == 1 ||
+       rt_streq(sym, "WSACleanup" as int) == 1 ||
+       rt_streq(sym, "socket" as int) == 1 ||
+       rt_streq(sym, "bind" as int) == 1 ||
+       rt_streq(sym, "listen" as int) == 1 ||
+       rt_streq(sym, "accept" as int) == 1 ||
+       rt_streq(sym, "connect" as int) == 1 ||
+       rt_streq(sym, "closesocket" as int) == 1 ||
+       rt_streq(sym, "select" as int) == 1 ||
+       rt_streq(sym, "setsockopt" as int) == 1 ||
+       rt_streq(sym, "getsockname" as int) == 1 ||
+       rt_streq(sym, "htons" as int) == 1 ||
+       rt_streq(sym, "ntohs" as int) == 1 do
+        out 1
+    end
+    out 0
+end.
+
+func pe_ffi_map_win_sym(link_cstr: int) -> int:
+    if rt_streq(link_cstr, "getpid" as int) == 1 do out "_getpid" as int end
+    if rt_streq(link_cstr, "write" as int) == 1 do out "_write" as int end
+    if rt_streq(link_cstr, "read" as int) == 1 do out "_read" as int end
+    if rt_streq(link_cstr, "open" as int) == 1 do out "_open" as int end
+    if rt_streq(link_cstr, "close" as int) == 1 do out "_close" as int end
+    if rt_streq(link_cstr, "getcwd" as int) == 1 do out "_getcwd" as int end
+    if rt_streq(link_cstr, "isatty" as int) == 1 do out "_isatty" as int end
+    if rt_streq(link_cstr, "fileno" as int) == 1 do out "_fileno" as int end
+    out link_cstr
+end.
+
+func pe_ffi_map_win_dll(source: i64, win_sym: int) -> int:
+    if ffi_source_is_os(source) == 1 do
+        if pe_ffi_is_kernel32_sym(win_sym) == 1 do out "KERNEL32.dll" as int end
+        if pe_ffi_is_ws2_sym(win_sym) == 1 do out "WS2_32.dll" as int end
+        out "ucrtbase.dll" as int
+    end
+    let src_cstr = fat_str_to_cstr(source)
+    if pe_cstr_starts_with(src_cstr, "/usr/lib/libSystem" as int) == 1 ||
+       rt_streq(src_cstr, "libc.so.6" as int) == 1 ||
+       rt_streq(src_cstr, "libm.so.6" as int) == 1 ||
+       rt_streq(src_cstr, "libc" as int) == 1 ||
+       rt_streq(src_cstr, "libm" as int) == 1 do
+        if pe_ffi_is_kernel32_sym(win_sym) == 1 do out "KERNEL32.dll" as int end
+        if pe_ffi_is_ws2_sym(win_sym) == 1 do out "WS2_32.dll" as int end
+        out "ucrtbase.dll" as int
+    end
+    out src_cstr
+end.
+
+func pe_ffi_collect_dynamic(arch: int):
+    pe_ffi_dynamic_reset()
+    let total = ffi_import_count()
+    var i = 0
+    when i < total loop
+        if ffi_import_is_used(i) == 1 & ffi_import_kind(i) == FFI_KIND_FOREIGN do
+            let name_cstr = fat_str_to_cstr(ffi_import_name(i) as int)
+            let link_cstr = fat_str_to_cstr(ffi_import_link_name(i) as int)
+            if pe_stub_offset_for_symbol(arch, link_cstr, 0) < 0 &
+               pe_ffi_is_posix_dead_branch_cstr(link_cstr) == 0 do
+                let win_sym = pe_ffi_map_win_sym(link_cstr)
+                let win_dll = pe_ffi_map_win_dll(ffi_import_source(i) as i64, win_sym)
+                # Deduplicate by (name_cstr)
+                var exists = 0
+                var k = 0
+                when k < vec_len_rt(g_pe_dyn_names) loop
+                    if rt_streq(vec_get_rt(g_pe_dyn_names, k) as int, name_cstr) == 1 do
+                        exists = 1
+                    end
+                    k = k + 1
+                end
+                if exists == 0 do
+                    g_pe_dyn_names = vec_push_rt(g_pe_dyn_names, name_cstr as i64)
+                    g_pe_dyn_links = vec_push_rt(g_pe_dyn_links, link_cstr as i64)
+                    g_pe_dyn_dlls = vec_push_rt(g_pe_dyn_dlls, win_dll as i64)
+                    g_pe_dyn_syms = vec_push_rt(g_pe_dyn_syms, win_sym as i64)
+                    g_pe_dyn_iat_rvas = vec_push_rt(g_pe_dyn_iat_rvas, 0)
+                end
+            end
+        end
+        i = i + 1
+    end
+end.
+
+func pe_ffi_dynamic_index_for_cstr(sym: int) -> int:
+    if g_pe_dyn_names == 0 || sym == 0 do out 0 - 1 end
+    let n = vec_len_rt(g_pe_dyn_names)
+    var i = 0
+    when i < n loop
+        if rt_streq(vec_get_rt(g_pe_dyn_names, i) as int, sym) == 1 do
+            out i
+        end
+        i = i + 1
+    end
+    i = 0
+    when i < n loop
+        if rt_streq(vec_get_rt(g_pe_dyn_links, i) as int, sym) == 1 do
+            out i
+        end
+        i = i + 1
+    end
+    out 0 - 1
+end.
+
+func pe_rdata_push_cstr_even(rdata: int, s: int) -> int:
+    let n = rt_strlen(s)
+    var i = 0
+    when i < n loop
+        rdata = bvec_push(rdata, native_read_u8(s, i))
+        i = i + 1
+    end
+    rdata = bvec_push(rdata, 0)
+    if (bvec_len(rdata) mod 2) != 0 do
+        rdata = bvec_push(rdata, 0)
+    end
+    out rdata
+end.
+
+func pe_rdata_fixed_kernel32_name(idx: int) -> int:
+    if idx == 0 do out "ExitProcess" as int end
+    if idx == 1 do out "GetStdHandle" as int end
+    if idx == 2 do out "WriteFile" as int end
+    if idx == 3 do out "VirtualAlloc" as int end
+    if idx == 4 do out "VirtualFree" as int end
+    if idx == 5 do out "CreateFileA" as int end
+    if idx == 6 do out "ReadFile" as int end
+    if idx == 7 do out "CloseHandle" as int end
+    if idx == 8 do out "SetFilePointer" as int end
+    if idx == 9 do out "GetCommandLineA" as int end
+    if idx == 10 do out "LoadLibraryA" as int end
+    if idx == 11 do out "GetProcAddress" as int end
+    if idx == 12 do out "FreeLibrary" as int end
+    if idx == 13 do out "CreateDirectoryA" as int end
+    if idx == 14 do out "RemoveDirectoryA" as int end
+    if idx == 15 do out "DeleteFileA" as int end
+    if idx == 16 do out "MoveFileExA" as int end
+    if idx == 17 do out "GetCurrentDirectoryA" as int end
+    if idx == 18 do out "GetCurrentProcessId" as int end
+    out "SetConsoleOutputCP" as int
+end.
 
 func pe_build_rdata_imports(rdata_rva: int) -> int:
     var rdata = bvec_new()
 
-    # RVAs of Hint/Name entries
-    let rva_exit_process            = rdata_rva + 392
-    let rva_get_std_handle          = rdata_rva + 406
-    let rva_write_file              = rdata_rva + 422
-    let rva_virtual_alloc           = rdata_rva + 434
-    let rva_virtual_free            = rdata_rva + 450
-    let rva_create_file_a           = rdata_rva + 464
-    let rva_read_file               = rdata_rva + 478
-    let rva_close_handle            = rdata_rva + 490
-    let rva_set_file_pointer        = rdata_rva + 504
-    let rva_get_command_line_a      = rdata_rva + 522
-    let rva_load_library_a          = rdata_rva + 540
-    let rva_get_proc_address        = rdata_rva + 556
-    let rva_free_library            = rdata_rva + 574
-    let rva_create_directory_a      = rdata_rva + 588
-    let rva_remove_directory_a      = rdata_rva + 608
-    let rva_delete_file_a           = rdata_rva + 628
-    let rva_move_file_ex_a          = rdata_rva + 642
-    let rva_get_current_directory_a = rdata_rva + 656
-    let rva_get_current_process_id  = rdata_rva + 680
-    let rva_set_console_output_cp   = rdata_rva + 702
+    # Build list of unique DLLs (index 0 is always KERNEL32.dll)
+    var dll_names = vec_new_rt()
+    dll_names = vec_push_rt(dll_names, ("KERNEL32.dll" as int) as i64)
 
-    # 1. IAT (Import Address Table) — 168 bytes (offset 0..167)
-    rdata = bvec_push_u64_le(rdata, rva_exit_process)
-    rdata = bvec_push_u64_le(rdata, rva_get_std_handle)
-    rdata = bvec_push_u64_le(rdata, rva_write_file)
-    rdata = bvec_push_u64_le(rdata, rva_virtual_alloc)
-    rdata = bvec_push_u64_le(rdata, rva_virtual_free)
-    rdata = bvec_push_u64_le(rdata, rva_create_file_a)
-    rdata = bvec_push_u64_le(rdata, rva_read_file)
-    rdata = bvec_push_u64_le(rdata, rva_close_handle)
-    rdata = bvec_push_u64_le(rdata, rva_set_file_pointer)
-    rdata = bvec_push_u64_le(rdata, rva_get_command_line_a)
-    rdata = bvec_push_u64_le(rdata, rva_load_library_a)
-    rdata = bvec_push_u64_le(rdata, rva_get_proc_address)
-    rdata = bvec_push_u64_le(rdata, rva_free_library)
-    rdata = bvec_push_u64_le(rdata, rva_create_directory_a)
-    rdata = bvec_push_u64_le(rdata, rva_remove_directory_a)
-    rdata = bvec_push_u64_le(rdata, rva_delete_file_a)
-    rdata = bvec_push_u64_le(rdata, rva_move_file_ex_a)
-    rdata = bvec_push_u64_le(rdata, rva_get_current_directory_a)
-    rdata = bvec_push_u64_le(rdata, rva_get_current_process_id)
-    rdata = bvec_push_u64_le(rdata, rva_set_console_output_cp)
-    rdata = bvec_push_u64_le(rdata, 0) # null terminator
+    let dyn_count = pe_ffi_dynamic_count()
+    var di = 0
+    when di < dyn_count loop
+        let d = vec_get_rt(g_pe_dyn_dlls, di) as int
+        var found = 0
+        var gi = 0
+        when gi < vec_len_rt(dll_names) loop
+            if rt_streq(vec_get_rt(dll_names, gi) as int, d) == 1 do
+                found = 1
+            end
+            gi = gi + 1
+        end
+        if found == 0 do
+            dll_names = vec_push_rt(dll_names, d as i64)
+        end
+        di = di + 1
+    end
 
-    # 2. ILT (Import Lookup Table) — 168 bytes (offset 168..335)
-    rdata = bvec_push_u64_le(rdata, rva_exit_process)
-    rdata = bvec_push_u64_le(rdata, rva_get_std_handle)
-    rdata = bvec_push_u64_le(rdata, rva_write_file)
-    rdata = bvec_push_u64_le(rdata, rva_virtual_alloc)
-    rdata = bvec_push_u64_le(rdata, rva_virtual_free)
-    rdata = bvec_push_u64_le(rdata, rva_create_file_a)
-    rdata = bvec_push_u64_le(rdata, rva_read_file)
-    rdata = bvec_push_u64_le(rdata, rva_close_handle)
-    rdata = bvec_push_u64_le(rdata, rva_set_file_pointer)
-    rdata = bvec_push_u64_le(rdata, rva_get_command_line_a)
-    rdata = bvec_push_u64_le(rdata, rva_load_library_a)
-    rdata = bvec_push_u64_le(rdata, rva_get_proc_address)
-    rdata = bvec_push_u64_le(rdata, rva_free_library)
-    rdata = bvec_push_u64_le(rdata, rva_create_directory_a)
-    rdata = bvec_push_u64_le(rdata, rva_remove_directory_a)
-    rdata = bvec_push_u64_le(rdata, rva_delete_file_a)
-    rdata = bvec_push_u64_le(rdata, rva_move_file_ex_a)
-    rdata = bvec_push_u64_le(rdata, rva_get_current_directory_a)
-    rdata = bvec_push_u64_le(rdata, rva_get_current_process_id)
-    rdata = bvec_push_u64_le(rdata, rva_set_console_output_cp)
-    rdata = bvec_push_u64_le(rdata, 0) # null terminator
+    let num_dlls = vec_len_rt(dll_names)
 
-    # 3. IDT (Import Directory Table) — 40 bytes (offset 336..375)
-    # Descriptor 0: KERNEL32.dll
-    rdata = bvec_push_u32_le(rdata, rdata_rva + 168) # OriginalFirstThunk (ILT)
-    rdata = bvec_push_u32_le(rdata, 0)               # TimeDateStamp
-    rdata = bvec_push_u32_le(rdata, 0)               # ForwarderChain
-    rdata = bvec_push_u32_le(rdata, rdata_rva + 376) # Name (KERNEL32.dll)
-    rdata = bvec_push_u32_le(rdata, rdata_rva + 0)   # FirstThunk (IAT)
-    # Descriptor 1: Null terminator (20 bytes of zeros)
+    # Flat per-slot metadata across all DLLs (excluding null terminators)
+    var slot_dll_idx = vec_new_rt()
+    var slot_sym_cstr = vec_new_rt()
+    var slot_dyn_idx = vec_new_rt()
+    var slot_iat_off = vec_new_rt()
+    var slot_ilt_off = vec_new_rt()
+
+    var dll_iat_off = vec_new_rt()
+    var dll_ilt_off = vec_new_rt()
+
+    # 1. Emit IATs (starting at offset 0 so fixed KERNEL32.dll slots 0..19 stay at rdata_rva + k*8)
+    var gi = 0
+    when gi < num_dlls loop
+        let cur_dll = vec_get_rt(dll_names, gi) as int
+        dll_iat_off = vec_push_rt(dll_iat_off, bvec_len(rdata) as i64)
+        if gi == 0 do
+            var fk = 0
+            when fk < PE_THUNK_COUNT loop
+                slot_dll_idx = vec_push_rt(slot_dll_idx, 0)
+                slot_sym_cstr = vec_push_rt(slot_sym_cstr, pe_rdata_fixed_kernel32_name(fk) as i64)
+                slot_dyn_idx = vec_push_rt(slot_dyn_idx, 0 - 1)
+                slot_iat_off = vec_push_rt(slot_iat_off, bvec_len(rdata) as i64)
+                slot_ilt_off = vec_push_rt(slot_ilt_off, 0)
+                rdata = bvec_push_u64_le(rdata, 0)
+                fk = fk + 1
+            end
+        end
+        di = 0
+        when di < dyn_count loop
+            if rt_streq(vec_get_rt(g_pe_dyn_dlls, di) as int, cur_dll) == 1 do
+                let iat_off = bvec_len(rdata)
+                vec_set_rt(g_pe_dyn_iat_rvas, di, (rdata_rva + iat_off) as i64)
+                slot_dll_idx = vec_push_rt(slot_dll_idx, gi as i64)
+                slot_sym_cstr = vec_push_rt(slot_sym_cstr, vec_get_rt(g_pe_dyn_syms, di))
+                slot_dyn_idx = vec_push_rt(slot_dyn_idx, di as i64)
+                slot_iat_off = vec_push_rt(slot_iat_off, iat_off as i64)
+                slot_ilt_off = vec_push_rt(slot_ilt_off, 0)
+                rdata = bvec_push_u64_le(rdata, 0)
+            end
+            di = di + 1
+        end
+        rdata = bvec_push_u64_le(rdata, 0) # null terminator for this DLL's IAT
+        gi = gi + 1
+    end
+    g_pe_rdata_iat_size = bvec_len(rdata)
+
+    # 2. Emit ILTs (exact mirror of IATs)
+    let total_slots = vec_len_rt(slot_sym_cstr)
+    gi = 0
+    when gi < num_dlls loop
+        dll_ilt_off = vec_push_rt(dll_ilt_off, bvec_len(rdata) as i64)
+        var si = 0
+        when si < total_slots loop
+            if vec_get_rt(slot_dll_idx, si) == gi do
+                vec_set_rt(slot_ilt_off, si, bvec_len(rdata) as i64)
+                rdata = bvec_push_u64_le(rdata, 0)
+            end
+            si = si + 1
+        end
+        rdata = bvec_push_u64_le(rdata, 0) # null terminator for this DLL's ILT
+        gi = gi + 1
+    end
+
+    # 3. Emit IDT (20 bytes per DLL + 20-byte null terminator)
+    g_pe_rdata_idt_offset = bvec_len(rdata)
+    gi = 0
+    when gi < num_dlls loop
+        rdata = bvec_push_u32_le(rdata, rdata_rva + (vec_get_rt(dll_ilt_off, gi) as int)) # OriginalFirstThunk
+        rdata = bvec_push_u32_le(rdata, 0)                                               # TimeDateStamp
+        rdata = bvec_push_u32_le(rdata, 0)                                               # ForwarderChain
+        rdata = bvec_push_u32_le(rdata, 0)                                               # Name (patched below)
+        rdata = bvec_push_u32_le(rdata, rdata_rva + (vec_get_rt(dll_iat_off, gi) as int)) # FirstThunk
+        gi = gi + 1
+    end
     var zi = 0
     when zi < 5 loop
         rdata = bvec_push_u32_le(rdata, 0)
         zi = zi + 1
     end
+    g_pe_rdata_idt_size = bvec_len(rdata) - g_pe_rdata_idt_offset
 
-    # 4. DLL Name String (offset 376..391: 16 bytes)
-    # "KERNEL32.dll\0" + 3 pad bytes
-    rdata = bvec_push(rdata, 0x4B) # 'K'
-    rdata = bvec_push(rdata, 0x45) # 'E'
-    rdata = bvec_push(rdata, 0x52) # 'R'
-    rdata = bvec_push(rdata, 0x4E) # 'N'
-    rdata = bvec_push(rdata, 0x45) # 'E'
-    rdata = bvec_push(rdata, 0x4C) # 'L'
-    rdata = bvec_push(rdata, 0x33) # '3'
-    rdata = bvec_push(rdata, 0x32) # '2'
-    rdata = bvec_push(rdata, 0x2E) # '.'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)
-    rdata = bvec_push(rdata, 0)
-    rdata = bvec_push(rdata, 0)
+    # 4. Emit DLL Name Strings and patch IDT Name RVAs
+    gi = 0
+    when gi < num_dlls loop
+        let name_rva = rdata_rva + bvec_len(rdata)
+        rdata = pe_rdata_push_cstr_even(rdata, vec_get_rt(dll_names, gi) as int)
+        let idt_name_off = g_pe_rdata_idt_offset + (gi * 20) + 12
+        bvec_patch_u32_le(rdata, idt_name_off, name_rva)
+        gi = gi + 1
+    end
 
-    # 5. Hint/Name Entries
-    # Hint 0: ExitProcess (offset 232..245: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x45) # 'E'
-    rdata = bvec_push(rdata, 0x78) # 'x'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x50) # 'P'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0)    # '\0'
+    # 5. Emit Hint/Name Entries and patch IAT & ILT slots
+    var si = 0
+    when si < total_slots loop
+        let hint_rva = rdata_rva + bvec_len(rdata)
+        rdata = bvec_push_u16_le(rdata, 0) # Hint = 0
+        rdata = pe_rdata_push_cstr_even(rdata, vec_get_rt(slot_sym_cstr, si) as int)
+        bvec_patch_u32_le(rdata, vec_get_rt(slot_iat_off, si) as int, hint_rva)
+        bvec_patch_u32_le(rdata, vec_get_rt(slot_ilt_off, si) as int, hint_rva)
+        si = si + 1
+    end
 
-    # Hint 1: GetStdHandle (offset 246..261: 16 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x47) # 'G'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x53) # 'S'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x48) # 'H'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 2: WriteFile (offset 262..273: 12 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x57) # 'W'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 3: VirtualAlloc (offset 274..289: 16 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x56) # 'V'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x75) # 'u'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 4: VirtualFree (offset 290..303: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x56) # 'V'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x75) # 'u'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 5: CreateFileA (offset 304..317: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x43) # 'C'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 6: ReadFile (offset 318..329: 12 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x52) # 'R'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 7: CloseHandle (offset 330..343: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x43) # 'C'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x48) # 'H'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 8: SetFilePointer (offset 344..361: 18 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x53) # 'S'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x50) # 'P'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 9: GetCommandLineA (offset 410..427: 18 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x47) # 'G'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x43) # 'C'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x6D) # 'm'
-    rdata = bvec_push(rdata, 0x6D) # 'm'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x4C) # 'L'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 10: LoadLibraryA (offset 428..443: 16 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x4C) # 'L'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x4C) # 'L'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x62) # 'b'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x79) # 'y'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 11: GetProcAddress (offset 444..461: 18 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x47) # 'G'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x50) # 'P'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 12: FreeLibrary (offset 462..475: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x4C) # 'L'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x62) # 'b'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x79) # 'y'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 13: CreateDirectoryA (offset 572..591: 20 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x43) # 'C'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x61) # 'a'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x44) # 'D'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x79) # 'y'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 14: RemoveDirectoryA (offset 592..611: 20 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x52) # 'R'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x6D) # 'm'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x76) # 'v'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x44) # 'D'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x79) # 'y'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 15: DeleteFileA (offset 612..625: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x44) # 'D'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 16: MoveFileExA (offset 626..639: 14 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x4D) # 'M'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x76) # 'v'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x46) # 'F'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x45) # 'E'
-    rdata = bvec_push(rdata, 0x78) # 'x'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 17: GetCurrentDirectoryA (offset 640..663: 24 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x47) # 'G'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x43) # 'C'
-    rdata = bvec_push(rdata, 0x75) # 'u'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x44) # 'D'
-    rdata = bvec_push(rdata, 0x69) # 'i'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x79) # 'y'
-    rdata = bvec_push(rdata, 0x41) # 'A'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Hint 18: GetCurrentProcessId (offset 664..685: 22 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x47) # 'G'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x43) # 'C'
-    rdata = bvec_push(rdata, 0x75) # 'u'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x50) # 'P'
-    rdata = bvec_push(rdata, 0x72) # 'r'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x63) # 'c'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0x49) # 'I'
-    rdata = bvec_push(rdata, 0x64) # 'd'
-    rdata = bvec_push(rdata, 0)    # '\0'
-
-    # Hint 19: SetConsoleOutputCP (offset 702..723: 22 bytes)
-    rdata = bvec_push_u16_le(rdata, 0) # Hint
-    rdata = bvec_push(rdata, 0x53) # 'S'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x43) # 'C'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x6E) # 'n'
-    rdata = bvec_push(rdata, 0x73) # 's'
-    rdata = bvec_push(rdata, 0x6F) # 'o'
-    rdata = bvec_push(rdata, 0x6C) # 'l'
-    rdata = bvec_push(rdata, 0x65) # 'e'
-    rdata = bvec_push(rdata, 0x4F) # 'O'
-    rdata = bvec_push(rdata, 0x75) # 'u'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x70) # 'p'
-    rdata = bvec_push(rdata, 0x75) # 'u'
-    rdata = bvec_push(rdata, 0x74) # 't'
-    rdata = bvec_push(rdata, 0x43) # 'C'
-    rdata = bvec_push(rdata, 0x50) # 'P'
-    rdata = bvec_push(rdata, 0)    # '\0'
-    rdata = bvec_push(rdata, 0)    # pad to 2-byte alignment
-
-    # Pad 4 bytes to offset 728
-    rdata = bvec_push(rdata, 0)
-    rdata = bvec_push(rdata, 0)
-    rdata = bvec_push(rdata, 0)
-    rdata = bvec_push(rdata, 0)
-
-    # 6. Relocation Target Slot (offset 728..735: 8 bytes)
-    # Absolute 64-bit pointer pointing to ImageBase + BaseOfCode (0x00400000 + PE_SEC_ALIGN)
+    # 6. Align to 8 bytes and emit Relocation Target Slot (8 bytes)
+    when (bvec_len(rdata) mod 8) != 0 loop
+        rdata = bvec_push(rdata, 0)
+    end
+    g_pe_rdata_reloc_offset = bvec_len(rdata)
     rdata = bvec_push_u64_le(rdata, 0x00400000 + PE_SEC_ALIGN)
 
     out rdata
 end.
 
-export pe_build_rdata_imports
+export pe_build_rdata_imports, pe_ffi_collect_dynamic, pe_ffi_dynamic_reset,
+       pe_ffi_dynamic_count, pe_ffi_dynamic_index_for_cstr, pe_ffi_dynamic_iat_rva,
+       pe_ffi_is_posix_dead_branch_cstr,
+       pe_rdata_last_idt_offset, pe_rdata_last_idt_size,
+       pe_rdata_last_iat_size, pe_rdata_last_reloc_offset
 # @vir_source compiler/src/backend/pe/unwind.vri 1
 ##
  * vir/compiler/backend/pe/unwind.vri
@@ -9133,6 +9066,39 @@ func pe_emit_stubs_port_x86_64(text: int, start_offset: int) -> int:
     text = pe_math_bvec_push4(text, 0x4C, 0x89, 0x51, 0x10)
     text = pe_math_bvec_push3(text, 0x49, 0xFF, 0xC9)
     text = pe_math_bvec_push5(text, 0x4C, 0x89, 0x49, 0x08, 0xC3)
+    text = pe_verify_and_pad_slot(text, start_offset, PE_STUB_THREAD_TRAMPOLINE, 0xCC, "x86-64 rt_port_recv" as int)
+
+    # ── __vir_thread_trampoline(ctx in rcx) — Win64 LPTHREAD_START_ROUTINE ──
+    pe_assert_slot_start(text, start_offset, PE_STUB_THREAD_TRAMPOLINE, "x86-64 __vir_thread_trampoline" as int)
+    # push rbp (55); mov rbp, rsp (48 89 E5); push r15 (41 57); sub rsp, 40 (48 83 EC 28)
+    text = pe_math_bvec_push4(text, 0x55, 0x48, 0x89, 0xE5)
+    text = pe_math_bvec_push2(text, 0x41, 0x57)
+    text = pe_math_bvec_push4(text, 0x48, 0x83, 0xEC, 0x28)
+    # mov r15, [rcx + 16] (4C 8B 79 10)
+    text = pe_math_bvec_push4(text, 0x4C, 0x8B, 0x79, 0x10)
+    # mov rax, [rcx + 0] (48 8B 01)
+    text = pe_math_bvec_push3(text, 0x48, 0x8B, 0x01)
+    # mov rcx, [rcx + 8] (48 8B 49 08)
+    text = pe_math_bvec_push4(text, 0x48, 0x8B, 0x49, 0x08)
+    # call rax (FF D0)
+    text = pe_math_bvec_push2(text, 0xFF, 0xD0)
+    # add rsp, 40 (48 83 C4 28); pop r15 (41 5F); pop rbp (5D); ret (C3)
+    text = pe_math_bvec_push4(text, 0x48, 0x83, 0xC4, 0x28)
+    text = pe_math_bvec_push4(text, 0x41, 0x5F, 0x5D, 0xC3)
+    text = pe_verify_and_pad_slot(text, start_offset, PE_STUB_THREAD_GET_TRAMPOLINE, 0xCC, "x86-64 __vir_thread_trampoline" as int)
+
+    # ── native_thread_trampoline() -> rax = &__vir_thread_trampoline ──
+    pe_assert_slot_start(text, start_offset, PE_STUB_THREAD_GET_TRAMPOLINE, "x86-64 native_thread_trampoline" as int)
+    # lea rax, [rip + rel32] (48 8D 05 rel32)
+    text = pe_math_bvec_push3(text, 0x48, 0x8D, 0x05)
+    let tramp_rel32 = PE_STUB_THREAD_TRAMPOLINE - (PE_STUB_THREAD_GET_TRAMPOLINE + 7)
+    text = bvec_push_u32_le(text, tramp_rel32)
+    text = bvec_push(text, 0xC3)
+    text = pe_verify_and_pad_slot(text, start_offset, PE_STUB_NOOP_ZERO, 0xCC, "x86-64 native_thread_trampoline" as int)
+
+    # ── PE_STUB_NOOP_ZERO: xor eax, eax; ret (for dead-branch POSIX symbols) ──
+    pe_assert_slot_start(text, start_offset, PE_STUB_NOOP_ZERO, "x86-64 noop_zero" as int)
+    text = pe_math_bvec_push3(text, 0x31, 0xC0, 0xC3)
     out text
 end.
 
@@ -13461,13 +13427,15 @@ func pe_reloc_cstr_map_lookup(keys: i64, vals: i64, occ: i64, mask: i64, key: i6
     out 0 - 1
 end.
 
-func pe_build_reloc(rdata_rva: int) -> int:
+func pe_build_reloc(rdata_rva: int, reloc_off: int) -> int:
     var reloc = bvec_new()
-    # 1 Base Relocation Block for rdata_rva page containing our 64-bit relocatable pointer at offset 384
-    reloc = bvec_push_u32_le(reloc, rdata_rva)
+    let page_off = reloc_off mod 4096
+    let page_rva = rdata_rva + (reloc_off - page_off)
+    # 1 Base Relocation Block for the page containing our 64-bit relocatable pointer
+    reloc = bvec_push_u32_le(reloc, page_rva)
     reloc = bvec_push_u32_le(reloc, 12)
-    # Entry 0: IMAGE_REL_BASED_DIR64 (10) at offset PE_RDATA_RELOC_TARGET_OFFSET (384)
-    let entry0 = (10 shl 12) or PE_RDATA_RELOC_TARGET_OFFSET
+    # Entry 0: IMAGE_REL_BASED_DIR64 (10) at page_off
+    let entry0 = (10 shl 12) or page_off
     reloc = bvec_push_u16_le(reloc, entry0)
     # Entry 1: IMAGE_REL_BASED_ABSOLUTE (0) padding to 4-byte boundary
     reloc = bvec_push_u16_le(reloc, 0)
@@ -13646,6 +13614,20 @@ func pe_attach_runtime_stubs(b: PeBuilder, rdata_rva: int):
 
     if b.arch == 1 do
         text = pe_append_stubs_x86_64(text, start_offset, user_entry, global_init, rdata_rva)
+        let dyn_count = pe_ffi_dynamic_count()
+        var dk = 0
+        when dk < dyn_count loop
+            let thunk_off = bvec_len(text)
+            let thunk_rva = PE_SEC_ALIGN + thunk_off
+            let iat_entry_rva = pe_ffi_dynamic_iat_rva(dk)
+            let disp32 = iat_entry_rva - (thunk_rva + 6)
+            text = bvec_push(text, 0xFF)
+            text = bvec_push(text, 0x25)
+            text = bvec_push_u32_le(text, disp32)
+            text = bvec_push(text, 0xCC)
+            text = bvec_push(text, 0xCC)
+            dk = dk + 1
+        end
     else
         text = pe_append_stubs_arm64(text, start_offset, user_entry, global_init, rdata_rva)
     end
@@ -13665,10 +13647,17 @@ func pe_emit(b: PeBuilder):
     if (bvec_len(b.text_code) mod 16) != 0 do
         align_pad = 16 - (bvec_len(b.text_code) mod 16)
     end
-    let exact_code_len = bvec_len(b.text_code) + align_pad + PE_STUB_END
+    var dyn_thunk_bytes = 0
+    if b.arch == 1 do
+        dyn_thunk_bytes = pe_ffi_dynamic_count() * 8
+    end
+    let exact_code_len = bvec_len(b.text_code) + align_pad + PE_STUB_END + dyn_thunk_bytes
     let rdata_rva = PE_SEC_ALIGN + ((exact_code_len + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
 
-    # 2. Append runtime stubs and _start
+    # 2. Build .rdata imports first so dynamic FFI IAT RVAs are known for thunks
+    var rdata_imports = pe_build_rdata_imports(rdata_rva)
+
+    # 3. Append runtime stubs, dynamic FFI thunks, and _start
     b = pe_attach_runtime_stubs(b, rdata_rva)
 
     let code_len = bvec_len(b.text_code)
@@ -13680,10 +13669,10 @@ func pe_emit(b: PeBuilder):
     # Detect functions in .text (user functions + _start)
     let funcs = pe_detect_functions(b.text_code, b.entry_offset, b.arch)
 
-    # 3. Build .rdata section (IAT, ILT, IDT, names, relocation slot, .xdata)
-    var rdata_bytes = pe_build_rdata(rdata_rva, b.arch, b.text_code, funcs)
+    # 4. Append .xdata to .rdata section
+    var rdata_bytes = pe_build_xdata(rdata_imports, rdata_rva, b.arch, b.text_code, funcs)
 
-    # 4. Append user data fragments (string literals) to .rdata & resolve PC32 relocations
+    # 5. Append user data fragments (string literals) to .rdata & resolve PC32 relocations
     rdata_bytes = pe_append_and_resolve_data(rdata_bytes, rdata_rva, b.text_code, b.data_sections, b.symbols, b.relocations)
     let rdata_len = bvec_len(rdata_bytes)
     var raw_rdata_size = ((rdata_len + PE_FILE_ALIGN - 1) / PE_FILE_ALIGN) * PE_FILE_ALIGN
@@ -13691,7 +13680,7 @@ func pe_emit(b: PeBuilder):
         raw_rdata_size = 512
     end
 
-    # 4. Build .pdata section (Exception Directory)
+    # 6. Build .pdata section (Exception Directory)
     let pdata_rva = rdata_rva + ((raw_rdata_size + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
     let pdata_bytes = pe_build_pdata(b.arch, funcs)
     let pdata_len = bvec_len(pdata_bytes)
@@ -13700,9 +13689,9 @@ func pe_emit(b: PeBuilder):
         raw_pdata_size = 512
     end
 
-    # 5. Build .reloc section (Base Relocation Table)
+    # 7. Build .reloc section (Base Relocation Table)
     let reloc_rva = pdata_rva + ((raw_pdata_size + PE_SEC_ALIGN - 1) / PE_SEC_ALIGN) * PE_SEC_ALIGN
-    let reloc_bytes = pe_build_reloc(rdata_rva)
+    let reloc_bytes = pe_build_reloc(rdata_rva, pe_rdata_last_reloc_offset())
     let reloc_len = bvec_len(reloc_bytes)
     var raw_reloc_size = ((reloc_len + PE_FILE_ALIGN - 1) / PE_FILE_ALIGN) * PE_FILE_ALIGN
     if raw_reloc_size < 512 do
@@ -13789,9 +13778,9 @@ func pe_emit(b: PeBuilder):
     buf = bvec_push_u32_le(buf, 0)
     buf = bvec_push_u32_le(buf, 0)
 
-    # Directory 1: Import Table (RVA to IDT, size 40)
-    buf = bvec_push_u32_le(buf, rdata_rva + PE_RDATA_IDT_OFFSET)
-    buf = bvec_push_u32_le(buf, 40)
+    # Directory 1: Import Table (RVA to IDT, dynamic size)
+    buf = bvec_push_u32_le(buf, rdata_rva + pe_rdata_last_idt_offset())
+    buf = bvec_push_u32_le(buf, pe_rdata_last_idt_size())
 
     # Directory 2: Resource Table (0, 0)
     buf = bvec_push_u32_le(buf, 0)
@@ -13816,9 +13805,9 @@ func pe_emit(b: PeBuilder):
         ddi = ddi + 1
     end
 
-    # Directory 12: IAT (RVA to IAT, size PE_RDATA_IAT_SIZE)
+    # Directory 12: IAT (RVA to IAT, dynamic size)
     buf = bvec_push_u32_le(buf, rdata_rva + 0)
-    buf = bvec_push_u32_le(buf, PE_RDATA_IAT_SIZE)
+    buf = bvec_push_u32_le(buf, pe_rdata_last_iat_size())
 
     # Directories 13..15: zeros (3 * 8 = 24 bytes = 6 u32s)
     var ddj = 0
@@ -77139,6 +77128,7 @@ func lower_call_with_ref_support_ast(b: MirBuilder, expr: &AstNode, callee: stri
     if (eff_fn_ast as i64) == 0 do
         setarg_ffi_id = ffi_import_find(callee)
     end
+    let foreign_is_win = target_spec_is_windows(get_codegen_spec()) != 0
     var foreign_integer_index = 0
     var foreign_float_index = 0
     var j = 0
@@ -77150,11 +77140,15 @@ func lower_call_with_ref_support_ast(b: MirBuilder, expr: &AstNode, callee: stri
             let foreign_param_type = ffi_import_param_type(setarg_ffi_id, j)
             if fat_cstr_eq(foreign_param_type, "float") == 1 || fat_cstr_eq(foreign_param_type, "f64") == 1 do
                 s_typ = MirType.F64 as i64
-                abi_argument_index = foreign_float_index
-                foreign_float_index = foreign_float_index + 1
+                if !foreign_is_win do
+                    abi_argument_index = foreign_float_index
+                    foreign_float_index = foreign_float_index + 1
+                end
             else
-                abi_argument_index = foreign_integer_index
-                foreign_integer_index = foreign_integer_index + 1
+                if !foreign_is_win do
+                    abi_argument_index = foreign_integer_index
+                    foreign_integer_index = foreign_integer_index + 1
+                end
             end
         end
         b_cur = emit_set_arg_typed(b_cur, abi_argument_index, a_opnd, s_typ)
@@ -99710,7 +99704,7 @@ func pipeline_validate_ffi_target_contract:
                         param_index = param_index + 1
                     end
                     let ikind = ffi_import_kind(import_index)
-                    if ikind == FFI_KIND_FOREIGN do
+                    if ikind == FFI_KIND_FOREIGN & target_abi == TargetABI.Windows_ARM64 do
                         print_ln("virc: error [E3104]: @bind(c) is unsupported for the selected Windows ABI")
                         sys_exit(1)
                     end
@@ -144453,6 +144447,7 @@ func mc_encode_module_x86_64(m: &MCModule) -> &EncodedModule:
         end
         var pe_promote_offset = 0 - 1
         if mc_module_format(m) == ObjectFormat.PE_COFF || mc_module_os(m) == TargetOS.Windows do
+            pe_ffi_collect_dynamic(TargetArch.X86_64)
             var pfi = 0
             when pfi < nf loop
                 let pname = vec_get_rt(func_names, pfi) as int
@@ -144494,7 +144489,17 @@ func mc_encode_module_x86_64(m: &MCModule) -> &EncodedModule:
                 found_off = mc_x86_cstr_map_lookup(fmap_keys, fmap_vals, fmap_occ, fmap_mask, s_target)
             end
             if found_off < 0 & (mc_module_format(m) == ObjectFormat.PE_COFF || mc_module_os(m) == TargetOS.Windows) do
-                found_off = mc_encoder_x86_pe_stub_offset(ffi_import_link_name_for_cstr(s_target as int), pe_start_offset)
+                let pe_link = ffi_import_link_name_for_cstr(s_target as int)
+                found_off = mc_encoder_x86_pe_stub_offset(pe_link, pe_start_offset)
+                if found_off < 0 & pe_ffi_is_posix_dead_branch_cstr(pe_link) == 1 do
+                    found_off = pe_start_offset + PE_STUB_NOOP_ZERO
+                end
+                if found_off < 0 do
+                    let dyn_idx = pe_ffi_dynamic_index_for_cstr(s_target as int)
+                    if dyn_idx >= 0 do
+                        found_off = pe_start_offset + PE_STUB_END + (dyn_idx * 8)
+                    end
+                end
                 if found_off < 0 do
                     print_str("mc_encoder_x86_64: warning: unresolved symbol for PE target: ")
                     print_str(s_target)
@@ -151169,7 +151174,7 @@ import expand_includes_text, expand_imports_text, text_ascii_sanitize, g_inc_bas
 # ═══════════════════════════════════════════════════════
 
 func vircVersionNumber():
-    out "2026.2.109"
+    out "2026.2.110"
 end.
 
 func vircVersionMajor() -> int:
@@ -151181,7 +151186,7 @@ func vircVersionMinor() -> int:
 end.
 
 func vircVersionPatch() -> int:
-    out 109
+    out 110
 end.
 
 func vircReleaseHighlights():
@@ -156026,6 +156031,7 @@ func virc_step_emit_and_link_from_mc(cfg: CompilerConfig, mc_mod: &MCModule, tar
         out 1
     end
     if (target_spec_os(target_spec) == TargetOS.Windows || target_spec_format(target_spec) == ObjectFormat.PE_COFF) &
+       target_arch != TargetArch.X86_64 &
        ffi_import_used_windows_unsupported_count() > 0 do
         compilerFailure("E3104" as int, "target runtime is not supported" as int, "virc: error [E3104]: @bind(c) is unsupported for the selected Windows ABI" as int)
         out 1
@@ -156230,6 +156236,7 @@ func virc_step_emit_and_link(cfg: CompilerConfig, lir_funcs: i64, target_spec: &
             out 1
         end
         if (target_spec_os(target_spec) == TargetOS.Windows || target_spec_format(target_spec) == ObjectFormat.PE_COFF) &
+           target_arch != TargetArch.X86_64 &
            ffi_import_used_windows_unsupported_count() > 0 do
             compilerFailure("E3104" as int, "target runtime is not supported" as int, "virc: error [E3104]: @bind(c) is unsupported for the selected Windows ABI" as int)
             out 1
