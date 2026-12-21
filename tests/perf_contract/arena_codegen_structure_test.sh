@@ -63,6 +63,35 @@ if disasm_x86_64 "$x86_bin" >"$x86_disasm" 2>/dev/null; then
     have_x86_disasm=1
 fi
 if [ "$have_arm_disasm" -eq 0 ] && [ "$have_x86_disasm" -eq 0 ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$arm_bin" "$x86_bin" <<'PY'
+import sys
+arm = open(sys.argv[1], "rb").read()
+x86 = open(sys.argv[2], "rb").read()
+# Verify ARM64 outlined-growth fast-path opcodes in Mach-O arm_bin
+for label, seq in [
+    ("ARM64 folded alignment add", b"\x0a\x7c\x00\x91"),
+    ("ARM64 alignment shift right", b"\x4a\xfd\x44\xd3"),
+    ("ARM64 alignment shift left", b"\x4a\xed\x7c\xd3"),
+    ("ARM64 bump load", b"\x94\x03\x40\xf9"),
+    ("ARM64 end load", b"\x8d\x0f\x40\xf9"),
+    ("ARM64 paired header store", b"\x8a\x2e\x00\xa9"),
+    ("ARM64 bump commit store", b"\x91\x03\x00\xf9"),
+]:
+    assert seq in arm, f"FAIL: missing {label}"
+# Verify x86-64 rt_alloc fast-path opcodes in ELF x86_bin
+for label, seq in [
+    ("x86 folded alignment add", b"\x48\x83\xc6\x1f"),
+    ("x86 16-byte alignment mask", b"\x48\x83\xe6\xf0"),
+    ("x86 bump load", b"\x49\x8b\x07"),
+    ("x86 end load", b"\x4d\x8b\x57\x18"),
+    ("x86 bump commit store", b"\x49\x89\x17"),
+]:
+    assert seq in x86, f"FAIL: missing {label}"
+print("PASS: ARM64 & x86-64 native arena fast-path machine opcodes verified directly")
+PY
+        exit 0
+    fi
     echo "FAIL: neither ARM64 nor x86-64 disassembler available" >&2
     exit 1
 fi

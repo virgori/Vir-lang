@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 def adapter(path):
-    lines = path.read_text().splitlines()
+    lines = path.read_text(encoding='utf-8').splitlines()
     result = []
     skipping = False
     exporting = False
@@ -75,7 +75,7 @@ canonicalHashes = {
 compiler = Path(options.compiler).resolve()
 compilerHash = hashlib.sha256(compiler.read_bytes()).hexdigest()
 
-bundle = virc_bundle_path.read_text()
+bundle = virc_bundle_path.read_text(encoding='utf-8')
 bundle, count = re.subn(r'^func main(?=[:(])', 'func compilerMain', bundle, flags=re.M)
 if count != 1:
     raise RuntimeError(f'Expected one compiler entrypoint, found {count}')
@@ -88,7 +88,8 @@ source.write_text(
     bundle +
     f'\n# @vir_source {ide_session_path.relative_to(ROOT).as_posix()} 1\n' + adapter(ide_session_path) +
     f'\n# @vir_source {lsp_main_path.relative_to(ROOT).as_posix()} 1\n' + adapter(lsp_main_path) +
-    '\n'
+    '\n',
+    encoding='utf-8',
 )
 
 command = [options.compiler, '--ui=classic', '-q', '-O' + options.optimization,

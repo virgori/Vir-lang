@@ -69,7 +69,7 @@ patterns = {
 }
 bad = 0
 for p in sorted(pathlib.Path("compiler/src/lower").rglob("*.vri")):
-    txt = p.read_text()
+    txt = p.read_text(encoding="utf-8")
     for k, pat in patterns.items():
         hits = re.findall(pat, txt)
         if hits:

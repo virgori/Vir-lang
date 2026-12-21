@@ -38,9 +38,9 @@ for kind in good path_only parser unclassified artifact crash; do
     fi
     # The controlled negative harness intentionally retains its work directory;
     # remove only paths recorded by these invocations, all under this task root.
-    retained=$(sed -n 's/^Evidence retained at //p' "$work/$kind.log")
+    retained=$(sed -n 's/^Evidence retained at //p' "$work/$kind.log" | tr -d '\r')
     if [ -n "$retained" ]; then
-        case "$retained" in "$ROOT"/scratch/async-semantic.*) rm -rf "$retained" ;; *) exit 1 ;; esac
+        case "$retained" in "$ROOT"/scratch/async-semantic.*|*/scratch/async-semantic.*) rm -rf "$retained" ;; *) exit 1 ;; esac
     fi
     echo "PASS: semantic oracle control $kind"
 done

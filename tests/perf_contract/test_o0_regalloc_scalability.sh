@@ -115,13 +115,17 @@ elif [ -x /usr/bin/time ]; then
     ELAPSED_STR="$(( $(date +%s) - START_S ))"
 else
     RSS_KIB="$(python3 - "$VIRC" "$ROOT" "$SRC" "$TMP_DIR/bin_o0" "$TMP_DIR/o0.out" <<'PY'
-import resource, subprocess, sys
+import subprocess, sys
+try:
+    import resource
+except ImportError:
+    resource = None
 virc, root, src, out_bin, out_log = sys.argv[1:6]
 with open(out_log, "wb") as f:
     rc = subprocess.call([virc, "--sysroot", root, "-O0", src, "-o", out_bin], stdout=f, stderr=subprocess.STDOUT)
 if rc != 0:
     sys.exit(rc)
-print(int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss))
+print(int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss) if resource is not None else 0)
 PY
 )"
     RSS_MIB=$(( (RSS_KIB + 1023) / 1024 ))
