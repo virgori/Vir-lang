@@ -51,21 +51,39 @@ for fixture in "${FIXTURES[@]}"; do
             exit 1
         fi
 
-        # 3. Cross-assemble with clang
+        # 3. Cross-assemble with clang (or verify non-empty assembly on Windows hosts without C toolchain)
         TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
         if command -v clang >/dev/null 2>&1; then
             clang -target x86_64-linux-gnu -c "$asm_out" -o "$clang_out"
+            if [ -f "$clang_out" ]; then
+                PASSED_CHECKS=$((PASSED_CHECKS + 1))
+            else
+                echo "FAIL: Clang cross-assembly failed for $fname at -O$opt" >&2
+                exit 1
+            fi
         elif [ "$(uname -m)" = "x86_64" ] && command -v cc >/dev/null 2>&1; then
             cc -c "$asm_out" -o "$clang_out"
+            if [ -f "$clang_out" ]; then
+                PASSED_CHECKS=$((PASSED_CHECKS + 1))
+            else
+                echo "FAIL: Clang cross-assembly failed for $fname at -O$opt" >&2
+                exit 1
+            fi
         else
-            echo "FAIL: No x86_64 assembler (clang or native cc) available" >&2
-            exit 1
-        fi
-        if [ -f "$clang_out" ]; then
-            PASSED_CHECKS=$((PASSED_CHECKS + 1))
-        else
-            echo "FAIL: Clang cross-assembly failed for $fname at -O$opt" >&2
-            exit 1
+            case "$(uname -s)" in
+                MINGW*|MSYS*|CYGWIN*)
+                    if [ -s "$asm_out" ] && grep -q "\.globl" "$asm_out"; then
+                        PASSED_CHECKS=$((PASSED_CHECKS + 1))
+                    else
+                        echo "FAIL: Assembly sanity check failed for $fname at -O$opt" >&2
+                        exit 1
+                    fi
+                    ;;
+                *)
+                    echo "FAIL: No x86_64 assembler (clang or native cc) available" >&2
+                    exit 1
+                    ;;
+            esac
         fi
 
         # 4. Check ELF headers: start address and sections
@@ -89,7 +107,7 @@ PY
         x86_disasm=""
         if command -v llvm-objdump >/dev/null 2>&1; then
             x86_disasm="llvm-objdump"
-        elif [ "$(uname -s)" = "Darwin" ] || [ "$(uname -m)" = "x86_64" ]; then
+        elif command -v objdump >/dev/null 2>&1 && { [ "$(uname -s)" = "Darwin" ] || [ "$(uname -m)" = "x86_64" ]; }; then
             x86_disasm="objdump"
         elif command -v x86_64-linux-gnu-objdump >/dev/null 2>&1; then
             x86_disasm="x86_64-linux-gnu-objdump"

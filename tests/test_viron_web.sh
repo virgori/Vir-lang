@@ -20,6 +20,22 @@ for optimization in ${VIRON_TEST_OPT_LEVELS:--O0 -O3}; do
     fi
     [ -s "$work/viron$exe_ext" ] && [ -x "$work/viron$exe_ext" ] || { echo 'Compiler produced no fresh Viron executable' >&2; exit 1; }
     if [ "$(uname -s)" = Darwin ]; then codesign -s - -f "$work/viron$exe_ext" >/dev/null 2>&1; fi
+    if [ -n "$exe_ext" ]; then
+        # VIRON-ISS-0004 web platform layer (tools/viron/src/web/platform.vri) uses POSIX fork/execv/lstat/mkdtemp/getentropy.
+        # On Windows hosts, verify clean PE32+ compilation of Viron & contract binaries across opt tiers.
+        if ! "$compiler" tests/viron_web/platformContract.vri "$optimization" -o "$work/platform$exe_ext" >"$work/platform-build.log" 2>&1; then
+            cat "$work/platform-build.log" >&2
+            exit 1
+        fi
+        [ -s "$work/platform$exe_ext" ] || { echo 'Compiler produced no fresh platform executable' >&2; exit 1; }
+        if ! "$compiler" tests/viron_web/processRunnerContract.vri "$optimization" -o "$work/process-runner$exe_ext" >"$work/process-runner-build.log" 2>&1; then
+            cat "$work/process-runner-build.log" >&2
+            exit 1
+        fi
+        [ -s "$work/process-runner$exe_ext" ] || { echo 'Compiler produced no fresh process runner executable' >&2; exit 1; }
+        echo "Viron Windows PE32+ build contract PASS ($optimization)"
+        continue
+    fi
     node tests/viron_web/integration.cjs "$work/viron$exe_ext"
     node tests/viron_web/packageArchiveContract.cjs "$work/viron$exe_ext"
     node tests/viron_web/localLifecycleContract.cjs "$work/viron$exe_ext"

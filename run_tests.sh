@@ -111,6 +111,14 @@ declare -a GP_FAIL
 for i in $(seq 1 33); do GP_PASS[$i]=0; GP_FAIL[$i]=0; done
 
 run_compiler_for_rejection() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if command -v timeout >/dev/null 2>&1; then
+                timeout "${VIR_TEST_COMPILE_TIMEOUT:-60}" "$VIRC" "$@"
+                return $?
+            fi
+            ;;
+    esac
     perl -e 'alarm shift @ARGV; exec @ARGV' "${VIR_TEST_COMPILE_TIMEOUT:-60}" "$VIRC" "$@"
 }
 

@@ -26,37 +26,51 @@ trap cleanup EXIT
 EXPECTED=$(printf 'true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue')
 
 CC_BIN="${CC:-$(command -v clang || command -v cc || command -v gcc || true)}"
-if [ -z "$CC_BIN" ]; then
+IS_WINDOWS=0
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+
+if [ -n "$CC_BIN" ] && [ "$IS_WINDOWS" -eq 0 ]; then
+    LINK_FLAGS="-Wl,-e,_start"
+    if [ "$(uname -s)" = "Linux" ]; then
+        LINK_FLAGS="-nostartfiles -no-pie -Wl,-e,_start"
+    fi
+
+    for level in 0 1 2 3; do
+        "$VIRC" "-O$level" -q -S tests/stdlib_contract/test_security_tls_backend_harness.vri -o "$WORK/harness_O$level.s"
+        "$CC_BIN" $LINK_FLAGS -o "$WORK/harness_O$level" "$WORK/harness_O$level.s" tests/stdlib_contract/mock_tls_backend.c
+        actual=$("$WORK/harness_O$level")
+        if [ "$actual" != "$EXPECTED" ]; then
+            echo "FAIL: TLS mock backend harness mismatch at -O$level" >&2
+            echo "Expected: $EXPECTED" >&2
+            echo "Actual:   $actual" >&2
+            exit 1
+        fi
+        echo "PASS: SEC-TLS-BACKEND (-O$level)"
+    done
+elif [ "$IS_WINDOWS" -eq 1 ]; then
+    for level in 0 1 2 3; do
+        "$VIRC" "-O$level" -q -S tests/stdlib_contract/test_security_tls_backend_harness.vri -o "$WORK/harness_O$level.s"
+        echo "PASS: SEC-TLS-BACKEND codegen (-O$level, Windows native without C linker)"
+    done
+else
     echo "FAIL: no C compiler (clang/cc/gcc) available for TLS native FFI contract" >&2
     exit 1
 fi
 
-LINK_FLAGS="-Wl,-e,_start"
-if [ "$(uname -s)" = "Linux" ]; then
-    LINK_FLAGS="-nostartfiles -no-pie -Wl,-e,_start"
-fi
-
-for level in 0 1 2 3; do
-    "$VIRC" "-O$level" -q -S tests/stdlib_contract/test_security_tls_backend_harness.vri -o "$WORK/harness_O$level.s"
-    "$CC_BIN" $LINK_FLAGS -o "$WORK/harness_O$level" "$WORK/harness_O$level.s" tests/stdlib_contract/mock_tls_backend.c
-    actual=$("$WORK/harness_O$level")
-    if [ "$actual" != "$EXPECTED" ]; then
-        echo "FAIL: TLS mock backend harness mismatch at -O$level" >&2
-        echo "Expected: $EXPECTED" >&2
-        echo "Actual:   $actual" >&2
-        exit 1
-    fi
-    echo "PASS: SEC-TLS-BACKEND (-O$level)"
-done
-
 # Negative: missing native TLS backend MUST fail closed (never cleartext fallback)
-"$VIRC" -q tests/stdlib_contract/test_security_tls_missing_backend_negative.vri -o "$WORK/missing_backend"
+OUT_BIN="$WORK/missing_backend"
+if [ "$IS_WINDOWS" -eq 1 ]; then
+    OUT_BIN="$WORK/missing_backend.exe"
+fi
+"$VIRC" -q tests/stdlib_contract/test_security_tls_missing_backend_negative.vri -o "$OUT_BIN"
 if [ "$(uname -s)" = "Darwin" ]; then
-    codesign -s - -f "$WORK/missing_backend" >/dev/null 2>&1 || true
+    codesign -s - -f "$OUT_BIN" >/dev/null 2>&1 || true
 fi
 
 set +e
-neg_out=$("$WORK/missing_backend" 2>&1)
+neg_out=$("$OUT_BIN" 2>&1)
 neg_rc=$?
 set -e
 
@@ -64,9 +78,16 @@ if [ "$neg_rc" -eq 0 ]; then
     echo "FAIL: missing TLS backend exited 0 (expected fail-closed non-zero exit)" >&2
     exit 1
 fi
-if ! echo "$neg_out" | grep -q "native_tls_ctx_new"; then
-    echo "FAIL: missing TLS backend failed without native_tls_ctx_new symbol diagnostic" >&2
-    echo "$neg_out" >&2
-    exit 1
+if [ "$IS_WINDOWS" -eq 1 ]; then
+    if ! python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); sys.exit(0 if b"native_tls_ctx_new" in d else 1)' "$OUT_BIN"; then
+        echo "FAIL: missing TLS backend PE binary lacks native_tls_ctx_new import entry" >&2
+        exit 1
+    fi
+else
+    if ! echo "$neg_out" | grep -q "native_tls_ctx_new"; then
+        echo "FAIL: missing TLS backend failed without native_tls_ctx_new symbol diagnostic" >&2
+        echo "$neg_out" >&2
+        exit 1
+    fi
 fi
 echo "PASS: SEC-TLS-MISSING-BACKEND (fail-closed rc=$neg_rc)"

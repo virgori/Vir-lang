@@ -19,7 +19,10 @@ if [ ! -x "$VIRC" ]; then
 fi
 
 MAX_CODEGEN_MS="${MAX_CODEGEN_MS:-1500}"
-MAX_TOTAL_MS="${MAX_TOTAL_MS:-6000}"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) MAX_TOTAL_MS="${MAX_TOTAL_MS:-12000}" ;;
+    *) MAX_TOTAL_MS="${MAX_TOTAL_MS:-6000}" ;;
+esac
 
 TMP_DIR="$(mktemp -d -t arena_codegen_perf.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT

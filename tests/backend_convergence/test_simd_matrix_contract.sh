@@ -231,7 +231,7 @@ grep -q "vaddpd" "$work/x86_avx2.s" && grep -q "vpaddq" "$work/x86_avx2.s" && gr
 if command -v llvm-objdump >/dev/null 2>&1; then
     llvm-objdump -d "$work/x86_avx2.elf" > "$work/x86_avx2.dis"
     grep -q "vaddpd" "$work/x86_avx2.dis" && grep -q "vpaddq" "$work/x86_avx2.dis" && grep -q "vzeroupper" "$work/x86_avx2.dis"
-elif [ "$(uname -s)" = "Darwin" ] || [ "$(uname -m)" = "x86_64" ]; then
+elif command -v objdump >/dev/null 2>&1 && { [ "$(uname -s)" = "Darwin" ] || [ "$(uname -m)" = "x86_64" ]; }; then
     objdump -d "$work/x86_avx2.elf" > "$work/x86_avx2.dis"
     grep -q "vaddpd" "$work/x86_avx2.dis" && grep -q "vpaddq" "$work/x86_avx2.dis" && grep -q "vzeroupper" "$work/x86_avx2.dis"
 elif command -v x86_64-linux-gnu-objdump >/dev/null 2>&1; then
