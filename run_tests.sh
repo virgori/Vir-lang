@@ -917,9 +917,19 @@ run_register_opt_and_target_matrix() {
 
     local arm64_vol_bin="./scratch/reg_vol_arm64.bin"
     rm -f "$arm64_vol_bin"
-    if ! $VIRC "tests/strict_v2/volatile_widths_e2e.vri" --target linux-arm64 -o "$arm64_vol_bin" -q >/dev/null 2>&1 \
-        || [ ! -s "$arm64_vol_bin" ] \
-        || ! objdump -d "$arm64_vol_bin" 2>/dev/null | grep -E -q "\b(ldrh|strh|dmb)\b"; then
+    local arm64_vol_ok=0
+    if $VIRC "tests/strict_v2/volatile_widths_e2e.vri" --target linux-arm64 -o "$arm64_vol_bin" -q >/dev/null 2>&1 && [ -s "$arm64_vol_bin" ]; then
+        if objdump -d "$arm64_vol_bin" 2>/dev/null | grep -E -q "\b(ldrh|strh|dmb)\b"; then
+            arm64_vol_ok=1
+        elif command -v llvm-objdump >/dev/null 2>&1 && llvm-objdump -d "$arm64_vol_bin" 2>/dev/null | grep -E -q "\b(ldrh|strh|dmb)\b"; then
+            arm64_vol_ok=1
+        elif command -v aarch64-linux-gnu-objdump >/dev/null 2>&1 && aarch64-linux-gnu-objdump -d "$arm64_vol_bin" 2>/dev/null | grep -E -q "\b(ldrh|strh|dmb)\b"; then
+            arm64_vol_ok=1
+        elif python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); sys.exit(0 if b[:4]==b"\x7fELF" and (b"\xbf\x39\x03\xd5" in b or b"\xbf\x3b\x03\xd5" in b or b"\xbf\x3f\x03\xd5" in b) else 1)' "$arm64_vol_bin" 2>/dev/null; then
+            arm64_vol_ok=1
+        fi
+    fi
+    if [ "$arm64_vol_ok" -ne 1 ]; then
         echo "  [FAIL-MC] Volatile ARM64 binary/barrier verification"
         GP_FAIL[$g]=$((GP_FAIL[$g]+1)); TOTAL_FAIL=$((TOTAL_FAIL+1))
         return
@@ -960,9 +970,19 @@ run_register_opt_and_target_matrix() {
 
     local x86_vol_bin="./scratch/reg_vol_x86.bin"
     rm -f "$x86_vol_bin"
-    if ! $VIRC "tests/strict_v2/volatile_widths_e2e.vri" --target linux-x86_64 -o "$x86_vol_bin" -q >/dev/null 2>&1 \
-        || [ ! -s "$x86_vol_bin" ] \
-        || ! objdump -d "$x86_vol_bin" 2>/dev/null | grep -Fq "mfence"; then
+    local x86_vol_ok=0
+    if $VIRC "tests/strict_v2/volatile_widths_e2e.vri" --target linux-x86_64 -o "$x86_vol_bin" -q >/dev/null 2>&1 && [ -s "$x86_vol_bin" ]; then
+        if objdump -d "$x86_vol_bin" 2>/dev/null | grep -Fq "mfence"; then
+            x86_vol_ok=1
+        elif command -v llvm-objdump >/dev/null 2>&1 && llvm-objdump -d "$x86_vol_bin" 2>/dev/null | grep -Fq "mfence"; then
+            x86_vol_ok=1
+        elif command -v x86_64-linux-gnu-objdump >/dev/null 2>&1 && x86_64-linux-gnu-objdump -d "$x86_vol_bin" 2>/dev/null | grep -Fq "mfence"; then
+            x86_vol_ok=1
+        elif python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); sys.exit(0 if b[:4]==b"\x7fELF" and b"\x0f\xae\xf0" in b else 1)' "$x86_vol_bin" 2>/dev/null; then
+            x86_vol_ok=1
+        fi
+    fi
+    if [ "$x86_vol_ok" -ne 1 ]; then
         echo "  [FAIL-MC] Volatile x86-64 mfence barrier binary verification"
         GP_FAIL[$g]=$((GP_FAIL[$g]+1)); TOTAL_FAIL=$((TOTAL_FAIL+1))
         return

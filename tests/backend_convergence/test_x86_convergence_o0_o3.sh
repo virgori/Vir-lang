@@ -53,7 +53,14 @@ for fixture in "${FIXTURES[@]}"; do
 
         # 3. Cross-assemble with clang
         TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
-        clang -target x86_64-linux-gnu -c "$asm_out" -o "$clang_out"
+        if command -v clang >/dev/null 2>&1; then
+            clang -target x86_64-linux-gnu -c "$asm_out" -o "$clang_out"
+        elif [ "$(uname -m)" = "x86_64" ] && command -v cc >/dev/null 2>&1; then
+            cc -c "$asm_out" -o "$clang_out"
+        else
+            echo "FAIL: No x86_64 assembler (clang or native cc) available" >&2
+            exit 1
+        fi
         if [ -f "$clang_out" ]; then
             PASSED_CHECKS=$((PASSED_CHECKS + 1))
         else
@@ -63,7 +70,14 @@ for fixture in "${FIXTURES[@]}"; do
 
         # 4. Check ELF headers: start address and sections
         TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
-        start_addr=$(objdump -f "$elf_out" | awk '/start address/{print $3}')
+        start_addr=$(python3 - "$elf_out" <<'PY'
+import struct, sys
+b = open(sys.argv[1], "rb").read(64)
+assert b[:4] == b"\x7fELF" and b[4] == 2 and struct.unpack_from("<H", b, 18)[0] == 62
+entry = struct.unpack_from("<Q", b, 24)[0]
+print(f"0x{entry:016x}")
+PY
+)
         if [ -z "$start_addr" ] || [ "$start_addr" = "0x0000000000000000" ]; then
             echo "FAIL: Invalid entry point $start_addr in $elf_out" >&2
             exit 1
@@ -72,22 +86,47 @@ for fixture in "${FIXTURES[@]}"; do
 
         # 5. Check data section & relocations
         TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
-        has_data_section=$(objdump -h "$elf_out" | grep -c "\.data" || true)
-        if [ "$has_data_section" -ge 1 ]; then
-            # Verify no unresolved zero-displacement LEA rip instructions
-            zero_disp_lea=$(objdump -d "$elf_out" | grep -c "4c 8d 15 00 00 00 00" || true)
-            if [ "$zero_disp_lea" -gt 0 ]; then
-                echo "FAIL: Found $zero_disp_lea unpatched zero-displacement LEA in $elf_out" >&2
-                exit 1
+        x86_disasm=""
+        if command -v llvm-objdump >/dev/null 2>&1; then
+            x86_disasm="llvm-objdump"
+        elif [ "$(uname -s)" = "Darwin" ] || [ "$(uname -m)" = "x86_64" ]; then
+            x86_disasm="objdump"
+        elif command -v x86_64-linux-gnu-objdump >/dev/null 2>&1; then
+            x86_disasm="x86_64-linux-gnu-objdump"
+        fi
+        if [ -n "$x86_disasm" ]; then
+            has_data_section=$("$x86_disasm" -h "$elf_out" | grep -c "\.data" || true)
+            if [ "$has_data_section" -ge 1 ]; then
+                zero_disp_lea=$("$x86_disasm" -d "$elf_out" | grep -c "4c 8d 15 00 00 00 00" || true)
+                if [ "$zero_disp_lea" -gt 0 ]; then
+                    echo "FAIL: Found $zero_disp_lea unpatched zero-displacement LEA in $elf_out" >&2
+                    exit 1
+                fi
             fi
+        else
+            python3 - "$elf_out" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+assert b"\x4c\x8d\x15\x00\x00\x00\x00" not in b, "unpatched zero-displacement LEA"
+PY
         fi
         PASSED_CHECKS=$((PASSED_CHECKS + 1))
 
         # 6. Check vector instruction parity for Q8
         if [ "$fname" = "q80_gemv_gemm_e2e" ] && [ "$opt" -ge 2 ]; then
             TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
-            elf_vec_count=$(objdump -d "$elf_out" | grep -c -E "mulpd|addpd|subpd" || true)
             asm_vec_count=$(grep -c -E "mulpd|addpd|subpd" "$asm_out" || true)
+            if [ -n "$x86_disasm" ]; then
+                elf_vec_count=$("$x86_disasm" -d "$elf_out" | grep -c -E "mulpd|addpd|subpd" || true)
+            else
+                elf_vec_count=$(python3 - "$elf_out" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+# SSE2 mulpd (66 0f 59), addpd (66 0f 58), subpd (66 0f 5c)
+print(b.count(b"\x66\x0f\x59") + b.count(b"\x66\x0f\x58") + b.count(b"\x66\x0f\x5c"))
+PY
+)
+            fi
             if [ "$elf_vec_count" -eq 0 ] || [ "$asm_vec_count" -eq 0 ]; then
                 echo "FAIL: Vector SSE2 instructions missing at -O$opt (ELF=$elf_vec_count, ASM=$asm_vec_count)" >&2
                 exit 1

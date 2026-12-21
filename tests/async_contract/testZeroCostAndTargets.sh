@@ -17,7 +17,7 @@ func main() -> int:
     out 0
 end.
 EOF
-"$VIRC" "$work/plain.vri" -O2 --target macos-arm64 -o "$work/plain" > "$work/plain.log" 2>&1
+"$VIRC" "$work/plain.vri" -O2 -o "$work/plain" > "$work/plain.log" 2>&1
 out=$("$work/plain")
 if [ "$out" != "42" ]; then
     echo "FAIL zero-cost: unexpected output '$out'"

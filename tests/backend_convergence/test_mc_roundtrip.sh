@@ -65,7 +65,19 @@ for opt in 0 1 2 3; do
         -S -o "$riscv_work/test_add_O$opt.s" > "$riscv_work/O$opt.asm.log" 2>&1
     test -s "$riscv_work/test_add_O$opt.elf"
     test -s "$riscv_work/test_add_O$opt.s"
-    file "$riscv_work/test_add_O$opt.elf" | grep -E -q 'ELF 64-bit.*RISC-V, double-float ABI'
+    if command -v file >/dev/null 2>&1; then
+        file "$riscv_work/test_add_O$opt.elf" | grep -E -q 'ELF 64-bit.*RISC-V, double-float ABI'
+    else
+        python3 - "$riscv_work/test_add_O$opt.elf" <<'PY'
+import struct, sys
+b = open(sys.argv[1], "rb").read(64)
+assert b[:4] == b"\x7fELF" and b[4] == 2 and b[5] == 1, "not ELF64 LE"
+e_machine = struct.unpack_from("<H", b, 18)[0]
+e_flags = struct.unpack_from("<I", b, 48)[0]
+assert e_machine == 243, f"expected RISC-V (243), got {e_machine}"
+assert (e_flags & 0x6) == 0x4, f"expected double-float ABI (0x4), got {hex(e_flags)}"
+PY
+    fi
     grep -E -q '^[[:space:]]*sltu ' "$riscv_work/test_add_O$opt.s"
 done
 echo "PASS: RISC-V scalar direct ELF and assembly O0-O3 retain SLTU"

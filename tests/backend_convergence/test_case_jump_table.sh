@@ -42,18 +42,31 @@ fi
 # 4. x86_64 ELF & Windows x86_64 PE32+ codegen + O(1) jump table verification
 "$VIRC" "$SRC" -O2 --target linux-x86_64 -o "$TMP_DIR/jt_x86.elf" >/dev/null
 "$VIRC" "$SRC" -O2 --target windows-x86_64 -o "$TMP_DIR/jt_win.exe" >/dev/null
-if command -v objdump >/dev/null 2>&1; then
-    objdump -d --x86-asm-syntax=intel "$TMP_DIR/jt_x86.elf" > "$TMP_DIR/jt_x86.dis"
-    if ! grep -q "jmp.*r11" "$TMP_DIR/jt_x86.dis"; then
-        echo "FAIL: linux-x86_64 ELF missing indirect jmp r11 jump table" >&2
-        exit 1
+check_x86_jmp_r11() {
+    local bin="$1"
+    local label="$2"
+    local dis="$3"
+    if command -v llvm-objdump >/dev/null 2>&1; then
+        llvm-objdump -d --x86-asm-syntax=intel "$bin" > "$dis" 2>/dev/null && grep -q "jmp.*r11" "$dis" && return 0
     fi
-    objdump -d --x86-asm-syntax=intel "$TMP_DIR/jt_win.exe" > "$TMP_DIR/jt_win.dis"
-    if ! grep -q "jmp.*r11" "$TMP_DIR/jt_win.dis"; then
-        echo "FAIL: windows-x86_64 PE missing indirect jmp r11 jump table" >&2
-        exit 1
+    if [ "$(uname -s)" = "Darwin" ] && command -v objdump >/dev/null 2>&1; then
+        objdump -d --x86-asm-syntax=intel "$bin" > "$dis" 2>/dev/null && grep -q "jmp.*r11" "$dis" && return 0
     fi
-fi
+    if [ "$(uname -m)" = "x86_64" ] && command -v objdump >/dev/null 2>&1; then
+        objdump -d -M intel "$bin" > "$dis" 2>/dev/null && grep -q "jmp.*r11" "$dis" && return 0
+    fi
+    if command -v x86_64-linux-gnu-objdump >/dev/null 2>&1; then
+        x86_64-linux-gnu-objdump -d -M intel "$bin" > "$dis" 2>/dev/null && grep -q "jmp.*r11" "$dis" && return 0
+    fi
+    # Portable raw opcode oracle: x86-64 `jmp r11` is 41 ff e3
+    if python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); sys.exit(0 if b"\x41\xff\xe3" in b else 1)' "$bin"; then
+        return 0
+    fi
+    echo "FAIL: $label missing indirect jmp r11 jump table" >&2
+    exit 1
+}
+check_x86_jmp_r11 "$TMP_DIR/jt_x86.elf" "linux-x86_64 ELF" "$TMP_DIR/jt_x86.dis"
+check_x86_jmp_r11 "$TMP_DIR/jt_win.exe" "windows-x86_64 PE" "$TMP_DIR/jt_win.dis"
 
 # 5. RISC-V64 portable fallback
 "$VIRC" "$SRC" -O2 --target linux-riscv64 -S -o "$TMP_DIR/jt_rv64.s" >/dev/null

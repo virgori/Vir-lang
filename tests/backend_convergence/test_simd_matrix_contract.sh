@@ -147,9 +147,9 @@ test "$("$work/swiz_mac")" = "0"
 echo "PASS: macOS ARM64 SIMD matrix & parity passed (Linux x86-64 executed=$HAS_LX64)"
 
 echo "=== 2. Hardware Vector Codegen Inspection (-S ARM64, x86-64, RVV, Wasm32) ==="
-"$VIRC" -O2 "$work/loop_tail_alias.vri" -S -o "$work/loop_arm64.s" >/dev/null
+"$VIRC" -O2 --target macos-arm64 "$work/loop_tail_alias.vri" -S -o "$work/loop_arm64.s" >/dev/null
 grep -Eq 'fadd v[0-9]+\.2d,' "$work/loop_arm64.s"
-"$VIRC" -O2 --no-simd "$work/loop_tail_alias.vri" -S -o "$work/loop_arm64_nosimd.s" >/dev/null
+"$VIRC" -O2 --target macos-arm64 --no-simd "$work/loop_tail_alias.vri" -S -o "$work/loop_arm64_nosimd.s" >/dev/null
 if grep -Eq '\.2d' "$work/loop_arm64_nosimd.s"; then
     echo "FAIL: --no-simd unexpectedly emitted .2d vector instructions" >&2
     exit 1
@@ -170,7 +170,15 @@ grep -Fq 'vfadd.vv' "$work/loop_rvv.s"
 grep -Fq 'vadd.vv' "$work/loop_rvv.s"
 grep -Fq 'vse64.v' "$work/loop_rvv.s"
 "$VIRC" -O2 --enable-rvv "$work/loop_tail_alias.vri" --target linux-riscv64 -o "$work/loop_rvv.elf" >/dev/null
-file "$work/loop_rvv.elf" | grep -Eq 'ELF 64-bit.*RISC-V'
+if command -v file >/dev/null 2>&1; then
+    file "$work/loop_rvv.elf" | grep -Eq 'ELF 64-bit.*RISC-V'
+else
+    python3 - "$work/loop_rvv.elf" <<'PY'
+import struct, sys
+b = open(sys.argv[1], "rb").read(64)
+assert b[:4] == b"\x7fELF" and b[4] == 2 and struct.unpack_from("<H", b, 18)[0] == 243
+PY
+fi
 echo "BLOCKED/NO-HW-RUNNER: RISC-V 64 RVV assembly & ELF validated structurally; runtime execution requires RISC-V RVV hardware or qemu-riscv64"
 
 # Wasm32 straight-line SIMD128 WebAssembly module validation
@@ -220,8 +228,24 @@ echo "=== 4. x86-64 AVX2 (-S + ELF objdump), Wasm32 SIMD128 WASI runtime, hw.sim
 "$VIRC" -O2 --target linux-x86_64 --enable-avx2 -S "$ROOT_DIR/tests/strict_v2/simd_vector_spill_call_preserve_e2e.vri" -o "$work/x86_avx2.s" >/dev/null
 grep -q "vaddpd" "$work/x86_avx2.s" && grep -q "vpaddq" "$work/x86_avx2.s" && grep -q "vzeroupper" "$work/x86_avx2.s"
 "$VIRC" -O2 --target linux-x86_64 --enable-avx2 "$ROOT_DIR/tests/strict_v2/simd_vector_spill_call_preserve_e2e.vri" -o "$work/x86_avx2.elf" >/dev/null
-objdump -d "$work/x86_avx2.elf" > "$work/x86_avx2.dis"
-grep -q "vaddpd" "$work/x86_avx2.dis" && grep -q "vpaddq" "$work/x86_avx2.dis" && grep -q "vzeroupper" "$work/x86_avx2.dis"
+if command -v llvm-objdump >/dev/null 2>&1; then
+    llvm-objdump -d "$work/x86_avx2.elf" > "$work/x86_avx2.dis"
+    grep -q "vaddpd" "$work/x86_avx2.dis" && grep -q "vpaddq" "$work/x86_avx2.dis" && grep -q "vzeroupper" "$work/x86_avx2.dis"
+elif [ "$(uname -s)" = "Darwin" ] || [ "$(uname -m)" = "x86_64" ]; then
+    objdump -d "$work/x86_avx2.elf" > "$work/x86_avx2.dis"
+    grep -q "vaddpd" "$work/x86_avx2.dis" && grep -q "vpaddq" "$work/x86_avx2.dis" && grep -q "vzeroupper" "$work/x86_avx2.dis"
+elif command -v x86_64-linux-gnu-objdump >/dev/null 2>&1; then
+    x86_64-linux-gnu-objdump -d "$work/x86_avx2.elf" > "$work/x86_avx2.dis"
+    grep -q "vaddpd" "$work/x86_avx2.dis" && grep -q "vpaddq" "$work/x86_avx2.dis" && grep -q "vzeroupper" "$work/x86_avx2.dis"
+else
+    # Verify ELF64 x86-64 binary and raw AVX2 vzeroupper (c5 f8 77) encoding directly
+    python3 - "$work/x86_avx2.elf" <<'PY'
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+assert b[:4] == b"\x7fELF" and b[4] == 2 and struct.unpack_from("<H", b, 18)[0] == 62
+assert b"\xc5\xf8\x77" in b, "missing vzeroupper opcode"
+PY
+fi
 "$VIRC" -O2 --target linux-x86_64 -S "$ROOT_DIR/tests/strict_v2/simd_vector_spill_call_preserve_e2e.vri" -o "$work/x86_sse2.s" >/dev/null
 if grep -Eq "vaddpd|vpaddq|vzeroupper" "$work/x86_sse2.s"; then
     echo "FAIL: x86-64 SSE2 baseline emitted forbidden AVX2 opcode" >&2
@@ -229,7 +253,15 @@ if grep -Eq "vaddpd|vpaddq|vzeroupper" "$work/x86_sse2.s"; then
 fi
 grep -q "addpd" "$work/x86_sse2.s"
 "$VIRC" -O0 --target linux-x86_64 --enable-avx2 --enable-fma "$ROOT_DIR/tests/strict_v2/simd_hw_detect_fma_e2e.vri" -o "$work/x86_hw_o0.elf" >/dev/null
-file "$work/x86_hw_o0.elf" | grep -Eq 'ELF 64-bit.*x86-64'
+if command -v file >/dev/null 2>&1; then
+    file "$work/x86_hw_o0.elf" | grep -Eq 'ELF 64-bit.*x86-64'
+else
+    python3 - "$work/x86_hw_o0.elf" <<'PY'
+import struct, sys
+b = open(sys.argv[1], "rb").read(64)
+assert b[:4] == b"\x7fELF" and b[4] == 2 and struct.unpack_from("<H", b, 18)[0] == 62
+PY
+fi
 echo "PASS: x86-64 AVX2 (-S & ELF objdump), -O0 streaming FFI ELF, and SSE2 baseline isolation verified"
 
 cat << 'EOF' > "$work/wasm_simd_run.vri"
@@ -267,7 +299,7 @@ WebAssembly.instantiate(fs.readFileSync('$work/wasm_simd_run.wasm'),{wasi_snapsh
 fi
 
 echo "=== 5. VIRC-ISS-0156 Native SIMD Vector Register Class (ARM64 v16..v31, x86-64 ymm6..ymm15, >32-vector spill) ==="
-"$VIRC" -O2 -S "$ROOT_DIR/tests/strict_v2/simd_vector_spill_call_preserve_e2e.vri" -o "$work/vra_arm64.s" >/dev/null
+"$VIRC" -O2 --target macos-arm64 -S "$ROOT_DIR/tests/strict_v2/simd_vector_spill_call_preserve_e2e.vri" -o "$work/vra_arm64.s" >/dev/null
 arm_ldr=$(grep -c 'ldr q' "$work/vra_arm64.s" || true)
 arm_str=$(grep -c 'str q' "$work/vra_arm64.s" || true)
 arm_vhi=$(grep -cE 'v(1[6-9]|2[0-9]|3[01])\.2d' "$work/vra_arm64.s" || true)

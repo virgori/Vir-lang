@@ -15,7 +15,13 @@ cleanup() {
 }
 failures=0
 trap cleanup EXIT
-args=(--fixtures tests/boundary_contract --virc "$VIRC" --target macos-arm64)
+HOST_TARGET="macos-arm64"
+case "$(uname -s):$(uname -m)" in
+    Linux:aarch64|Linux:arm64) HOST_TARGET="linux-arm64" ;;
+    Linux:x86_64|Linux:amd64) HOST_TARGET="linux-x86_64" ;;
+    MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64) HOST_TARGET="windows-x86_64" ;;
+esac
+args=(--fixtures tests/boundary_contract --virc "$VIRC" --target "$HOST_TARGET")
 if ! "$RUNNER" --manifest tests/boundary_contract/runner_control.tsv "${args[@]}" > "$work/control.log" 2>&1; then
     echo "FAIL: positive runner control did not pass"
     cat "$work/control.log"
@@ -120,7 +126,7 @@ VIRC=$savedVirc
 expect_passed long_fixture_output "$RUNNER" --manifest tests/boundary_contract/runner_long_expected.tsv "${args[@]}"
 # A selected case beyond the old allocation capacity must still execute.
 for ((index=1; index<=513; index++)); do
-    printf 'GROWTH-%03d\trun\trunnerSentinel.vri\tstdout=UNEXPECTED-STDOUT\tcompiler/tests\tmacos-arm64\tO0-O3\n' "$index"
+    printf 'GROWTH-%03d\trun\trunnerSentinel.vri\tstdout=UNEXPECTED-STDOUT\tcompiler/tests\t%s\tO0-O3\n' "$index" "$HOST_TARGET"
 done > "$work/growth.tsv"
 if "$RUNNER" --manifest "$work/growth.tsv" "${args[@]}" --filter '| GROWTH $- 513 |' > "$work/manifest_growth.log" 2>&1 &&
    grep -Eq '^[[:space:]]*PASS[[:space:]]*:[[:space:]]*1[[:space:]]*$' "$work/manifest_growth.log" &&

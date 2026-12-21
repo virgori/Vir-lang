@@ -25,14 +25,20 @@ trap cleanup EXIT
 
 EXPECTED=$(printf 'true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue')
 
+CC_BIN="${CC:-$(command -v clang || command -v cc || command -v gcc || true)}"
+if [ -z "$CC_BIN" ]; then
+    echo "FAIL: no C compiler (clang/cc/gcc) available for TLS native FFI contract" >&2
+    exit 1
+fi
+
 LINK_FLAGS="-Wl,-e,_start"
 if [ "$(uname -s)" = "Linux" ]; then
-    LINK_FLAGS="-nostartfiles -Wl,-e,_start"
+    LINK_FLAGS="-nostartfiles -no-pie -Wl,-e,_start"
 fi
 
 for level in 0 1 2 3; do
     "$VIRC" "-O$level" -q -S tests/stdlib_contract/test_security_tls_backend_harness.vri -o "$WORK/harness_O$level.s"
-    clang $LINK_FLAGS -o "$WORK/harness_O$level" "$WORK/harness_O$level.s" tests/stdlib_contract/mock_tls_backend.c
+    "$CC_BIN" $LINK_FLAGS -o "$WORK/harness_O$level" "$WORK/harness_O$level.s" tests/stdlib_contract/mock_tls_backend.c
     actual=$("$WORK/harness_O$level")
     if [ "$actual" != "$EXPECTED" ]; then
         echo "FAIL: TLS mock backend harness mismatch at -O$level" >&2

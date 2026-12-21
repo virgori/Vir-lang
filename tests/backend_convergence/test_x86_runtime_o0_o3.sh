@@ -6,6 +6,29 @@ cd "$ROOT_DIR"
 VIRC=${VIRC:-$ROOT_DIR/bin/virc}
 CLANG=${CLANG:-clang}
 LLD=${LLD:-ld.lld}
+assemble_x86() {
+    if command -v "$CLANG" >/dev/null 2>&1; then
+        "$CLANG" -target x86_64-linux-gnu -c "$1" -o "$2"
+    elif [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && command -v cc >/dev/null 2>&1; then
+        cc -c "$1" -o "$2"
+    else
+        echo "FAIL: no x86-64 assembler available" >&2
+        return 1
+    fi
+}
+link_x86() {
+    local entry="$1"
+    local out_elf="$2"
+    shift 2
+    if command -v "$LLD" >/dev/null 2>&1; then
+        "$LLD" -e "$entry" -o "$out_elf" "$@"
+    elif [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && command -v ld >/dev/null 2>&1; then
+        ld -e "$entry" -o "$out_elf" "$@"
+    else
+        echo "FAIL: no x86-64 linker available" >&2
+        return 1
+    fi
+}
 work=$(mktemp -d "$ROOT_DIR/scratch/vir-x86-runtime.XXXXXX")
 echo "Linux x86 runtime evidence: $work"
 
@@ -56,7 +79,7 @@ rt_free:
 native_thread_trampoline:
     ret
 EOF
-"$CLANG" -target x86_64-linux-gnu -c "$work/stack_overflow.s" -o "$work/stack_overflow.o"
+assemble_x86 "$work/stack_overflow.s" "$work/stack_overflow.o"
 
 run_elf() {
     if [ "$runner" = native ]; then
@@ -129,11 +152,11 @@ for fixture in "${fixtures[@]}"; do
             echo 'FAIL: frame oracle accepted the old missing-padding guard' >&2
             exit 1
         fi
-        "$CLANG" -target x86_64-linux-gnu -c "$stem.s" -o "$stem.o"
+        assemble_x86 "$stem.s" "$stem.o"
         entry=$(sed -n 's@^// virc-entry: @@p' "$stem.s")
         if [ -z "$entry" ]; then entry=_start; fi
         if [ "$name" != "q80_gemv_gemm_e2e" ]; then
-            "$LLD" -e "$entry" -o "$stem.asm.elf" "$stem.o" "$work/stack_overflow.o" > "$stem.link.log" 2>&1
+            link_x86 "$entry" "$stem.asm.elf" "$stem.o" "$work/stack_overflow.o" > "$stem.link.log" 2>&1
             run_elf "$stem.asm.elf" > "$stem.asm.stdout" 2> "$stem.asm.stderr"
             runtime_executions=$((runtime_executions + 1))
             if [ "$(cat "$work/$name.expected")" != "$(cat "$stem.asm.stdout")" ]; then
@@ -216,10 +239,10 @@ for fixture in "${cast_fixtures[@]}"; do
         stem="$work/${name}_O$opt"
         "$VIRC" "-O$opt" "$fixture" --target linux-x86_64 -o "$stem.elf" > "$stem.build.log" 2>&1
         "$VIRC" "-O$opt" "$fixture" --target linux-x86_64 -S -o "$stem.s" > "$stem.asm-build.log" 2>&1
-        "$CLANG" -target x86_64-linux-gnu -c "$stem.s" -o "$stem.o"
+        assemble_x86 "$stem.s" "$stem.o"
         entry=$(sed -n 's@^// virc-entry: @@p' "$stem.s")
         test -n "$entry"
-        "$LLD" -e "$entry" -o "$stem.asm.elf" "$stem.o" "$work/stack_overflow.o" > "$stem.link.log" 2>&1
+        link_x86 "$entry" "$stem.asm.elf" "$stem.o" "$work/stack_overflow.o" > "$stem.link.log" 2>&1
         for consumer in elf asm.elf; do
             if run_elf "$stem.$consumer" > "$stem.$consumer.stdout" 2> "$stem.$consumer.stderr"; then actual_exit=0; else actual_exit=$?; fi
             cast_executions=$((cast_executions + 1))

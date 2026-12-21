@@ -108,9 +108,22 @@ if [ "$(uname -s)" = "Darwin" ]; then
     RSS_BYTES="$(awk '/maximum resident set size/ { print $1; exit }' "$TIME_LOG")"
     RSS_MIB=$(( (RSS_BYTES + 1048575) / 1048576 ))
     ELAPSED_STR="$(awk '/ real / { print $1; exit }' "$TIME_LOG")"
-else
+elif [ -x /usr/bin/time ]; then
     /usr/bin/time -v "$VIRC" --sysroot "$ROOT" -O0 "$SRC" -o "$TMP_DIR/bin_o0" >"$TMP_DIR/o0.out" 2>"$TIME_LOG"
     RSS_KIB="$(awk -F: '/Maximum resident set size/ { gsub(/^[ \t]+/, "", $2); print $2; exit }' "$TIME_LOG")"
+    RSS_MIB=$(( (RSS_KIB + 1023) / 1024 ))
+    ELAPSED_STR="$(( $(date +%s) - START_S ))"
+else
+    RSS_KIB="$(python3 - "$VIRC" "$ROOT" "$SRC" "$TMP_DIR/bin_o0" "$TMP_DIR/o0.out" <<'PY'
+import resource, subprocess, sys
+virc, root, src, out_bin, out_log = sys.argv[1:6]
+with open(out_log, "wb") as f:
+    rc = subprocess.call([virc, "--sysroot", root, "-O0", src, "-o", out_bin], stdout=f, stderr=subprocess.STDOUT)
+if rc != 0:
+    sys.exit(rc)
+print(int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss))
+PY
+)"
     RSS_MIB=$(( (RSS_KIB + 1023) / 1024 ))
     ELAPSED_STR="$(( $(date +%s) - START_S ))"
 fi
