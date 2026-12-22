@@ -3,7 +3,7 @@ id: "STLB-ISS-0078"
 type: "ISSUE"
 domain: "STLB"
 title: "Add camelCase pointer offset helpers (ptrAdd/ptrSub or ptr.add/ptr.sub) while preserving explicit low-level casts"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P1"
 created: "2026-12-22"
@@ -17,8 +17,10 @@ related:
   issues:
     - "VIRC-ISS-0197"
     - "VIRC-ISS-0200"
-  plans: []
-  reports: []
+  plans:
+    - "STLB-PLN-0067"
+  reports:
+    - "STLB-RPT-0070"
 supersedes: null
 superseded_by: null
 tags:
