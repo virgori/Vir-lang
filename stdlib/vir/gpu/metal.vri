@@ -366,45 +366,66 @@ kernel void q8_0_gemv_f64_metal(
     constant uint& columns          [[buffer(4)]],
     constant uint& row_stride_bytes [[buffer(5)]],
     constant ulong& matrix_offset   [[buffer(6)]],
-    uint row                        [[thread_position_in_grid]]
+    uint gid                        [[thread_position_in_grid]]
 ) {
-    if (row >= rows) return;
-    device const uchar* row_ptr = matrix + ulong(matrix_offset) + ulong(row) * ulong(row_stride_bytes);
-    uint block_count = columns / 32;
-    float total = 0.0f;
+    uint simd_id = gid >> 5;
+    uint lane = gid & 31u;
+    uint row0 = simd_id * 4u;
+    if (row0 >= rows) return;
+    bool has1 = (row0 + 1u) < rows;
+    bool has2 = (row0 + 2u) < rows;
+    bool has3 = (row0 + 3u) < rows;
+    device const uchar* r0 = matrix + ulong(matrix_offset) + ulong(row0) * ulong(row_stride_bytes);
+    device const uchar* r1 = has1 ? (r0 + ulong(row_stride_bytes)) : r0;
+    device const uchar* r2 = has2 ? (r1 + ulong(row_stride_bytes)) : r0;
+    device const uchar* r3 = has3 ? (r2 + ulong(row_stride_bytes)) : r0;
+    uint block_count = columns >> 5;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
 
     for (uint b = 0; b < block_count; b++) {
-        device const uchar* blk = row_ptr + b * 40;
-        ulong scale_u = *(device const ulong*)blk;
-        float scale = f64_bits_to_f32(scale_u);
-        float bsum = 0.0f;
-        uint act_base = b * 32;
-
-        for (uint e = 0; e < 32; e++) {
-            char q = (char)blk[8 + e];
-            float act = f64_bits_to_f32(activations[act_base + e]);
-            bsum += (float)q * act;
-        }
-        total += bsum * scale;
+        float act = f64_bits_to_f32(activations[(b << 5) + lane]);
+        uint boff = b * 40u;
+        device const uchar* b0 = r0 + boff;
+        device const uchar* b1 = r1 + boff;
+        device const uchar* b2 = r2 + boff;
+        device const uchar* b3 = r3 + boff;
+        float s0 = f64_bits_to_f32(*(device const ulong*)b0);
+        float s1 = f64_bits_to_f32(*(device const ulong*)b1);
+        float s2 = f64_bits_to_f32(*(device const ulong*)b2);
+        float s3 = f64_bits_to_f32(*(device const ulong*)b3);
+        acc0 += ((float)(char)b0[8u + lane] * act) * s0;
+        acc1 += ((float)(char)b1[8u + lane] * act) * s1;
+        acc2 += ((float)(char)b2[8u + lane] * act) * s2;
+        acc3 += ((float)(char)b3[8u + lane] * act) * s3;
     }
 
-    uint rem = columns % 32;
-    if (rem > 0) {
-        device const uchar* blk = row_ptr + block_count * 40;
-        ulong scale_u = *(device const ulong*)blk;
-        float scale = f64_bits_to_f32(scale_u);
-        float bsum = 0.0f;
-        uint act_base = block_count * 32;
-
-        for (uint e = 0; e < rem; e++) {
-            char q = (char)blk[8 + e];
-            float act = f64_bits_to_f32(activations[act_base + e]);
-            bsum += (float)q * act;
-        }
-        total += bsum * scale;
+    uint rem = columns & 31u;
+    if (rem > 0u && lane < rem) {
+        float act = f64_bits_to_f32(activations[(block_count << 5) + lane]);
+        uint boff = block_count * 40u;
+        device const uchar* b0 = r0 + boff;
+        device const uchar* b1 = r1 + boff;
+        device const uchar* b2 = r2 + boff;
+        device const uchar* b3 = r3 + boff;
+        acc0 += ((float)(char)b0[8u + lane] * act) * f64_bits_to_f32(*(device const ulong*)b0);
+        acc1 += ((float)(char)b1[8u + lane] * act) * f64_bits_to_f32(*(device const ulong*)b1);
+        acc2 += ((float)(char)b2[8u + lane] * act) * f64_bits_to_f32(*(device const ulong*)b2);
+        acc3 += ((float)(char)b3[8u + lane] * act) * f64_bits_to_f32(*(device const ulong*)b3);
     }
 
-    output[row] = f32_to_f64_bits(total);
+    float sum0 = simd_sum(acc0);
+    float sum1 = simd_sum(acc1);
+    float sum2 = simd_sum(acc2);
+    float sum3 = simd_sum(acc3);
+    if (lane == 0u) {
+        output[row0] = f32_to_f64_bits(sum0);
+        if (has1) output[row0 + 1u] = f32_to_f64_bits(sum1);
+        if (has2) output[row0 + 2u] = f32_to_f64_bits(sum2);
+        if (has3) output[row0 + 3u] = f32_to_f64_bits(sum3);
+    }
 }
 \0" as ptr
 end.
@@ -628,15 +649,15 @@ func metal_dispatch_q8_gemv_f64_ext:
     objc_msgSend(encoder, g_sel_set_bytes, (&c_stride) as ptr, 4 as ptr, 5 as ptr, 0 as ptr)
     objc_msgSend(encoder, g_sel_set_bytes, (&c_offset) as ptr, 8 as ptr, 6 as ptr, 0 as ptr)
 
-    var grid = MetalSize(width: rows, height: 1, depth: 1)
-    var group = MetalSize(width: 64, height: 1, depth: 1)
-    if rows < 64 do
-        if rows > 0 do
-            group.width = rows
-        else
-            group.width = 1
-        end
+    let row_groups = (rows + 3) / 4
+    let total_threads = row_groups * 32
+    var group_w = 128
+    if total_threads < 128 do
+        group_w = total_threads
+        if group_w < 32 do group_w = 32 end
     end
+    var grid = MetalSize(width: total_threads, height: 1, depth: 1)
+    var group = MetalSize(width: group_w, height: 1, depth: 1)
 
     objc_msgSend(encoder, g_sel_dispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
     objc_msgSend(encoder, g_sel_end_enc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
@@ -644,6 +665,67 @@ func metal_dispatch_q8_gemv_f64_ext:
     objc_msgSend(cmd_buf, g_sel_wait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
 
     out 1
+end.
+
+# Async dispatch Q8_0 GEMV on Metal GPU — commits and returns cmd_buf without blocking
+func metal_dispatch_q8_gemv_f64_async:
+    in
+        dev:           &MetalDevice
+        matrix_buf:    &MetalBuffer
+        matrix_offset: int
+        act_buf:       &MetalBuffer
+        out_buf:       &MetalBuffer
+        rows:          int
+        cols:          int
+        stride_bytes:  int
+
+    if rows <= 0 || cols <= 0 || stride_bytes <= 0 || matrix_offset < 0 do out 0 as ptr end
+    if matrix_buf.buf_ptr == (0 as ptr) || act_buf.buf_ptr == (0 as ptr) || out_buf.buf_ptr == (0 as ptr) do out 0 as ptr end
+    if rows > 4294967295 || cols > 4294967295 || stride_bytes > 4294967295 do out 0 as ptr end
+
+    _metal_init_selectors()
+    if dev.queue_ptr == (0 as ptr) do out 0 as ptr end
+    let pipe = metal_get_q8_f64_pipeline(dev)
+    if pipe.pipeline_ptr == (0 as ptr) do out 0 as ptr end
+
+    let cmd_buf = objc_msgSend(dev.queue_ptr, g_sel_cmd_buf, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    let encoder = objc_msgSend(cmd_buf, g_sel_encoder, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    objc_msgSend(encoder, g_sel_set_pipe, pipe.pipeline_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, matrix_buf.buf_ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, act_buf.buf_ptr, 0 as ptr, 1 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_buf, out_buf.buf_ptr, 0 as ptr, 2 as ptr, 0 as ptr)
+
+    var c_rows = rows
+    var c_cols = cols
+    var c_stride = stride_bytes
+    var c_offset = matrix_offset
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_rows) as ptr, 4 as ptr, 3 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_cols) as ptr, 4 as ptr, 4 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_stride) as ptr, 4 as ptr, 5 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_set_bytes, (&c_offset) as ptr, 8 as ptr, 6 as ptr, 0 as ptr)
+
+    let row_groups = (rows + 3) / 4
+    let total_threads = row_groups * 32
+    var group_w = 128
+    if total_threads < 128 do
+        group_w = total_threads
+        if group_w < 32 do group_w = 32 end
+    end
+    var grid = MetalSize(width: total_threads, height: 1, depth: 1)
+    var group = MetalSize(width: group_w, height: 1, depth: 1)
+
+    objc_msgSend(encoder, g_sel_dispatch, (&grid) as ptr, (&group) as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(encoder, g_sel_end_enc, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    objc_msgSend(cmd_buf, g_sel_commit, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+
+    out cmd_buf
+end.
+
+func metal_cmd_wait(cmd_buf: ptr):
+    if cmd_buf != (0 as ptr) do
+        objc_msgSend(cmd_buf, g_sel_wait, 0 as ptr, 0 as ptr, 0 as ptr, 0 as ptr)
+    end
 end.
 
 # Dispatch Q8_0 GEMV with Float64 activations and outputs on Metal GPU (convenience wrapper with 0 offset)
@@ -700,6 +782,6 @@ export metal_is_available, metal_init, metal_alloc_buffer, metal_alloc_buffer_no
 export metal_compile_library, metal_create_pipeline
 export metal_get_q8_pipeline, metal_get_q8_f64_pipeline
 export metal_dispatch_q8_gemv, metal_dispatch_q8_gemv_ext
-export metal_dispatch_q8_gemv_f64, metal_dispatch_q8_gemv_f64_ext, metalDispatchKernel2d
+export metal_dispatch_q8_gemv_f64, metal_dispatch_q8_gemv_f64_ext, metal_dispatch_q8_gemv_f64_async, metal_cmd_wait, metalDispatchKernel2d
 export metal_get_q8_msl_source
 export sel_registerName, objc_getClass, objc_msgSend
