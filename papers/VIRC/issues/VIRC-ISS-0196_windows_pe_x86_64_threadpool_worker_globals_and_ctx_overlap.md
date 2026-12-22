@@ -13,7 +13,8 @@ owners:
 components:
   - "stdlib/vir/thread"
 related:
-  issues: []
+  issues:
+    - "VIRC-ISS-0199"
   plans:
     - "VIRC-PLN-0174"
   reports:
