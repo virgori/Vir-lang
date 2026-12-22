@@ -1,0 +1,367 @@
+##
+ * compiler/src/backend/gpu/msl_emitter.vri — GPU LIR -> Apple Metal Shading Language Emitter
+ * ==========================================================================================
+ * VIRC-ISS-0134 / VIRC-SPC-0009:
+ * Lowers verified pre-RA GPU LIR functions annotated with @gpu(compute) into
+ * Apple Metal Shading Language (MSL) source.
+ ##
+
+module vir.compiler.backend.gpu.msl
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include rt_io
+include lir
+include mir
+include sem_pass10_diagnostics
+import GPU_PARAM_SCALAR_I32, GPU_PARAM_BUF_F32, GPU_PARAM_BUF_I32, GPU_PARAM_SCALAR_F32,
+       GPU_VREG_I32, GPU_VREG_F32, GpuKernelInfo,
+       gpu_is_ignored_marker_intr, gpu_analyze_and_verify_kernel from backend.gpu.verify
+
+func msl_sb_append_opnd(sb: StringBuilder, opnd: i64, vreg_types: i64, expect_f32: i64):
+    if opnd == 0 do out sb_append(sb, "0") end
+    let ot = lir_opnd_type(opnd)
+    if ot == (LirOperandType.VRegInt as i64) || ot == (LirOperandType.VRegFloat as i64) do
+        let vr = lir_opnd_vreg(opnd)
+        var s = sb_append(sb, "_v")
+        s = sb_append_int(s, vr as int)
+        out s
+    eif ot == (LirOperandType.Imm as i64) do
+        let iv = lir_opnd_imm_val(opnd)
+        if expect_f32 == 1 do
+            # Immediate float constants in MIR/LIR carry IEEE-754 f64 bits or integer value.
+            var s = sb_append(sb, "float(")
+            s = sb_append_int(s, iv as int)
+            s = sb_append(s, ")")
+            out s
+        else
+            out sb_append_int(sb, iv as int)
+        end
+    end
+    out sb_append(sb, "0")
+end.
+
+func msl_emit_kernel(sb_in: StringBuilder, lf: i64, info: GpuKernelInfo):
+    var sb = sb_in
+    let fn_name = lir_func_name(lf)
+    sb = sb_append(sb, "kernel void ")
+    sb = sb_append_fat(sb, fn_name as int)
+    sb = sb_append(sb, "(\n")
+
+    var pi = 0
+    when pi < info.param_count loop
+        let pk = vec_get_rt(info.param_kinds, pi)
+        sb = sb_append(sb, "    ")
+        if pk == GPU_PARAM_BUF_F32 do
+            sb = sb_append(sb, "device float* _p")
+        eif pk == GPU_PARAM_BUF_I32 do
+            sb = sb_append(sb, "device int* _p")
+        eif pk == GPU_PARAM_SCALAR_F32 do
+            sb = sb_append(sb, "constant float& _p")
+        else
+            sb = sb_append(sb, "constant int& _p")
+        end
+        sb = sb_append_int(sb, pi as int)
+        sb = sb_append(sb, " [[buffer(")
+        sb = sb_append_int(sb, pi as int)
+        sb = sb_append(sb, ")]],\n")
+        pi = pi + 1
+    end
+
+    sb = sb_append(sb, "    uint3 _vir_gid [[thread_position_in_grid]],\n")
+    sb = sb_append(sb, "    uint3 _vir_lid [[thread_position_in_threadgroup]],\n")
+    sb = sb_append(sb, "    uint3 _vir_wgid [[threadgroup_position_in_grid]],\n")
+    sb = sb_append(sb, "    uint3 _vir_wgsz [[threads_per_threadgroup]])\n{\n")
+
+    # Declare typed locals for every virtual register
+    var vi = 0
+    when vi <= info.max_vreg loop
+        let vt = vec_get_rt(info.vreg_types, vi)
+        let vp = vec_get_rt(info.vreg_param_map, vi)
+        if vp >= 0 do
+            let pk = vec_get_rt(info.param_kinds, vp)
+            if pk == GPU_PARAM_BUF_F32 || pk == GPU_PARAM_BUF_I32 do
+                # Buffer pointer vreg is mapped directly to _p<vp>
+                vi = vi + 1
+                skip
+            end
+        end
+        if vt == GPU_VREG_F32 do
+            sb = sb_append(sb, "    float _v")
+            sb = sb_append_int(sb, vi as int)
+            sb = sb_append(sb, " = 0.0f;\n")
+        else
+            sb = sb_append(sb, "    int _v")
+            sb = sb_append_int(sb, vi as int)
+            sb = sb_append(sb, " = 0;\n")
+        end
+        vi = vi + 1
+    end
+
+    # Bind scalar parameters into their parameter vregs
+    pi = 0
+    when pi < info.param_count loop
+        let pk = vec_get_rt(info.param_kinds, pi)
+        let pv = vec_get_rt(info.param_vregs, pi)
+        if pv >= 0 & (pk == GPU_PARAM_SCALAR_I32 || pk == GPU_PARAM_SCALAR_F32) do
+            sb = sb_append(sb, "    _v")
+            sb = sb_append_int(sb, pv as int)
+            sb = sb_append(sb, " = _p")
+            sb = sb_append_int(sb, pi as int)
+            sb = sb_append(sb, ";\n")
+        end
+        pi = pi + 1
+    end
+
+    let blocks = lir_func_blocks(lf)
+    let nb = vec_len_rt(blocks)
+    if nb <= 0 do
+        sb = sb_append(sb, "}\n\n")
+        out sb
+    end
+
+    let entry_bid = lir_block_id(vec_get_rt(blocks, 0))
+    sb = sb_append(sb, "    int _bb = ")
+    sb = sb_append_int(sb, entry_bid as int)
+    sb = sb_append(sb, ";\n    while (true) {\n        switch (_bb) {\n")
+
+    var pending_args = vec_new_zeroed_rt(8)
+    var bi = 0
+    when bi < nb loop
+        let blk = vec_get_rt(blocks, bi)
+        let bid_lbl = lir_block_id(blk)
+        sb = sb_append(sb, "        case ")
+        sb = sb_append_int(sb, bid_lbl as int)
+        sb = sb_append(sb, ": {\n")
+
+        let instrs = lir_block_instrs(blk)
+        let ni = vec_len_rt(instrs)
+        var terminated = 0
+        var ii = 0
+        when ii < ni loop
+            let ins = vec_get_rt(instrs, ii)
+            let op = lir_instr_op(ins)
+            let dst = lir_instr_dst(ins)
+            let s1 = lir_instr_src1(ins)
+            let s2 = lir_instr_src2(ins)
+
+            if op == (LirOp.SetArg as i64) do
+                let aidx = lir_instr_aux(ins)
+                if aidx >= 0 & aidx < 8 do
+                    vec_set_rt(pending_args, aidx, s2)
+                end
+            eif op == (LirOp.Mov as i64) do
+                if gpu_is_vreg(dst) == 1 do
+                    let dv = lir_opnd_vreg(dst)
+                    let dp = vec_get_rt(info.vreg_param_map, dv)
+                    var is_buf_alias = 0
+                    if dp >= 0 do
+                        let dpk = vec_get_rt(info.param_kinds, dp)
+                        if dpk == GPU_PARAM_BUF_F32 || dpk == GPU_PARAM_BUF_I32 do is_buf_alias = 1 end
+                    end
+                    if is_buf_alias == 0 do
+                        let df = vec_get_rt(info.vreg_types, dv)
+                        sb = sb_append(sb, "            _v")
+                        sb = sb_append_int(sb, dv as int)
+                        sb = sb_append(sb, " = ")
+                        sb = msl_sb_append_opnd(sb, s1, info.vreg_types, df)
+                        sb = sb_append(sb, ";\n")
+                    end
+                end
+            eif op == (LirOp.Add as i64) || op == (LirOp.Sub as i64) || op == (LirOp.Mul as i64) || op == (LirOp.Div as i64) || op == (LirOp.Rem as i64) || op == (LirOp.And as i64) || op == (LirOp.Or as i64) || op == (LirOp.Xor as i64) || op == (LirOp.Shl as i64) || op == (LirOp.Shr as i64) do
+                let dv = lir_opnd_vreg(dst)
+                let df = vec_get_rt(info.vreg_types, dv)
+                sb = sb_append(sb, "            _v")
+                sb = sb_append_int(sb, dv as int)
+                sb = sb_append(sb, " = ")
+                sb = msl_sb_append_opnd(sb, s1, info.vreg_types, df)
+                if op == (LirOp.Add as i64) do sb = sb_append(sb, " + ") end
+                if op == (LirOp.Sub as i64) do sb = sb_append(sb, " - ") end
+                if op == (LirOp.Mul as i64) do sb = sb_append(sb, " * ") end
+                if op == (LirOp.Div as i64) do sb = sb_append(sb, " / ") end
+                if op == (LirOp.Rem as i64) do sb = sb_append(sb, " % ") end
+                if op == (LirOp.And as i64) do sb = sb_append(sb, " & ") end
+                if op == (LirOp.Or as i64)  do sb = sb_append(sb, " | ") end
+                if op == (LirOp.Xor as i64) do sb = sb_append(sb, " ^ ") end
+                if op == (LirOp.Shl as i64) do sb = sb_append(sb, " << ") end
+                if op == (LirOp.Shr as i64) do sb = sb_append(sb, " >> ") end
+                sb = msl_sb_append_opnd(sb, s2, info.vreg_types, df)
+                sb = sb_append(sb, ";\n")
+            eif op == (LirOp.Cmp as i64) do
+                let dv = lir_opnd_vreg(dst)
+                let cc = lir_instr_aux(ins) and 255
+                var is_fcmp = 0
+                if gpu_is_vreg(s1) == 1 & vec_get_rt(info.vreg_types, lir_opnd_vreg(s1)) == GPU_VREG_F32 do is_fcmp = 1 end
+                if gpu_is_vreg(s2) == 1 & vec_get_rt(info.vreg_types, lir_opnd_vreg(s2)) == GPU_VREG_F32 do is_fcmp = 1 end
+                sb = sb_append(sb, "            _v")
+                sb = sb_append_int(sb, dv as int)
+                sb = sb_append(sb, " = (")
+                sb = msl_sb_append_opnd(sb, s1, info.vreg_types, is_fcmp)
+                if cc == LIR_CMP_EQ do sb = sb_append(sb, " == ") end
+                if cc == LIR_CMP_NE do sb = sb_append(sb, " != ") end
+                if cc == LIR_CMP_GT do sb = sb_append(sb, " > ") end
+                if cc == LIR_CMP_LT do sb = sb_append(sb, " < ") end
+                if cc == LIR_CMP_GE do sb = sb_append(sb, " >= ") end
+                if cc == LIR_CMP_LE do sb = sb_append(sb, " <= ") end
+                sb = msl_sb_append_opnd(sb, s2, info.vreg_types, is_fcmp)
+                sb = sb_append(sb, ") ? 1 : 0;\n")
+            eif op == (LirOp.Jmp as i64) do
+                let tgt = gpu_opnd_target_bid(s1)
+                sb = sb_append(sb, "            _bb = ")
+                sb = sb_append_int(sb, tgt as int)
+                sb = sb_append(sb, "; break;\n")
+                terminated = 1
+            eif op == (LirOp.JmpCond as i64) do
+                let kind_j = lir_instr_aux(ins)
+                let tgt = gpu_opnd_target_bid(s2)
+                sb = sb_append(sb, "            if (")
+                if kind_j == LIR_JMP_IFNOT do
+                    sb = sb_append(sb, "!")
+                end
+                sb = sb_append(sb, "(")
+                sb = msl_sb_append_opnd(sb, s1, info.vreg_types, 0)
+                sb = sb_append(sb, " != 0)) { _bb = ")
+                sb = sb_append_int(sb, tgt as int)
+                sb = sb_append(sb, "; break; }\n")
+            eif op == (LirOp.Ret as i64) do
+                sb = sb_append(sb, "            return;\n")
+                terminated = 1
+            eif op == (LirOp.Intrinsic as i64) do
+                let kind = lir_instr_aux(ins)
+                if kind == MIR_INTR_BUILTIN do
+                    let bid = lir_opnd_imm_val(s1)
+                    if bid == 109 do
+                        sb = sb_append(sb, "            _v")
+                        sb = sb_append_int(sb, lir_opnd_vreg(dst) as int)
+                        sb = sb_append(sb, " = (int)_vir_gid.x;\n")
+                    eif bid == 110 do
+                        sb = sb_append(sb, "            _v")
+                        sb = sb_append_int(sb, lir_opnd_vreg(dst) as int)
+                        sb = sb_append(sb, " = (int)_vir_gid.y;\n")
+                    eif bid == 111 do
+                        sb = sb_append(sb, "            _v")
+                        sb = sb_append_int(sb, lir_opnd_vreg(dst) as int)
+                        sb = sb_append(sb, " = (int)_vir_gid.z;\n")
+                    eif bid == 112 do
+                        sb = sb_append(sb, "            _v")
+                        sb = sb_append_int(sb, lir_opnd_vreg(dst) as int)
+                        sb = sb_append(sb, " = (int)_vir_lid.x;\n")
+                    eif bid == 113 do
+                        sb = sb_append(sb, "            _v")
+                        sb = sb_append_int(sb, lir_opnd_vreg(dst) as int)
+                        sb = sb_append(sb, " = (int)_vir_wgid.x;\n")
+                    eif bid == 114 do
+                        sb = sb_append(sb, "            _v")
+                        sb = sb_append_int(sb, lir_opnd_vreg(dst) as int)
+                        sb = sb_append(sb, " = (int)_vir_wgsz.x;\n")
+                    eif bid == 115 do
+                        sb = sb_append(sb, "            threadgroup_barrier(mem_flags::mem_device);\n")
+                    eif bid == 116 || bid == 118 do
+                        let a0 = vec_get_rt(pending_args, 0)
+                        let a1 = vec_get_rt(pending_args, 1)
+                        let p_id = vec_get_rt(info.vreg_param_map, lir_opnd_vreg(a0))
+                        sb = sb_append(sb, "            _v")
+                        sb = sb_append_int(sb, lir_opnd_vreg(dst) as int)
+                        sb = sb_append(sb, " = _p")
+                        sb = sb_append_int(sb, p_id as int)
+                        sb = sb_append(sb, "[")
+                        sb = msl_sb_append_opnd(sb, a1, info.vreg_types, 0)
+                        sb = sb_append(sb, "];\n")
+                    eif bid == 117 || bid == 119 do
+                        let a0 = vec_get_rt(pending_args, 0)
+                        let a1 = vec_get_rt(pending_args, 1)
+                        let a2 = vec_get_rt(pending_args, 2)
+                        let p_id = vec_get_rt(info.vreg_param_map, lir_opnd_vreg(a0))
+                        let is_f = 0
+                        sb = sb_append(sb, "            _p")
+                        sb = sb_append_int(sb, p_id as int)
+                        sb = sb_append(sb, "[")
+                        sb = msl_sb_append_opnd(sb, a1, info.vreg_types, 0)
+                        sb = sb_append(sb, "] = ")
+                        if bid == 117 do
+                            sb = msl_sb_append_opnd(sb, a2, info.vreg_types, 1)
+                        else
+                            sb = msl_sb_append_opnd(sb, a2, info.vreg_types, 0)
+                        end
+                        sb = sb_append(sb, ";\n")
+                    end
+                eif kind == MIR_INTR_CAST do
+                    let dv = lir_opnd_vreg(dst)
+                    let df = vec_get_rt(info.vreg_types, dv)
+                    sb = sb_append(sb, "            _v")
+                    sb = sb_append_int(sb, dv as int)
+                    if df == GPU_VREG_F32 do
+                        sb = sb_append(sb, " = float(")
+                    else
+                        sb = sb_append(sb, " = int(")
+                    end
+                    sb = msl_sb_append_opnd(sb, s1, info.vreg_types, 0)
+                    sb = sb_append(sb, ");\n")
+                end
+            end
+            ii = ii + 1
+        end
+
+        if terminated == 0 do
+            if bi + 1 < nb do
+                let next_bid = lir_block_id(vec_get_rt(blocks, bi + 1))
+                sb = sb_append(sb, "            _bb = ")
+                sb = sb_append_int(sb, next_bid as int)
+                sb = sb_append(sb, "; break;\n")
+            else
+                sb = sb_append(sb, "            return;\n")
+            end
+        end
+        sb = sb_append(sb, "        }\n")
+        bi = bi + 1
+    end
+
+    vec_free_rt(pending_args)
+    sb = sb_append(sb, "        default: return;\n        }\n    }\n}\n\n")
+    out sb
+end.
+
+func gpu_msl_write_module(lir_funcs: i64, path: int) -> bool:
+    var sb = sb_new()
+    sb = sb_append(sb, "// Generated by virc GPU LIR -> Apple Metal Shading Language emitter (VIRC-ISS-0134)\n")
+    sb = sb_append(sb, "#include <metal_stdlib>\nusing namespace metal;\n\n")
+
+    let nf = vec_len_rt(lir_funcs)
+    var emitted = 0
+    var fi = 0
+    when fi < nf loop
+        let lf = vec_get_rt(lir_funcs, fi)
+        let fname = lir_func_name(lf)
+        if gpu_kernel_is_registered(fname as i64) == 1 do
+            let info = gpu_analyze_and_verify_kernel(lf, 1)
+            if info.ok == 0 do
+                sb_free(sb)
+                out false
+            end
+            sb = msl_emit_kernel(sb, lf, info)
+            emitted = emitted + 1
+        end
+        fi = fi + 1
+    end
+
+    if emitted <= 0 do
+        compilerFailure("E7100" as int, "no @gpu(compute) kernels found in LIR for Metal MSL emission" as int, "virc: error [E7100]: no @gpu(compute) kernels found in LIR for Metal MSL emission" as int)
+        sb_free(sb)
+        out false
+    end
+
+    let out_str = sb_to_string(sb)
+    let slen = rt_strlen(out_str as int)
+    var bytes = bvec_new_cap(slen + 1)
+    var bi = 0
+    when bi < slen loop
+        bytes = bvec_push(bytes, native_read_u8(out_str as int, bi))
+        bi = bi + 1
+    end
+    let ok = write_file_bytes(path, bytes, bvec_len(bytes), 0o644)
+    sb_free(sb)
+    out ok
+end.
+
+export gpu_msl_write_module

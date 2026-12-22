@@ -1,0 +1,281 @@
+##
+ * compiler/src/backend/gpu/gpu_verify.vri — GPU LIR Eligibility & Resource Verifier
+ * =================================================================================
+ * VIRC-ISS-0134 / VIRC-SPC-0009:
+ * Shared analysis and fail-closed legality gate over pre-RA GPU LIR before
+ * emitting Apple Metal MSL or Khronos SPIR-V compute shaders.
+ ##
+
+module vir.compiler.backend.gpu.verify
+
+include types_prelude
+include rt_vec_rt
+include rt_string_rt
+include lir
+include mir
+include sem_pass10_diagnostics
+import vir_alloc from rt_alloc
+
+const GPU_PARAM_SCALAR_I32: i64 = 0
+const GPU_PARAM_BUF_F32:    i64 = 1
+const GPU_PARAM_BUF_I32:    i64 = 2
+const GPU_PARAM_SCALAR_F32: i64 = 3
+
+const GPU_VREG_I32: i64 = 0
+const GPU_VREG_F32: i64 = 1
+
+entity GpuKernelInfo:
+    func_ptr:       i64
+    param_count:    i64
+    param_vregs:    i64   # vec of vreg id per param index
+    param_kinds:    i64   # vec of GPU_PARAM_* per param index
+    vreg_types:     i64   # vec of GPU_VREG_* indexed by vreg id
+    vreg_param_map: i64   # vec mapping vreg -> param index (or -1)
+    max_vreg:       i64
+    ok:             i64
+end.
+
+func gpu_opnd_type(o: i64) -> i64:
+    if o == 0 do out 0 end
+    out lir_opnd_type(o)
+end.
+
+func gpu_is_vreg(o: i64) -> i64:
+    if o == 0 do out 0 end
+    let t = lir_opnd_type(o)
+    if t == (LirOperandType.VRegInt as i64) || t == (LirOperandType.VRegFloat as i64) do
+        out 1
+    end
+    out 0
+end.
+
+func gpu_opnd_target_bid(o: i64) -> i64:
+    if o == 0 do out 0 end
+    if lir_opnd_type(o) == (LirOperandType.Imm as i64) do
+        out lir_opnd_imm_val(o)
+    end
+    out lir_opnd_label_id(o)
+end.
+
+func gpu_is_device_builtin(bid: i64) -> i64:
+    if bid >= 109 & bid <= 119 do
+        out 1
+    end
+    out 0
+end.
+
+func gpu_is_ignored_marker_intr(kind: i64) -> i64:
+    if kind == MIR_INTR_NOP_MARKER || kind == MIR_INTR_DECL || kind == MIR_INTR_ARENA || kind == MIR_MEM_MARK || kind == MIR_MEM_RESET || kind == MIR_MEM_DROP || kind == MIR_INTR_QUIET || kind == MIR_INTR_INFER || kind == MIR_INTR_TRAIN || kind == MIR_INTR_ERX do
+        out 1
+    end
+    out 0
+end.
+
+func gpu_analyze_and_verify_kernel(lf: i64, is_msl: i64) -> GpuKernelInfo:
+    var info = vir_alloc(64) as GpuKernelInfo
+    info.func_ptr = lf
+    info.param_count = 0
+    info.param_vregs = vec_new_rt()
+    info.param_kinds = vec_new_rt()
+    info.max_vreg = 0
+    info.ok = 1
+
+    let blocks = lir_func_blocks(lf)
+    let nb = vec_len_rt(blocks)
+
+    # Pass 1: find max_vreg and collect MIR_INTR_PARAM definitions
+    var bi = 0
+    when bi < nb loop
+        let blk = vec_get_rt(blocks, bi)
+        let instrs = lir_block_instrs(blk)
+        let ni = vec_len_rt(instrs)
+        var ii = 0
+        when ii < ni loop
+            let ins = vec_get_rt(instrs, ii)
+            let op = lir_instr_op(ins)
+            let dst = lir_instr_dst(ins)
+            let s1 = lir_instr_src1(ins)
+            let s2 = lir_instr_src2(ins)
+            if gpu_is_vreg(dst) == 1 & lir_opnd_vreg(dst) > info.max_vreg do
+                info.max_vreg = lir_opnd_vreg(dst)
+            end
+            if gpu_is_vreg(s1) == 1 & lir_opnd_vreg(s1) > info.max_vreg do
+                info.max_vreg = lir_opnd_vreg(s1)
+            end
+            if gpu_is_vreg(s2) == 1 & lir_opnd_vreg(s2) > info.max_vreg do
+                info.max_vreg = lir_opnd_vreg(s2)
+            end
+            if op == (LirOp.Intrinsic as i64) do
+                let kind = lir_instr_aux(ins)
+                if kind == MIR_INTR_PARAM & s1 != 0 & dst != 0 do
+                    let pidx = lir_opnd_imm_val(s1)
+                    let pvreg = lir_opnd_vreg(dst)
+                    when vec_len_rt(info.param_vregs) <= pidx loop
+                        info.param_vregs = vec_push_rt(info.param_vregs, 0 - 1)
+                        info.param_kinds = vec_push_rt(info.param_kinds, GPU_PARAM_SCALAR_I32)
+                    end
+                    vec_set_rt(info.param_vregs, pidx, pvreg)
+                    if lir_instr_typ(ins) == (LirType.F32 as i64) || gpu_opnd_type(dst) == (LirOperandType.VRegFloat as i64) do
+                        vec_set_rt(info.param_kinds, pidx, GPU_PARAM_SCALAR_F32)
+                    end
+                    if pidx + 1 > info.param_count do
+                        info.param_count = pidx + 1
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+
+    let nv = info.max_vreg + 4
+    info.vreg_types = vec_new_zeroed_rt(nv)
+    info.vreg_param_map = vec_new_zeroed_rt(nv)
+    var vi = 0
+    when vi < nv loop
+        vec_set_rt(info.vreg_param_map, vi, 0 - 1)
+        vi = vi + 1
+    end
+    var pi = 0
+    when pi < info.param_count loop
+        let pv = vec_get_rt(info.param_vregs, pi)
+        if pv >= 0 & pv < nv do
+            vec_set_rt(info.vreg_param_map, pv, pi)
+            if vec_get_rt(info.param_kinds, pi) == GPU_PARAM_SCALAR_F32 do
+                vec_set_rt(info.vreg_types, pv, GPU_VREG_F32)
+            end
+        end
+        pi = pi + 1
+    end
+
+    # Pass 2: verify legality, propagate param buffer aliases, and infer vreg types (2 fixpoint rounds)
+    var round = 0
+    when round < 3 loop
+        var pending_args = vec_new_zeroed_rt(8)
+        bi = 0
+        when bi < nb loop
+            let blk = vec_get_rt(blocks, bi)
+            let instrs = lir_block_instrs(blk)
+            let ni = vec_len_rt(instrs)
+            var ii = 0
+            when ii < ni loop
+                let ins = vec_get_rt(instrs, ii)
+                let op = lir_instr_op(ins)
+                let typ = lir_instr_typ(ins)
+                let dst = lir_instr_dst(ins)
+                let s1 = lir_instr_src1(ins)
+                let s2 = lir_instr_src2(ins)
+
+                if round == 0 & is_msl == 1 & typ == (LirType.F64 as i64) do
+                    if op == (LirOp.Add as i64) || op == (LirOp.Sub as i64) || op == (LirOp.Mul as i64) || op == (LirOp.Div as i64) do
+                        compilerFailure("E7102" as int, "f64 arithmetic is unsupported on Metal MSL (use explicit f32)" as int, "virc: error [E7102]: f64 arithmetic is unsupported on Metal MSL (use explicit f32)" as int)
+                        info.ok = 0
+                        out info
+                    end
+                end
+
+                if op == (LirOp.SetArg as i64) do
+                    let aidx = lir_instr_aux(ins)
+                    if aidx >= 0 & aidx < 8 do
+                        vec_set_rt(pending_args, aidx, s2)
+                    end
+                eif op == (LirOp.Mov as i64) do
+                    if gpu_is_vreg(dst) == 1 do
+                        let dv = lir_opnd_vreg(dst)
+                        if gpu_opnd_type(dst) == (LirOperandType.VRegFloat as i64) || typ == (LirType.F32 as i64) do
+                            vec_set_rt(info.vreg_types, dv, GPU_VREG_F32)
+                        end
+                        if gpu_is_vreg(s1) == 1 do
+                            let sv = lir_opnd_vreg(s1)
+                            if vec_get_rt(info.vreg_types, sv) == GPU_VREG_F32 do
+                                vec_set_rt(info.vreg_types, dv, GPU_VREG_F32)
+                            end
+                            let sp = vec_get_rt(info.vreg_param_map, sv)
+                            if sp >= 0 do
+                                vec_set_rt(info.vreg_param_map, dv, sp)
+                            end
+                        end
+                    end
+                eif op == (LirOp.Add as i64) || op == (LirOp.Sub as i64) || op == (LirOp.Mul as i64) || op == (LirOp.Div as i64) do
+                    if gpu_is_vreg(dst) == 1 do
+                        let dv = lir_opnd_vreg(dst)
+                        var is_f = 0
+                        if typ == (LirType.F32 as i64) || gpu_opnd_type(dst) == (LirOperandType.VRegFloat as i64) do is_f = 1 end
+                        if gpu_is_vreg(s1) == 1 & vec_get_rt(info.vreg_types, lir_opnd_vreg(s1)) == GPU_VREG_F32 do is_f = 1 end
+                        if gpu_is_vreg(s2) == 1 & vec_get_rt(info.vreg_types, lir_opnd_vreg(s2)) == GPU_VREG_F32 do is_f = 1 end
+                        if is_f == 1 do
+                            vec_set_rt(info.vreg_types, dv, GPU_VREG_F32)
+                        end
+                    end
+                eif op == (LirOp.Intrinsic as i64) do
+                    let kind = lir_instr_aux(ins)
+                    if kind == MIR_INTR_BUILTIN & s1 != 0 do
+                        let bid = lir_opnd_imm_val(s1)
+                        if gpu_is_device_builtin(bid) == 0 do
+                            if round == 0 do
+                                compilerFailure("E7101" as int, "unsupported host builtin inside @gpu(compute) kernel" as int, "virc: error [E7101]: unsupported host builtin inside @gpu(compute) kernel" as int)
+                                info.ok = 0
+                                out info
+                            end
+                        end
+                        if bid == 116 || bid == 117 do
+                            let a0 = vec_get_rt(pending_args, 0)
+                            if gpu_is_vreg(a0) == 1 do
+                                let p_id = vec_get_rt(info.vreg_param_map, lir_opnd_vreg(a0))
+                                if p_id >= 0 do
+                                    let cur_k = vec_get_rt(info.param_kinds, p_id)
+                                    if cur_k == GPU_PARAM_BUF_I32 do
+                                        compilerFailure("E7103" as int, "conflicting GPU storage buffer element types (f32 vs i32)" as int, "virc: error [E7103]: conflicting GPU storage buffer element types (f32 vs i32)" as int)
+                                        info.ok = 0
+                                        out info
+                                    end
+                                    vec_set_rt(info.param_kinds, p_id, GPU_PARAM_BUF_F32)
+                                end
+                            end
+                            if bid == 116 & gpu_is_vreg(dst) == 1 do
+                                vec_set_rt(info.vreg_types, lir_opnd_vreg(dst), GPU_VREG_F32)
+                            end
+                        eif bid == 118 || bid == 119 do
+                            let a0 = vec_get_rt(pending_args, 0)
+                            if gpu_is_vreg(a0) == 1 do
+                                let p_id = vec_get_rt(info.vreg_param_map, lir_opnd_vreg(a0))
+                                if p_id >= 0 do
+                                    let cur_k = vec_get_rt(info.param_kinds, p_id)
+                                    if cur_k == GPU_PARAM_BUF_F32 do
+                                        compilerFailure("E7103" as int, "conflicting GPU storage buffer element types (i32 vs f32)" as int, "virc: error [E7103]: conflicting GPU storage buffer element types (i32 vs f32)" as int)
+                                        info.ok = 0
+                                        out info
+                                    end
+                                    vec_set_rt(info.param_kinds, p_id, GPU_PARAM_BUF_I32)
+                                end
+                            end
+                        end
+                    eif kind != MIR_INTR_PARAM & kind != MIR_INTR_CAST & gpu_is_ignored_marker_intr(kind) == 0 do
+                        if round == 0 do
+                            compilerFailure("E7101" as int, "unsupported host intrinsic inside @gpu(compute) kernel" as int, "virc: error [E7101]: unsupported host intrinsic inside @gpu(compute) kernel" as int)
+                            info.ok = 0
+                            out info
+                        end
+                    end
+                eif op == (LirOp.Call as i64) do
+                    if round == 0 do
+                        compilerFailure("E7101" as int, "unsupported host function call inside @gpu(compute) kernel" as int, "virc: error [E7101]: unsupported host function call inside @gpu(compute) kernel" as int)
+                        info.ok = 0
+                        out info
+                    end
+                end
+                ii = ii + 1
+            end
+            bi = bi + 1
+        end
+        vec_free_rt(pending_args)
+        round = round + 1
+    end
+
+    out info
+end.
+
+export GPU_PARAM_SCALAR_I32, GPU_PARAM_BUF_F32, GPU_PARAM_BUF_I32, GPU_PARAM_SCALAR_F32,
+       GPU_VREG_I32, GPU_VREG_F32, GpuKernelInfo,
+       gpu_opnd_type, gpu_is_vreg, gpu_opnd_target_bid,
+       gpu_is_device_builtin, gpu_is_ignored_marker_intr, gpu_analyze_and_verify_kernel

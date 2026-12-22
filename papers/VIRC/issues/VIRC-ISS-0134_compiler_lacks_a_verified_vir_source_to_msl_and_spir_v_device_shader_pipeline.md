@@ -3,11 +3,11 @@ id: "VIRC-ISS-0134"
 type: "ISSUE"
 domain: "VIRC"
 title: "Compiler lacks a verified Vir device pipeline for MSL SPIR-V and phased SPIR OpenCL"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P2"
 created: "2026-12-03"
-updated: "2026-12-03"
+updated: "2026-12-22"
 owners:
   - "compiler"
   - "gpu-runtime"
@@ -20,8 +20,10 @@ related:
     - "VIR-ISS-0026"
     - "VIRC-ISS-0106"
     - "VIRC-ISS-0121"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0173"
+  reports:
+    - "VIRC-RPT-0204"
 supersedes: null
 superseded_by: null
 tags:

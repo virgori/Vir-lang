@@ -3,11 +3,11 @@ id: "VIR-ISS-0026"
 type: "ISSUE"
 domain: "VIR"
 title: "Define GPU kernel source annotation and device entry semantics without changing host language guarantees"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P2"
 created: "2026-12-03"
-updated: "2026-12-03"
+updated: "2026-12-22"
 owners:
   - "language"
 components:
@@ -17,8 +17,10 @@ related:
   issues:
     - "VIRC-ISS-0106"
     - "VIRC-ISS-0134"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0173"
+  reports:
+    - "VIRC-RPT-0204"
 supersedes: null
 superseded_by: null
 tags:
