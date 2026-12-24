@@ -24,6 +24,8 @@ related:
   issues:
     - "VIRC-ISS-0058"
     - "VIRC-ISS-0133"
+    - "VIRC-ISS-0205"
+    - "VIRC-ISS-0206"
     - "VLSP-ISS-0003"
   plans:
     - "VIR-PLN-0016"

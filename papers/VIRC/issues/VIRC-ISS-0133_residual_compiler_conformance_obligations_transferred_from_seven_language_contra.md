@@ -26,6 +26,7 @@ related:
     - "VIRC-ISS-0105"
     - "VIRC-ISS-0106"
     - "VIRC-ISS-0121"
+    - "VIRC-ISS-0205"
   plans:
     - "VIR-PLN-0016"
     - "VIRC-PLN-0113"
