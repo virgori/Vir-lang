@@ -27,12 +27,13 @@ implementation, from the actual diff and executed verification evidence.
 
 ```text
 <DOMAIN>-<KIND>-<NNNN>
+BCH-RPT-<NNNN>-<YYYYMMDD>
 ```
 
-Domains are `VIR`, `VIRC`, `VLSP`, `STLB`, `IVIR`, and `VIRON`; kinds are `SPC`,
-`ISS`, `PLN`, and `RPT`. Files use `<ID>_<short_slug>.md` in the matching
-domain/type directory.
-Sequence `0000` is reserved for examples and tests.
+Domains are `VIR`, `VIRC`, `VLSP`, `STLB`, `IVIR`, `VIRON`, and `BCH`; kinds are
+`SPC`, `ISS`, `PLN`, and `RPT`. Files use `<ID>_<short_slug>.md` in the matching
+domain/type directory. Dated benchmark reports in `BCH` use
+`BCH-RPT-<NNNN>-<YYYYMMDD>`. Sequence `0000` is reserved for examples and tests.
 
 ## Commands
 
@@ -48,6 +49,9 @@ Run from the repository root:
 ./paper new plan VIRC "Parser recovery repair" --issue VIRC-ISS-0001
 ./paper new report VIRC "Parser recovery verification" \
   --issue VIRC-ISS-0001 --plan VIRC-PLN-0001
+./paper new spec BCH "Benchmark methodology and rules" --version 1.0.0 \
+  --language en --spec-class CONTRACT
+./paper new report BCH "Apple M2 full suite baseline" --date 2026-12-18
 ./paper link VIRC-ISS-0001 VIRC-PLN-0001
 ./paper registry --check
 ```

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-DOMAINS = ("VIR", "VIRC", "VLSP", "STLB", "IVIR", "VIRON")
+DOMAINS = ("VIR", "VIRC", "VLSP", "STLB", "IVIR", "VIRON", "BCH")
 TYPE_INFO = {
     "ISSUE": ("ISS", "issues", "ISSUE.md"),
     "PLAN": ("PLN", "plans", "PLAN.md"),
@@ -43,11 +43,36 @@ CONCLUSIONS = {
     "REQUIRES_FOLLOWUP",
     "FAILED_VERIFICATION",
 }
-STANDARD_VERSION = "1.1.0"
-ID_RE = re.compile(r"^(VIR|VIRC|VLSP|STLB|IVIR|VIRON)-(ISS|PLN|RPT|SPC)-([0-9]{4})$")
+BCH_CONCLUSIONS = CONCLUSIONS | {
+    "BASELINE_RECORDED",
+    "REGRESSION_DETECTED",
+}
+STANDARD_VERSION = "1.2.0"
+STANDARD_ID_RE = re.compile(r"^(VIR|VIRC|VLSP|STLB|IVIR|VIRON|BCH)-(ISS|PLN|RPT|SPC)-([0-9]{4})$")
+BCH_REPORT_ID_RE = re.compile(r"^(BCH)-(RPT)-([0-9]{4})-([0-9]{8})$")
 FILENAME_RE = re.compile(
-    r"^(VIR|VIRC|VLSP|STLB|IVIR|VIRON)-(ISS|PLN|RPT|SPC)-([0-9]{4})_[a-z0-9]+(?:_[a-z0-9]+)*\.md$"
+    r"^(?:(?:VIR|VIRC|VLSP|STLB|IVIR|VIRON)-(?:ISS|PLN|RPT|SPC)-[0-9]{4}|BCH-(?:ISS|PLN|SPC)-[0-9]{4}|BCH-RPT-[0-9]{4}-[0-9]{8})_[a-z0-9]+(?:_[a-z0-9]+)*\.md$"
 )
+
+
+def parse_paper_id(value: Any) -> tuple[str, str, str, str | None] | None:
+    if not isinstance(value, str):
+        return None
+    bch_match = BCH_REPORT_ID_RE.fullmatch(value)
+    if bch_match:
+        domain, code, sequence, compact_date = bch_match.groups()
+        try:
+            dt.date(int(compact_date[:4]), int(compact_date[4:6]), int(compact_date[6:8]))
+        except ValueError:
+            return None
+        return domain, code, sequence, compact_date
+    match = STANDARD_ID_RE.fullmatch(value)
+    if match:
+        domain, code, sequence = match.groups()
+        if domain == "BCH" and code == "RPT":
+            return None
+        return domain, code, sequence, None
+    return None
 COMMON_FIELDS = {
     "id", "type", "domain", "title", "status", "created", "updated",
     "owners", "components", "related", "supersedes", "superseded_by", "tags",
@@ -70,6 +95,11 @@ REQUIRED_SECTIONS = {
         "Implementation Summary", "Changes by Component", "Deviations from Plan",
         "Verification", "Acceptance Criteria", "Known Limitations",
         "Remaining Work", "Conclusion", "Related Papers", "Revision History",
+    ],
+    "BCH_REPORT": [
+        "Executive Summary", "Environment", "Methodology & Compliance",
+        "Results Summary", "Analysis & Findings", "Known Limitations",
+        "Follow-up Issues", "Conclusion", "Related Papers", "Revision History",
     ],
     "SPEC": ["Revision History"],
 }
@@ -359,11 +389,11 @@ def validate_metadata(
         errors.append(f"{label}: unknown metadata fields: {', '.join(extra)}")
 
     paper_id = metadata.get("id")
-    match = ID_RE.fullmatch(paper_id) if isinstance(paper_id, str) else None
-    if not match:
+    parsed_id = parse_paper_id(paper_id)
+    if not parsed_id:
         errors.append(f"{label}: invalid paper id {paper_id!r}")
     else:
-        id_domain, code, sequence = match.groups()
+        id_domain, code, sequence, _ = parsed_id
         if production and sequence == "0000":
             errors.append(f"{label}: production ID must not use reserved sequence 0000")
         if not production and sequence != "0000":
@@ -409,7 +439,7 @@ def validate_metadata(
 
     for field in ("supersedes", "superseded_by"):
         value = metadata.get(field)
-        if value is not None and (not isinstance(value, str) or not ID_RE.fullmatch(value)):
+        if value is not None and not parse_paper_id(value):
             errors.append(f"{label}: {field} must be null or a paper ID")
         if value == paper_id:
             errors.append(f"{label}: {field} must not reference itself")
@@ -435,9 +465,9 @@ def validate_metadata(
         elif len(aliases) != len(set(aliases)):
             errors.append(f"{label}: aliases contains duplicates")
 
-    if match and paper_type in TYPE_INFO:
+    if parsed_id and paper_type in TYPE_INFO:
         _, expected_directory, _ = TYPE_INFO[paper_type]
-        expected_parent = base / match.group(1) / expected_directory
+        expected_parent = base / parsed_id[0] / expected_directory
         if path.parent != expected_parent:
             errors.append(f"{label}: file is not in its domain/type directory")
         if not FILENAME_RE.fullmatch(path.name) or not path.name.startswith(f"{paper_id}_"):
@@ -455,11 +485,14 @@ def validate_body(metadata: dict[str, Any], body: str, path: Path, base: Path) -
         if expected not in body.splitlines():
             errors.append(f"{label}: missing exact title heading {expected!r}")
     paper_type = metadata.get("type")
-    for section in REQUIRED_SECTIONS.get(paper_type, []):
+    is_bch_report = paper_type == "REPORT" and metadata.get("domain") == "BCH"
+    section_key = "BCH_REPORT" if is_bch_report else paper_type
+    for section in REQUIRED_SECTIONS.get(section_key, []):
         if not re.search(rf"^## [0-9]+\. {re.escape(section)}\s*$", body, re.MULTILINE):
             errors.append(f"{label}: missing required section {section!r}")
     if paper_type == "REPORT":
-        found = sorted(token for token in CONCLUSIONS if re.search(rf"\b{token}\b", body))
+        allowed_conclusions = BCH_CONCLUSIONS if is_bch_report else CONCLUSIONS
+        found = sorted(token for token in allowed_conclusions if re.search(rf"\b{token}\b", body))
         if len(found) != 1:
             errors.append(f"{label}: REPORT must state exactly one conclusion, found {found}")
     return errors
@@ -467,7 +500,12 @@ def validate_body(metadata: dict[str, Any], body: str, path: Path, base: Path) -
 
 def validate_templates(root: Path) -> list[str]:
     errors: list[str] = []
-    for paper_type, (_, _, template_name) in TYPE_INFO.items():
+    template_specs = [
+        (paper_type, template_name, paper_type)
+        for paper_type, (_, _, template_name) in TYPE_INFO.items()
+    ]
+    template_specs.append(("REPORT", "BCH_REPORT.md", "BCH_REPORT"))
+    for paper_type, template_name, section_key in template_specs:
         path = root / "papers" / "templates" / template_name
         if not path.is_file():
             errors.append(f"missing template: {path.relative_to(root)}")
@@ -484,7 +522,7 @@ def validate_templates(root: Path) -> list[str]:
                 errors.append(f"{path.relative_to(root)}: missing placeholder {placeholder}")
         if metadata.get("type") != paper_type:
             errors.append(f"{path.relative_to(root)}: template type mismatch")
-        for section in REQUIRED_SECTIONS[paper_type]:
+        for section in REQUIRED_SECTIONS[section_key]:
             if not re.search(rf"^## [0-9]+\. {re.escape(section)}\s*$", body, re.MULTILINE):
                 errors.append(f"{path.relative_to(root)}: missing section {section!r}")
     return errors
@@ -640,7 +678,7 @@ def validate_scope(base: Path, production: bool) -> list[str]:
             continue
         if metadata.get("type") == "PLAN" and not related.get("issues"):
             errors.append(f"{label}: PLAN must link at least one ISSUE")
-        if metadata.get("type") == "REPORT":
+        if metadata.get("type") == "REPORT" and metadata.get("domain") != "BCH":
             if not related.get("issues"):
                 errors.append(f"{label}: REPORT must link at least one ISSUE")
             if not related.get("plans"):
@@ -754,20 +792,25 @@ def slugify(title: str) -> str:
     return slug or "paper"
 
 
-def allocate_id(base: Path, domain: str, paper_type: str) -> str:
+def allocate_id(base: Path, domain: str, paper_type: str, report_date: str | None = None) -> str:
     code = TYPE_INFO[paper_type][0]
     numbers: set[int] = set()
     for path in discover_papers(base):
-        match = ID_RE.fullmatch(path.name.split("_", 1)[0])
-        if match and match.group(1) == domain and match.group(2) == code:
-            numbers.add(int(match.group(3)))
+        parsed = parse_paper_id(path.name.split("_", 1)[0])
+        if parsed and parsed[0] == domain and parsed[1] == code:
+            numbers.add(int(parsed[2]))
     for entry in registry_entries(base):
-        match = ID_RE.fullmatch(str(entry.get("id")))
-        if match and match.group(1) == domain and match.group(2) == code:
-            numbers.add(int(match.group(3)))
+        parsed = parse_paper_id(entry.get("id"))
+        if parsed and parsed[0] == domain and parsed[1] == code:
+            numbers.add(int(parsed[2]))
     number = max(numbers | {0}) + 1
     if number > 9999:
         raise PaperError(f"ID space exhausted for {domain} {paper_type}")
+    if domain == "BCH" and paper_type == "REPORT":
+        date_str = report_date or today()
+        if not validate_date(date_str):
+            raise PaperError(f"invalid --date {date_str!r}; expected YYYY-MM-DD")
+        return f"BCH-RPT-{number:04d}-{date_str.replace('-', '')}"
     return f"{domain}-{code}-{number:04d}"
 
 
@@ -849,7 +892,7 @@ def command_new(root: Path, args: argparse.Namespace) -> int:
     }
     if paper_type == "PLAN" and not links["issues"]:
         raise PaperError("new PLAN requires at least one --issue")
-    if paper_type == "REPORT" and (not links["issues"] or not links["plans"]):
+    if paper_type == "REPORT" and args.domain != "BCH" and (not links["issues"] or not links["plans"]):
         raise PaperError("new REPORT requires at least one --issue and one --plan")
     expected_types = [(item, "ISSUE") for item in links["issues"]] + [(item, "PLAN") for item in links["plans"]]
     for target_id, expected_type in expected_types:
@@ -858,8 +901,10 @@ def command_new(root: Path, args: argparse.Namespace) -> int:
             raise PaperError(f"{target_id} is not a {expected_type}")
 
     base = root / "papers"
-    paper_id = allocate_id(base, args.domain, paper_type)
-    date = today()
+    date = args.date if getattr(args, "date", None) else today()
+    if not validate_date(date):
+        raise PaperError(f"invalid --date {date!r}; expected YYYY-MM-DD")
+    paper_id = allocate_id(base, args.domain, paper_type, report_date=date)
     metadata: dict[str, Any] = {
         "id": paper_id,
         "type": paper_type,
@@ -886,6 +931,8 @@ def command_new(root: Path, args: argparse.Namespace) -> int:
         "tags": [],
     })
     _, directory, template_name = TYPE_INFO[paper_type]
+    if args.domain == "BCH" and paper_type == "REPORT":
+        template_name = "BCH_REPORT.md"
     template_path = base / "templates" / template_name
     _, template_body = parse_paper(template_path)
     body = render_new_body(template_body, paper_id, args.title, paper_type, links)
@@ -948,6 +995,7 @@ def build_parser() -> argparse.ArgumentParser:
     new_parser.add_argument("--version", default="1.0.0", help="SPEC semantic version")
     new_parser.add_argument("--language", default="en", help="SPEC language tag")
     new_parser.add_argument("--spec-class", choices=sorted(SPEC_CLASSES), default="SPECIFICATION")
+    new_parser.add_argument("--date", help="ISO date YYYY-MM-DD (used for BCH-RPT-<NNNN>-<YYYYMMDD>)")
 
     link_parser = subparsers.add_parser("link", help="add a reciprocal relationship")
     link_parser.add_argument("source")

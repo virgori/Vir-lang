@@ -1,10 +1,10 @@
-# VIR Paper Standard — VPS v1.1
+# VIR Paper Standard — VPS v1.2
 
-**Version:** 1.1.0
+**Version:** 1.2.0
 
 **Status:** Active internal standard
 
-**Effective date:** 2026-10-02
+**Effective date:** 2026-12-18
 
 VPS is an internal, audit-friendly governance standard for the VIR repository.
 It is inspired by formal quality-management practices but MUST NOT be described
@@ -58,7 +58,7 @@ revision history.
 
 ## 4. Namespace and primary ownership
 
-Only these domains are valid in VPS 1.1.0:
+Only these domains are valid in VPS 1.2.0:
 
 | Prefix/domain | Primary scope |
 |---|---|
@@ -68,6 +68,7 @@ Only these domains are valid in VPS 1.1.0:
 | `STLB` | Standard library, builtin modules, and public library APIs |
 | `IVIR` | InterVir interoperability architecture and exchange contracts |
 | `VIRON` | Viron package, registry, resolution, security, and toolchain ecosystem |
+| `BCH` | Cross-language benchmark suite, algorithm specifications, methodology rules, harness issues, and dated benchmark run reports |
 
 A new prefix MUST NOT be introduced without a versioned VPS architecture
 decision. A cross-domain problem MUST use the domain of primary ownership and
@@ -80,9 +81,12 @@ Paper IDs use:
 
 ```text
 <DOMAIN>-<KIND>-<NNNN>
+BCH-RPT-<NNNN>-<YYYYMMDD>
 ```
 
-Kinds are `SPC`, `ISS`, `PLN`, and `RPT`. Examples:
+Kinds are `SPC`, `ISS`, `PLN`, and `RPT`. Dated benchmark run reports in the `BCH`
+domain MUST use `BCH-RPT-<NNNN>-<YYYYMMDD>` where `<NNNN>` is a monotonic 4-digit
+report code and `<YYYYMMDD>` is the ISO execution date. Examples:
 
 ```text
 VIR-ISS-0001
@@ -92,6 +96,9 @@ VLSP-RPT-0012
 STLB-ISS-0014
 IVIR-SPC-0001
 VIRON-SPC-0001
+BCH-SPC-0001
+BCH-ISS-0001
+BCH-RPT-0001-20261218
 ```
 
 IDs MUST match metadata `domain` and `type`. Production sequence `0000` is
@@ -152,9 +159,10 @@ after implementation; deviations and results belong in REPORTs.
 
 A REPORT answers: **What was actually done and what evidence exists?**
 
-It MUST link at least one ISSUE and one PLAN, and MUST derive claims from actual
-diffs, code, tests, builds, benchmarks, and verification evidence. It MUST state
-deviations, limitations, regressions, unresolved work, and one conclusion:
+Non-`BCH` REPORTs MUST link at least one ISSUE and one PLAN, and MUST derive
+claims from actual diffs, code, tests, builds, benchmarks, and verification
+evidence. They MUST state deviations, limitations, regressions, unresolved work,
+and one conclusion:
 
 ```text
 READY_FOR_CLOSE
@@ -162,6 +170,12 @@ PARTIALLY_RESOLVED
 REQUIRES_FOLLOWUP
 FAILED_VERIFICATION
 ```
+
+Benchmark run reports in the `BCH` domain (`BCH-RPT-<NNNN>-<YYYYMMDD>`) record
+reproducible multi-language benchmark runs governed by `BCH-SPC` specifications.
+They MAY omit `related.issues` and `related.plans` when recording a scheduled or
+release baseline, follow `papers/templates/BCH_REPORT.md`, and additionally permit
+`BASELINE_RECORDED` and `REGRESSION_DETECTED` as conclusions.
 
 A REPORT MUST NOT be a generic changelog or a rewritten PLAN.
 
@@ -400,3 +414,7 @@ separate concepts.
 VPS 1.1.0 adds SPEC papers, the `SPC` namespace, and the `IVIR` and `VIRON`
 domains as a backward-compatible extension. Existing ISSUE, PLAN, and REPORT
 IDs and metadata remain valid.
+
+VPS 1.2.0 adds the `BCH` benchmark governance domain (`BCH-SPC`, `BCH-ISS`,
+`BCH-PLN`) and dated benchmark run report identifiers (`BCH-RPT-<NNNN>-<YYYYMMDD>`)
+with `papers/templates/BCH_REPORT.md` as a backward-compatible extension.

@@ -3,11 +3,11 @@ id: "VIRC-ISS-0131"
 type: "ISSUE"
 domain: "VIRC"
 title: "Compiler needs qualified deterministic native multithreaded compilation"
-status: "OPEN"
+status: "CLOSED"
 severity: "S2"
 priority: "P2"
 created: "2026-12-03"
-updated: "2026-12-11"
+updated: "2026-12-21"
 owners:
   - "compiler"
 components:
@@ -22,7 +22,8 @@ related:
     - "VIRC-ISS-0138"
   plans:
     - "VIRC-PLN-0111"
-  reports: []
+  reports:
+    - "VIRC-RPT-0200"
 supersedes: null
 superseded_by: null
 tags:
@@ -182,3 +183,4 @@ Chưa có implementation REPORT; việc lập PLAN không chứng minh compiler 
 | 2026-12-03 | Linked VIR-ISS-0023 |
 | 2026-12-03 | Linked VIR-ISS-0025 |
 | 2026-12-11 | Linked VIRC-ISS-0138 |
+| 2026-12-21 | Closed in `virc 2026.2.113` (`VIRC-RPT-0200`): deterministic parallel streaming on ARM64 (Mach-O/ELF) and x86-64 (ELF/PE32+), RAM-budget admission (`VIRC_MAX_MEM_MB`), and 3-stage bit-exact qualification on macOS ARM64 (`3.99x`) and Linux x86-64 (`2.98x`). |

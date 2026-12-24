@@ -3,9 +3,9 @@ id: "VIRC-PLN-0111"
 type: "PLAN"
 domain: "VIRC"
 title: "Plan native multithreaded compilation with a hybrid task DAG and isolated arenas"
-status: "REVIEW"
+status: "COMPLETED"
 created: "2026-12-03"
-updated: "2026-12-03"
+updated: "2026-12-21"
 owners:
   - "compiler"
 components:
@@ -22,6 +22,7 @@ related:
     - "VIRC-PLN-0113"
   reports:
     - "VIR-RPT-0018"
+    - "VIRC-RPT-0200"
 supersedes: null
 superseded_by: null
 tags:

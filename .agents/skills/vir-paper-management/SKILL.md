@@ -1,6 +1,6 @@
 ---
 name: vir-paper-management
-description: Create, audit, link, validate, revise, and close VIR Paper Standard (VPS) SPEC, ISSUE, PLAN, and REPORT documents for the VIR, VIRC, VLSP, STLB, IVIR, and VIRON domains. Use whenever work needs a durable specification or issue ID, implementation plan, verification report, governance lifecycle, traceability, paper registry update, legacy-paper migration, or closure decision under papers/.
+description: Create, audit, link, validate, revise, and close VIR Paper Standard (VPS) SPEC, ISSUE, PLAN, and REPORT documents for the VIR, VIRC, VLSP, STLB, IVIR, VIRON, and BCH domains. Use whenever work needs a durable specification or issue ID, implementation plan, verification report, governance lifecycle, traceability, paper registry update, legacy-paper migration, or closure decision under papers/.
 ---
 
 # VIR Paper Management

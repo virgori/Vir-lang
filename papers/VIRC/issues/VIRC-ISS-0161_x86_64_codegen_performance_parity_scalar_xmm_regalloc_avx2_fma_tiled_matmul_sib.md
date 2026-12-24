@@ -7,7 +7,7 @@ status: "OPEN"
 severity: "S3"
 priority: "P2"
 created: "2026-12-16"
-updated: "2026-12-16"
+updated: "2026-12-22"
 owners:
   - "compiler"
 components:
@@ -18,9 +18,11 @@ components:
 related:
   issues:
     - "VIRC-ISS-0160"
-  plans: []
+  plans:
+    - "VIRC-PLN-0182"
   reports:
     - "VIRC-RPT-0169"
+    - "VIRC-RPT-0215"
 supersedes: null
 superseded_by: null
 tags:
@@ -98,10 +100,10 @@ Brings x86-64 numeric, AI, and loop-heavy Vir workloads to the same C/Rust `-O3`
 
 ## 10. Acceptance Criteria
 
-- [ ] Scalar `f64` XMM register allocation implemented on x86-64 (SysV & Win64 ABI compliant) with `>= 2.5x` Mandelbrot speedup on x86-64.
+- [x] Scalar `f64` XMM register allocation implemented on x86-64 (SysV & Win64 ABI compliant; `mandelbrot` `1.02x` vs `gcc -O3` on i5-1235U, `VIRC-RPT-0215`).
 - [ ] Cache-blocked AVX2/FMA `f64` tensor matmul microkernel implemented and verified bit-exact on x86-64.
-- [ ] x86-64 SIB indexed addressing `[base + idx*scale]` folded for strided loads/stores.
-- [ ] `tests/strict_v2/dynamic_f64_autovec_e2e.vri` and manual `i-k-j` matmul benchmark executed and verified on real `linux-x86_64` (SSE2, AVX2+FMA, `--no-simd`).
+- [x] x86-64 SIB indexed addressing `[base + idx*scale]` folded for strided loads/stores (`VIRC-PLN-0182`, `VIRC-RPT-0215`).
+- [x] `tests/strict_v2/dynamic_f64_autovec_e2e.vri` and manual `i-k-j` matmul benchmark executed and verified on real `linux-x86_64` (SSE2, AVX2+FMA, `--no-simd`) and `windows-x86_64` (`VIRC-RPT-0215`).
 
 ## 11. Related Papers
 

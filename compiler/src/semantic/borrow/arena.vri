@@ -1,11 +1,14 @@
 ##
  * compiler/src/semantic/borrow/arena.vri — Arena Lifetime Escape Checking
  * ======================================================================
- * VIRC-PLN-0004 Section 5.6 & Phase 8: Borrow Analysis Decomposition.
+ * VIRC-PLN-0004 Section 5.6, VIR-SPC-0029 & VIRC-ISS-0203:
  *
  * Enforces Arena region lifetime boundaries:
- *   - Owned values may leave Arena by moving or assigning to an outer owner.
+ *   - Pure typed owned values may leave Arena via MIR_MEM_PROMOTE (VIR-SPC-0005).
  *   - Borrows of Arena allocations escaping to outer scopes are rejected with E5005.
+ *   - Non-promotable inner-arena raw pointers (alloc(), &local, cast-laundered
+ *     ptr as int, tainted aggregates, and inter-procedural ref/out stores)
+ *     escaping to outer owners or out-returns are rejected with E5014.
  ##
 
 include borrow_context
@@ -14,6 +17,139 @@ include borrow_paths
 include borrow_moves
 include borrow_loans
 include borrow_diagnostics
+include borrow_funcs
+
+func pass8_arena_push_line(depth: int, line: int):
+    if depth <= 0 do out 0 end
+    if g_pass8_arena_lines == 0 do
+        g_pass8_arena_lines = pass8_box_new()
+    end
+    let key = fat_str_new(rt_itoa(depth) as string)
+    let existing = pass8_box_find(g_pass8_arena_lines, key)
+    if existing != 0 do
+        var_item_set_val(existing, line)
+    else
+        let it = var_item_new(key, line)
+        pass8_box_push(g_pass8_arena_lines, it as i64)
+    end
+    out 0
+end.
+
+func pass8_arena_line_for_depth(depth: int) -> int:
+    if depth <= 0 || g_pass8_arena_lines == 0 do out 0 end
+    let key = fat_str_new(rt_itoa(depth) as string)
+    let existing = pass8_box_find(g_pass8_arena_lines, key)
+    if existing == 0 do out 0 end
+    out var_item_val(existing)
+end.
+
+func pass8_set_var_arena_depth(name: i64, depth: int):
+    if pass8_strlen(name) == 0 do out 0 end
+    if g_pass8_var_arena_depth == 0 do
+        g_pass8_var_arena_depth = pass8_box_new()
+    end
+    let key = pass8_state_path(name)
+    let existing = pass8_box_find(g_pass8_var_arena_depth, key)
+    if existing != 0 do
+        var_item_set_val(existing, depth)
+    else
+        let it = var_item_new(key, depth)
+        pass8_box_push(g_pass8_var_arena_depth, it as i64)
+    end
+    out 0
+end.
+
+func pass8_get_var_arena_depth(name: i64) -> int:
+    if pass8_strlen(name) == 0 || g_pass8_var_arena_depth == 0 do out 0 - 1 end
+    let key = pass8_state_path(name)
+    let existing = pass8_box_find(g_pass8_var_arena_depth, key)
+    if existing == 0 do out 0 - 1 end
+    out var_item_val(existing)
+end.
+
+func pass8_set_var_ptr_taint(name: i64, taint_depth: int):
+    if pass8_strlen(name) == 0 do out 0 end
+    if g_pass8_var_ptr_taint == 0 do
+        g_pass8_var_ptr_taint = pass8_box_new()
+    end
+    let key = pass8_state_path(name)
+    let existing = pass8_box_find(g_pass8_var_ptr_taint, key)
+    if existing != 0 do
+        var_item_set_val(existing, taint_depth)
+    else
+        if taint_depth > 0 do
+            let it = var_item_new(key, taint_depth)
+            pass8_box_push(g_pass8_var_ptr_taint, it as i64)
+        end
+    end
+    out 0
+end.
+
+func pass8_get_var_ptr_taint(name: i64) -> int:
+    if pass8_strlen(name) == 0 || g_pass8_var_ptr_taint == 0 do out 0 end
+    let key = pass8_state_path(name)
+    let existing = pass8_box_find(g_pass8_var_ptr_taint, key)
+    if existing == 0 do out 0 end
+    out var_item_val(existing)
+end.
+
+func pass8_is_builtin_arena_alloc(expr: &AstNode) -> int:
+    if (expr as i64) == 0 do out 0 end
+    let nt = pass8_ast_type(expr)
+    if nt == AstType.Call || nt == AstType.BuiltinCall do
+        if pass8_cstr_eq(pass8_ast_name(expr), "alloc") == 1 do
+            out 1
+        end
+    end
+    out 0
+end.
+
+func pass8_expr_raw_ptr_taint(expr: &AstNode, arena_locals: int, in_arena: int) -> int:
+    if (expr as i64) == 0 do out 0 end
+    if pass8_is_builtin_arena_alloc(expr) == 1 do
+        if in_arena > 0 do out in_arena end
+        out 0
+    end
+    let nt = pass8_ast_type(expr)
+    if nt == AstType.AddrOf do
+        let tgt = pass8_get_addr_target(expr)
+        if pass8_strlen(tgt) > 0 do
+            let root = pass8_root_owner(tgt) as i64
+            let rd = pass8_get_var_arena_depth(root)
+            if rd > 0 do out rd end
+            if pass8_vec_contains(arena_locals, root) == 1 & in_arena > 0 do
+                out in_arena
+            end
+        end
+        out 0
+    end
+    if nt == AstType.Identifier do
+        out pass8_get_var_ptr_taint(pass8_ast_name(expr) as i64)
+    end
+    if nt == AstType.CastExpr || nt == AstType.NamedArg || nt == AstType.UnaryMinus || nt == AstType.UnaryNot do
+        let ch = pass8_ast_children(expr)
+        if ch != 0 & vec_len_rt(ch) > 0 do
+            out pass8_expr_raw_ptr_taint(vec_get_rt(ch, 0) as AstNode, arena_locals, in_arena)
+        end
+        out 0
+    end
+    if nt == AstType.BinOp || nt == AstType.EntityLiteral || nt == AstType.ArrayLiteral ||
+       nt == AstType.DictLiteral || nt == AstType.TupleExpr || nt == AstType.FieldAccess ||
+       nt == AstType.IndexAccess || nt == AstType.ExprIndex do
+        let ch = pass8_ast_children(expr)
+        if ch == 0 do out 0 end
+        let n = vec_len_rt(ch)
+        var max_taint = 0
+        var i = 0
+        when i < n loop
+            let ct = pass8_expr_raw_ptr_taint(vec_get_rt(ch, i) as AstNode, arena_locals, in_arena)
+            if ct > max_taint do max_taint = ct end
+            i = i + 1
+        end
+        out max_taint
+    end
+    out 0
+end.
 
 func pass8_expr_has_arena_local(expr: &AstNode, arena_locals: int, in_arena: int):
     if (expr as i64) == 0 do
@@ -39,10 +175,10 @@ end.
 
 func pass8_check_arena_escape_assign(diag: &DiagnosticEngine, lhs: string, rhs: &AstNode,
                                      arena_locals: int, pre_arena_names: int, in_arena: int, line: int):
-    # Owned values may escape by being moved or assigned to a longer-lived owner (Spec §4.5–§4.8.5).
-    # Borrow escapes are strictly rejected with E5005.
+    # Pure typed owned values may escape via MIR_MEM_PROMOTE (VIR-SPC-0005).
+    # Borrow escapes are rejected with E5005; non-promotable raw-ptr escapes with E5014 (VIR-SPC-0029).
     let lhs_key = pass8_state_path(lhs)
-    if in_arena == 1 & pass8_vec_contains(pre_arena_names, lhs_key) == 1 do
+    if in_arena > 0 & pass8_vec_contains(pre_arena_names, lhs_key) == 1 do
         if (rhs as i64) != 0 do
             var rhs_esc = rhs
             when (rhs_esc as i64) != 0 & pass8_ast_type(rhs_esc) == AstType.CastExpr & vec_len_rt(pass8_ast_children(rhs_esc)) > 0 loop
@@ -62,6 +198,37 @@ func pass8_check_arena_escape_assign(diag: &DiagnosticEngine, lhs: string, rhs: 
             end
         end
     end
+
+    if (rhs as i64) != 0 & pass8_strlen(lhs) > 0 do
+        let lhs_raw = lhs as i64
+        let taint = pass8_expr_raw_ptr_taint(rhs, arena_locals, in_arena)
+        let root_lhs = pass8_root_owner(lhs_raw) as i64
+        let owner_depth = pass8_get_var_arena_depth(root_lhs)
+        if taint > 0 & owner_depth < taint do
+            let arena_line = pass8_arena_line_for_depth(taint)
+            pass8_report_error_related(diag, 5014, line, 0, lhs_raw, arena_line, 0, "Inner arena: block started here")
+            out 1
+        end
+        pass8_set_var_ptr_taint(lhs_raw, taint)
+        if pass8_streq(root_lhs, lhs_raw) == 0 & taint > 0 do
+            let prev_root_taint = pass8_get_var_ptr_taint(root_lhs)
+            if taint > prev_root_taint do
+                pass8_set_var_ptr_taint(root_lhs, taint)
+            end
+        end
+    end
+    out 0
+end.
+
+func pass8_check_arena_escape_return(diag: &DiagnosticEngine, val: &AstNode,
+                                     arena_locals: int, in_arena: int, line: int) -> int:
+    if (val as i64) == 0 || in_arena <= 0 do out 0 end
+    let taint = pass8_expr_raw_ptr_taint(val, arena_locals, in_arena)
+    if taint > 0 do
+        let arena_line = pass8_arena_line_for_depth(taint)
+        pass8_report_error_related(diag, 5014, line, 0, "out", arena_line, 0, "Inner arena: block started here")
+        out 1
+    end
     out 0
 end.
 
@@ -70,6 +237,13 @@ func pass8_register_arena_local(arena_locals: int, pre_arena_names: int, name: s
         out 0
     end
     let key = pass8_state_path(name)
+    if g_pass8_var_arena_depth != 0 do
+        if pass8_box_find(g_pass8_var_arena_depth, key) == 0 do
+            pass8_set_var_arena_depth(name, in_arena)
+        end
+    else
+        pass8_set_var_arena_depth(name, in_arena)
+    end
     if in_arena == 0 do
         if pass8_vec_contains(pre_arena_names, key) == 0 do
             let pre_item = var_item_new(key, 0)
@@ -103,4 +277,250 @@ func pass8_check_arena_borrow_escape(diag: &DiagnosticEngine, arena_locals: int,
         i = i + 1
     end
     out 0
+end.
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Inter-Procedural ref/out Parameter Raw-Arena-Ptr Mutation Summary
+# (VIR-SPC-0029 Rule 2 / VIRC-ISS-0203)
+# ═══════════════════════════════════════════════════════════════════════════
+
+func pass8_ref_summary_expr_is_alloc(expr: &AstNode, local_taints: int) -> int:
+    if (expr as i64) == 0 do out 0 end
+    if pass8_is_builtin_arena_alloc(expr) == 1 do out 1 end
+    let nt = pass8_ast_type(expr)
+    if nt == AstType.AddrOf do out 1 end
+    if nt == AstType.Identifier do
+        if local_taints != 0 & pass8_vec_contains(local_taints, pass8_ast_name(expr)) == 1 do
+            out 1
+        end
+        out 0
+    end
+    if nt == AstType.CastExpr || nt == AstType.NamedArg || nt == AstType.UnaryMinus || nt == AstType.UnaryNot do
+        let ch = pass8_ast_children(expr)
+        if ch != 0 & vec_len_rt(ch) > 0 do
+            out pass8_ref_summary_expr_is_alloc(vec_get_rt(ch, 0) as AstNode, local_taints)
+        end
+        out 0
+    end
+    if nt == AstType.BinOp || nt == AstType.EntityLiteral || nt == AstType.ArrayLiteral ||
+       nt == AstType.DictLiteral || nt == AstType.TupleExpr || nt == AstType.FieldAccess ||
+       nt == AstType.IndexAccess || nt == AstType.ExprIndex do
+        let ch = pass8_ast_children(expr)
+        if ch == 0 do out 0 end
+        let n = vec_len_rt(ch)
+        var i = 0
+        when i < n loop
+            if pass8_ref_summary_expr_is_alloc(vec_get_rt(ch, i) as AstNode, local_taints) == 1 do
+                out 1
+            end
+            i = i + 1
+        end
+    end
+    out 0
+end.
+
+func pass8_ref_summary_find_param_idx(ref_names: int, ref_indices: int, root_name: i64) -> int:
+    if pass8_strlen(root_name) == 0 || ref_names == 0 do out 0 - 1 end
+    let n = pass8_box_len(ref_names)
+    var i = 0
+    when i < n loop
+        let it = pass8_box_get(ref_names, i)
+        if pass8_streq(var_item_name(it), root_name) == 1 do
+            out var_item_val(it)
+        end
+        i = i + 1
+    end
+    out 0 - 1
+end.
+
+func pass8_ref_summary_scan_node(node: &AstNode, ref_names: int, local_taints: int, depth: int) -> int:
+    if (node as i64) == 0 do out 0 end
+    let nt = pass8_ast_type(node)
+    let ch = pass8_ast_children(node)
+    var n = 0
+    if ch != 0 do n = vec_len_rt(ch) end
+
+    if nt == AstType.VarDecl || nt == AstType.ConstDecl do
+        if n > 0 do
+            let init = vec_get_rt(ch, n - 1) as AstNode
+            let dname = pass8_ast_name(node)
+            if pass8_strlen(dname) > 0 & pass8_ref_summary_expr_is_alloc(init, local_taints) == 1 do
+                if pass8_vec_contains(local_taints, dname) == 0 do
+                    pass8_box_push(local_taints, var_item_new(dname, 1) as i64)
+                end
+            end
+        end
+        out 0
+    end
+
+    if nt == AstType.FieldAssign || nt == AstType.IndexAssign || nt == AstType.Assign do
+        var rhs = 0 as AstNode
+        if nt == AstType.FieldAssign & n > 0 do
+            rhs = vec_get_rt(ch, 0) as AstNode
+        eif nt == AstType.IndexAssign & n > 0 do
+            rhs = vec_get_rt(ch, n - 1) as AstNode
+        eif n == 1 do
+            rhs = vec_get_rt(ch, 0) as AstNode
+        eif n >= 2 do
+            rhs = vec_get_rt(ch, 1) as AstNode
+        end
+        let lhs_path = pass8_assignment_path(node) as i64
+        let root_lhs = pass8_root_owner(lhs_path) as i64
+        let is_alloc_rhs = pass8_ref_summary_expr_is_alloc(rhs, local_taints)
+        if is_alloc_rhs == 1 do
+            let pidx = pass8_ref_summary_find_param_idx(ref_names, 0, root_lhs)
+            if pidx >= 0 & pidx < 62 do
+                out 1 shl pidx
+            end
+            if pass8_strlen(root_lhs) > 0 & pass8_vec_contains(local_taints, root_lhs) == 0 do
+                pass8_box_push(local_taints, var_item_new(root_lhs, 1) as i64)
+            end
+        end
+        out 0
+    end
+
+    if (nt == AstType.Call || nt == AstType.MethodCall) & depth < 4 do
+        let callee_fn = pass8_resolve_callee(node)
+        if (callee_fn as i64) != 0 do
+            let callee_mask = pass8_compute_fn_ref_arena_mask(callee_fn, depth + 1)
+            if callee_mask != 0 do
+                let is_mod_call = pass8_is_module_call(node)
+                var mask = 0
+                var ai = 0
+                when ai < n loop
+                    let arg = vec_get_rt(ch, ai) as AstNode
+                    var param_idx = ai
+                    if is_mod_call == 1 do
+                        param_idx = ai - 1
+                    eif nt == AstType.MethodCall & pass8_ast_builtin_id(node) != 203 do
+                        if pass8_func_has_this(callee_fn) == 1 do
+                            param_idx = ai
+                        else
+                            param_idx = ai - 1
+                        end
+                    end
+                    if param_idx >= 0 & param_idx < 62 do
+                        if (callee_mask bit_and (1 shl param_idx)) != 0 do
+                            let arg_path = pass8_owner_path(arg)
+                            let arg_root = pass8_root_owner(arg_path)
+                            let caller_pidx = pass8_ref_summary_find_param_idx(ref_names, 0, arg_root)
+                            if caller_pidx >= 0 & caller_pidx < 62 do
+                                mask = mask bit_or (1 shl caller_pidx)
+                            end
+                        end
+                    end
+                    ai = ai + 1
+                end
+                if mask != 0 do out mask end
+            end
+        end
+        out 0
+    end
+
+    var total_mask = 0
+    var i = 0
+    when i < n loop
+        let cm = pass8_ref_summary_scan_node(vec_get_rt(ch, i) as AstNode, ref_names, local_taints, depth)
+        total_mask = total_mask bit_or cm
+        i = i + 1
+    end
+    out total_mask
+end.
+
+func pass8_compute_fn_ref_arena_mask(fn_node: &AstNode, depth: int) -> int:
+    if (fn_node as i64) == 0 || depth > 4 do out 0 end
+    let fn_key = fat_str_new(rt_itoa(fn_node as i64) as string) as i64
+    if g_pass8_ref_arena_mask_map != 0 do
+        let cached = pass8_map_find(g_pass8_ref_arena_mask_map, fn_key)
+        if cached != 0 do
+            out var_item_val(cached)
+        end
+    end
+    # Quick check: collect ref/out parameters of fn_node
+    let ch = pass8_ast_children(fn_node)
+    if ch == 0 do out 0 end
+    let n = vec_len_rt(ch)
+    let ref_names = pass8_box_new()
+    var p_idx = 0
+    var i = 0
+    when i < n loop
+        let c = vec_get_rt(ch, i) as AstNode
+        let ct = pass8_ast_type(c)
+        if ct == AstType.ParamDef || ct == AstType.RefParam || ct == AstType.OutParam do
+            let pmode = pass8_ast_int_val(c)
+            if ct == AstType.RefParam || ct == AstType.OutParam || pmode == 1 || pmode == 2 do
+                let pname = pass8_ast_name(c) as i64
+                if pass8_strlen(pname) > 0 & p_idx < 62 do
+                    pass8_box_push(ref_names, var_item_new(pname, p_idx) as i64)
+                end
+            end
+            p_idx = p_idx + 1
+        end
+        i = i + 1
+    end
+    if pass8_box_len(ref_names) == 0 do
+        if g_pass8_ref_arena_mask_map != 0 do
+            pass8_map_index(g_pass8_ref_arena_mask_map, fn_key, var_item_new(fn_key, 0) as i64)
+        end
+        out 0
+    end
+    # Put cycle-guard entry (0) before recursive body scan
+    var guard_entry = var_item_new(fn_key, 0) as i64
+    if g_pass8_ref_arena_mask_map != 0 do
+        pass8_map_index(g_pass8_ref_arena_mask_map, fn_key, guard_entry)
+    end
+    let local_taints = pass8_box_new()
+    var mask = 0
+    i = 0
+    when i < n loop
+        let c = vec_get_rt(ch, i) as AstNode
+        let ct = pass8_ast_type(c)
+        if ct != AstType.ParamDef & ct != AstType.RefParam & ct != AstType.OutParam do
+            mask = mask bit_or pass8_ref_summary_scan_node(c, ref_names, local_taints, depth)
+        end
+        i = i + 1
+    end
+    var_item_set_val(guard_entry, mask)
+    out mask
+end.
+
+func pass8_collect_ref_arena_summaries(node: &AstNode):
+    if (node as i64) == 0 do out 0 end
+    if g_pass8_ref_arena_mask_map == 0 do
+        g_pass8_ref_arena_mask_map = pass8_map_new_cap(8192)
+    end
+    let ch = pass8_ast_children(node)
+    if ch == 0 do out 0 end
+    let n = vec_len_rt(ch)
+    var i = 0
+    when i < n loop
+        let c = vec_get_rt(ch, i) as AstNode
+        let ct = pass8_ast_type(c)
+        if ct == AstType.FuncDef do
+            pass8_compute_fn_ref_arena_mask(c, 0)
+        eif ct == AstType.EntityDef || ct == AstType.PackedDef do
+            let ech = pass8_ast_children(c)
+            if ech != 0 do
+                let en = vec_len_rt(ech)
+                var ei = 0
+                when ei < en loop
+                    let em = vec_get_rt(ech, ei) as AstNode
+                    if pass8_ast_type(em) == AstType.FuncDef do
+                        pass8_compute_fn_ref_arena_mask(em, 0)
+                    end
+                    ei = ei + 1
+                end
+            end
+        end
+        i = i + 1
+    end
+    out 0
+end.
+
+func pass8_get_fn_ref_arena_mask(fn_node: &AstNode) -> int:
+    if (fn_node as i64) == 0 || g_pass8_ref_arena_mask_map == 0 do out 0 end
+    let fn_key = fat_str_new(rt_itoa(fn_node as i64) as string) as i64
+    let cached = pass8_map_find(g_pass8_ref_arena_mask_map, fn_key)
+    if cached == 0 do out 0 end
+    out var_item_val(cached)
 end.

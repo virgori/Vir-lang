@@ -3,7 +3,7 @@ id: "VIRC-ISS-0200"
 type: "ISSUE"
 domain: "VIRC"
 title: "Clarify and enforce fat_str (string) vs raw NUL-terminated cstr (ptr) boundary to prevent silent SIGSEGV"
-status: "OPEN"
+status: "RESOLVED"
 severity: "S2"
 priority: "P1"
 created: "2026-12-22"
@@ -18,8 +18,10 @@ related:
   issues:
     - "STLB-ISS-0078"
     - "VIRC-ISS-0197"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0180"
+  reports:
+    - "VIRC-RPT-0212"
 supersedes: null
 superseded_by: null
 tags:
@@ -82,4 +84,6 @@ Rename or re-type C-string returning helpers (`-> ptr` / `sb_to_cstr`) and ensur
 
 ## 12. Revision History
 
+| 2026-12-22 | Linked VIRC-PLN-0180 |
+| 2026-12-22 | Linked VIRC-RPT-0212 |
 - 2026-12-22: Opened following `SIGSEGV` audit during `VIRC-ISS-0134`.

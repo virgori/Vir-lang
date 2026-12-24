@@ -131,6 +131,10 @@ func mir_inline_clone_instr(ins: &MirInstr, param_vregs: i64, arg_vals: i64, vre
         s2k = mir_instr_src2(ins)
         if mir_opnd_type(s2k) == MirOperandType.Imm do
             let ik = mir_opnd_imm_val(s2k)
+            if ik == MIR_INTR_ERX & mir_opnd_type(mir_instr_dst(ins)) == MirOperandType.VReg &
+               mir_opnd_type(mir_instr_src1(ins)) == MirOperandType.None do
+                out mir_instr_new(MirOp.Move, dst, mir_opnd_imm(0), mir_opnd_none())
+            end
             if ik == MIR_INTR_PARAM || ik == MIR_INTR_ERX || ik == MIR_INTR_NOP_MARKER || ik == MIR_INTR_PATCH_POINT do
                 out mir_instr_new(MirOp.Nop, mir_opnd_none(), mir_opnd_none(), mir_opnd_none())
             end
@@ -635,6 +639,12 @@ func mir_opt_inline_multi_block_at:
     let cb_to_new = avec_new_filled_rt(n_cb, 0 - 1)
     var cb_order = avec_new_cap_rt(n_cb)
     var next_bid = orig_n
+    var mbi = 0
+    when mbi < orig_n loop
+        let ebid = mir_block_id(vec_get_rt(blocks, mbi))
+        if ebid >= next_bid do next_bid = ebid + 1 end
+        mbi = mbi + 1
+    end
     var pass_ret = 0
     when pass_ret < 2 loop
         cbi = 0
@@ -680,8 +690,7 @@ func mir_opt_inline_multi_block_at:
     var tail_has_term = 0
     when ii < n_orig loop
         let tins = vec_get_rt(instrs, ii)
-        let top = mir_instr_op(tins)
-        if top == MirOp.Jump || top == MirOp.Return || top == MirOp.JumpTable do
+        if mir_instr_is_tail_terminator(tins as i64) do
             tail_has_term = 1
         end
         cont_tail = vec_push_rt(cont_tail, tins)
@@ -871,6 +880,7 @@ func mir_opt_inline_multi_block_at:
                     let mapped_t = vec_get_rt(cb_to_new, ti)
                     new_ins = vec_push_rt(new_ins, mir_instr_new(rop, mir_opnd_none(), cond, mir_opnd_imm(mapped_t)))
                 else
+                    if mir_instr_is_tail_terminator(raw as i64) do c_has_term = 1 end
                     let cloned = mir_inline_clone_instr(raw, param_vregs, arg_vals, vreg_base)
                     mir_inline_remap_hw_call(cloned, callee, caller)
                     if mir_instr_op(cloned) != MirOp.Nop do
@@ -1167,6 +1177,265 @@ func mir_opt_inlining(blocks: i64):
     out blocks
 end.
 
+func mir_clone_blocks_snapshot(blocks: i64) -> i64:
+    let nb = vec_len_rt(blocks)
+    var snap = vec_new_cap_rt(nb)
+    var bi = 0
+    when bi < nb loop
+        let ob = vec_get_rt(blocks, bi)
+        let nb_blk = mir_create_block(mir_block_id(ob))
+        let oins = mir_block_head(ob)
+        if oins >= 0 do
+            let ni = vec_len_rt(oins)
+            var nins = vec_new_cap_rt(ni)
+            var ii = 0
+            when ii < ni loop
+                nins = vec_push_rt(nins, vec_get_rt(oins, ii))
+                ii = ii + 1
+            end
+            mir_block_replace_head(nb_blk, nins)
+        end
+        let ophis = mir_block_phis(ob)
+        if ophis >= 0 & vec_len_rt(ophis) > 0 do
+            let np = vec_len_rt(ophis)
+            var nphis = vec_new_cap_rt(np)
+            var pi = 0
+            when pi < np loop
+                let op = vec_get_rt(ophis, pi)
+                let oibs = mir_phi_incoming_blocks(op)
+                let oivs = mir_phi_incoming_values(op)
+                var nibs = vec_new_rt()
+                var nivs = vec_new_rt()
+                if oibs >= 0 & oivs >= 0 do
+                    var ki = 0
+                    when ki < vec_len_rt(oibs) loop
+                        nibs = vec_push_rt(nibs, vec_get_rt(oibs, ki))
+                        nivs = vec_push_rt(nivs, vec_get_rt(oivs, ki))
+                        ki = ki + 1
+                    end
+                end
+                nphis = vec_push_rt(nphis, mir_phi_new(mir_phi_dst(op), mir_phi_orig_vreg(op), nivs, nibs, 0))
+                pi = pi + 1
+            end
+            mir_block_replace_phis(nb_blk, nphis)
+        end
+        snap = vec_push_rt(snap, nb_blk)
+        bi = bi + 1
+    end
+    out snap
+end.
+
+func mir_self_inline_eligible(caller: &MirFunc, blocks: i64) -> (i64, i64, i64):
+    let n_cb = vec_len_rt(blocks)
+    if n_cb <= 0 || n_cb > 64 do out (0 - 1, 0, 0) end
+    let caller_name = mir_func_name(caller)
+    let reach = avec_new_zeroed_rt(n_cb)
+    var bfs = avec_new_rt()
+    vec_set_rt(reach, 0, 1)
+    bfs = vec_push_rt(bfs, 0)
+    var head = 0
+    var real_instrs = 0
+    var ret_count = 0
+    var self_calls = 0
+    var has_backedge = 0
+    when head < vec_len_rt(bfs) loop
+        let cur = vec_get_rt(bfs, head)
+        head = head + 1
+        let blk = vec_get_rt(blocks, cur)
+        let ins_v = mir_block_head(blk)
+        if ins_v < 0 do out (0 - 1, 0, 0) end
+        let ni = vec_len_rt(ins_v)
+        var has_term = 0
+        var ci = 0
+        when ci < ni loop
+            let raw = vec_get_rt(ins_v, ci)
+            let op = mir_instr_op(raw)
+            if op == MirOp.Call do
+                let cs2 = mir_instr_src2(raw)
+                if mir_opnd_type(cs2) != MirOperandType.Imm do out (0 - 1, 0, 0) end
+                let cname = mir_strings_get(mir_func_strings(caller), mir_opnd_imm_val(cs2))
+                if fat_str_eq(cname as int, caller_name as int) != 1 do out (0 - 1, 0, 0) end
+                self_calls = self_calls + 1
+                real_instrs = real_instrs + 1
+            eif op == MirOp.JumpTable do
+                out (0 - 1, 0, 0)
+            eif op == MirOp.Return do
+                has_term = 1
+                ret_count = ret_count + 1
+            eif op == MirOp.Jump do
+                has_term = 1
+                let tgt = mir_instr_src1(raw)
+                if mir_opnd_type(tgt) != MirOperandType.Imm do out (0 - 1, 0, 0) end
+                let ti = mir_find_block_index(blocks, mir_opnd_imm_val(tgt))
+                if ti < 0 do out (0 - 1, 0, 0) end
+                if ti <= cur & mir_inline_block_has_return(vec_get_rt(blocks, ti)) == 0 do has_backedge = 1 end
+                if vec_get_rt(reach, ti) == 0 do
+                    vec_set_rt(reach, ti, 1)
+                    bfs = vec_push_rt(bfs, ti)
+                end
+            eif op == MirOp.JumpIf || op == MirOp.JumpIfNot do
+                let tgt = mir_instr_src2(raw)
+                if mir_opnd_type(tgt) != MirOperandType.Imm do out (0 - 1, 0, 0) end
+                let ti = mir_find_block_index(blocks, mir_opnd_imm_val(tgt))
+                if ti < 0 do out (0 - 1, 0, 0) end
+                if ti <= cur & mir_inline_block_has_return(vec_get_rt(blocks, ti)) == 0 do has_backedge = 1 end
+                if vec_get_rt(reach, ti) == 0 do
+                    vec_set_rt(reach, ti, 1)
+                    bfs = vec_push_rt(bfs, ti)
+                end
+                real_instrs = real_instrs + 1
+            eif op == MirOp.Intrinsic do
+                let ik = mir_opnd_imm_val(mir_instr_src2(raw))
+                if ik == MIR_INTR_ERX do
+                    # Self-recursive function with no throw and only self-calls cannot throw;
+                    # cloned ERX reads fold to 0 and cloned ERX writes become dead/nop.
+                eif not mir_inline_intrinsic_safe(raw) do
+                    out (0 - 1, 0, 0)
+                end
+                if ik != MIR_INTR_NOP_MARKER & ik != MIR_INTR_PARAM & ik != MIR_INTR_ERX & ik != MIR_INTR_PATCH_POINT do
+                    real_instrs = real_instrs + 1
+                end
+            eif op != MirOp.Nop do
+                real_instrs = real_instrs + 1
+            end
+            ci = ci + 1
+        end
+        if real_instrs > 40 || vec_len_rt(bfs) > 16 do out (0 - 1, 0, 0) end
+        if has_term == 0 do
+            if cur + 1 >= n_cb do out (0 - 1, 0, 0) end
+            if vec_get_rt(reach, cur + 1) == 0 do
+                vec_set_rt(reach, cur + 1, 1)
+                bfs = vec_push_rt(bfs, cur + 1)
+            end
+        end
+    end
+    if ret_count <= 0 || self_calls <= 0 || self_calls > 2 do out (0 - 1, 0, 0) end
+    # Never self-inline acyclic 1-call tail-recursive functions (leave them intact for TCO Pass 11).
+    if self_calls == 1 & has_backedge == 0 do out (0 - 1, 0, 0) end
+    out (0, reach, self_calls)
+end.
+
+# Bounded -O3 self-recursive inlining for tiny recursive functions (fib, makeTree, checkTree).
+# 1-call functions unroll 2 levels; 2-call functions unroll 1 level.
+func mir_opt_self_inline(blocks_in: i64) -> i64:
+    if g_mir_opt_current_func == 0 do out blocks_in end
+    let caller = g_mir_opt_current_func
+    var blocks = blocks_in
+    let (entry_idx, reach, self_calls) = mir_self_inline_eligible(caller, blocks)
+    if entry_idx < 0 || self_calls <= 0 do out blocks end
+    let param_vregs = mir_callee_param_vregs(blocks)
+    if vec_len_rt(param_vregs) > 2 do out blocks end
+    let snap_blocks = mir_clone_blocks_snapshot(blocks)
+    var rounds = 2
+    if self_calls == 1 do rounds = 3 end
+    var rnd = 0
+    when rnd < rounds loop
+        if mir_count_all_instrs(blocks) > 240 do break end
+        # Collect current self-call instruction pointers before mutating blocks
+        var call_ptrs = avec_new_rt()
+        let nb = vec_len_rt(blocks)
+        var bi = 0
+        when bi < nb loop
+            let ins_v = mir_block_head(vec_get_rt(blocks, bi))
+            if ins_v >= 0 do
+                var ii = 0
+                when ii < vec_len_rt(ins_v) loop
+                    let ins = vec_get_rt(ins_v, ii)
+                    if mir_instr_op(ins) == MirOp.Call do
+                        call_ptrs = vec_push_rt(call_ptrs, ins)
+                    end
+                    ii = ii + 1
+                end
+            end
+            bi = bi + 1
+        end
+        let n_targets = vec_len_rt(call_ptrs)
+        var ti = 0
+        when ti < n_targets loop
+            let target_ins = vec_get_rt(call_ptrs, ti)
+            var found_b = 0 - 1
+            var found_i = 0 - 1
+            var sb = 0
+            when sb < vec_len_rt(blocks) & found_b < 0 loop
+                let ins_v = mir_block_head(vec_get_rt(blocks, sb))
+                if ins_v >= 0 do
+                    var si = 0
+                    when si < vec_len_rt(ins_v) loop
+                        if vec_get_rt(ins_v, si) == target_ins do
+                            found_b = sb
+                            found_i = si
+                            break
+                        end
+                        si = si + 1
+                    end
+                end
+                sb = sb + 1
+            end
+            if found_b >= 0 do
+                let b_ins = mir_block_head(vec_get_rt(blocks, found_b))
+                let nargs = mir_opnd_imm_val(mir_instr_src1(target_ins))
+                var args_ok = 1
+                if nargs < 0 || found_i < nargs do
+                    args_ok = 0
+                else
+                    var ck = found_i - nargs
+                    when ck < found_i loop
+                        if mir_instr_op(vec_get_rt(b_ins, ck)) != MirOp.SetArg do args_ok = 0 end
+                        ck = ck + 1
+                    end
+                end
+                if args_ok == 1 do
+                    let arg_vals = mir_opt_collect_call_args(b_ins, found_i, nargs)
+                    var p_ok = 1
+                    var pi = 0
+                    when pi < vec_len_rt(param_vregs) loop
+                        if vec_get_rt(param_vregs, pi) >= 0 do
+                            if pi >= nargs || mir_opnd_type(vec_get_rt(arg_vals, pi)) == MirOperandType.None do
+                                p_ok = 0
+                            end
+                        end
+                        pi = pi + 1
+                    end
+                    if p_ok == 1 do
+                        var fold_post_erx = 0
+                        if found_i + 1 < vec_len_rt(b_ins) do
+                            let post_ins = vec_get_rt(b_ins, found_i + 1)
+                            if mir_instr_op(post_ins) == MirOp.Intrinsic do
+                                let ps2 = mir_instr_src2(post_ins)
+                                if mir_opnd_type(ps2) == MirOperandType.Imm & mir_opnd_imm_val(ps2) == MIR_INTR_ERX &
+                                   mir_opnd_type(mir_instr_dst(post_ins)) == MirOperandType.VReg &
+                                   mir_opnd_type(mir_instr_src1(post_ins)) == MirOperandType.None do
+                                    fold_post_erx = 1
+                                end
+                            end
+                        end
+                        var drop_pre_erx_idx: i64 = 0 - 1
+                        if fold_post_erx == 1 & (found_i - nargs - 1) >= 0 do
+                            let pre_ins = vec_get_rt(b_ins, found_i - nargs - 1)
+                            if mir_instr_op(pre_ins) == MirOp.Intrinsic do
+                                let prs2 = mir_instr_src2(pre_ins)
+                                if mir_opnd_type(prs2) == MirOperandType.Imm & mir_opnd_imm_val(prs2) == MIR_INTR_ERX &
+                                   mir_opnd_type(mir_instr_dst(pre_ins)) == MirOperandType.None do
+                                    drop_pre_erx_idx = found_i - nargs - 1
+                                end
+                            end
+                        end
+                        let (nb2, did) = mir_opt_inline_multi_block_at(
+                            blocks, caller, found_b, found_i, caller, snap_blocks,
+                            entry_idx, reach, nargs, arg_vals, param_vregs,
+                            fold_post_erx, drop_pre_erx_idx
+                        )
+                        blocks = nb2
+                    end
+                end
+            end
+            ti = ti + 1
+        end
+        rnd = rnd + 1
+    end
+    out blocks
+end.
+
 func mir_opt_ipo_inline_cascade(blocks: i64):
     blocks = mir_opt_sccp(blocks)
     blocks = mir_opt_copy_propagation(blocks)
@@ -1183,4 +1452,4 @@ export mir_strings_get, mir_program_find_func, mir_count_all_instrs,
        mir_blocks_contain_call, mir_inline_remap_opnd, mir_inline_clone_instr,
        mir_opt_collect_call_args, mir_callee_param_vregs, mir_inline_name_hash,
        mir_inline_visit_begin, mir_inline_visit_check_mark, mir_opt_try_inline_at,
-       mir_opt_inlining, mir_opt_ipo_inline_cascade
+       mir_opt_inlining, mir_opt_self_inline, mir_opt_ipo_inline_cascade

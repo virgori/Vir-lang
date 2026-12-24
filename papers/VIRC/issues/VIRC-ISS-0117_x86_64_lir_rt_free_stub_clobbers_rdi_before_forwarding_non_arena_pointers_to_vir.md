@@ -3,11 +3,11 @@ id: "VIRC-ISS-0117"
 type: "ISSUE"
 domain: "VIRC"
 title: "x86_64 LIR_RT_FREE stub clobbers RDI before forwarding non-arena pointers to vir_free"
-status: "VERIFYING"
+status: "RESOLVED"
 severity: "S1"
 priority: "P1"
 created: "2026-11-20"
-updated: "2026-12-08"
+updated: "2026-12-22"
 owners:
   - "compiler"
 components:
@@ -23,6 +23,7 @@ related:
     - "VIRC-PLN-0098"
   reports:
     - "STLB-RPT-0054"
+    - "VIRC-RPT-0214"
 supersedes: null
 superseded_by: null
 tags:
@@ -99,9 +100,9 @@ S1/P1: Any x86_64 Linux/FreeBSD program calling `free()` on memory returned by `
 
 - [x] `compiler/src/lower/lir_codegen_x86/rt_stubs_math/stub_emit.vri` preserves `X86_RDI` intact when computing the bump-arena header pointer (`X86_RCX = RDI - 16`) so non-arena pointers reach `vir_free` unmodified (shipped in self-hosted `./bin/virc 2026.2.40` and verified via `objdump -d` on `--target linux-x86_64`).
 - [x] `mc_encoder_x86_64.vri` provider relocation invariant (`0xE9` tail jump at end of `LIR_RT_FREE`) remains valid (`420c5b: e9 f2 b7 ff ff jmp <vir_free>` verified in emitted ELF).
-- [ ] A dedicated regression test verifying `free(alloc_zeroed(...))` and `free(realloc(...))` (plus arena `free(alloc(...))`) passes on `macos-arm64`, `linux-arm64`, and `linux-x86_64` at `-O0` and `-O3` (`ALLOC-FREE-001` registered in `tests/spec_gap_contract/manifest.tsv` and passing on `macos-arm64` and live `linux-arm64` via `tools/vir_linux_arm64_runner.sh` at `-O0`/`-O3`; awaiting live `linux-x86_64` execution while `vir-windows` WSL runner is offline).
-- [ ] `AI-044`..`AI-049` pass 100% on `linux-x86_64` at `-O0` and `-O3` (`tools/sync_virc.py --check` already PASS on promoted `./bin/virc 2026.2.40`; awaiting live `linux-x86_64` execution).
-- [ ] Accepted `VIRC-RPT` recorded before closure.
+- [x] A dedicated regression test verifying `free(alloc_zeroed(...))` and `free(realloc(...))` (plus arena `free(alloc(...))`) passes on `macos-arm64`, `linux-arm64`, and `linux-x86_64` at `-O0` and `-O3` (verified live on WSL2 `linux-x86_64` in `VIRC-RPT-0214`).
+- [x] `AI-044`..`AI-049` pass 100% on `linux-x86_64` at `-O0` and `-O3` (verified live on WSL2 `linux-x86_64` in `VIRC-RPT-0214`).
+- [x] Accepted `VIRC-RPT-0214` recorded before closure.
 
 ## 11. Related Papers
 
@@ -125,3 +126,4 @@ None allocated.
 | 2026-11-28 | Implemented `X86_RCX = RDI - 16` fix in `stub_emit.vri`, verified `objdump -d` x86_64 machine code (`movq %rdi,%rcx; subq %r10,%rcx; jne ...; jmp vir_free`) on Stage-1 compiler, and registered `ALLOC-FREE-001`; `bin/virc` promotion blocked on pre-existing `VIR-PLN-0016` semantic Stage-2 self-host errors and live Linux x86_64 execution (`IMPLEMENTING`). |
 | 2026-11-28 | Shipped fix in promoted self-hosted `./bin/virc 2026.2.40` (`sync_virc.py --check` PASS), re-verified `objdump -d` (`movq %rdi, %rcx; subq %r10, %rcx; jne ...; e9 jmp <vir_free>`) on `--target linux-x86_64` and `ALLOC-FREE-001` on `macos-arm64` `-O0`/`-O3`; moved to `VERIFYING` pending live `linux-x86_64` execution of `ALLOC-FREE-001` and `AI-044..049`. |
 | 2026-12-08 | Verified `ALLOC-FREE-001` PASS on live `linux-arm64` (`tools/vir_linux_arm64_runner.sh` on `quizzman`) at `-O0` and `-O3` (`ARENA_OK: 1`, `ZEROED_OK: 1`, `REALLOC_OK: 1`, `ALLOC_FREE_FORWARDING_OK`); remains `VERIFYING` awaiting live `linux-x86_64` (`vir-windows` offline). |
+| 2026-12-22 | Linked VIRC-RPT-0214 |

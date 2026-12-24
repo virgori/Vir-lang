@@ -3,7 +3,7 @@ id: "VIRC-ISS-0199"
 type: "ISSUE"
 domain: "VIRC"
 title: "Separate process-shared module globals (.data/.bss) from per-thread bump-arena runtime header (x28/r15)"
-status: "OPEN"
+status: "RESOLVED"
 severity: "S1"
 priority: "P1"
 created: "2026-12-22"
@@ -17,8 +17,10 @@ components:
 related:
   issues:
     - "VIRC-ISS-0196"
-  plans: []
-  reports: []
+  plans:
+    - "VIRC-PLN-0179"
+  reports:
+    - "VIRC-RPT-0211"
 supersedes: null
 superseded_by: null
 tags:
@@ -85,4 +87,6 @@ Two clean architectural options:
 
 ## 12. Revision History
 
+| 2026-12-22 | Linked VIRC-PLN-0179 |
+| 2026-12-22 | Linked VIRC-RPT-0211 |
 - 2026-12-22: Opened following `VIRC-ISS-0196` multi-threaded global visibility audit.

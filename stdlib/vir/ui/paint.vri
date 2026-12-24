@@ -1,0 +1,520 @@
+##
+ * stdlib/vir/ui/paint.vri — PaintCommand List & Portable CPU Renderer
+ * =====================================================================
+ * STLB-PLN-0068: Converts a laid-out UiTree into a flat PaintList (using pure
+ * integer milli-point coordinates for deterministic cross-architecture parity
+ * across ARM64 and x86_64) and renders onto a Pictura RGBA Surface.
+ ##
+module vir.ui.paint
+
+include vir.rt.syscall
+import vir_alloc, vir_free from alloc
+include pictura.model
+include pictura.draw
+include glyphora.collection
+include glyphora.layout
+include glyphora.render
+include ui.geometry
+include ui.style
+include ui.event
+include ui.layout
+
+const paintCommandStride: int = 80
+
+enum PaintCommandKind:
+    FillRect = 0,
+    StrokeRect = 1,
+    DrawText = 2,
+    DrawImage = 3,
+    PushClip = 4,
+    PopClip = 5
+end.
+
+entity PaintList:
+    buffer: ptr,
+    count: int,
+    capacity: int,
+    clipStack: ptr
+end.
+
+func paintListAlloc(initialCapacity: int) -> PaintList:
+    var cap = initialCapacity
+    if cap < 32 do cap = 32 end
+    out PaintList(
+        buffer: vir_alloc(cap * paintCommandStride) as ptr,
+        count: 0,
+        capacity: cap,
+        clipStack: vir_alloc(64 * 32) as ptr
+    )
+end.
+
+func paintListClear(ref list: PaintList):
+    list.count = 0
+end.
+
+func paintEnsureSlot(ref list: PaintList) -> int:
+    if list.count >= list.capacity do
+        var newCap = list.capacity * 2
+        if newCap < 32 do newCap = 32 end
+        let newBuf = vir_alloc(newCap * paintCommandStride) as ptr
+        if newBuf == null do out -1 end
+        if list.buffer != null & list.count > 0 do
+            copyBytesFast(newBuf as int, list.buffer as int, list.count * paintCommandStride)
+        end
+        if list.buffer != null do
+            vir_free(list.buffer as int)
+        end
+        list.buffer = newBuf
+        list.capacity = newCap
+    end
+    let idx = list.count
+    list.count = idx + 1
+    out idx
+end.
+
+func paintPushMilli:
+    ref list: PaintList
+    in  kind: int
+        xMilli: int
+        yMilli: int
+        widthMilli: int
+        heightMilli: int
+        colorPacked: int
+        param0Milli: int
+        param1Milli: int
+        dataPtr: int
+    let idx = paintEnsureSlot(list)
+    if idx < 0 do out end
+    let base = (list.buffer as int) + idx * paintCommandStride
+    native_write_i64(base, 0, kind)
+    native_write_i64(base, 8, xMilli)
+    native_write_i64(base, 16, yMilli)
+    native_write_i64(base, 24, widthMilli)
+    native_write_i64(base, 32, heightMilli)
+    native_write_i64(base, 40, colorPacked)
+    native_write_i64(base, 48, param0Milli)
+    native_write_i64(base, 56, param1Milli)
+    native_write_i64(base, 64, dataPtr)
+    native_write_i64(base, 72, 0)
+end.
+
+func uiAdjustBrightnessPacked(packed: int, delta: int) -> int:
+    let r = clampByte((packed bit_and 255) + delta)
+    let g = clampByte(((packed shr 8) bit_and 255) + delta)
+    let b = clampByte(((packed shr 16) bit_and 255) + delta)
+    let a = (packed shr 24) bit_and 255
+    out r bit_or (g shl 8) bit_or (b shl 16) bit_or (a shl 24)
+end.
+
+func uiApplyOpacityPacked(packed: int, opacityMilli: int) -> int:
+    let r = packed bit_and 255
+    let g = (packed shr 8) bit_and 255
+    let b = (packed shr 16) bit_and 255
+    let a = (packed shr 24) bit_and 255
+    var op = opacityMilli
+    if op < 0 do op = 0 end
+    if op > 1000 do op = 1000 end
+    let newA = clampByte((a * op + 500) / 1000)
+    out r bit_or (g shl 8) bit_or (b shl 16) bit_or (newA shl 24)
+end.
+
+func uiPackedAlpha(packed: int) -> int:
+    out (packed shr 24) bit_and 255
+end.
+
+func paintEmitNode:
+    ref list: PaintList
+    in  tree: &UiTree
+        nodeId: int
+        theme: &Theme
+        focus: &FocusManager
+    if nodeId < 0 || nodeId >= tree.nodeCount do out end
+    let bx = uiReadField(tree, nodeId, 28)
+    let by = uiReadField(tree, nodeId, 29)
+    let bw = uiReadField(tree, nodeId, 30)
+    let bh = uiReadField(tree, nodeId, 31)
+    let kind = nodeKind(tree, nodeId)
+    let flags = uiReadField(tree, nodeId, 18)
+    let overflow = uiIntToOverflow((flags shr 8) bit_and 15)
+    let isChecked = ((flags shr 15) bit_and 1) != 0
+    let bgPacked = uiReadField(tree, nodeId, 19)
+    let fgPacked = uiReadField(tree, nodeId, 20)
+    var borderPacked = uiReadField(tree, nodeId, 21)
+    var borderWidth = uiReadField(tree, nodeId, 22)
+    let radius = uiReadField(tree, nodeId, 23)
+    var fontSize = uiReadField(tree, nodeId, 24)
+    if fontSize <= 0 do fontSize = 14000 end
+    let fontScaleMilli = uiToMilli(theme.fontScale)
+    if fontScaleMilli > 0 do
+        fontSize = (fontSize * fontScaleMilli) / 1000
+    end
+    let opacityMilli = uiReadField(tree, nodeId, 25)
+    let textPtr = uiReadField(tree, nodeId, 26)
+    let auxVal = uiReadField(tree, nodeId, 27)
+
+    var effectiveBg = uiApplyOpacityPacked(bgPacked, opacityMilli)
+    var drawY = by
+    let btnHovered = kind == UiNodeKind.Button & isHovered(focus, nodeId)
+    let btnPressed = kind == UiNodeKind.Button & isActive(focus, nodeId)
+
+    if kind == UiNodeKind.Button & uiPackedAlpha(effectiveBg) > 0 do
+        if btnPressed do
+            drawY = by + 2000
+            effectiveBg = uiApplyOpacityPacked(uiAdjustBrightnessPacked(bgPacked, -18), opacityMilli)
+        eif btnHovered do
+            drawY = by - 1000
+            effectiveBg = uiApplyOpacityPacked(uiAdjustBrightnessPacked(bgPacked, 26), opacityMilli)
+        end
+    end
+
+    let accentPacked = uiPackColor(theme.accent)
+    let borderThemePacked = uiPackColor(theme.border)
+    let elevatedPacked = uiPackColor(theme.surfaceElevated)
+
+    if isFocused(focus, nodeId) do
+        borderPacked = accentPacked
+        if borderWidth < 2000 do borderWidth = 2000 end
+    end
+
+    if kind == UiNodeKind.Button & uiPackedAlpha(effectiveBg) > 0 do
+        if !btnPressed do
+            var shadowOffset = 3500
+            var shadowAlpha = 115
+            if btnHovered do
+                shadowOffset = 5000
+                shadowAlpha = 140
+            end
+            let shadowPacked = shadowAlpha shl 24
+            paintPushMilli(list, 0, bx, drawY + shadowOffset, bw, bh, shadowPacked, radius, 0, 0)
+        end
+        paintPushMilli(list, 0, bx, drawY, bw, bh, effectiveBg, radius, 0, 0)
+        var rimAlpha = 46
+        if btnHovered do rimAlpha = 90 end
+        if btnPressed do rimAlpha = 22 end
+        let rimPacked = 255 bit_or (255 shl 8) bit_or (255 shl 16) bit_or (rimAlpha shl 24)
+        paintPushMilli(list, 1, bx, drawY, bw, bh, rimPacked, radius, 1000, 0)
+    eif uiPackedAlpha(effectiveBg) > 0 do
+        paintPushMilli(list, 0, bx, drawY, bw, bh, effectiveBg, radius, 0, 0)
+    end
+    if borderWidth > 0 & uiPackedAlpha(borderPacked) > 0 do
+        let effBorder = uiApplyOpacityPacked(borderPacked, opacityMilli)
+        paintPushMilli(list, 1, bx, drawY, bw, bh, effBorder, radius, borderWidth, 0)
+    end
+
+    if kind == UiNodeKind.Checkbox do
+        let boxSize = 18000
+        let boxY = by + (bh - boxSize) / 2
+        var boxBg = elevatedPacked
+        if isChecked do boxBg = accentPacked end
+        paintPushMilli(list, 0, bx, boxY, boxSize, boxSize, boxBg, 4000, 0, 0)
+        paintPushMilli(list, 1, bx, boxY, boxSize, boxSize, borderThemePacked, 4000, 1500, 0)
+        if textPtr != 0 do
+            let effFg = uiApplyOpacityPacked(fgPacked, opacityMilli)
+            paintPushMilli(list, 2, bx + boxSize + 8000, by + 2000, bw - boxSize - 8000, bh, effFg, fontSize, 0, textPtr)
+        end
+    eif kind == UiNodeKind.Toggle do
+        var trackBg = borderThemePacked
+        if isChecked do trackBg = accentPacked end
+        paintPushMilli(list, 0, bx, by, bw, bh, trackBg, bh / 2, 0, 0)
+        let knobSize = bh - 4000
+        var knobX = bx + 2000
+        if isChecked do knobX = bx + bw - knobSize - 2000 end
+        paintPushMilli(list, 0, knobX, by + 2000, knobSize, knobSize, elevatedPacked, knobSize / 2, 0, 0)
+    eif kind == UiNodeKind.Slider do
+        var ratioMilli = auxVal
+        if ratioMilli < 0 do ratioMilli = 0 end
+        if ratioMilli > 1000 do ratioMilli = 1000 end
+        let trackY = by + (bh - 6000) / 2
+        let fillW = (bw * ratioMilli) / 1000
+        paintPushMilli(list, 0, bx, trackY, bw, 6000, borderThemePacked, 3000, 0, 0)
+        paintPushMilli(list, 0, bx, trackY, fillW, 6000, accentPacked, 3000, 0, 0)
+        let thumbX = bx + fillW - 8000
+        paintPushMilli(list, 0, thumbX, by + (bh - 16000) / 2, 16000, 16000, elevatedPacked, 8000, 0, 0)
+    eif kind == UiNodeKind.Image & auxVal != 0 do
+        paintPushMilli(list, 3, bx, by, bw, bh, 0, 0, 0, auxVal)
+    eif textPtr != 0 do
+        let padLeft = uiReadField(tree, nodeId, 17)
+        let padRight = uiReadField(tree, nodeId, 15)
+        let padTop = uiReadField(tree, nodeId, 14)
+        let padBottom = uiReadField(tree, nodeId, 16)
+        let textAlignBits = (flags shr 16) bit_and 7
+        var alignMilli = textAlignBits * 1000
+        if kind == UiNodeKind.Button & textAlignBits == 0 do
+            alignMilli = 1000
+        end
+        let effFg = uiApplyOpacityPacked(fgPacked, opacityMilli)
+        paintPushMilli(
+            list, 2,
+            bx + padLeft,
+            drawY + padTop,
+            bw - padLeft - padRight,
+            bh - padTop - padBottom,
+            effFg,
+            fontSize,
+            alignMilli,
+            textPtr
+        )
+    end
+
+    let clipped = overflow == Overflow.Clip || overflow == Overflow.Scroll
+    if clipped do
+        paintPushMilli(list, 4, bx, by, bw, bh, 0, 0, 0, 0)
+    end
+
+    var child = uiReadField(tree, nodeId, 2)
+    when child >= 0 loop
+        paintEmitNode(list, tree, child, theme, focus)
+        child = uiReadField(tree, child, 4)
+    end
+
+    if clipped do
+        paintPushMilli(list, 5, 0, 0, 0, 0, 0, 0, 0, 0)
+    end
+end.
+
+func buildPaintList:
+    ref list: PaintList
+    in  tree: &UiTree
+        theme: &Theme
+        focus: &FocusManager
+    paintListClear(list)
+    if tree.rootId < 0 do out end
+    paintEmitNode(list, tree, tree.rootId, theme, focus)
+end.
+
+func uiPixelInRoundedRect(lx: int, ly: int, width: int, height: int, radius: int) -> bool:
+    if radius <= 0 do out true end
+    var r = radius
+    if r > width / 2 do r = width / 2 end
+    if r > height / 2 do r = height / 2 end
+    var dx = 0
+    var dy = 0
+    if lx < r do
+        dx = r - 1 - lx
+    eif lx >= width - r do
+        dx = lx - (width - r)
+    end
+    if ly < r do
+        dy = r - 1 - ly
+    eif ly >= height - r do
+        dy = ly - (height - r)
+    end
+    if dx == 0 || dy == 0 do out true end
+    out dx * dx + dy * dy <= r * r
+end.
+
+func uiFillRectClippedInt:
+    ref surface: Surface
+    in  x: int
+        y: int
+        width: int
+        height: int
+        radius: int
+        color: &RgbaColor
+        clip: &ClipRect
+    if width <= 0 || height <= 0 || color.a <= 0 do out end
+    var x0 = x
+    var y0 = y
+    var x1 = x + width
+    var y1 = y + height
+    if x0 < clip.x do x0 = clip.x end
+    if y0 < clip.y do y0 = clip.y end
+    if x1 > clip.x + clip.width do x1 = clip.x + clip.width end
+    if y1 > clip.y + clip.height do y1 = clip.y + clip.height end
+    if x0 < 0 do x0 = 0 end
+    if y0 < 0 do y0 = 0 end
+    if x1 > surface.width do x1 = surface.width end
+    if y1 > surface.height do y1 = surface.height end
+    var py = y0
+    when py < y1 loop
+        let ly = py - y
+        var px = x0
+        when px < x1 loop
+            if radius <= 0 || uiPixelInRoundedRect(px - x, ly, width, height, radius) do
+                blendPixelMode(surface, px, py, color, BlendMode.SourceOver, 1.0)
+            end
+            px = px + 1
+        end
+        py = py + 1
+    end
+end.
+
+func uiStrokeRectClippedInt:
+    ref surface: Surface
+    in  x: int
+        y: int
+        width: int
+        height: int
+        radius: int
+        thickness: int
+        color: &RgbaColor
+        clip: &ClipRect
+    if width <= 0 || height <= 0 || color.a <= 0 do out end
+    var t = thickness
+    if t < 1 do t = 1 end
+    var x0 = x
+    var y0 = y
+    var x1 = x + width
+    var y1 = y + height
+    if x0 < clip.x do x0 = clip.x end
+    if y0 < clip.y do y0 = clip.y end
+    if x1 > clip.x + clip.width do x1 = clip.x + clip.width end
+    if y1 > clip.y + clip.height do y1 = clip.y + clip.height end
+    if x0 < 0 do x0 = 0 end
+    if y0 < 0 do y0 = 0 end
+    if x1 > surface.width do x1 = surface.width end
+    if y1 > surface.height do y1 = surface.height end
+    let innerW = width - t * 2
+    let innerH = height - t * 2
+    var innerR = radius - t
+    if innerR < 0 do innerR = 0 end
+    var py = y0
+    when py < y1 loop
+        let ly = py - y
+        var px = x0
+        when px < x1 loop
+            let lx = px - x
+            if uiPixelInRoundedRect(lx, ly, width, height, radius) do
+                let onEdge = lx < t || lx >= width - t || ly < t || ly >= height - t
+                var inInner = false
+                if !onEdge & innerW > 0 & innerH > 0 do
+                    inInner = uiPixelInRoundedRect(lx - t, ly - t, innerW, innerH, innerR)
+                end
+                if onEdge || !inInner do
+                    blendPixelMode(surface, px, py, color, BlendMode.SourceOver, 1.0)
+                end
+            end
+            px = px + 1
+        end
+        py = py + 1
+    end
+end.
+
+func uiScaleMilliToPixels(milli: int, scaleMilli: int) -> int:
+    let prod = milli * scaleMilli
+    if prod >= 0 do
+        out (prod + 500000) / 1000000
+    end
+    out (prod - 500000) / 1000000
+end.
+
+func renderCpuWithFont:
+    ref surface: Surface
+    in  list: &PaintList
+        scaleFactor: float
+        font: &GlyphoraFont
+    if !surfaceIsOk(surface) || list.buffer == null do out end
+    var scaleMilli = uiToMilli(scaleFactor)
+    if scaleMilli <= 0 do scaleMilli = 1000 end
+
+    var clipDepth = 0
+    var activeClip = ClipRect(x: 0, y: 0, width: surface.width, height: surface.height)
+    let clipBase = list.clipStack as int
+
+    arena:
+        var index = 0
+        when index < list.count loop
+            let base = (list.buffer as int) + index * paintCommandStride
+            let kind = native_read_i64(base, 0)
+            let xMilli = native_read_i64(base, 8)
+            let yMilli = native_read_i64(base, 16)
+            let wMilli = native_read_i64(base, 24)
+            let hMilli = native_read_i64(base, 32)
+            let color = uiUnpackColor(native_read_i64(base, 40))
+            let rgba = colorToRgba(color)
+            let p0Milli = native_read_i64(base, 48)
+            let p1Milli = native_read_i64(base, 56)
+            let dataPtr = native_read_i64(base, 64)
+
+            let px = uiScaleMilliToPixels(xMilli, scaleMilli)
+            let py = uiScaleMilliToPixels(yMilli, scaleMilli)
+            let pw = uiScaleMilliToPixels(wMilli, scaleMilli)
+            let ph = uiScaleMilliToPixels(hMilli, scaleMilli)
+
+            if kind == 0 do
+                let radPx = uiScaleMilliToPixels(p0Milli, scaleMilli)
+                uiFillRectClippedInt(surface, px, py, pw, ph, radPx, rgba, activeClip)
+            eif kind == 1 do
+                let radPx = uiScaleMilliToPixels(p0Milli, scaleMilli)
+                let thickPx = uiScaleMilliToPixels(p1Milli, scaleMilli)
+                uiStrokeRectClippedInt(surface, px, py, pw, ph, radPx, thickPx, rgba, activeClip)
+            eif kind == 2 do
+                if dataPtr != 0 & glyphoraFontIsOk(font) do
+                    let textStr = (dataPtr as ptr) as string
+                    let pixSize = uiScaleMilliToPixels(p0Milli, scaleMilli)
+                    let metrics = measureTextMetrics(font, textStr, pixSize)
+                    var drawX = px
+                    var drawY = py
+                    if p1Milli >= 500 & p1Milli < 1500 do
+                        drawX = px + (pw - metrics.width) / 2
+                        drawY = py + (ph - metrics.height) / 2
+                    eif p1Milli >= 1500 do
+                        drawX = px + pw - metrics.width
+                        drawY = py + (ph - metrics.height) / 2
+                    end
+                    drawTextClipped(surface, font, textStr, drawX, drawY, pixSize, rgba, BlendMode.SourceOver, activeClip)
+                end
+            eif kind == 3 do
+                if dataPtr != 0 do
+                    let imgSurf = Surface(
+                        width: native_read_i64(dataPtr, 0),
+                        height: native_read_i64(dataPtr, 8),
+                        stride: native_read_i64(dataPtr, 16),
+                        byteCount: native_read_i64(dataPtr, 24),
+                        pixels: native_read_i64(dataPtr, 32) as ptr,
+                        errorKind: PicturaError.None
+                    )
+                    if surfaceIsOk(imgSurf) do
+                        compositeSurfaceClipped(surface, imgSurf, px, py, BlendMode.SourceOver, 1.0, activeClip)
+                    end
+                end
+            eif kind == 4 do
+                if clipDepth < 64 & clipBase != 0 do
+                    let cOff = clipDepth * 32
+                    native_write_i64(clipBase, cOff, activeClip.x)
+                    native_write_i64(clipBase, cOff + 8, activeClip.y)
+                    native_write_i64(clipBase, cOff + 16, activeClip.width)
+                    native_write_i64(clipBase, cOff + 24, activeClip.height)
+                    clipDepth = clipDepth + 1
+                end
+                var nx0 = px
+                var ny0 = py
+                var nx1 = px + pw
+                var ny1 = py + ph
+                if nx0 < activeClip.x do nx0 = activeClip.x end
+                if ny0 < activeClip.y do ny0 = activeClip.y end
+                if nx1 > activeClip.x + activeClip.width do nx1 = activeClip.x + activeClip.width end
+                if ny1 > activeClip.y + activeClip.height do ny1 = activeClip.y + activeClip.height end
+                var nw = nx1 - nx0
+                var nh = ny1 - ny0
+                if nw < 0 do nw = 0 end
+                if nh < 0 do nh = 0 end
+                activeClip = ClipRect(x: nx0, y: ny0, width: nw, height: nh)
+            eif kind == 5 do
+                if clipDepth > 0 & clipBase != 0 do
+                    clipDepth = clipDepth - 1
+                    let cOff = clipDepth * 32
+                    activeClip = ClipRect(
+                        x: native_read_i64(clipBase, cOff),
+                        y: native_read_i64(clipBase, cOff + 8),
+                        width: native_read_i64(clipBase, cOff + 16),
+                        height: native_read_i64(clipBase, cOff + 24)
+                    )
+                end
+            end
+            index = index + 1
+        end
+    end
+end.
+
+func renderCpu:
+    ref surface: Surface
+    in  list: &PaintList
+        scaleFactor: float
+    let emptyFont = glyphoraEmptyFont(GlyphoraError.InvalidFormat)
+    renderCpuWithFont(surface, list, scaleFactor, emptyFont)
+end.
+
+export paintCommandStride, PaintCommandKind, PaintList
+export paintListAlloc, paintListClear, buildPaintList
+export renderCpu, renderCpuWithFont

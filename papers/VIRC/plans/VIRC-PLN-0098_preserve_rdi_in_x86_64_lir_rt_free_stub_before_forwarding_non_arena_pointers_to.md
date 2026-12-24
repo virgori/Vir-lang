@@ -5,7 +5,7 @@ domain: "VIRC"
 title: "Preserve RDI in x86_64 LIR_RT_FREE stub before forwarding non-arena pointers to vir_free"
 status: "APPROVED"
 created: "2026-11-20"
-updated: "2026-11-20"
+updated: "2026-12-22"
 owners:
   - "compiler"
 components:
@@ -17,7 +17,8 @@ related:
   issues:
     - "VIRC-ISS-0117"
   plans: []
-  reports: []
+  reports:
+    - "VIRC-RPT-0214"
 supersedes: null
 superseded_by: null
 tags:
@@ -114,3 +115,4 @@ Revert `compiler/src/lower/lir_codegen_x86/rt_stubs_math/stub_emit.vri` and vers
 | Date | Change |
 |---|---|
 | 2026-11-20 | Initial approved plan for `VIRC-ISS-0117`. |
+| 2026-12-22 | Linked VIRC-RPT-0214 |
